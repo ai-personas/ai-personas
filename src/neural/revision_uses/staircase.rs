@@ -51,10 +51,14 @@ pub enum TransferOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfoundCell {
-    M0Baseline,
-    M0Evolving,
-    M1Baseline,
-    M1Evolving,
+    #[serde(alias = "m0_baseline")]
+    E1Baseline,
+    #[serde(alias = "m0_evolving")]
+    E1Evolving,
+    #[serde(alias = "m1_baseline")]
+    E2PlusBaseline,
+    #[serde(alias = "m1_evolving")]
+    E2PlusEvolving,
     BareEngine,
 }
 
@@ -679,7 +683,7 @@ fn evaluate_rung_1(
     } else if target.initial_birth {
         (
             RungStatus::NotObserved,
-            "Initial character birth (M0) establishes a starting compass and never counts as maturation".to_owned(),
+            "Initial character birth (E1) establishes a starting compass and never counts as maturation".to_owned(),
         )
     } else if weight_digest_changed == Some(true) {
         (
@@ -1492,10 +1496,10 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
     let (rung_4_status, rung_4_reason) = if target.initial_birth {
         let note = if bare_engine_control_present {
             format!(
-                "Initial birth (M0) has no prior character twin; bare-engine control observed ({bare_engine_divergent_cases} divergent case(s))"
+                "Initial birth (E1) has no prior character twin; bare-engine control observed ({bare_engine_divergent_cases} divergent case(s))"
             )
         } else {
-            "Initial birth (M0) has no prior character for active-vs-candidate blind comparison".to_owned()
+            "Initial birth (E1) has no prior character for active-vs-candidate blind comparison".to_owned()
         };
         (RungStatus::NotObserved, note)
     } else if unverified_assessments > 0 && verified_assessments.is_empty() {
@@ -1597,7 +1601,7 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
             baseline_max_abs_delta: 0.0,
             max_abs_delta: 0.0,
             shifted_axes: Vec::new(),
-            reason: "Initial character birth (M0) has no prior compass to compute a needle shift against".to_owned(),
+            reason: "Initial character birth (E1) has no prior compass to compute a needle shift against".to_owned(),
         }
     };
 
@@ -1849,14 +1853,14 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
 
     let confound_cell = if !target.initial_birth && rung_1.weight_digest_changed == Some(true) {
         if evolving_resources_used {
-            ConfoundCell::M1Evolving
+            ConfoundCell::E2PlusEvolving
         } else {
-            ConfoundCell::M1Baseline
+            ConfoundCell::E2PlusBaseline
         }
     } else if evolving_resources_used {
-        ConfoundCell::M0Evolving
+        ConfoundCell::E1Evolving
     } else {
-        ConfoundCell::M0Baseline
+        ConfoundCell::E1Baseline
     };
 
     let positive_craft = follow_ups_supported > 0
@@ -1870,7 +1874,7 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
     } else if target.initial_birth {
         (
             RungStatus::NotObserved,
-            "Initial character birth (M0) establishes a starting baseline rather than a craft improvement over a prior character".to_owned(),
+            "Initial character birth (E1) establishes a starting baseline rather than a craft improvement over a prior character".to_owned(),
         )
     } else if rolled_back {
         (
@@ -2033,7 +2037,7 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
         (
             RungStatus::NotObserved,
             None,
-            "Initial character birth (M0) has no prior patch to evaluate cross-frontier transfer".to_owned(),
+            "Initial character birth (E1) has no prior patch to evaluate cross-frontier transfer".to_owned(),
         )
     } else if total_frontier_live_uses == 0 {
         (
@@ -2155,7 +2159,7 @@ fn compute_verdict(
     if target.initial_birth {
         return (
             StaircaseVerdict::Unrun,
-            "Initial character birth (M0) establishes a starting compass rather than a maturation claim".to_owned(),
+            "Initial character birth (E1) establishes a starting compass rather than a maturation claim".to_owned(),
         );
     }
 

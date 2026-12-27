@@ -57,6 +57,36 @@ struct Options {
     #[arg(value_name = "FILES")]
     paths: Vec<PathBuf>,
 }
+fn likely_software_gl() -> bool {
+    if std::env::var("LIBGL_ALWAYS_SOFTWARE")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+            return true;
+        };
+        let has_render_node = entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name.to_str().is_some_and(|s| s.starts_with("renderD"))
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(entry.path())
+                    .is_ok()
+        });
+        if !has_render_node {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn run() -> eframe::Result {
     let mut options = Options::parse();
     if options.state_root.is_none() && options.files.is_empty() && options.paths.len() == 1 {
@@ -84,7 +114,7 @@ pub fn run() -> eframe::Result {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Persona Studio")
-        .with_inner_size(inherited_inner_size.unwrap_or([1280.0_f32, 820.0_f32]))
+        .with_inner_size(inherited_inner_size.unwrap_or([1600.0_f32, 960.0_f32]))
         .with_min_inner_size([780.0_f32, 560.0_f32])
         .with_app_id("org.ai-personas.desktop");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png")) {
@@ -98,6 +128,7 @@ pub fn run() -> eframe::Result {
     }
     let native = eframe::NativeOptions {
         depth_buffer: 24,
+        dithering: !likely_software_gl(),
         viewport,
         ..Default::default()
     };

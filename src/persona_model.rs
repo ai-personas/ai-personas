@@ -438,7 +438,9 @@ impl ModelPackage {
     pub fn patch(&self, contract: &FeatureContract, patch: &ParameterPatch) -> Result<Self> {
         self.validate(contract)?;
         let current = self.digest()?;
-        if patch.expected_model != current
+        let expected_raw = patch.expected_model.trim();
+        let expected_model = expected_raw.strip_prefix("object:").unwrap_or(expected_raw);
+        if expected_model != current
             || patch.reason.trim().is_empty()
             || patch.edits.is_empty()
         {
@@ -890,4 +892,60 @@ pub fn digest<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_vec(value)
         .map(|bytes| crate::store::sha256_bytes(&bytes))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_accepts_raw_and_object_prefixed_expected_model() {
+        let contract = FeatureContract::standard();
+        let base = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract.digest().unwrap(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: "initial character".into(),
+            evidence: Vec::new(),
+        };
+        let current = base.digest().unwrap();
+        let make_patch = |expected_model: String| ParameterPatch {
+            expected_model,
+            hidden_units: None,
+            edits: vec![Edit::Named(NamedEdit::Bias {
+                bias: "exploration".into(),
+                expected: Some(0.0),
+                value: 0.4,
+            })],
+            reason: "increase exploration bias".into(),
+            evidence: vec!["event:1".into()],
+        };
+
+        let patched_raw = base
+            .patch(&contract, &make_patch(current.clone()))
+            .expect("raw sha256 expected_model should be accepted");
+        let patched_prefixed = base
+            .patch(&contract, &make_patch(format!("object:{current}")))
+            .expect("object:-prefixed expected_model should be accepted");
+        let patched_trimmed = base
+            .patch(&contract, &make_patch(format!("  object:{current}  ")))
+            .expect("whitespace-padded object:-prefixed expected_model should be accepted");
+
+        assert_eq!(patched_prefixed, patched_raw);
+        assert_eq!(patched_trimmed, patched_raw);
+        assert_eq!(
+            patched_prefixed.predecessor.as_deref(),
+            Some(current.as_str())
+        );
+
+        assert!(base
+            .patch(&contract, &make_patch(format!("object:wrong-{current}")))
+            .is_err());
+        assert!(base
+            .patch(&contract, &make_patch(format!("object:object:{current}")))
+            .is_err());
+    }
 }

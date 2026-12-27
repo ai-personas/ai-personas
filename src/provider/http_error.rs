@@ -13,10 +13,276 @@ pub struct Diagnostic {
     /// Structured provider explanation, with request credentials removed.
     pub message: Option<String>,
     pub message_redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_in_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_delay_secs: Option<u64>,
+}
+
+impl Diagnostic {
+    /// Whether `message` indicates hard quota or billing exhaustion.
+    ///
+    /// Unambiguous billing/quota phrases match regardless of HTTP status, while
+    /// `"limit: 0"` is strictly gated on `rate_limited_context` (HTTP 429,
+    /// rate-limit error labels, or Gemini `RESOURCE_EXHAUSTED`).
+    pub(crate) fn is_hard_quota_message(message: &str, rate_limited_context: bool) -> bool {
+        error_classify::is_hard_quota_error_message(message, rate_limited_context)
+    }
+
+    /// Whether `message` contains a zero-limit phrase (`"limit: 0"` / `"limit:0"`),
+    /// rejecting fractional or multi-digit values such as `"limit: 0.5"` or `"limit: 05"`.
+    pub(crate) fn has_zero_limit_phrase(message: &str) -> bool {
+        error_classify::has_zero_limit_phrase(message)
+    }
 }
 
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MIN_RESETS_AT_UNIX: u64 = 1_000_000_000; // 2001-09-09T01:46:40Z
+const MAX_RESETS_AT_UNIX: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+const MAX_RESETS_IN_SECONDS: u64 = 365 * 86_400; // 1 year
+const MAX_RETRY_AFTER_MS: u64 = MAX_RESETS_IN_SECONDS * 1000;
+const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
+
+fn extract_bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
+    let raw = val?;
+    let n = raw.as_u64().or_else(|| {
+        raw.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+    })?;
+    (n >= min && n <= max).then_some(n)
+}
+
+fn extract_unix_timestamp(val: Option<&Value>) -> Option<u64> {
+    let raw = val?;
+    let n = raw.as_u64().or_else(|| {
+        raw.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+    })?;
+    let secs = if n >= EPOCH_MS_THRESHOLD { n / 1000 } else { n };
+    (MIN_RESETS_AT_UNIX..=MAX_RESETS_AT_UNIX)
+        .contains(&secs)
+        .then_some(secs)
+}
+
+fn parse_duration_prefix_ms(input: &str, require_entire: bool) -> Option<u64> {
+    let trimmed = if require_entire {
+        input.trim()
+    } else {
+        input.trim_start()
+    };
+    if trimmed.is_empty() || (require_entire && trimmed.len() > 64) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0usize;
+    let mut total_ms = 0.0_f64;
+    let mut saw_part = false;
+    while idx < bytes.len() && idx < 64 {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let num_start = idx;
+        let mut saw_dot = false;
+        let mut saw_digit = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                idx += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            if require_entire {
+                return None;
+            }
+            break;
+        }
+        let Ok(num) = trimmed[num_start..idx].parse::<f64>() else {
+            if require_entire {
+                return None;
+            }
+            break;
+        };
+        if !num.is_finite() || num < 0.0 {
+            if require_entire {
+                return None;
+            }
+            break;
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let unit = trimmed[unit_start..idx].to_ascii_lowercase();
+        let part_ms = match unit.as_str() {
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => num,
+            "s" | "sec" | "secs" | "second" | "seconds" => num * 1000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => num * 60_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => num * 3_600_000.0,
+            "d" | "day" | "days" => num * 86_400_000.0,
+            _ => {
+                if require_entire {
+                    return None;
+                }
+                break;
+            }
+        };
+        total_ms += part_ms;
+        saw_part = true;
+    }
+    if !saw_part || !total_ms.is_finite() || total_ms < 0.0 {
+        return None;
+    }
+    let rounded_ms = total_ms.ceil().min(u64::MAX as f64) as u64;
+    (rounded_ms <= MAX_RETRY_AFTER_MS).then_some(rounded_ms)
+}
+
+fn ms_to_ceil_secs(ms: u64) -> Option<u64> {
+    let secs = if ms == 0 {
+        0
+    } else {
+        ms.saturating_add(999) / 1000
+    };
+    (secs <= MAX_RESETS_IN_SECONDS).then_some(secs)
+}
+
+fn parse_duration_string_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs <= MAX_RESETS_IN_SECONDS).then_some(secs);
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            let rounded = secs.ceil().min(u64::MAX as f64) as u64;
+            return (rounded <= MAX_RESETS_IN_SECONDS).then_some(rounded);
+        }
+    }
+    let ms = parse_duration_prefix_ms(trimmed, true)?;
+    ms_to_ceil_secs(ms)
+}
+
+fn extract_retry_delay_value(val: Option<&Value>) -> Option<u64> {
+    let raw = val?;
+    if let Some(secs) = raw.as_u64() {
+        return (secs <= MAX_RESETS_IN_SECONDS).then_some(secs);
+    }
+    if let Some(secs) = raw.as_f64() {
+        if secs.is_finite() && secs >= 0.0 {
+            let rounded = secs.ceil().min(u64::MAX as f64) as u64;
+            return (rounded <= MAX_RESETS_IN_SECONDS).then_some(rounded);
+        }
+    }
+    raw.as_str().and_then(parse_duration_string_secs)
+}
+
+fn extract_retry_after_ms_value(val: Option<&Value>, default_unit_is_secs: bool) -> Option<u64> {
+    let raw = val?;
+    if let Some(n) = raw.as_u64() {
+        let ms = if default_unit_is_secs {
+            n.checked_mul(1000)?
+        } else {
+            n
+        };
+        return (ms <= MAX_RETRY_AFTER_MS).then_some(ms);
+    }
+    if let Some(f) = raw.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            let scaled = if default_unit_is_secs { f * 1000.0 } else { f };
+            let ms = scaled.ceil().min(u64::MAX as f64) as u64;
+            return (ms <= MAX_RETRY_AFTER_MS).then_some(ms);
+        }
+    }
+    let s = raw.as_str()?.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        let ms = if default_unit_is_secs {
+            n.checked_mul(1000)?
+        } else {
+            n
+        };
+        return (ms <= MAX_RETRY_AFTER_MS).then_some(ms);
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            let scaled = if default_unit_is_secs { f * 1000.0 } else { f };
+            let ms = scaled.ceil().min(u64::MAX as f64) as u64;
+            return (ms <= MAX_RETRY_AFTER_MS).then_some(ms);
+        }
+    }
+    parse_duration_prefix_ms(s, true)
+}
+
+fn extract_retry_after_ms_from_obj(obj: &Value) -> Option<u64> {
+    extract_retry_after_ms_value(obj.get("retryAfterMs"), false)
+        .or_else(|| extract_retry_after_ms_value(obj.get("retry_after_ms"), false))
+        .or_else(|| extract_retry_after_ms_value(obj.get("retry_after"), true))
+        .or_else(|| extract_retry_after_ms_value(obj.get("retryAfter"), true))
+}
+
+fn extract_retry_delay_from_obj(obj: &Value) -> Option<u64> {
+    extract_retry_delay_value(obj.get("retryDelay"))
+        .or_else(|| extract_retry_delay_value(obj.get("retry_delay")))
+}
+
+fn extract_resets_at_from_obj(obj: &Value) -> Option<u64> {
+    extract_unix_timestamp(obj.get("resets_at"))
+        .or_else(|| extract_unix_timestamp(obj.get("reset_at")))
+}
+
+fn lookup_header_ci<'a>(headers: &'a Value, name: &str) -> Option<&'a Value> {
+    headers
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+fn extract_natural_language_retry_delay_secs(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    for phrase in [
+        "retry in ",
+        "retry after ",
+        "try again in ",
+        "try again after ",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(phrase) {
+            let after = search_from + rel + phrase.len();
+            if let Some(ms) = parse_duration_prefix_ms(&lower[after..], false) {
+                if let Some(secs) = ms_to_ceil_secs(ms) {
+                    return Some(secs);
+                }
+            }
+            search_from = after;
+        }
+    }
+    None
+}
 
 pub(super) struct Capture {
     bytes: Vec<u8>,
@@ -65,7 +331,17 @@ impl Capture {
         true
     }
 
+    #[allow(dead_code)]
     pub fn diagnostic(&self, complete: bool, is_colab: bool) -> Diagnostic {
+        self.diagnostic_with_status(complete, is_colab, None)
+    }
+
+    pub fn diagnostic_with_status(
+        &self,
+        complete: bool,
+        is_colab: bool,
+        http_status: Option<u16>,
+    ) -> Diagnostic {
         let complete = complete && !self.truncated;
         let mut result = Diagnostic {
             body_bytes_observed: self.observed,
@@ -77,22 +353,28 @@ impl Capture {
             unsupported_parameter: None,
             message: None,
             message_redacted: false,
+            resets_at_unix: None,
+            resets_in_seconds: None,
+            retry_after_ms: None,
+            retry_delay_secs: None,
         };
         if !complete { return result; }
         let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) else { return result; };
         result.json_observed = true;
+        // Gemini streaming/REST endpoints sometimes return JSON array error bodies like
+        // `[{"error": {...}}]`. Unwrap the first element before inspecting error fields.
+        let root = value.as_array().and_then(|a| a.first()).unwrap_or(&value);
         // Responses standalone error events can use flat code/message fields;
         // HTTP and streaming routes use nested `error` or `response.error`.
-        let error = value
+        let error = root
             .get("error")
             .filter(|error| error.is_object())
             .or_else(|| {
-                value
-                    .get("response")
+                root.get("response")
                     .and_then(|r| r.get("error"))
                     .filter(|error| error.is_object())
             })
-            .unwrap_or(&value);
+            .unwrap_or(root);
         // OpenRouter often wraps the upstream provider error JSON string inside `error.metadata.raw`.
         let metadata_raw_str = error
             .get("metadata")
@@ -101,15 +383,123 @@ impl Capture {
         let metadata_raw_val = metadata_raw_str
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         let raw_error = metadata_raw_val.as_ref().map(|v| {
-            v.get("error")
+            let v_root = v.as_array().and_then(|a| a.first()).unwrap_or(v);
+            v_root
+                .get("error")
                 .filter(|e| e.is_object())
-                .unwrap_or(v)
+                .unwrap_or(v_root)
         });
+
+        let metadata_obj = error.get("metadata").filter(|m| m.is_object());
+        let metadata_headers = metadata_obj
+            .and_then(|m| m.get("headers"))
+            .filter(|h| h.is_object());
+        let raw_metadata_headers = raw_error
+            .and_then(|e| e.get("metadata"))
+            .and_then(|m| m.get("headers"))
+            .filter(|h| h.is_object());
+
+        result.resets_at_unix = extract_resets_at_from_obj(error)
+            .or_else(|| extract_resets_at_from_obj(root))
+            .or_else(|| metadata_obj.and_then(extract_resets_at_from_obj))
+            .or_else(|| raw_error.and_then(extract_resets_at_from_obj))
+            .or_else(|| {
+                metadata_headers
+                    .and_then(|h| extract_unix_timestamp(lookup_header_ci(h, "x-ratelimit-reset")))
+            })
+            .or_else(|| {
+                raw_metadata_headers
+                    .and_then(|h| extract_unix_timestamp(lookup_header_ci(h, "x-ratelimit-reset")))
+            });
+
+        let extract_relative_reset_secs = |headers: &Value| -> Option<u64> {
+            let val = lookup_header_ci(headers, "x-ratelimit-reset")?;
+            if extract_unix_timestamp(Some(val)).is_some() {
+                return None;
+            }
+            extract_bounded_u64(Some(val), 1, MAX_RESETS_IN_SECONDS).or_else(|| {
+                val.as_str()
+                    .and_then(parse_duration_string_secs)
+                    .filter(|&secs| secs > 0 && secs < MIN_RESETS_AT_UNIX)
+            })
+        };
+        let header_relative_reset = metadata_headers
+            .and_then(extract_relative_reset_secs)
+            .or_else(|| raw_metadata_headers.and_then(extract_relative_reset_secs));
+
+        result.resets_in_seconds =
+            extract_bounded_u64(error.get("resets_in_seconds"), 0, MAX_RESETS_IN_SECONDS)
+                .or_else(|| {
+                    extract_bounded_u64(root.get("resets_in_seconds"), 0, MAX_RESETS_IN_SECONDS)
+                })
+                .or_else(|| {
+                    raw_error.and_then(|e| {
+                        extract_bounded_u64(e.get("resets_in_seconds"), 0, MAX_RESETS_IN_SECONDS)
+                    })
+                })
+                .or(header_relative_reset);
+
+        let details_retry_delay = |obj: &Value| -> Option<u64> {
+            obj.get("details")
+                .and_then(Value::as_array)?
+                .iter()
+                .find_map(extract_retry_delay_from_obj)
+        };
+        let details_retry_after_ms = |obj: &Value| -> Option<u64> {
+            obj.get("details")
+                .and_then(Value::as_array)?
+                .iter()
+                .find_map(extract_retry_after_ms_from_obj)
+        };
+
+        result.retry_delay_secs = details_retry_delay(error)
+            .or_else(|| extract_retry_delay_from_obj(error))
+            .or_else(|| extract_retry_delay_from_obj(root))
+            .or_else(|| raw_error.and_then(details_retry_delay))
+            .or_else(|| raw_error.and_then(extract_retry_delay_from_obj));
+
+        result.retry_after_ms = extract_retry_after_ms_from_obj(error)
+            .or_else(|| error.get("data").and_then(extract_retry_after_ms_from_obj))
+            .or_else(|| extract_retry_after_ms_from_obj(root))
+            .or_else(|| root.get("data").and_then(extract_retry_after_ms_from_obj))
+            .or_else(|| metadata_obj.and_then(extract_retry_after_ms_from_obj))
+            .or_else(|| raw_error.and_then(extract_retry_after_ms_from_obj))
+            .or_else(|| {
+                raw_error
+                    .and_then(|e| e.get("data"))
+                    .and_then(extract_retry_after_ms_from_obj)
+            })
+            .or_else(|| details_retry_after_ms(error))
+            .or_else(|| raw_error.and_then(details_retry_after_ms));
+
+        for hdrs in [metadata_headers, raw_metadata_headers].into_iter().flatten() {
+            if result.retry_after_ms.is_none() {
+                result.retry_after_ms =
+                    extract_retry_after_ms_value(lookup_header_ci(hdrs, "retry-after-ms"), false);
+            }
+            if let Some(ra_val) = lookup_header_ci(hdrs, "retry-after") {
+                if result.retry_delay_secs.is_none() {
+                    if let Some(secs) = extract_retry_delay_value(Some(ra_val)) {
+                        result.retry_delay_secs = Some(secs);
+                    }
+                }
+                if result.resets_at_unix.is_none() {
+                    if let Some(ts) = ra_val
+                        .as_str()
+                        .and_then(super::parse_imf_fixdate_unix)
+                        .and_then(|ts| u64::try_from(ts).ok())
+                        .filter(|&ts| (MIN_RESETS_AT_UNIX..=MAX_RESETS_AT_UNIX).contains(&ts))
+                    {
+                        result.resets_at_unix = Some(ts);
+                    }
+                }
+            }
+        }
 
         let primary_msg = error["message"]
             .as_str()
-            .or_else(|| value["detail"].as_str())
-            .or_else(|| value["error"].as_str());
+            .or_else(|| root["detail"].as_str())
+            .or_else(|| root["error"].as_str());
         let upstream_msg = raw_error
             .and_then(|e| e["message"].as_str().or_else(|| e["detail"].as_str()))
             .or(metadata_raw_str);
@@ -208,8 +598,8 @@ impl Capture {
         }
 
         let all_messages: Vec<&str> = [
-            value["detail"].as_str(),
-            value["error"].as_str(),
+            root["detail"].as_str(),
+            root["error"].as_str(),
             error["message"].as_str(),
             raw_error.and_then(|e| e["message"].as_str()),
             metadata_raw_str,
@@ -305,21 +695,69 @@ impl Capture {
             result.error_code = Some("model_not_found");
         }
 
-        // OpenRouter daily free-tier 429s are quota exhaustion, not transient backoff.
-        let is_rate_limited = int_code == Some(429)
+        // Across all providers, normalize unambiguous billing/quota exhaustion messages
+        // (including Anthropic HTTP 400 `invalid_request_error` credit-balance refusals,
+        // even when `private_input == true` withholds the rendered message), hard-quota
+        // type/code labels, HTTP 402 billing errors, and rate-limited/429/`RESOURCE_EXHAUSTED`
+        // zero-limit or Gemini billing payloads to canonical `insufficient_quota`.
+        let raw_hard_quota_label = raw_type_str.is_some_and(error_classify::is_hard_quota_label)
+            || raw_code_str.is_some_and(error_classify::is_hard_quota_label);
+        let is_resource_exhausted = error["status"].as_str() == Some("RESOURCE_EXHAUSTED")
+            || raw_error.and_then(|e| e["status"].as_str()) == Some("RESOURCE_EXHAUSTED");
+        let is_rate_limited_or_429 = http_status == Some(429)
+            || int_code == Some(429)
             || result.error_type == Some("rate_limit_error")
-            || result.error_code == Some("rate_limit_exceeded");
-        if is_rate_limited
-            && all_messages.iter().any(|m| {
-                let lower = m.to_ascii_lowercase();
-                lower.contains("free-models-per-day")
-                    || (lower.contains("free model") && lower.contains("per day"))
-                    || (lower.contains("rate limit exceeded") && lower.contains("per-day"))
-                    || lower.contains("daily free limit")
-            })
+            || result.error_code == Some("rate_limit_exceeded")
+            || is_resource_exhausted;
+        if is_rate_limited_or_429
+            && result.resets_at_unix.is_none()
+            && result.resets_in_seconds.is_none()
+            && result.retry_after_ms.is_none()
+            && result.retry_delay_secs.is_none()
+        {
+            result.retry_delay_secs = all_messages
+                .iter()
+                .copied()
+                .find_map(extract_natural_language_retry_delay_secs);
+        }
+        let is_billing_402 = http_status == Some(402) || int_code == Some(402);
+        let gemini_billing_exhausted = is_resource_exhausted
+            && all_messages
+                .iter()
+                .any(|m| m.to_ascii_lowercase().contains("billing"));
+        let is_billing_exhaustion = is_billing_402
+            || result.error_type == Some("billing_error")
+            || matches!(
+                raw_type_str,
+                Some("billing_error" | "credit_balance_too_low" | "billing_hard_limit_reached")
+            )
+            || matches!(
+                raw_code_str,
+                Some("billing_error" | "credit_balance_too_low" | "billing_hard_limit_reached")
+            )
+            || gemini_billing_exhausted
+            || all_messages
+                .iter()
+                .copied()
+                .any(|m| crate::fabric::is_billing_exhaustion_error(http_status, Some(m)));
+        let hard_quota_msg = all_messages
+            .iter()
+            .copied()
+            .any(|m| error_classify::is_hard_quota_error_message(m, is_rate_limited_or_429))
+            || gemini_billing_exhausted;
+        if result.error_code != Some("context_length_exceeded")
+            && (raw_hard_quota_label
+                || result.error_type == Some("insufficient_quota")
+                || result.error_code == Some("insufficient_quota")
+                || is_billing_exhaustion
+                || hard_quota_msg)
         {
             result.error_code = Some("insufficient_quota");
-            result.error_type = Some("insufficient_quota");
+            result.error_type = if is_billing_exhaustion {
+                Some("billing_error")
+            } else {
+                Some("insufficient_quota")
+            };
         }
 
         const PARAMETERS: &[&str] = &[
@@ -544,4 +982,428 @@ pub(crate) fn input_image_patch_rejection(diagnostic: &Value) -> Option<(u64, u6
     let required = number(required)?;
     let maximum = number(maximum.strip_suffix(". Please resize the image and try again.")?)?;
     (required > maximum).then_some((required, maximum))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Secret;
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn capture_diag(body: &Value, http_status: Option<u16>) -> Diagnostic {
+        let mut capture = Capture::new(
+            [Secret::new("dummy".into()), Secret::new("dummy".into())],
+            false,
+        );
+        let bytes = serde_json::to_vec(body).unwrap();
+        assert!(capture.push(&bytes));
+        capture.diagnostic_with_status(true, false, http_status)
+    }
+
+    #[test]
+    fn chatgpt_usage_limit_reached_429_normalizes_to_insufficient_quota_with_resets() {
+        let diag = capture_diag(
+            &json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "The usage limit has been reached",
+                    "plan_type": "plus",
+                    "resets_at": 1_766_670_000u64,
+                    "resets_in_seconds": 14_400u64
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(diag.error_type, Some("insufficient_quota"));
+        assert_eq!(diag.error_code, Some("insufficient_quota"));
+        assert_eq!(diag.resets_at_unix, Some(1_766_670_000));
+        assert_eq!(diag.resets_in_seconds, Some(14_400));
+        let serialized = serde_json::to_value(&diag).unwrap();
+        assert_eq!(serialized["resets_at_unix"], 1_766_670_000u64);
+        assert_eq!(serialized["resets_in_seconds"], 14_400u64);
+
+        // Flat top-level detail + resets_at with HTTP 429 also normalizes cleanly.
+        let flat = capture_diag(
+            &json!({
+                "detail": "You have hit your usage limit. Try again later.",
+                "resets_at": 1_766_675_000u64,
+                "resets_in_seconds": 3_600u64
+            }),
+            Some(429),
+        );
+        assert_eq!(flat.error_type, Some("insufficient_quota"));
+        assert_eq!(flat.error_code, Some("insufficient_quota"));
+        assert_eq!(flat.resets_at_unix, Some(1_766_675_000));
+        assert_eq!(flat.resets_in_seconds, Some(3_600));
+    }
+
+    #[test]
+    fn transient_429_stays_rate_limit_and_out_of_bounds_resets_ignored() {
+        let transient = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "Rate limit reached on RPM. Retry in 5s.",
+                    "resets_at": 99_999_999_999_999u64,
+                    "resets_in_seconds": 999_999_999u64
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(transient.error_type, Some("rate_limit_error"));
+        assert_eq!(transient.error_code, Some("rate_limit_exceeded"));
+        assert_eq!(transient.resets_at_unix, None);
+        assert_eq!(transient.resets_in_seconds, None);
+        let serialized = serde_json::to_value(&transient).unwrap();
+        assert!(serialized.get("resets_at_unix").is_none());
+        assert!(serialized.get("resets_in_seconds").is_none());
+    }
+
+    #[test]
+    fn hard_quota_aliases_and_402_normalize_across_providers() {
+        for (label, expected_type) in [
+            ("usage_limit_reached", "insufficient_quota"),
+            ("quota_exceeded", "insufficient_quota"),
+            ("billing_hard_limit_reached", "billing_error"),
+            ("credit_balance_too_low", "billing_error"),
+            ("billing_error", "billing_error"),
+        ] {
+            let by_type = capture_diag(
+                &json!({"error": {"type": label, "message": "Quota error"}}),
+                Some(429),
+            );
+            assert_eq!(by_type.error_type, Some(expected_type), "type={label}");
+            assert_eq!(by_type.error_code, Some("insufficient_quota"), "type={label}");
+
+            let by_code = capture_diag(
+                &json!({"error": {"code": label, "message": "Quota error"}}),
+                Some(429),
+            );
+            assert_eq!(by_code.error_type, Some(expected_type), "code={label}");
+            assert_eq!(by_code.error_code, Some("insufficient_quota"), "code={label}");
+        }
+
+        let http_402 = capture_diag(
+            &json!({"error": {"message": "Insufficient credits"}}),
+            Some(402),
+        );
+        assert_eq!(http_402.error_type, Some("billing_error"));
+        assert_eq!(http_402.error_code, Some("insufficient_quota"));
+
+        for (phrase, expected_type) in [
+            ("The usage limit has been reached", "insufficient_quota"),
+            ("You hit your usage limit for today", "insufficient_quota"),
+            ("You exceeded your current quota, please check billing.", "insufficient_quota"),
+            ("Quota exceeded for metric: free_tier_requests, limit: 0", "insufficient_quota"),
+            ("Your credit balance is too low to access the API.", "billing_error"),
+            ("Organization spending limit reached", "billing_error"),
+            ("Reached billing hard limit for this account", "billing_error"),
+            ("Rate limit exceeded: free-models-per-day.", "insufficient_quota"),
+            ("Daily free limit reached.", "insufficient_quota"),
+        ] {
+            let by_phrase = capture_diag(
+                &json!({"error": {"type": "rate_limit_error", "message": phrase}}),
+                Some(429),
+            );
+            assert_eq!(
+                by_phrase.error_type,
+                Some(expected_type),
+                "phrase={phrase}"
+            );
+            assert_eq!(
+                by_phrase.error_code,
+                Some("insufficient_quota"),
+                "phrase={phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_http_400_credit_balance_normalizes_even_with_private_input() {
+        let mut capture = Capture::new(
+            [Secret::new("dummy".into()), Secret::new("dummy".into())],
+            true,
+        );
+        let body = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+            }
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(capture.push(&bytes));
+        let diag = capture.diagnostic_with_status(true, false, Some(400));
+        assert_eq!(diag.error_type, Some("billing_error"));
+        assert_eq!(diag.error_code, Some("insufficient_quota"));
+        assert!(diag.message_redacted);
+        assert_eq!(
+            diag.message.as_deref(),
+            Some("[Provider explanation withheld for a request containing private continuation items]")
+        );
+    }
+
+    #[test]
+    fn http_400_limit_zero_validation_is_not_classified_as_hard_quota() {
+        let validation = capture_diag(
+            &json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "limit: 0 is invalid"
+                }
+            }),
+            Some(400),
+        );
+        assert_eq!(validation.error_type, Some("invalid_request_error"));
+        assert_eq!(validation.error_code, None);
+
+        for msg in [
+            "Rate limit reached, limit: 05 requests",
+            "Rate limit reached, limit: 0.5 req/s",
+        ] {
+            let non_zero = capture_diag(
+                &json!({
+                    "error": {
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                        "message": msg
+                    }
+                }),
+                Some(429),
+            );
+            assert_eq!(non_zero.error_type, Some("rate_limit_error"), "msg={msg}");
+            assert_eq!(
+                non_zero.error_code,
+                Some("rate_limit_exceeded"),
+                "msg={msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_json_array_error_body_unwraps_and_classifies() {
+        let zero_limit = capture_diag(
+            &json!([{
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"
+                }
+            }]),
+            Some(429),
+        );
+        assert_eq!(zero_limit.error_type, Some("insufficient_quota"));
+        assert_eq!(zero_limit.error_code, Some("insufficient_quota"));
+        assert!(zero_limit
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("limit: 0")));
+
+        let billing = capture_diag(
+            &json!([{
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Please enable billing on your Google Cloud project."
+                }
+            }]),
+            Some(429),
+        );
+        assert_eq!(billing.error_type, Some("billing_error"));
+        assert_eq!(billing.error_code, Some("insufficient_quota"));
+
+        let transient = capture_diag(
+            &json!([{
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Resource has been exhausted (requests per minute)."
+                }
+            }]),
+            Some(429),
+        );
+        assert_eq!(transient.error_type, Some("rate_limit_error"));
+        assert_eq!(transient.error_code, Some("rate_limit_exceeded"));
+    }
+
+    #[test]
+    fn gemini_details_retry_delay_parses_seconds_fractional_ms_and_compound() {
+        for (raw, expected) in [
+            ("42s", 42u64),
+            ("12.5s", 13u64),
+            ("500ms", 1u64),
+            ("1m30s", 90u64),
+        ] {
+            let diag = capture_diag(
+                &json!([{
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "Rate limit exceeded.",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                "retryDelay": raw
+                            }
+                        ]
+                    }
+                }]),
+                Some(429),
+            );
+            assert_eq!(diag.retry_delay_secs, Some(expected), "retryDelay={raw}");
+            let serialized = serde_json::to_value(&diag).unwrap();
+            assert_eq!(serialized["retry_delay_secs"], expected);
+        }
+    }
+
+    #[test]
+    fn opencode_retry_after_ms_and_retry_after_extract_across_nested_shapes() {
+        let diag = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Rate limited by upstream",
+                    "data": {
+                        "errorName": "provider.rate-limit",
+                        "status": 429,
+                        "retryAfterMs": 4500u64
+                    }
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(diag.retry_after_ms, Some(4500));
+        let serialized = serde_json::to_value(&diag).unwrap();
+        assert_eq!(serialized["retry_after_ms"], 4500u64);
+
+        let snake = capture_diag(
+            &json!({
+                "retry_after_ms": "1750",
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Too many requests"
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(snake.retry_after_ms, Some(1750));
+
+        let secs = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Too many requests",
+                    "metadata": {
+                        "retry_after": 12.5
+                    }
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(secs.retry_after_ms, Some(12_500));
+    }
+
+    #[test]
+    fn openrouter_metadata_headers_epoch_ms_reset_and_natural_language_429_fallback() {
+        let openrouter = capture_diag(
+            &json!({
+                "error": {
+                    "code": 429,
+                    "message": "Rate limit exceeded: free-models-per-min.",
+                    "metadata": {
+                        "headers": {
+                            "X-RateLimit-Limit": "20",
+                            "X-RateLimit-Remaining": "0",
+                            "X-RateLimit-Reset": "1766670060000",
+                            "Retry-After": "18"
+                        }
+                    }
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(openrouter.resets_at_unix, Some(1_766_670_060));
+        assert_eq!(openrouter.retry_delay_secs, Some(18));
+
+        // Singular `reset_at` in epoch milliseconds also converts to unix seconds.
+        let singular_ms = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Too many requests",
+                    "reset_at": 1_766_671_234_567u64
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(singular_ms.resets_at_unix, Some(1_766_671_234));
+
+        // Natural-language fallback fires on 429 when structured fields are absent.
+        let nl_retry_in = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Quota temporarily busy. Please retry in 38.4s."
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(nl_retry_in.retry_delay_secs, Some(39));
+
+        let nl_try_again = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Too many requests, try again in 5s."
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(nl_try_again.retry_delay_secs, Some(5));
+
+        // Natural-language fallback must NOT fire on non-429 validation errors.
+        let non_429 = capture_diag(
+            &json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Bad prompt text containing try again in 5s."
+                }
+            }),
+            Some(400),
+        );
+        assert_eq!(non_429.retry_delay_secs, None);
+    }
+
+    #[test]
+    fn extract_unix_timestamp_rejects_small_relative_reset_and_routes_to_resets_in_seconds() {
+        assert_eq!(extract_unix_timestamp(Some(&json!("15"))), None);
+        assert_eq!(extract_unix_timestamp(Some(&json!(15u64))), None);
+        assert_eq!(extract_unix_timestamp(Some(&json!(999_999_999u64))), None);
+        assert_eq!(
+            extract_unix_timestamp(Some(&json!(1_000_000_000u64))),
+            Some(1_000_000_000)
+        );
+        assert_eq!(
+            extract_unix_timestamp(Some(&json!("1766670060000"))),
+            Some(1_766_670_060)
+        );
+
+        let relative_reset = capture_diag(
+            &json!({
+                "error": {
+                    "code": 429,
+                    "message": "Rate limit exceeded.",
+                    "metadata": {
+                        "headers": {
+                            "X-RateLimit-Reset": "15"
+                        }
+                    }
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(relative_reset.resets_at_unix, None);
+        assert_eq!(relative_reset.resets_in_seconds, Some(15));
+    }
 }

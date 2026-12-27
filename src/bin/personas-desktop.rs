@@ -20,6 +20,16 @@ fn run_compute_worker() -> eframe::Result {
 }
 
 fn main() -> eframe::Result {
+    // Limit glibc per-thread malloc arenas before worker threads initialize to prevent
+    // multi-arena RSS bloat across Studio background workers on Linux.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        std::env::set_var("MALLOC_ARENA_MAX", "2");
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
     let mut args = std::env::args_os();
     let _ = args.next();
     if let (Some(arg), None) = (args.next(), args.next()) {

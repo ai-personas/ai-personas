@@ -68,6 +68,7 @@ pub mod tools;
 pub mod tray;
 pub mod manifest;
 pub mod adoption;
+pub mod vault;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

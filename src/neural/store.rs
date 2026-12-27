@@ -255,6 +255,20 @@ impl Store {
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with_pragmas(
+            root,
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
+        )
+    }
+
+    pub fn open_lightweight(root: &Path) -> Result<Self> {
+        Self::open_with_pragmas(
+            root,
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0; PRAGMA analysis_limit = 400;",
+        )
+    }
+
+    fn open_with_pragmas(root: &Path, pragmas: &str) -> Result<Self> {
         let root = root.canonicalize()?;
         let db_path = root.join("neural.sqlite");
         let db = Connection::open_with_flags(
@@ -262,9 +276,7 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
-        db.execute_batch(
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
-        )?;
+        db.execute_batch(pragmas)?;
         let initial_key = verified_schema_key(&db_path);
         let schema_verified = initial_key.as_ref().is_some_and(|key| {
             let cache = VERIFIED_STORE_SCHEMAS
@@ -902,7 +914,8 @@ fn delivery_package_reviews_inner(
 }
 
 const BLOB_CACHE_SHARDS: usize = 16;
-const BLOB_SHARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+const BLOB_SHARD_MAX_BYTES: usize = 256 * 1024;
+const BLOB_CACHE_MAX_ITEM_BYTES: usize = 128 * 1024;
 
 struct BlobNode {
     digest: String,
@@ -991,7 +1004,7 @@ impl VerifiedBlobShard {
     }
 
     fn insert(&mut self, digest: String, data: std::sync::Arc<[u8]>) {
-        if data.len() > BLOB_SHARD_MAX_BYTES {
+        if data.len() > BLOB_CACHE_MAX_ITEM_BYTES || data.len() > BLOB_SHARD_MAX_BYTES {
             return;
         }
         if let Some(&idx) = self.index.get(&digest) {
@@ -1048,7 +1061,7 @@ pub(super) fn put_prehashed_bytes(
     bytes: &[u8],
 ) -> Result<()> {
     insert_bytes(db, digest, media, bytes)?;
-    if bytes.len() <= BLOB_SHARD_MAX_BYTES {
+    if bytes.len() <= BLOB_CACHE_MAX_ITEM_BYTES {
         let mut shard = blob_cache_shard(digest)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1294,7 +1307,7 @@ pub fn bytes_arc(db: &Connection, digest: &str) -> Result<std::sync::Arc<[u8]>> 
         return Err(failure("retained object digest mismatch"));
     }
     let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
-    if arc.len() <= BLOB_SHARD_MAX_BYTES {
+    if arc.len() <= BLOB_CACHE_MAX_ITEM_BYTES {
         let mut shard = blob_cache_shard(digest)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1749,6 +1762,7 @@ pub(super) fn is_runtime_bookkeeping_kind(kind: &str) -> bool {
             | "operator_render"
             | "inference_recovery_scheduled"
             | "provider_failure"
+            | "provider_failover"
             | "context_recovery_scheduled"
             | "output_recovery_scheduled"
             | "character_input_unverified"
@@ -1783,7 +1797,6 @@ pub(super) fn is_high_priority_wait_event(
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn is_known_wait_event_filter(kind: &str) -> bool {
     matches!(
         kind,
@@ -1805,6 +1818,7 @@ pub(super) fn is_known_wait_event_filter(kind: &str) -> bool {
             | "handoff_resolved"
             | "responsibility_accepted"
             | "participation_left"
+            | "peer_paused"
             | "tool_result"
             | "user_acceptance"
             | "requirements_amended"
@@ -1915,17 +1929,6 @@ fn matching_event_inner<S: AsRef<str>>(
     } else {
         None
     };
-    let part_id = format!("{work}/{actor}");
-    let current_part_invocation: Option<String> = {
-        let mut stmt = db.prepare_cached(
-            "SELECT v.invocation FROM versions v JOIN invocations i ON i.id = v.invocation
-             WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
-             ORDER BY v.revision DESC LIMIT 1",
-        )?;
-        stmt.query_row(params![part_id, work, actor], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-    };
     let mut query = db.prepare_cached(
         "SELECT e.kind, e.actor, e.target, e.invocation,
         CASE WHEN e.kind='tool_result' AND e.invocation IS NOT NULL AND e.actor=?3
@@ -1934,7 +1937,8 @@ fn matching_event_inner<S: AsRef<str>>(
         ELSE 0 END,
         CASE WHEN ?4 AND e.invocation IS NULL AND e.target=?3 AND e.kind IN ('user_message','human_request_progress')
         THEN (SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.human_request') END FROM objects WHERE digest=e.digest) END,
-        e.seq
+        e.seq,
+        e.digest
         FROM (
             SELECT seq, actor, target, kind, digest, invocation
             FROM events
@@ -1957,11 +1961,23 @@ fn matching_event_inner<S: AsRef<str>>(
         let async_outbox_result: bool = row.get(4)?;
         let report: Option<String> = row.get(5)?;
         let seq: i64 = row.get(6)?;
-        // Prevent internal ops from the decision that chose Wait from immediately
-        // self-waking, while still waking on asynchronous outbox completions and external events.
-        if current_part_invocation.is_some()
-            && event_invocation == current_part_invocation
+        let digest: String = row.get(7)?;
+        let is_cross_work_return = matches!(
+            kind.as_str(),
+            "request_reply"
+                | "request_delivery"
+                | "request_joined"
+                | "request_declined"
+                | "request_left"
+                | "requester_message"
+                | "requester_review"
+        );
+        // Prevent any same-work persona-authored self-event from self-waking,
+        // while still waking on asynchronous outbox completions, cross-work
+        // return/requester exchanges, and external events.
+        if event_invocation.is_some()
             && event_actor == actor
+            && !is_cross_work_return
             && !(kind == "tool_result" && async_outbox_result)
         {
             continue;
@@ -1985,9 +2001,20 @@ fn matching_event_inner<S: AsRef<str>>(
         }) {
             return Ok(Some(seq));
         }
-        // Restrict `"peer_message"` matching strictly to direct `target == actor` events.
-        let incoming_peer_message =
-            event_actor != actor && target == actor && is_direct_peer_message_kind(kind.as_str());
+        // Restrict `"peer_message"` and `"result_review"` matching on `package_review`
+        // strictly to direct `target == actor` events or broadcast reviews targeting the
+        // delivery owner / reviewed artifact author (never waking unrelated bystanders).
+        let targeted_package_review = event_actor != actor
+            && kind == "package_review"
+            && (target == actor
+                || (target == "*"
+                    && kinds
+                        .iter()
+                        .any(|k| matches!(k.as_ref(), "peer_message" | "result_review"))
+                    && package_review_targets_actor(db, &digest, actor)));
+        let incoming_peer_message = event_actor != actor
+            && (target == actor || targeted_package_review)
+            && is_direct_peer_message_kind(kind.as_str());
         // Opt-in `"room_update"` / `"coordination"` category for substantive peer
         // milestones/coordination without waking on join/commitment chatter or
         // requiring unfiltered `on_events: []`.
@@ -2001,6 +2028,7 @@ fn matching_event_inner<S: AsRef<str>>(
                     kind.as_str(),
                     incoming_peer_message,
                     incoming_room_update,
+                    targeted_package_review,
                 )
             })
         {
@@ -2008,6 +2036,36 @@ fn matching_event_inner<S: AsRef<str>>(
         }
     }
     Ok(None)
+}
+
+fn package_review_targets_actor(db: &Connection, digest: &str, actor: &str) -> bool {
+    let Ok(notice) = object::<Value>(db, digest) else {
+        return false;
+    };
+    let Some(reference) = notice["reference"].as_str() else {
+        return false;
+    };
+    let Ok(review) = exact(db, reference) else {
+        return false;
+    };
+    if review.reference.kind != "package_review" {
+        return false;
+    }
+    let subject = &review.body["subject"];
+    if let Some(delivery_ref) = subject["delivery"].as_str() {
+        if let Ok(delivery) = exact(db, delivery_ref) {
+            if delivery.reference.kind == "delivery"
+                && delivery.body["owner"].as_str() == Some(actor)
+            {
+                return true;
+            }
+        }
+    }
+    subject["members"].as_object().is_some_and(|members| {
+        members
+            .values()
+            .any(|member| member["content_author"].as_str() == Some(actor))
+    })
 }
 
 pub(super) fn is_direct_peer_message_kind(kind: &str) -> bool {
@@ -2018,6 +2076,7 @@ pub(super) fn is_direct_peer_message_kind(kind: &str) -> bool {
             | "handoff_offered"
             | "contribution_proposal"
             | "asset_feedback"
+            | "package_review"
             | "request_reply"
             | "request_delivery"
             | "requester_message"
@@ -2041,6 +2100,7 @@ pub(super) fn is_room_coordination_kind(kind: &str) -> bool {
             | "handoff_resolved"
             | "responsibility_accepted"
             | "participation_left"
+            | "peer_paused"
     )
 }
 
@@ -2049,6 +2109,7 @@ pub(super) fn wait_event_matches(
     kind: &str,
     incoming_peer_message: bool,
     incoming_room_update: bool,
+    targeted_package_review: bool,
 ) -> bool {
     if requested == kind {
         return true;
@@ -2057,7 +2118,7 @@ pub(super) fn wait_event_matches(
         "peer_message" => incoming_peer_message,
         "room_update" | "coordination" => incoming_room_update,
         "agreement" => matches!(kind, "agreement_proposed" | "agreement_response"),
-        "result_review" => kind == "package_review",
+        "result_review" => targeted_package_review,
         "delivery" | "result_delivery" => matches!(kind, "delivery" | "request_delivery"),
         "request_status" => matches!(kind, "request_joined" | "request_declined" | "request_left"),
         "request_return" => matches!(
@@ -2376,6 +2437,61 @@ pub fn get_web_cache(
     Ok(row)
 }
 
+pub(super) fn get_web_cache_any(
+    db: &Connection,
+    work: &str,
+    kind: &str,
+    cache_keys: &[String],
+    min_stored_at: i64,
+) -> Result<Option<WebCacheEntry>> {
+    if cache_keys.is_empty() {
+        return Ok(None);
+    }
+    if cache_keys.len() == 1 {
+        return get_web_cache(db, work, kind, &cache_keys[0], min_stored_at);
+    }
+    let mut best: Option<WebCacheEntry> = None;
+    for chunk in cache_keys.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT work, kind, cache_key, receipt_digest, actor, stored_at
+             FROM web_cache
+             WHERE work = ? AND kind = ? AND stored_at >= ? AND cache_key IN ({placeholders})
+             ORDER BY stored_at DESC
+             LIMIT 1"
+        );
+        let mut bind_params: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + chunk.len());
+        bind_params.push(rusqlite::types::Value::Text(work.to_owned()));
+        bind_params.push(rusqlite::types::Value::Text(kind.to_owned()));
+        bind_params.push(rusqlite::types::Value::Integer(min_stored_at));
+        for key in chunk {
+            bind_params.push(rusqlite::types::Value::Text(key.clone()));
+        }
+        let mut stmt = db.prepare(&sql)?;
+        let row = stmt
+            .query_row(rusqlite::params_from_iter(bind_params), |r| {
+                Ok(WebCacheEntry {
+                    work: r.get(0)?,
+                    kind: r.get(1)?,
+                    cache_key: r.get(2)?,
+                    receipt_digest: r.get(3)?,
+                    actor: r.get(4)?,
+                    stored_at: r.get(5)?,
+                })
+            })
+            .optional()?;
+        if let Some(entry) = row {
+            if best
+                .as_ref()
+                .is_none_or(|cur| entry.stored_at > cur.stored_at)
+            {
+                best = Some(entry);
+            }
+        }
+    }
+    Ok(best)
+}
+
 pub fn put_web_cache(
     db: &Connection,
     work: &str,
@@ -2485,4 +2601,546 @@ pub fn latest_work_delivery_rowid(db: &Connection, work: &str) -> Result<Option<
     )?;
     let rowid: Option<i64> = stmt.query_row([work], |r| r.get(0))?;
     Ok(rowid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::protocol::{Continuation, Participation};
+
+    fn waiting_participation(
+        work: &str,
+        persona: &str,
+        cursor: i64,
+        on_events: &[&str],
+    ) -> Participation {
+        Participation {
+            persona: persona.to_owned(),
+            work: work.to_owned(),
+            accepted: true,
+            declined: false,
+            departure: None,
+            closed_by_activity: None,
+            continuation: Continuation::Wait {
+                reason: "waiting".to_owned(),
+                wake_at_unix: None,
+                on_events: on_events.iter().map(|s| (*s).to_owned()).collect(),
+                on_peer_settled: Vec::new(),
+                on_peer_publication: Vec::new(),
+            },
+            peer_request_cursors: std::collections::BTreeMap::new(),
+            peer_publication_bases: std::collections::BTreeMap::new(),
+            pending_resume: None,
+            cursor,
+            turn: 1,
+            context: Vec::new(),
+            tools: Vec::new(),
+            last_judgment: None,
+            last_evaluation: None,
+            appraisal_use: None,
+        }
+    }
+
+    fn enroll_participant(db: &Connection, work: &str, actor: &str) -> i64 {
+        event(db, work, "operator", actor, "invitation", &json!({}), None).expect("invite");
+        event(
+            db,
+            work,
+            actor,
+            "*",
+            "invitation_response",
+            &json!({"accept": true}),
+            Some(&format!("inv-join-{actor}")),
+        )
+        .expect("accept")
+    }
+
+    #[test]
+    fn package_review_wakes_delivery_owner_and_artifact_author_only_not_bystander_or_reviewer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let c_alice = enroll_participant(db, "w1", "alice");
+        let c_bob = enroll_participant(db, "w1", "bob");
+        let c_carol = enroll_participant(db, "w1", "carol");
+        let c_dave = enroll_participant(db, "w1", "dave");
+        let cursor = c_alice.max(c_bob).max(c_carol).max(c_dave);
+
+        let blob = put(db, &json!({"content": "report"})).expect("blob");
+        write(
+            db,
+            "asset",
+            "a-1",
+            0,
+            &json!({
+                "work": "w1",
+                "path": "reports/out.md",
+                "blob": blob,
+                "last_content_author": "bob"
+            }),
+            Some("inv-bob-1"),
+        )
+        .expect("asset");
+        write(
+            db,
+            "delivery",
+            "d-1",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": "alice",
+                "title": "Draft",
+                "artifacts": ["asset:a-1@1"]
+            }),
+            Some("inv-alice-1"),
+        )
+        .expect("delivery");
+        write(
+            db,
+            "package_review",
+            "r-1",
+            0,
+            &json!({
+                "reference": "package_review:r-1@1",
+                "work": "w1",
+                "author": "carol",
+                "author_kind": "persona",
+                "subject": {
+                    "delivery": "delivery:d-1@1",
+                    "members": {
+                        "reports/out.md": {
+                            "reference": "asset:a-1@1",
+                            "content": format!("object:{blob}"),
+                            "content_author": "bob"
+                        }
+                    }
+                },
+                "criterion": "correctness",
+                "finding": "missing edge case",
+                "verdict": "concern"
+            }),
+            Some("inv-carol-1"),
+        )
+        .expect("review");
+        let review_seq = event(
+            db,
+            "w1",
+            "carol",
+            "*",
+            "package_review",
+            &json!({
+                "reference": "package_review:r-1@1",
+                "criterion": "correctness",
+                "verdict": "concern"
+            }),
+            Some("inv-carol-1"),
+        )
+        .expect("review event");
+
+        // Delivery owner (alice) wakes on peer_message.
+        let alice_wait = waiting_participation("w1", "alice", cursor, &["peer_message", "user_message"]);
+        assert!(
+            matches!(wait_signal(db, &alice_wait).expect("alice"), Some(WaitSignal::Inbox { event }) if event == review_seq),
+            "delivery owner must wake on peer_message for package_review"
+        );
+
+        // Reviewed artifact content_author (bob) wakes on peer_message.
+        let bob_wait = waiting_participation("w1", "bob", cursor, &["peer_message", "user_message"]);
+        assert!(
+            matches!(wait_signal(db, &bob_wait).expect("bob"), Some(WaitSignal::Inbox { event }) if event == review_seq),
+            "artifact content_author must wake on peer_message for package_review"
+        );
+
+        // Bystander (dave) stays asleep on peer_message.
+        let dave_peer_wait =
+            waiting_participation("w1", "dave", cursor, &["peer_message", "user_message"]);
+        assert!(
+            wait_signal(db, &dave_peer_wait).expect("dave peer_message").is_none(),
+            "bystander must stay asleep on peer_message for unrelated package_review"
+        );
+
+        // Bystander (dave) DOES wake when explicitly opting into room_update or package_review.
+        let dave_room_wait = waiting_participation("w1", "dave", cursor, &["room_update"]);
+        assert!(
+            matches!(wait_signal(db, &dave_room_wait).expect("dave room_update"), Some(WaitSignal::Inbox { event }) if event == review_seq),
+            "bystander opting into room_update should wake on package_review"
+        );
+
+        // Reviewer (carol) never self-wakes, even on explicit package_review or unfiltered wait.
+        for filters in [&["peer_message"][..], &["package_review"][..], &[][..]] {
+            let carol_wait = waiting_participation("w1", "carol", cursor, filters);
+            assert!(
+                wait_signal(db, &carol_wait).expect("carol").is_none(),
+                "reviewer must never self-wake on own package_review (filters={filters:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn result_review_wait_wakes_delivery_owner_and_artifact_author_only_not_bystander() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let c_alice = enroll_participant(db, "w1", "alice");
+        let c_bob = enroll_participant(db, "w1", "bob");
+        let c_carol = enroll_participant(db, "w1", "carol");
+        let c_dave = enroll_participant(db, "w1", "dave");
+        let cursor = c_alice.max(c_bob).max(c_carol).max(c_dave);
+
+        let blob = put(db, &json!({"content": "report"})).expect("blob");
+        write(
+            db,
+            "asset",
+            "a-1",
+            0,
+            &json!({
+                "work": "w1",
+                "path": "reports/out.md",
+                "blob": blob,
+                "last_content_author": "bob"
+            }),
+            Some("inv-bob-1"),
+        )
+        .expect("asset");
+        write(
+            db,
+            "delivery",
+            "d-1",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": "alice",
+                "title": "Draft",
+                "artifacts": ["asset:a-1@1"]
+            }),
+            Some("inv-alice-1"),
+        )
+        .expect("delivery");
+        write(
+            db,
+            "package_review",
+            "r-1",
+            0,
+            &json!({
+                "reference": "package_review:r-1@1",
+                "work": "w1",
+                "author": "carol",
+                "author_kind": "persona",
+                "subject": {
+                    "delivery": "delivery:d-1@1",
+                    "members": {
+                        "reports/out.md": {
+                            "reference": "asset:a-1@1",
+                            "content": format!("object:{blob}"),
+                            "content_author": "bob"
+                        }
+                    }
+                },
+                "criterion": "correctness",
+                "finding": "missing edge case",
+                "verdict": "concern"
+            }),
+            Some("inv-carol-1"),
+        )
+        .expect("review");
+        let review_seq = event(
+            db,
+            "w1",
+            "carol",
+            "*",
+            "package_review",
+            &json!({
+                "reference": "package_review:r-1@1",
+                "criterion": "correctness",
+                "verdict": "concern"
+            }),
+            Some("inv-carol-1"),
+        )
+        .expect("review event");
+
+        // Delivery owner (alice) and reviewed artifact author (bob) wake on result_review
+        // and on the default reachable wait filter set.
+        for actor in ["alice", "bob"] {
+            for filters in [
+                &["result_review"][..],
+                &["user_message", "peer_message", "delivery", "result_review"][..],
+            ] {
+                let wait = waiting_participation("w1", actor, cursor, filters);
+                assert!(
+                    matches!(wait_signal(db, &wait).expect(actor), Some(WaitSignal::Inbox { event }) if event == review_seq),
+                    "{actor} must wake on result_review (filters={filters:?})"
+                );
+            }
+        }
+
+        // Unrelated bystander (dave) stays asleep on result_review and default reachable wait.
+        for filters in [
+            &["result_review"][..],
+            &["user_message", "peer_message", "delivery", "result_review"][..],
+        ] {
+            let dave_wait = waiting_participation("w1", "dave", cursor, filters);
+            assert!(
+                wait_signal(db, &dave_wait).expect("dave result_review").is_none(),
+                "bystander must stay asleep on result_review (filters={filters:?})"
+            );
+        }
+
+        // Explicit package_review (and room_update) still wakes opt-in coordinators/bystanders.
+        for filters in [&["package_review"][..], &["room_update"][..]] {
+            let dave_opt_in = waiting_participation("w1", "dave", cursor, filters);
+            assert!(
+                matches!(wait_signal(db, &dave_opt_in).expect("dave opt-in"), Some(WaitSignal::Inbox { event }) if event == review_seq),
+                "explicit opt-in filter {filters:?} must still wake on package_review"
+            );
+        }
+
+        // Reviewer (carol) never self-wakes on result_review.
+        let carol_wait = waiting_participation("w1", "carol", cursor, &["result_review"]);
+        assert!(
+            wait_signal(db, &carol_wait).expect("carol result_review").is_none(),
+            "reviewer must never self-wake on result_review"
+        );
+    }
+
+    #[test]
+    fn self_authored_same_work_events_never_self_wake_but_cross_work_return_and_outbox_do() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let cursor = enroll_participant(db, "w1", "alice");
+
+        // Self-authored broadcast/direct events from earlier or current invocations must not self-wake.
+        event(
+            db,
+            "w1",
+            "alice",
+            "*",
+            "delivery",
+            &json!({"reference": "delivery:d-1@1"}),
+            Some("inv-alice-old"),
+        )
+        .expect("self delivery");
+        event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "op1", "tool": "asset.save", "result": "ok"}),
+            Some("inv-alice-old"),
+        )
+        .expect("sync tool_result");
+
+        for filters in [&[][..], &["delivery"][..], &["room_update"][..], &["tool_result"][..]] {
+            let wait = waiting_participation("w1", "alice", cursor, filters);
+            assert!(
+                wait_signal(db, &wait).expect("no self wake").is_none(),
+                "self-authored same-work events must not self-wake (filters={filters:?})"
+            );
+        }
+
+        // Cross-work return event (e.g. request_reply) DOES wake even if actor == target.
+        let reply_seq = event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "request_reply",
+            &json!({"request": "work:child@1", "text": "done"}),
+            Some("inv-child-1"),
+        )
+        .expect("cross-work return");
+        let return_wait = waiting_participation("w1", "alice", cursor, &["request_return"]);
+        assert!(
+            matches!(wait_signal(db, &return_wait).expect("cross-work"), Some(WaitSignal::Inbox { event }) if event == reply_seq),
+            "cross-work return event must still wake waiting actor"
+        );
+
+        // Async outbox completion DOES wake even with narrowed filters.
+        let snap_digest = put(db, &json!({"work": "w1"})).expect("snap");
+        let op_digest = put(db, &json!({"id": "op2", "tool": "web.fetch", "input": {}})).expect("op");
+        let res_digest = put(db, &json!({"ok": true})).expect("res");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-alice-2','w1','alice','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("invocation");
+        db.execute(
+            "INSERT INTO outbox(id,invocation,ordinal,work,actor,operation,state,result) VALUES('eff-1','inv-alice-2',0,'w1','alice',?1,'completed',?2)",
+            params![op_digest, res_digest],
+        )
+        .expect("outbox");
+        let outbox_seq = event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"effect": "eff-1", "operation": "op2", "tool": "web.fetch"}),
+            Some("inv-alice-2"),
+        )
+        .expect("outbox tool_result");
+        let outbox_wait = waiting_participation("w1", "alice", reply_seq, &["peer_message"]);
+        assert!(
+            matches!(wait_signal(db, &outbox_wait).expect("outbox"), Some(WaitSignal::Inbox { event }) if event == outbox_seq),
+            "completed async outbox tool_result must wake waiting actor"
+        );
+    }
+
+    #[test]
+    fn peer_paused_wakes_room_update_waiters_and_get_web_cache_any_returns_newest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let c_alice = enroll_participant(db, "w1", "alice");
+        let c_bob = enroll_participant(db, "w1", "bob");
+        let cursor = c_alice.max(c_bob);
+
+        let paused_seq = event(
+            db,
+            "w1",
+            "bob",
+            "*",
+            "peer_paused",
+            &json!({"persona": "bob", "reason": "provider error"}),
+            None,
+        )
+        .expect("peer_paused event");
+
+        let alice_room_wait = waiting_participation("w1", "alice", cursor, &["room_update"]);
+        assert!(
+            matches!(wait_signal(db, &alice_room_wait).expect("room_update"), Some(WaitSignal::Inbox { event }) if event == paused_seq),
+            "peer_paused must wake waiting teammates listening on room_update"
+        );
+
+        // Multi-key web cache lookup: empty returns None, returns newest matching entry >= min_stored_at.
+        assert_eq!(
+            get_web_cache_any(db, "w1", "web.browse", &[], 0).expect("empty"),
+            None
+        );
+        put_web_cache(db, "w1", "web.browse", "https://example.com/", "digest-old", "alice", 100)
+            .expect("put old");
+        put_web_cache(db, "w1", "web.browse", "https://example.com", "digest-new", "bob", 250)
+            .expect("put new");
+        put_web_cache(db, "w2", "web.browse", "https://example.com", "digest-other-work", "carol", 999)
+            .expect("put other work");
+        put_web_cache(db, "w1", "web.fetch", "https://example.com", "digest-other-kind", "carol", 999)
+            .expect("put other kind");
+
+        let keys = vec![
+            "https://example.com/".to_owned(),
+            "https://example.com".to_owned(),
+        ];
+        let hit = get_web_cache_any(db, "w1", "web.browse", &keys, 50)
+            .expect("hit")
+            .expect("some entry");
+        assert_eq!(hit.receipt_digest, "digest-new");
+        assert_eq!(hit.stored_at, 250);
+        assert_eq!(hit.actor, "bob");
+
+        assert_eq!(
+            get_web_cache_any(db, "w1", "web.browse", &keys, 300).expect("stale"),
+            None
+        );
+    }
+
+    #[test]
+    fn open_lightweight_sets_bounded_pragmas_and_blob_cache_skips_oversized_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _created = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let lw = Store::open_lightweight(dir.path()).expect("open lightweight");
+        let cache_size: i64 = lw
+            .db
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .expect("cache_size");
+        let mmap_size: i64 = lw
+            .db
+            .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+            .expect("mmap_size");
+        assert_eq!(cache_size, -4096);
+        assert_eq!(mmap_size, 0);
+
+        let small = vec![b's'; 1024];
+        let small_digest = put_bytes(&lw.db, "application/octet-stream", &small).expect("put small");
+        {
+            let mut shard = blob_cache_shard(&small_digest)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(shard.get(&small_digest).is_some());
+        }
+
+        let large = vec![b'L'; BLOB_CACHE_MAX_ITEM_BYTES + 1];
+        let large_digest = put_bytes(&lw.db, "application/octet-stream", &large).expect("put large");
+        {
+            let mut shard = blob_cache_shard(&large_digest)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(shard.get(&large_digest).is_none());
+        }
+        let read_back = bytes_arc(&lw.db, &large_digest).expect("read large");
+        assert_eq!(read_back.len(), large.len());
+        {
+            let mut shard = blob_cache_shard(&large_digest)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(shard.get(&large_digest).is_none());
+        }
+    }
+
+    #[test]
+    fn provider_failover_is_runtime_bookkeeping_and_does_not_wake_unfiltered_wait() {
+        assert!(is_runtime_bookkeeping_kind("provider_failover"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let cursor = enroll_participant(db, "w1", "alice");
+        event(
+            db,
+            "w1",
+            "runtime",
+            "*",
+            "provider_failover",
+            &json!({"target_surface": "acp", "failover_reason": "rate_limit"}),
+            None,
+        )
+        .expect("provider_failover event");
+
+        let unfiltered = waiting_participation("w1", "alice", cursor, &[]);
+        assert!(
+            wait_signal(db, &unfiltered)
+                .expect("wait_signal")
+                .is_none(),
+            "provider_failover bookkeeping broadcast must not wake unfiltered on_events:[] waiters"
+        );
+    }
 }

@@ -21,7 +21,7 @@ pub(super) mod control;
 pub(super) use control::Subject;
 mod encounter;
 
-pub(super) const REPLAY_PROJECTION: u64 = 19;
+pub(super) const REPLAY_PROJECTION: u64 = 20;
 
 /// Deterministic wire key order for isolated assessment arms: place shared
 /// case fields (`output_meanings`, `situation`, `resources`) FIRST so all arms
@@ -260,16 +260,155 @@ fn authorized_comparison(
     })
 }
 
-/// Prevent candidate digests, character packages, prior assessments, adoptions,
-/// or development hypotheses from leaking into isolated counterfactual arms.
-fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> {
-    if reference.starts_with("candidate:")
+fn is_isolated_leak_prefix(reference: &str) -> bool {
+    reference.starts_with("candidate:")
         || reference.starts_with("assessment:")
         || reference.starts_with("development:")
         || reference.starts_with("character_use:")
         || reference.starts_with("persona:")
         || reference.starts_with("adoption:")
-    {
+}
+
+pub(super) fn decision_value_has_character_leak(decision: &Value) -> bool {
+    (decision["maintenance"]["kind"] == "detailed"
+        && decision["maintenance"]["character"]["kind"]
+            .as_str()
+            .is_some_and(|k| k != "no_change"))
+        || decision["next_model"]["kind"]
+            .as_str()
+            .is_some_and(|k| k != "preserve")
+        || decision["operations"].as_array().is_some_and(|ops| {
+            ops.iter().any(|op| {
+                matches!(
+                    op["tool"].as_str(),
+                    Some(
+                        "persona.assess"
+                            | "persona.patch"
+                            | "persona.initialize"
+                            | "persona.read"
+                            | "persona.paths"
+                            | "persona.revision_uses"
+                            | "persona.replay_input"
+                            | "development.update"
+                            | "development.close"
+                            | "development.search"
+                    )
+                ) || op["input"]["reference"]
+                    .as_str()
+                    .is_some_and(is_isolated_leak_prefix)
+            })
+        })
+        || decision["next_context"]["references"]
+            .as_array()
+            .is_some_and(|refs| {
+                refs.iter().any(|item| {
+                    item.as_str()
+                        .or_else(|| item["reference"].as_str())
+                        .is_some_and(is_isolated_leak_prefix)
+                })
+            })
+}
+
+pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "candidate:",
+        "assessment:",
+        "development:",
+        "character_use:",
+        "persona:",
+        "adoption:",
+        "persona.assess",
+        "persona.patch",
+        "persona.initialize",
+        "persona.read",
+        "persona.paths",
+        "persona.revision_uses",
+        "persona.replay_input",
+        "development.update",
+        "development.close",
+        "development.search",
+        "next_model",
+        "maintenance.character",
+        "character-vault",
+        "character vault",
+        "character model",
+        "character_model",
+        "character-model",
+        "character package",
+        "active_model",
+        "expected_model",
+        "appraisal_selected",
+        "model_changed",
+        "weight_digest",
+        "named_parameters",
+        "hidden_units",
+        "blind-twin",
+        "blind twin",
+        "unblinding",
+        "matched-behavior",
+        "isolated behavioral comparison",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn invocation_response_has_character_leak(db: &Connection, call: &str) -> Result<bool> {
+    let decision_digest: Option<String> = db
+        .query_row(
+            "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
+            [call],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(digest) = decision_digest {
+        if let Ok(decision) = store::object::<Value>(db, &digest) {
+            if decision_value_has_character_leak(&decision) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn decision_rejected_event_has_character_leak(
+    db: &Connection,
+    bytes: &[u8],
+    invocation: Option<&str>,
+) -> Result<bool> {
+    if let Ok(body) = serde_json::from_slice::<Value>(bytes) {
+        if body["reason"]
+            .as_str()
+            .is_some_and(rejection_reason_has_character_leak)
+            || body["pause_reason"]
+                .as_str()
+                .is_some_and(rejection_reason_has_character_leak)
+        {
+            return Ok(true);
+        }
+        if let Some(resp_digest) = body["rejected_response"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("object:"))
+        {
+            if let Ok(decision) = store::object::<Value>(db, resp_digest) {
+                if decision_value_has_character_leak(&decision) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(call) = invocation {
+        if invocation_response_has_character_leak(db, call)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Prevent candidate digests, character packages, prior assessments, adoptions,
+/// or development hypotheses from leaking into isolated counterfactual arms.
+fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> {
+    if is_isolated_leak_prefix(reference) {
         return Ok(true);
     }
     if let Some(digest) = reference.strip_prefix("object:") {
@@ -294,6 +433,18 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         if versioned_leak {
             return Ok(true);
         }
+        let is_invocation_response: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE response=?1)",
+            [digest],
+            |r| r.get(0),
+        )?;
+        if is_invocation_response {
+            if let Ok(decision) = store::object::<Value>(db, digest) {
+                if decision_value_has_character_leak(&decision) {
+                    return Ok(true);
+                }
+            }
+        }
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
              WHERE e.kind IN ('appraisal_selected','model_changed','tool_result')
@@ -303,7 +454,22 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
-        return Ok(event_leak);
+        if event_leak {
+            return Ok(true);
+        }
+        let mut rejected_stmt = db.prepare(
+            "SELECT e.invocation, o.bytes FROM events e JOIN objects o ON o.digest=e.digest
+             WHERE e.kind='decision_rejected' AND e.digest=?1",
+        )?;
+        let rejected_rows: Vec<(Option<String>, Vec<u8>)> = rejected_stmt
+            .query_map([digest], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (invocation, bytes) in rejected_rows {
+            if decision_rejected_event_has_character_leak(db, &bytes, invocation.as_deref())? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     if let Some(seq) = reference
         .strip_prefix("experience:event-")
@@ -318,52 +484,27 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             [seq],
             |r| r.get(0),
         )?;
-        return Ok(event_leak);
+        if event_leak {
+            return Ok(true);
+        }
+        let rejected: Option<(Option<String>, Vec<u8>)> = db
+            .query_row(
+                "SELECT e.invocation, o.bytes FROM events e JOIN objects o ON o.digest=e.digest
+                 WHERE e.seq=?1 AND e.kind='decision_rejected'",
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((invocation, bytes)) = rejected {
+            return decision_rejected_event_has_character_leak(db, &bytes, invocation.as_deref());
+        }
+        return Ok(false);
     }
     if let Some(call) = reference
         .strip_prefix("experience:")
         .and_then(|s| s.strip_suffix("@1"))
     {
-        let decision_digest: Option<String> = db
-            .query_row(
-                "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
-                [call],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(digest) = decision_digest {
-            if let Ok(decision) = store::object::<Value>(db, &digest) {
-                if (decision["maintenance"]["kind"] == "detailed"
-                    && decision["maintenance"]["character"]["kind"]
-                        .as_str()
-                        .is_some_and(|k| k != "no_change"))
-                    || decision["next_model"]["kind"]
-                        .as_str()
-                        .is_some_and(|k| k != "preserve")
-                    || decision["operations"].as_array().is_some_and(|ops| {
-                        ops.iter().any(|op| {
-                            matches!(
-                                op["tool"].as_str(),
-                                Some(
-                                    "persona.assess"
-                                        | "persona.patch"
-                                        | "persona.initialize"
-                                        | "persona.read"
-                                        | "persona.paths"
-                                        | "persona.revision_uses"
-                                        | "persona.replay_input"
-                                        | "development.update"
-                                        | "development.close"
-                                        | "development.search"
-                                )
-                            )
-                        })
-                    })
-                {
-                    return Ok(true);
-                }
-            }
-        }
+        return invocation_response_has_character_leak(db, call);
     }
     Ok(false)
 }
@@ -418,9 +559,13 @@ fn verify_case(
         .iter()
         .map(crate::provider::ImageInput::audit)
         .collect();
-    if fixed.get("replay_projection").and_then(Value::as_u64) != Some(REPLAY_PROJECTION) {
+    let Some(projection) = fixed
+        .get("replay_projection")
+        .and_then(Value::as_u64)
+        .filter(|v| (19..=REPLAY_PROJECTION).contains(v))
+    else {
         return Err(failure("Unknown frozen encounter projection"));
-    }
+    };
     control::verify_fixed_control(fixed, &request.persona)?;
     // Matching each other is not sufficient: neither arm may get an extra
     // common role, proposed answer, or instruction outside the authorised case.
@@ -445,7 +590,10 @@ fn verify_case(
         ));
     }
     if probe.replay_decision.is_some() || matches!(request.subject, Subject::ContextualResponse) {
-        let original = request.subject.prepare(db, &request.persona, probe)?;
+        let original =
+            request
+                .subject
+                .prepare_for_projection(db, &request.persona, probe, projection)?;
         if matches!(request.subject, Subject::ContextualResponse) && original.origin["common_response_control"]["configuration_sha256"] != request.configuration {
             return Err(failure("Comparison configuration differs from the original contextual choice"));
         }
@@ -858,6 +1006,16 @@ fn prepare(
     probe: &Probe,
     baseline_control: Option<&Persona>,
 ) -> Result<Inputs> {
+    prepare_for_projection(db, actor, probe, baseline_control, REPLAY_PROJECTION)
+}
+
+fn prepare_for_projection(
+    db: &Connection,
+    actor: &str,
+    probe: &Probe,
+    baseline_control: Option<&Persona>,
+    projection: u64,
+) -> Result<Inputs> {
     if let Some(app) = &probe.appraisal {
         check_appraisal_leaks(db, app)?;
     }
@@ -966,6 +1124,27 @@ fn prepare(
         let observations = encounter::edition_feedback(snapshot)?;
         if !observations.is_empty() {
             scenario["edition_feedback"] = json!(observations);
+        }
+        if projection >= 20 {
+            let completions = encounter::workcell_completions(snapshot, &available);
+            if !completions.is_empty() {
+                scenario["delegated_workcell_results"] = json!(completions);
+            }
+            let rejections = encounter::runtime_rejections(snapshot, &available);
+            let mut safe_rejections = Vec::with_capacity(rejections.len());
+            for item in rejections {
+                let leaked = item["experience"]
+                    .as_str()
+                    .map(|r| is_isolated_leak_reference(db, r))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !leaked {
+                    safe_rejections.push(item);
+                }
+            }
+            if !safe_rejections.is_empty() {
+                scenario["runtime_rejections"] = json!(safe_rejections);
+            }
         }
         let mut resources = Vec::new();
         for r in &probe.references {

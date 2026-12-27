@@ -5,15 +5,18 @@ use ai_personas::colab_cli::accelerators::ColabAuthMode;
 use ai_personas::colab_cli::cli_bridge::probe_auth;
 use ai_personas::colab_cli::runtime::load_live_colab_state;
 use ai_personas::fabric::{
-    discover_and_enroll_logged_in_subscriptions, ConstitutionalRole, DiscoveredSubscriptionsReport,
-    EnrolledPool, FabricRegistry, PersonaRoutingPolicy, PoolHealthState, QuotaPoolId, QuotaWindow,
+    discover_and_enroll_logged_in_subscriptions, BrowserBudgetPreset, BrowserPlanTier,
+    ConstitutionalRole, DiscoveredSubscriptionsReport, EnrolledPool, FabricRegistry,
+    PersonaRoutingPolicy, PoolHealthState, PoolSurfaceKind, QuotaPoolId, QuotaWindow,
+    RoutingStrategy, SurfaceSafetyEnvelope, SurfaceSafetySnapshot,
 };
 use ai_personas::local_llm::runtime::load_live_server_state;
-use ai_personas::neural::homeostasis::EvolutionProposal;
+use ai_personas::neural::homeostasis::{list_proposals, EvolutionProposal};
 use ai_personas::neural::mcp_gateway::{
     any_browser_bridge_status, browser_bridge_generation, browser_bridge_status,
     clear_browser_circuit_breaker, ensure_workspace_mcp_gateway, probe_chrome_cdp_version,
-    BrowserBridgeStatus,
+    probe_workspace_mcp_gateway, BrowserAcpSessionInfo, BrowserBridgeStatus,
+    EXPECTED_BROWSER_EXTENSION_VERSION,
 };
 use ai_personas::neural::store::Store;
 use ai_personas::neural::tunnel_manager::{detect_tunnel_backends, TunnelAvailability};
@@ -40,6 +43,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MCP_GATEWAY_PORT: u16 = 18090;
+const MAX_GATEWAY_RECOVERY_RETRIES: u8 = 3;
 
 /// Canonical preference slugs for built-in ACP delegated workcell surfaces.
 /// NOTE: Codex ACP is strictly `"codex_acp"` (never `"codex"` or `"chatgpt_codex_responses"`)
@@ -121,6 +125,8 @@ pub struct DelegatedTaskRow {
     pub brief: Option<String>,
     pub updated: i64,
     #[serde(default)]
+    pub lease_expires_at: i64,
+    #[serde(default)]
     pub effective_model: Option<String>,
     #[serde(default)]
     pub effective_model_name: Option<String>,
@@ -194,19 +200,32 @@ pub enum FabricProbeEvent {
     Refreshed {
         pools: Vec<EnrolledPool>,
         quota_windows: Vec<QuotaWindow>,
+        surface_safety: BTreeMap<String, SurfaceSafetySnapshot>,
         entitlements: EntitlementProbeSummary,
         acp_probes: BTreeMap<String, AcpSessionModels>,
         surface_enabled: BTreeMap<String, bool>,
         surface_models: BTreeMap<String, String>,
+        routing_strategy: RoutingStrategy,
+        browser_budget_preset: BrowserBudgetPreset,
+        detected_browser_plan: Option<BrowserPlanTier>,
         delegated_tasks: Vec<DelegatedTaskRow>,
         delegated_consultations: Vec<DelegatedConsultationRow>,
+        evolution_proposals: Vec<EvolutionProposal>,
         mcp_gateway: Option<(u16, String)>,
+        pref_gen: u64,
+    },
+    PortfolioSettingsUpdated {
+        routing_strategy: RoutingStrategy,
+        browser_budget_preset: BrowserBudgetPreset,
+        detected_browser_plan: Option<BrowserPlanTier>,
+        surface_safety: Option<BTreeMap<String, SurfaceSafetySnapshot>>,
         pref_gen: u64,
     },
     AcpModelsProbed {
         acp_probes: BTreeMap<String, AcpSessionModels>,
         pools: Option<Vec<EnrolledPool>>,
         quota_windows: Option<Vec<QuotaWindow>>,
+        surface_safety: Option<BTreeMap<String, SurfaceSafetySnapshot>>,
         surface_enabled: Option<BTreeMap<String, bool>>,
         surface_models: Option<BTreeMap<String, String>>,
         pref_gen: u64,
@@ -214,8 +233,16 @@ pub enum FabricProbeEvent {
     WorkcellRefreshed {
         delegated_tasks: Vec<DelegatedTaskRow>,
         delegated_consultations: Vec<DelegatedConsultationRow>,
+        evolution_proposals: Vec<EvolutionProposal>,
+        quota_windows: Option<Vec<QuotaWindow>>,
+        surface_safety: Option<BTreeMap<String, SurfaceSafetySnapshot>>,
+        mcp_gateway: Option<(bool, Option<(u16, String)>)>,
     },
-    BridgeStatusUpdated(BrowserBridgeSnapshot),
+    BridgeStatusUpdated {
+        snapshot: BrowserBridgeSnapshot,
+        mcp_gateway_live: Option<bool>,
+        mcp_gateway: Option<(u16, String)>,
+    },
     WarmBrowserOutcome(BrowserLaunchOutcome),
     ProbeError(String),
 }
@@ -224,6 +251,7 @@ pub struct StudioFabricState {
     pub workspace_root: Option<PathBuf>,
     pub pools: Vec<EnrolledPool>,
     pub quota_windows: Vec<QuotaWindow>,
+    pub surface_safety: BTreeMap<String, ai_personas::fabric::SurfaceSafetySnapshot>,
     pub google_lanes: GoogleAiSubLanes,
     pub persona_policies: BTreeMap<String, PersonaRoutingPolicy>,
     pub entitlements: Option<EntitlementProbeSummary>,
@@ -235,6 +263,9 @@ pub struct StudioFabricState {
     pub mcp_gateway_live: bool,
     pub mcp_lease_token: String,
     pub confidential_workspace: bool,
+    pub routing_strategy: RoutingStrategy,
+    pub browser_budget_preset: BrowserBudgetPreset,
+    pub detected_browser_plan: Option<BrowserPlanTier>,
     pub pending_proposals: Vec<EvolutionProposal>,
     pub pending_forge_proposals: usize,
     pub last_ticket_seed: Option<AtomicTicketSeed>,
@@ -246,11 +277,13 @@ pub struct StudioFabricState {
     bridge_probing: bool,
     bridge_last_polled: Option<Instant>,
     bridge_last_generation: u64,
+    gateway_last_checked: Option<Instant>,
+    gateway_recovery_failures: u8,
+    browser_launch_until: Option<Instant>,
     workcell_refresh_queued: bool,
     local_pref_generation: u64,
     acp_enabled_overrides: BTreeMap<String, bool>,
     acp_model_overrides: BTreeMap<String, Option<String>>,
-    fallback_acp_agents: Option<Vec<AcpAgentDescriptor>>,
     tx: Sender<FabricProbeEvent>,
     rx: Receiver<FabricProbeEvent>,
 }
@@ -265,6 +298,7 @@ impl Default for StudioFabricState {
             workspace_root: None,
             pools: Vec::new(),
             quota_windows: Vec::new(),
+            surface_safety: BTreeMap::new(),
             google_lanes: GoogleAiSubLanes::default(),
             persona_policies: BTreeMap::new(),
             entitlements: None,
@@ -276,6 +310,9 @@ impl Default for StudioFabricState {
             mcp_gateway_live: false,
             mcp_lease_token: "<lease-token>".to_owned(),
             confidential_workspace: false,
+            routing_strategy: RoutingStrategy::default(),
+            browser_budget_preset: BrowserBudgetPreset::default(),
+            detected_browser_plan: None,
             pending_proposals: Vec::new(),
             pending_forge_proposals: 0,
             last_ticket_seed: None,
@@ -287,11 +324,13 @@ impl Default for StudioFabricState {
             bridge_probing: false,
             bridge_last_polled: None,
             bridge_last_generation: 0,
+            gateway_last_checked: None,
+            gateway_recovery_failures: 0,
+            browser_launch_until: None,
             workcell_refresh_queued: false,
             local_pref_generation: 0,
             acp_enabled_overrides: BTreeMap::new(),
             acp_model_overrides: BTreeMap::new(),
-            fallback_acp_agents: None,
             tx,
             rx,
         }
@@ -300,6 +339,10 @@ impl Default for StudioFabricState {
 
 impl StudioFabricState {
     pub fn set_workspace_root(&mut self, root: PathBuf) {
+        if self.workspace_root.as_ref() != Some(&root) {
+            self.gateway_recovery_failures = 0;
+            self.bridge_last_polled = None;
+        }
         self.workspace_root = Some(root);
     }
 
@@ -310,6 +353,9 @@ impl StudioFabricState {
 
     pub fn set_mcp_gateway_live(&mut self, live: bool) {
         self.mcp_gateway_live = live;
+        if live {
+            self.gateway_recovery_failures = 0;
+        }
     }
 
     pub fn set_confidential_workspace(&mut self, enabled: bool) {
@@ -334,6 +380,7 @@ impl StudioFabricState {
     }
 
     pub fn launch_warm_browser_async(&mut self, surface: SurfaceTarget) {
+        self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
         let port = self.mcp_gateway_port;
         std::thread::spawn(move || {
@@ -354,6 +401,7 @@ impl StudioFabricState {
     }
 
     pub fn launch_acp_chrome_async(&mut self) {
+        self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
         let workspace_root = self.workspace_root.clone();
         let port = self.mcp_gateway_port;
@@ -370,6 +418,7 @@ impl StudioFabricState {
     }
 
     pub fn open_chrome_extensions_async(&mut self) {
+        self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
         std::thread::spawn(move || match open_chrome_extensions_page() {
             Ok(outcome) => {
@@ -387,33 +436,148 @@ impl StudioFabricState {
         }
         self.bridge.extension.circuit_breaker_until_unix = 0;
         self.bridge.extension.circuit_breaker_reason = None;
+        if let Some(snap) = self.surface_safety.get_mut("gemini_web_tasks") {
+            snap.circuit_breaker = None;
+            snap.health = PoolHealthState::Healthy;
+            snap.reset_at_unix = None;
+        }
+        self.gateway_recovery_failures = 0;
         self.bridge_last_polled = None;
-        self.refresh_workcell_async();
+        self.spawn_clear_surface_breaker_and_refresh("gemini_web_tasks".to_owned());
+    }
+
+    pub fn clear_surface_circuit_breaker_and_refresh(&mut self, slug: &str) {
+        let canon = PoolSurfaceKind::canonical_preference_slug(slug);
+        if canon == "gemini_web_tasks" {
+            self.clear_browser_circuit_breaker_and_refresh();
+            return;
+        }
+        if let Some(snap) = self.surface_safety.get_mut(&canon) {
+            snap.circuit_breaker = None;
+            snap.health = PoolHealthState::Healthy;
+            snap.reset_at_unix = None;
+        }
+        self.spawn_clear_surface_breaker_and_refresh(canon);
+    }
+
+    fn spawn_clear_surface_breaker_and_refresh(&mut self, canon_slug: String) {
+        let tx = self.tx.clone();
+        let workspace_root = self.workspace_root.clone();
+        std::thread::spawn(move || {
+            let (quota_windows, surface_safety) = match FabricRegistry::open_default() {
+                Ok(reg) => {
+                    let _ = reg.clear_surface_circuit_breaker(&canon_slug);
+                    (
+                        reg.list_quota_windows().ok(),
+                        Some(load_surface_safety_map(&reg)),
+                    )
+                }
+                Err(_) => (None, None),
+            };
+            let (delegated_tasks, delegated_consultations, evolution_proposals) = workspace_root
+                .as_deref()
+                .map(read_workspace_runtime_snapshot)
+                .unwrap_or_default();
+            let _ = tx.send(FabricProbeEvent::WorkcellRefreshed {
+                delegated_tasks,
+                delegated_consultations,
+                evolution_proposals,
+                quota_windows,
+                surface_safety,
+                mcp_gateway: None,
+            });
+        });
     }
 
     pub fn poll_bridge_reactive(&mut self, ctx: &egui::Context) {
         if self.poll() {
-            ctx.request_repaint();
+            design::request_data_repaint(ctx);
         }
+        let now = Instant::now();
+        let mut browser_launch_settling = false;
+        let mut browser_launch_final_probe = false;
+        if let Some(until) = self.browser_launch_until {
+            if now < until {
+                browser_launch_settling = true;
+            } else {
+                self.browser_launch_until = None;
+                browser_launch_final_probe = true;
+            }
+        }
+        let now_unix = ai_personas::neural::now();
+        let in_cooldown = self.bridge.extension.circuit_breaker_until_unix > now_unix;
+        let needs_gateway_recovery = self.workspace_root.is_some()
+            && !self.mcp_gateway_live
+            && self.gateway_recovery_failures < MAX_GATEWAY_RECOVERY_RETRIES;
+        let has_active_work = self.active_delegated_task_count() > 0
+            || !self.bridge.extension.active_sessions.is_empty()
+            || in_cooldown
+            || needs_gateway_recovery;
+        let poll_interval =
+            if has_active_work || browser_launch_settling || browser_launch_final_probe {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(6)
+            };
         let current_gen = browser_bridge_generation();
         let gen_bumped = current_gen != self.bridge_last_generation;
         let timer_due = self
             .bridge_last_polled
-            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+            .is_none_or(|last| last.elapsed() >= poll_interval);
         if (gen_bumped || timer_due) && !self.bridge_probing {
             self.bridge_probing = true;
-            self.bridge_last_polled = Some(Instant::now());
+            self.bridge_last_polled = Some(now);
             self.bridge_last_generation = current_gen;
+            let should_check_gateway = self.workspace_root.is_some()
+                && (self.mcp_gateway_live
+                    || self.gateway_recovery_failures < MAX_GATEWAY_RECOVERY_RETRIES);
+            if should_check_gateway {
+                self.gateway_last_checked = Some(now);
+            }
             let tx = self.tx.clone();
             let workspace_root = self.workspace_root.clone();
+            let prev_snapshot = self.bridge.clone();
+            let prev_gw_live = self.mcp_gateway_live;
+            let prev_gw_port = self.mcp_gateway_port;
+            let prev_gw_token = self.mcp_lease_token.clone();
             let ctx_wake = ctx.clone();
             std::thread::spawn(move || {
+                let (mcp_gateway_live, mcp_gateway) = if should_check_gateway {
+                    if let Some(ref root) = workspace_root {
+                        let (live, ep) = verify_or_recover_mcp_gateway(root, prev_gw_port);
+                        (Some(live), ep)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 let snapshot = probe_browser_bridge_sync(workspace_root.as_deref());
-                let _ = tx.send(FabricProbeEvent::BridgeStatusUpdated(snapshot));
-                ctx_wake.request_repaint();
+                let snapshot_changed = !bridge_snapshots_equal(&prev_snapshot, &snapshot);
+                let gw_changed = match (mcp_gateway_live, &mcp_gateway) {
+                    (Some(live), Some((p, tok))) => {
+                        live != prev_gw_live
+                            || *p != prev_gw_port
+                            || (!tok.trim().is_empty() && tok != &prev_gw_token)
+                    }
+                    (Some(live), None) => live != prev_gw_live,
+                    (None, _) => false,
+                };
+                let _ = tx.send(FabricProbeEvent::BridgeStatusUpdated {
+                    snapshot,
+                    mcp_gateway_live,
+                    mcp_gateway,
+                });
+                if snapshot_changed || gw_changed {
+                    design::request_data_repaint(&ctx_wake);
+                }
             });
         }
-        ctx.request_repaint_after(Duration::from_secs(2));
+        if has_active_work {
+            ctx.request_repaint_after(poll_interval);
+        } else if self.bridge_last_polled.is_none() || browser_launch_settling {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     pub fn refresh_async(&mut self) {
@@ -421,6 +585,8 @@ impl StudioFabricState {
             return;
         }
         self.probing = true;
+        self.gateway_recovery_failures = 0;
+        self.bridge_last_polled = None;
         let tx = self.tx.clone();
         let port = self.mcp_gateway_port;
         let token = self.mcp_lease_token.clone();
@@ -437,23 +603,52 @@ impl StudioFabricState {
                     mcp_gateway = Some((ep.port, ep.lease_token));
                 }
             }
-            let (delegated_tasks, delegated_consultations) = workspace_root
+            let (delegated_tasks, delegated_consultations, evolution_proposals) = workspace_root
                 .as_deref()
-                .map(read_workspace_workcell_snapshot)
+                .map(read_workspace_runtime_snapshot)
                 .unwrap_or_default();
             match FabricRegistry::open_default().and_then(|r| {
                 let report = discover_and_enroll_logged_in_subscriptions(&r);
                 let pools = r.list_pools()?;
                 let quota_windows = r.list_quota_windows().unwrap_or_default();
+                let surface_safety = load_surface_safety_map(&r);
                 let (surface_enabled, surface_models) = read_acp_surface_preferences(&r);
-                Ok((pools, quota_windows, surface_enabled, surface_models, report))
+                let routing_strategy = r.get_routing_strategy().unwrap_or_default();
+                let browser_budget_preset = r.get_browser_budget_preset().unwrap_or_default();
+                let detected_browser_plan = r.get_detected_browser_plan().ok().flatten();
+                Ok((
+                    pools,
+                    quota_windows,
+                    surface_safety,
+                    surface_enabled,
+                    surface_models,
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
+                    report,
+                ))
             }) {
-                Ok((pools, quota_windows, surface_enabled, surface_models, report)) => {
+                Ok((
+                    pools,
+                    quota_windows,
+                    surface_safety,
+                    surface_enabled,
+                    surface_models,
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
+                    report,
+                )) => {
                     let entitlements =
                         probe_entitlements_sync(active_port, &active_token, report);
                     let mut acp_probes = BTreeMap::new();
                     for agent in &entitlements.acp_agents {
-                        if agent.installed && agent.transport == AcpTransport::StdioAcp {
+                        if agent.installed
+                            && matches!(
+                                agent.transport,
+                                AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+                            )
+                        {
                             if let Some(Ok(models)) =
                                 get_or_probe_acp_models(agent, false, Duration::from_secs(6))
                             {
@@ -464,12 +659,17 @@ impl StudioFabricState {
                     let _ = tx.send(FabricProbeEvent::Refreshed {
                         pools,
                         quota_windows,
+                        surface_safety,
                         entitlements,
                         acp_probes,
                         surface_enabled,
                         surface_models,
+                        routing_strategy,
+                        browser_budget_preset,
+                        detected_browser_plan,
                         delegated_tasks,
                         delegated_consultations,
+                        evolution_proposals,
                         mcp_gateway,
                         pref_gen,
                     });
@@ -495,7 +695,13 @@ impl StudioFabricState {
             let agents = scan_installed_acp_agents();
             let stdio_agents: Vec<AcpAgentDescriptor> = agents
                 .into_iter()
-                .filter(|a| a.installed && a.transport == AcpTransport::StdioAcp)
+                .filter(|a| {
+                    a.installed
+                        && matches!(
+                            a.transport,
+                            AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+                        )
+                })
                 .collect();
             let probes_mutex = std::sync::Mutex::new(BTreeMap::<String, AcpSessionModels>::new());
             std::thread::scope(|scope| {
@@ -515,21 +721,23 @@ impl StudioFabricState {
             let acp_probes = probes_mutex
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner());
-            let (pools, quota_windows, surface_enabled, surface_models) =
+            let (pools, quota_windows, surface_safety, surface_enabled, surface_models) =
                 match FabricRegistry::open_default() {
                     Ok(r) => {
                         let _ = discover_and_enroll_logged_in_subscriptions(&r);
                         let pools = r.list_pools().ok();
                         let windows = r.list_quota_windows().ok();
+                        let safety = Some(load_surface_safety_map(&r));
                         let (en, mods) = read_acp_surface_preferences(&r);
-                        (pools, windows, Some(en), Some(mods))
+                        (pools, windows, safety, Some(en), Some(mods))
                     }
-                    Err(_) => (None, None, None, None),
+                    Err(_) => (None, None, None, None, None),
                 };
             let _ = tx.send(FabricProbeEvent::AcpModelsProbed {
                 acp_probes,
                 pools,
                 quota_windows,
+                surface_safety,
                 surface_enabled,
                 surface_models,
                 pref_gen,
@@ -547,13 +755,36 @@ impl StudioFabricState {
         }
         self.workcell_probing = true;
         self.workcell_refresh_queued = false;
+        let check_gateway = (!self.mcp_gateway_live
+            && self.gateway_recovery_failures < MAX_GATEWAY_RECOVERY_RETRIES)
+            || (self.mcp_gateway_live
+                && self
+                    .gateway_last_checked
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(5)));
+        if check_gateway {
+            self.gateway_last_checked = Some(Instant::now());
+        }
+        let cur_port = self.mcp_gateway_port;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (delegated_tasks, delegated_consultations) =
-                read_workspace_workcell_snapshot(&root);
+            let (delegated_tasks, delegated_consultations, evolution_proposals) =
+                read_workspace_runtime_snapshot(&root);
+            let (quota_windows, surface_safety) = match FabricRegistry::open_default() {
+                Ok(r) => (
+                    r.list_quota_windows().ok(),
+                    Some(load_surface_safety_map(&r)),
+                ),
+                Err(_) => (None, None),
+            };
+            let mcp_gateway = check_gateway
+                .then(|| verify_or_recover_mcp_gateway(&root, cur_port));
             let _ = tx.send(FabricProbeEvent::WorkcellRefreshed {
                 delegated_tasks,
                 delegated_consultations,
+                evolution_proposals,
+                quota_windows,
+                surface_safety,
+                mcp_gateway,
             });
         });
     }
@@ -632,50 +863,177 @@ impl StudioFabricState {
         });
     }
 
+    pub fn set_routing_strategy_async(&mut self, strategy: RoutingStrategy) {
+        let prev = self.routing_strategy;
+        self.local_pref_generation = self.local_pref_generation.wrapping_add(1);
+        let pref_gen = self.local_pref_generation;
+        self.routing_strategy = strategy;
+        if strategy == RoutingStrategy::StrictZeroRetention {
+            self.confidential_workspace = true;
+        } else if prev == RoutingStrategy::StrictZeroRetention {
+            self.confidential_workspace = false;
+        }
+        let fallback_preset = self.browser_budget_preset;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match FabricRegistry::open_default() {
+            Ok(reg) => {
+                if let Err(err) = reg.set_routing_strategy(strategy) {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                    return;
+                }
+                let routing_strategy = reg.get_routing_strategy().unwrap_or(strategy);
+                let browser_budget_preset =
+                    reg.get_browser_budget_preset().unwrap_or(fallback_preset);
+                let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
+                let surface_safety = Some(load_surface_safety_map(&reg));
+                let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
+                    surface_safety,
+                    pref_gen,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            }
+        });
+    }
+
+    pub fn set_browser_budget_preset_async(&mut self, preset: BrowserBudgetPreset) {
+        self.local_pref_generation = self.local_pref_generation.wrapping_add(1);
+        let pref_gen = self.local_pref_generation;
+        self.browser_budget_preset = preset;
+        let fallback_strategy = self.routing_strategy;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match FabricRegistry::open_default() {
+            Ok(reg) => {
+                if let Err(err) = reg.set_browser_budget_preset(preset) {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                    return;
+                }
+                let routing_strategy = reg.get_routing_strategy().unwrap_or(fallback_strategy);
+                let browser_budget_preset = reg.get_browser_budget_preset().unwrap_or(preset);
+                let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
+                let surface_safety = Some(load_surface_safety_map(&reg));
+                let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
+                    surface_safety,
+                    pref_gen,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            }
+        });
+    }
+
+    fn sync_entitlement_mcp_urls(&mut self) {
+        if let Some(ent) = &mut self.entitlements {
+            ent.mcp_gateway_url = format!("http://127.0.0.1:{}/mcp", self.mcp_gateway_port);
+            ent.workcell_companion_url =
+                format!("http://127.0.0.1:{}/workcell", self.mcp_gateway_port);
+            let cfg = build_loopback_mcp_config(self.mcp_gateway_port, &self.mcp_lease_token);
+            ent.mcp_pairing_snippet =
+                serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| cfg.to_string());
+        }
+    }
+
+    fn apply_gateway_update(
+        &mut self,
+        mcp_gateway_live: Option<bool>,
+        mcp_gateway: Option<(u16, String)>,
+    ) -> bool {
+        let mut updated = false;
+        if let Some(live) = mcp_gateway_live {
+            if live {
+                self.gateway_recovery_failures = 0;
+            } else {
+                self.gateway_recovery_failures = self.gateway_recovery_failures.saturating_add(1);
+            }
+            if self.mcp_gateway_live != live {
+                self.mcp_gateway_live = live;
+                updated = true;
+            }
+        }
+        if let Some((gw_port, gw_token)) = mcp_gateway {
+            let port_changed = self.mcp_gateway_port != gw_port;
+            let token_changed = !gw_token.trim().is_empty() && self.mcp_lease_token != gw_token;
+            if port_changed || token_changed {
+                self.mcp_gateway_port = gw_port;
+                if !gw_token.trim().is_empty() {
+                    self.mcp_lease_token = gw_token;
+                }
+                self.sync_entitlement_mcp_urls();
+                updated = true;
+            }
+        }
+        updated
+    }
+
     fn acp_agents_snapshot(&mut self) -> Vec<AcpAgentDescriptor> {
         if let Some(ent) = &self.entitlements {
             if !ent.acp_agents.is_empty() {
                 return ent.acp_agents.clone();
             }
         }
-        if self.fallback_acp_agents.is_none() {
-            self.fallback_acp_agents = Some(scan_installed_acp_agents());
+        if !self.probing && self.last_error.is_none() {
+            self.refresh_async();
         }
-        self.fallback_acp_agents.clone().unwrap_or_default()
+        Vec::new()
     }
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         let mut rerun_workcell = false;
         while let Ok(ev) = self.rx.try_recv() {
-            changed = true;
             match ev {
                 FabricProbeEvent::Refreshed {
                     pools,
                     quota_windows,
+                    surface_safety,
                     entitlements,
                     acp_probes,
                     surface_enabled,
                     surface_models,
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
                     delegated_tasks,
                     delegated_consultations,
+                    evolution_proposals,
                     mcp_gateway,
                     pref_gen,
                 } => {
+                    changed = true;
                     self.probing = false;
                     if let Some((gw_port, gw_token)) = mcp_gateway {
                         self.mcp_gateway_port = gw_port;
-                        self.mcp_lease_token = gw_token;
+                        if !gw_token.trim().is_empty() {
+                            self.mcp_lease_token = gw_token;
+                        }
                         self.mcp_gateway_live = true;
+                        self.gateway_recovery_failures = 0;
+                        self.gateway_last_checked = Some(Instant::now());
+                    } else if self.workspace_root.is_some() {
+                        self.mcp_gateway_live = false;
+                        self.gateway_recovery_failures =
+                            self.gateway_recovery_failures.saturating_add(1);
                     }
                     for (agent_id, models) in acp_probes {
                         self.acp_probes.insert(agent_id, models);
                     }
                     self.pools = pools;
                     self.quota_windows = quota_windows;
+                    self.surface_safety = surface_safety;
                     self.entitlements = Some(entitlements);
+                    self.sync_entitlement_mcp_urls();
                     self.delegated_tasks = delegated_tasks;
                     self.delegated_consultations = delegated_consultations;
+                    self.set_evolution_proposals(evolution_proposals);
+                    self.detected_browser_plan = detected_browser_plan;
                     self.last_error = None;
                     if pref_gen == self.local_pref_generation {
                         self.acp_enabled_overrides = surface_enabled;
@@ -683,19 +1041,47 @@ impl StudioFabricState {
                             .into_iter()
                             .map(|(k, v)| (k, Some(v)))
                             .collect();
+                        self.routing_strategy = routing_strategy;
+                        self.browser_budget_preset = browser_budget_preset;
+                        if routing_strategy == RoutingStrategy::StrictZeroRetention {
+                            self.confidential_workspace = true;
+                        }
                     } else {
                         self.overlay_local_acp_overrides_onto_pools();
                     }
                     self.recompute_google_lanes();
                 }
+                FabricProbeEvent::PortfolioSettingsUpdated {
+                    routing_strategy,
+                    browser_budget_preset,
+                    detected_browser_plan,
+                    surface_safety,
+                    pref_gen,
+                } => {
+                    changed = true;
+                    self.detected_browser_plan = detected_browser_plan;
+                    self.last_error = None;
+                    if pref_gen == self.local_pref_generation {
+                        self.routing_strategy = routing_strategy;
+                        self.browser_budget_preset = browser_budget_preset;
+                        if routing_strategy == RoutingStrategy::StrictZeroRetention {
+                            self.confidential_workspace = true;
+                        }
+                        if let Some(safety) = surface_safety {
+                            self.surface_safety = safety;
+                        }
+                    }
+                }
                 FabricProbeEvent::AcpModelsProbed {
                     acp_probes,
                     pools,
                     quota_windows,
+                    surface_safety,
                     surface_enabled,
                     surface_models,
                     pref_gen,
                 } => {
+                    changed = true;
                     self.probing_acp = false;
                     for (agent_id, models) in acp_probes {
                         self.acp_probes.insert(agent_id, models);
@@ -705,6 +1091,9 @@ impl StudioFabricState {
                     }
                     if let Some(windows) = quota_windows {
                         self.quota_windows = windows;
+                    }
+                    if let Some(safety) = surface_safety {
+                        self.surface_safety = safety;
                     }
                     if pref_gen == self.local_pref_generation {
                         if let Some(en) = surface_enabled {
@@ -722,24 +1111,52 @@ impl StudioFabricState {
                 FabricProbeEvent::WorkcellRefreshed {
                     delegated_tasks,
                     delegated_consultations,
+                    evolution_proposals,
+                    quota_windows,
+                    surface_safety,
+                    mcp_gateway,
                 } => {
+                    changed = true;
                     self.workcell_probing = false;
                     self.delegated_tasks = delegated_tasks;
                     self.delegated_consultations = delegated_consultations;
+                    self.set_evolution_proposals(evolution_proposals);
+                    if let Some(windows) = quota_windows {
+                        self.quota_windows = windows;
+                    }
+                    if let Some(safety) = surface_safety {
+                        self.surface_safety = safety;
+                    }
+                    if let Some((live, ep)) = mcp_gateway {
+                        self.apply_gateway_update(Some(live), ep);
+                    }
                     if self.workcell_refresh_queued {
                         rerun_workcell = true;
                     }
                 }
-                FabricProbeEvent::BridgeStatusUpdated(snapshot) => {
+                FabricProbeEvent::BridgeStatusUpdated {
+                    snapshot,
+                    mcp_gateway_live,
+                    mcp_gateway,
+                } => {
                     self.bridge_probing = false;
+                    if !bridge_snapshots_equal(&self.bridge, &snapshot) {
+                        changed = true;
+                    }
                     self.bridge = snapshot;
+                    if self.apply_gateway_update(mcp_gateway_live, mcp_gateway) {
+                        changed = true;
+                    }
                 }
                 FabricProbeEvent::WarmBrowserOutcome(outcome) => {
+                    changed = true;
                     self.last_browser_outcome = Some(outcome);
                     self.last_error = None;
                     self.bridge_last_polled = None;
+                    self.browser_launch_until = Some(Instant::now() + Duration::from_secs(6));
                 }
                 FabricProbeEvent::ProbeError(err) => {
+                    changed = true;
                     self.probing = false;
                     self.probing_acp = false;
                     self.bridge_probing = false;
@@ -758,13 +1175,14 @@ impl StudioFabricState {
     }
 
     pub fn active_delegated_task_count(&self) -> usize {
+        let now = ai_personas::neural::now();
         self.delegated_tasks
             .iter()
             .filter(|t| {
                 matches!(
                     t.status.as_str(),
                     "queued" | "running" | "waiting_consultation"
-                )
+                ) && now <= t.lease_expires_at
             })
             .count()
     }
@@ -774,6 +1192,482 @@ impl StudioFabricState {
             .iter()
             .filter(|c| c.status == "pending")
             .count()
+    }
+}
+
+fn load_surface_safety_map(reg: &FabricRegistry) -> BTreeMap<String, SurfaceSafetySnapshot> {
+    let mut out = BTreeMap::new();
+    if let Ok(list) = reg.list_surface_safety(ai_personas::fabric::now_unix_ms()) {
+        for snap in list {
+            out.insert(snap.surface_slug.clone(), snap);
+        }
+    }
+    out
+}
+
+fn safety_has_active_breaker_or_cooldown(safety: &SurfaceSafetySnapshot, now_unix: u64) -> bool {
+    if safety
+        .circuit_breaker
+        .as_ref()
+        .is_some_and(|cb| cb.requires_manual_reset || cb.reset_at_unix > now_unix)
+    {
+        return true;
+    }
+    match &safety.health {
+        PoolHealthState::CircuitOpen {
+            reset_at_unix,
+            requires_manual_reset,
+            ..
+        } => *requires_manual_reset || *reset_at_unix > now_unix,
+        PoolHealthState::Cooldown { reset_at_unix, .. }
+        | PoolHealthState::Exhausted { reset_at_unix } => *reset_at_unix > now_unix,
+        PoolHealthState::RateLimited { retry_after_unix } => *retry_after_unix > now_unix,
+        _ => false,
+    }
+}
+
+fn parse_plan_tier_label(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "consumer_plan"
+            | "paid_api_zero_retention"
+            | "self_hosted_private"
+            | "unknown"
+            | "default"
+            | "auto"
+            | "none"
+            | "free"
+            | "standard"
+    ) {
+        return None;
+    }
+    if lower.contains("pro+")
+        || lower.contains("pro_plus")
+        || lower.contains("pro-plus")
+        || lower.contains("pro plus")
+        || lower.contains("proplus")
+    {
+        return Some("Pro+");
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.contains(&"ultra") || lower.contains("aiultra") {
+        return Some("Ultra");
+    }
+    if tokens.contains(&"pro") && tokens.contains(&"plus") {
+        return Some("Pro+");
+    }
+    if tokens.contains(&"max") {
+        return Some("Max");
+    }
+    if tokens.contains(&"pro")
+        || lower.contains("aipro")
+        || lower.contains("gemini_advanced")
+        || lower.contains("gemini advanced")
+    {
+        return Some("Pro");
+    }
+    if tokens.contains(&"plus") {
+        return Some("Plus");
+    }
+    if tokens.contains(&"colab") {
+        return Some("Colab");
+    }
+    if tokens.contains(&"local") {
+        return Some("Local");
+    }
+    if tokens.contains(&"api") || tokens.contains(&"payg") {
+        return Some("API");
+    }
+    None
+}
+
+fn parse_pool_label_plan_tier(label: &str) -> Option<&'static str> {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("ai ultra") || lower.contains("gemini ultra") {
+        return Some("Ultra");
+    }
+    if lower.contains("pro+") || lower.contains("pro plus") || lower.contains("pro_plus") {
+        return Some("Pro+");
+    }
+    if lower.contains("claude max") || lower.contains("max 5x") || lower.contains("max 20x") {
+        return Some("Max");
+    }
+    if lower.contains("ai pro")
+        || lower.contains("colab pro")
+        || lower.contains("claude pro")
+        || lower.contains("chatgpt pro")
+        || lower.contains("gemini advanced")
+    {
+        return Some("Pro");
+    }
+    if lower.contains("chatgpt plus") || lower.contains("codex plus") {
+        return Some("Plus");
+    }
+    None
+}
+
+fn browser_plan_tier_badge(tier: BrowserPlanTier) -> Option<&'static str> {
+    match tier {
+        BrowserPlanTier::Ultra => Some("Ultra"),
+        BrowserPlanTier::Pro => Some("Pro"),
+        BrowserPlanTier::Standard => None,
+    }
+}
+
+fn parse_bridge_model_plan_tier(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.contains(&"ultra") {
+        return Some("Ultra");
+    }
+    if lower.contains("pro+") || lower.contains("pro plus") || lower.contains("pro_plus") {
+        return Some("Pro+");
+    }
+    if lower.contains("ai pro")
+        || lower.contains("google one pro")
+        || lower.contains("gemini advanced")
+        || lower.contains("pro plan")
+        || lower.starts_with("pro ·")
+    {
+        return Some("Pro");
+    }
+    None
+}
+
+fn resolve_surface_plan_tier_badge(
+    pool: Option<&EnrolledPool>,
+    safety: &SurfaceSafetySnapshot,
+    detected_browser_plan: Option<BrowserPlanTier>,
+    bridge_detected_model: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(badge) = pool
+        .and_then(|pl| pl.plan_slug.as_deref())
+        .and_then(parse_plan_tier_label)
+    {
+        return Some(badge);
+    }
+
+    if safety.surface == PoolSurfaceKind::GeminiWebTasks {
+        if let Some(badge) = detected_browser_plan.and_then(browser_plan_tier_badge) {
+            return Some(badge);
+        }
+        if let Some(badge) = bridge_detected_model.and_then(parse_bridge_model_plan_tier) {
+            return Some(badge);
+        }
+    }
+
+    if let Some(badge) = pool.and_then(|pl| parse_pool_label_plan_tier(&pl.label)) {
+        return Some(badge);
+    }
+
+    match safety.surface {
+        PoolSurfaceKind::LocalLlm | PoolSurfaceKind::RemoteEndpoint => Some("Local"),
+        PoolSurfaceKind::ColabCu => Some("Colab"),
+        PoolSurfaceKind::GeminiApiCredits
+        | PoolSurfaceKind::AnthropicApiKey
+        | PoolSurfaceKind::OpenRouterApi
+        | PoolSurfaceKind::PlatformApi => Some("API"),
+        PoolSurfaceKind::GeminiWebTasks
+        | PoolSurfaceKind::Antigravity
+        | PoolSurfaceKind::GeminiCli
+        | PoolSurfaceKind::ClaudeSubscription
+        | PoolSurfaceKind::OpenCode
+        | PoolSurfaceKind::CodexAcp
+        | PoolSurfaceKind::ChatgptCodexResponses => None,
+    }
+}
+
+fn format_compact_units(value: f64) -> String {
+    let clean = if value.abs() < 0.05 { 0.0 } else { value };
+    if (clean - clean.round()).abs() < 0.05 {
+        format!("{:.0}", clean.round())
+    } else {
+        format!("{clean:.1}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_surface_safety_pills(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    pool: Option<&EnrolledPool>,
+    safety: &SurfaceSafetySnapshot,
+    detected_browser_plan: Option<BrowserPlanTier>,
+    bridge_detected_model: Option<&str>,
+    compact: bool,
+) {
+    let now_unix = ai_personas::fabric::now_unix_secs();
+    let cap = safety.envelope.max_concurrent_inflight;
+    let plan_tier = resolve_surface_plan_tier_badge(
+        pool,
+        safety,
+        detected_browser_plan,
+        bridge_detected_model,
+    );
+
+    let header_line = match plan_tier {
+        Some(tier) => format!(
+            "Surface safety ({} · {tier}) · {}/{cap} in-flight",
+            safety.surface_slug, safety.active_inflight
+        ),
+        None => format!(
+            "Surface safety ({}) · {}/{cap} in-flight",
+            safety.surface_slug, safety.active_inflight
+        ),
+    };
+    let mut tip_lines = vec![header_line];
+
+    let mut budget_parts = Vec::new();
+    if let Some(rpm) = safety.envelope.max_requests_per_minute {
+        let rem = rpm.saturating_sub(safety.used_last_minute);
+        budget_parts.push(format!("{}/{rpm} RPM used ({rem} left)", safety.used_last_minute));
+    }
+    if let Some(rph) = safety.envelope.max_requests_per_hour {
+        let rem = rph.saturating_sub(safety.used_last_hour);
+        budget_parts.push(format!("{}/{rph}/hr used ({rem} left)", safety.used_last_hour));
+    }
+    if let Some(rpd) = safety.envelope.max_requests_per_day {
+        let rem = rpd.saturating_sub(safety.used_last_day);
+        budget_parts.push(format!("{}/{rpd}/day used ({rem} left)", safety.used_last_day));
+    }
+    if !budget_parts.is_empty() {
+        tip_lines.push(format!("Budget: {}", budget_parts.join(" · ")));
+    }
+    if let Some(h) = safety.headroom.filter(|v| v.is_finite()) {
+        tip_lines.push(format!(
+            "Headroom: {:.0}%",
+            (h.clamp(0.0, 1.0) * 100.0).round()
+        ));
+    }
+    let unit_suffix = if safety.surface == PoolSurfaceKind::ColabCu {
+        " CU"
+    } else {
+        " units"
+    };
+    let remaining_units = safety.remaining_units.filter(|v| v.is_finite());
+    let total_units = safety
+        .total_units
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            pool.and_then(|pl| pl.included_units)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    match (remaining_units, total_units) {
+        (Some(rem), Some(total)) => {
+            tip_lines.push(format!(
+                "Remaining units: {}/{}{unit_suffix}",
+                format_compact_units(rem),
+                format_compact_units(total)
+            ));
+        }
+        (Some(rem), None) => {
+            tip_lines.push(format!(
+                "Remaining units: {}{unit_suffix}",
+                format_compact_units(rem)
+            ));
+        }
+        (None, Some(total)) => {
+            tip_lines.push(format!(
+                "Included units: {}{unit_suffix}",
+                format_compact_units(total)
+            ));
+        }
+        (None, None) => {}
+    }
+    if let Some(price) = pool
+        .and_then(|pl| pl.monthly_list_usd)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        tip_lines.push(format!("Plan list price: ${price:.2}/mo"));
+    }
+    if let Some(cb) = &safety.circuit_breaker {
+        if cb.requires_manual_reset || cb.reset_at_unix > now_unix {
+            tip_lines.push(format!(
+                "Circuit breaker ({}×): {}",
+                cb.trip_count.max(1),
+                cb.reason
+            ));
+        }
+    }
+    let tip = tip_lines.join("\n");
+
+    // (1) Plan tier pill (when known)
+    if let Some(tier_lbl) = plan_tier {
+        let tier_tone = match tier_lbl {
+            "Ultra" | "Max" | "Pro+" => p.purple,
+            "Pro" | "Plus" => p.accent,
+            "Colab" => p.blue,
+            "Local" => p.teal,
+            _ => p.muted,
+        };
+        design::pill_tag(ui, tier_lbl, tier_tone, true, false).on_hover_text(&tip);
+    }
+
+    // (2) Inflight slots pill (`0/1`, `2/2`)
+    let slot_tone = if safety.active_inflight >= cap && cap > 0 {
+        p.amber
+    } else if safety.active_inflight > 0 {
+        p.teal
+    } else {
+        p.muted
+    };
+    let slot_lbl = format!("{}/{cap}", safety.active_inflight);
+    design::pill_tag(ui, &slot_lbl, slot_tone, true, safety.active_inflight > 0)
+        .on_hover_text(&tip);
+
+    // (3) Remaining hourly/daily budget pill (covering Gemini Web, CLI ACPs, and Codex;
+    // falling back to `{rem_m}/{rpm} RPM` for paid APIs)
+    match (
+        safety.envelope.max_requests_per_hour,
+        safety.envelope.max_requests_per_day,
+    ) {
+        (Some(rph), Some(rpd)) if rph > 0 && rpd > 0 => {
+            let rem_h = rph.saturating_sub(safety.used_last_hour);
+            let rem_d = rpd.saturating_sub(safety.used_last_day);
+            let vel_tone = if rem_h == 0 || rem_d == 0 {
+                p.coral
+            } else if rem_h.saturating_mul(4) <= rph || rem_d.saturating_mul(4) <= rpd {
+                p.amber
+            } else {
+                p.muted
+            };
+            let vel_lbl = if compact {
+                format!("{rem_h}/{rph}h left")
+            } else {
+                format!("{rem_h}/{rph}h · {rem_d}/{rpd}d left")
+            };
+            design::pill_tag(ui, &vel_lbl, vel_tone, true, false).on_hover_text(&tip);
+        }
+        (Some(rph), _) if rph > 0 => {
+            let rem_h = rph.saturating_sub(safety.used_last_hour);
+            let vel_tone = if rem_h == 0 {
+                p.coral
+            } else if rem_h.saturating_mul(4) <= rph {
+                p.amber
+            } else {
+                p.muted
+            };
+            design::pill_tag(ui, &format!("{rem_h}/{rph}h left"), vel_tone, true, false)
+                .on_hover_text(&tip);
+        }
+        (None, Some(rpd)) if rpd > 0 => {
+            let rem_d = rpd.saturating_sub(safety.used_last_day);
+            let vel_tone = if rem_d == 0 {
+                p.coral
+            } else if rem_d.saturating_mul(4) <= rpd {
+                p.amber
+            } else {
+                p.muted
+            };
+            design::pill_tag(ui, &format!("{rem_d}/{rpd}d left"), vel_tone, true, false)
+                .on_hover_text(&tip);
+        }
+        _ => {
+            if let Some(rpm) = safety.envelope.max_requests_per_minute.filter(|&v| v > 0) {
+                let rem_m = rpm.saturating_sub(safety.used_last_minute);
+                let vel_tone = if rem_m == 0 {
+                    p.coral
+                } else if rem_m.saturating_mul(4) <= rpm {
+                    p.amber
+                } else {
+                    p.muted
+                };
+                design::pill_tag(ui, &format!("{rem_m}/{rpm} RPM"), vel_tone, true, false)
+                    .on_hover_text(&tip);
+            }
+        }
+    }
+
+    // (4) Active breaker / exhausted / cooldown pill
+    let active_cb = safety
+        .circuit_breaker
+        .as_ref()
+        .filter(|cb| cb.requires_manual_reset || cb.reset_at_unix > now_unix);
+    if let Some(cb) = active_cb {
+        let lbl = if cb.reset_at_unix > now_unix {
+            format!(
+                "BREAKER · {}",
+                format_cooldown_remaining(cb.reset_at_unix.saturating_sub(now_unix) as i64)
+            )
+        } else {
+            "BREAKER · RESET".to_owned()
+        };
+        design::pill_tag(ui, &lbl, p.coral, true, true).on_hover_text(&tip);
+    } else {
+        match &safety.health {
+            PoolHealthState::CircuitOpen {
+                reset_at_unix,
+                requires_manual_reset,
+                ..
+            } if *requires_manual_reset || *reset_at_unix > now_unix => {
+                let lbl = if *reset_at_unix > now_unix {
+                    format!(
+                        "BREAKER · {}",
+                        format_cooldown_remaining(reset_at_unix.saturating_sub(now_unix) as i64)
+                    )
+                } else {
+                    "BREAKER · RESET".to_owned()
+                };
+                design::pill_tag(ui, &lbl, p.coral, true, true).on_hover_text(&tip);
+            }
+            PoolHealthState::Exhausted { reset_at_unix } if *reset_at_unix > now_unix => {
+                design::pill_tag(
+                    ui,
+                    &format!(
+                        "EXHAUSTED · {}",
+                        format_cooldown_remaining(reset_at_unix.saturating_sub(now_unix) as i64)
+                    ),
+                    p.coral,
+                    true,
+                    false,
+                )
+                .on_hover_text(&tip);
+            }
+            PoolHealthState::Cooldown { reset_at_unix, .. } if *reset_at_unix > now_unix => {
+                design::pill_tag(
+                    ui,
+                    &format!(
+                        "COOLDOWN {}",
+                        format_cooldown_remaining(reset_at_unix.saturating_sub(now_unix) as i64)
+                    ),
+                    p.amber,
+                    true,
+                    false,
+                )
+                .on_hover_text(&tip);
+            }
+            PoolHealthState::RateLimited { retry_after_unix } if *retry_after_unix > now_unix => {
+                design::pill_tag(
+                    ui,
+                    &format!(
+                        "COOLDOWN {}",
+                        format_cooldown_remaining(retry_after_unix.saturating_sub(now_unix) as i64)
+                    ),
+                    p.amber,
+                    true,
+                    false,
+                )
+                .on_hover_text(&tip);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -913,6 +1807,48 @@ fn resolve_task_execution_from_sqlite(
     (exec_surface, exec_transport, failover_reason)
 }
 
+fn verify_or_recover_mcp_gateway(
+    root: &Path,
+    current_port: u16,
+) -> (bool, Option<(u16, String)>) {
+    if let Some(ep) = probe_workspace_mcp_gateway(current_port, root) {
+        return (true, Some((ep.port, ep.lease_token)));
+    }
+    match ensure_workspace_mcp_gateway(root) {
+        Ok(ep) => (true, Some((ep.port, ep.lease_token))),
+        Err(_) => (false, None),
+    }
+}
+
+fn browser_sessions_equal(a: &[BrowserAcpSessionInfo], b: &[BrowserAcpSessionInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.task_id == y.task_id
+                && x.mode == y.mode
+                && x.phase == y.phase
+                && x.model_name == y.model_name
+                && x.tab_url == y.tab_url
+                && x.stream_bytes == y.stream_bytes
+        })
+}
+
+fn bridge_snapshots_equal(a: &BrowserBridgeSnapshot, b: &BrowserBridgeSnapshot) -> bool {
+    a.cdp_url == b.cdp_url
+        && a.cdp_browser == b.cdp_browser
+        && a.cdp_script_ready == b.cdp_script_ready
+        && a.extension_dir == b.extension_dir
+        && a.extension.connected == b.extension.connected
+        && a.extension.bridge_id == b.extension.bridge_id
+        && a.extension.browser == b.extension.browser
+        && a.extension.extension_version == b.extension.extension_version
+        && a.extension.active_gemini_tabs == b.extension.active_gemini_tabs
+        && a.extension.detected_model == b.extension.detected_model
+        && a.extension.circuit_breaker_until_unix == b.extension.circuit_breaker_until_unix
+        && a.extension.circuit_breaker_reason == b.extension.circuit_breaker_reason
+        && a.extension.last_browser_task_unix == b.extension.last_browser_task_unix
+        && browser_sessions_equal(&a.extension.active_sessions, &b.extension.active_sessions)
+}
+
 fn probe_browser_bridge_sync(workspace_root: Option<&Path>) -> BrowserBridgeSnapshot {
     let now_unix = ai_personas::neural::now();
     let extension = match workspace_root.map(browser_bridge_status) {
@@ -951,11 +1887,23 @@ fn probe_browser_bridge_sync(workspace_root: Option<&Path>) -> BrowserBridgeSnap
 pub fn read_workspace_workcell_snapshot(
     workspace_root: &Path,
 ) -> (Vec<DelegatedTaskRow>, Vec<DelegatedConsultationRow>) {
+    let (tasks, consultations, _) = read_workspace_runtime_snapshot(workspace_root);
+    (tasks, consultations)
+}
+
+pub fn read_workspace_runtime_snapshot(
+    workspace_root: &Path,
+) -> (
+    Vec<DelegatedTaskRow>,
+    Vec<DelegatedConsultationRow>,
+    Vec<EvolutionProposal>,
+) {
     let Ok(db) = crate::desktop::neural::data::open(workspace_root) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
+    let evolution_proposals = list_proposals(&db, None).unwrap_or_default();
     let Ok(payload) = list_tasks_and_consultations(&db, None) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), evolution_proposals);
     };
     let has_model_cols = Store::delegated_tasks_has_model_columns(&db);
     let has_exec_cols = Store::delegated_tasks_has_execution_columns(&db);
@@ -1050,6 +1998,7 @@ pub fn read_workspace_workcell_snapshot(
                 status,
                 brief: v["brief"].as_str().map(str::to_owned),
                 updated,
+                lease_expires_at: v["lease_expires_at"].as_i64().unwrap_or(0),
                 effective_model,
                 effective_model_name,
             })
@@ -1076,7 +2025,7 @@ pub fn read_workspace_workcell_snapshot(
             })
         })
         .collect();
-    (tasks, consultations)
+    (tasks, consultations, evolution_proposals)
 }
 
 pub fn probe_entitlements_sync(
@@ -1288,7 +2237,7 @@ fn collect_acp_model_choices(
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuotaTone {
     Good,
     Warn,
@@ -1311,10 +2260,36 @@ struct QuotaBadgeInfo {
     tone: QuotaTone,
 }
 
+fn health_severity_rank(h: &PoolHealthState) -> u8 {
+    match h {
+        PoolHealthState::Healthy => 0,
+        PoolHealthState::Disconnected { .. } => 1,
+        PoolHealthState::Cooldown { .. } => 2,
+        PoolHealthState::RateLimited { .. } => 3,
+        PoolHealthState::Unauthenticated => 4,
+        PoolHealthState::Exhausted { .. } => 5,
+        PoolHealthState::CircuitOpen { .. } => 6,
+    }
+}
+
 fn summarize_quota_windows(
     windows: &[&QuotaWindow],
     extra_fraction: Option<f64>,
     compact: bool,
+) -> Option<QuotaBadgeInfo> {
+    summarize_quota_windows_at(
+        windows,
+        extra_fraction,
+        compact,
+        ai_personas::fabric::now_unix_secs(),
+    )
+}
+
+fn summarize_quota_windows_at(
+    windows: &[&QuotaWindow],
+    extra_fraction: Option<f64>,
+    compact: bool,
+    now_unix: u64,
 ) -> Option<QuotaBadgeInfo> {
     let mut min_headroom: Option<f64> = extra_fraction.filter(|f| f.is_finite());
     let mut worst_health: Option<&PoolHealthState> = None;
@@ -1327,20 +2302,13 @@ fn summarize_quota_windows(
                 None => h,
             });
         }
-        match &w.health {
-            PoolHealthState::Healthy => {}
-            other => {
-                let replace = match worst_health {
-                    None => true,
-                    Some(PoolHealthState::Exhausted { .. }) => false,
-                    Some(PoolHealthState::Unauthenticated) => {
-                        matches!(other, PoolHealthState::Exhausted { .. })
-                    }
-                    _ => true,
-                };
-                if replace {
-                    worst_health = Some(other);
-                }
+        if !w.health.is_routable_at(now_unix) {
+            let replace = match worst_health {
+                None => true,
+                Some(prev) => health_severity_rank(&w.health) >= health_severity_rank(prev),
+            };
+            if replace {
+                worst_health = Some(&w.health);
             }
         }
     }
@@ -1350,6 +2318,69 @@ fn summarize_quota_windows(
             .map(|h| format!("{:.0}%", (h.clamp(0.0, 1.0) * 100.0).round()))
             .unwrap_or_default();
         return Some(match health {
+            PoolHealthState::CircuitOpen {
+                reset_at_unix,
+                trip_count,
+                requires_manual_reset,
+                reason,
+                ..
+            } => {
+                let rem = (*reset_at_unix > now_unix).then(|| {
+                    format_cooldown_remaining(reset_at_unix.saturating_sub(now_unix) as i64)
+                });
+                let label = if *requires_manual_reset {
+                    if compact {
+                        "Breaker · reset".to_owned()
+                    } else {
+                        "Circuit open · manual reset".to_owned()
+                    }
+                } else if let Some(ref r) = rem {
+                    format!("Breaker · {r}")
+                } else {
+                    "Breaker open".to_owned()
+                };
+                let mut tip = if reason.trim().is_empty() {
+                    format!("Circuit breaker tripped ({trip_count}×).")
+                } else {
+                    format!("Circuit breaker tripped ({trip_count}×): {reason}")
+                };
+                if let Some(ref r) = rem {
+                    tip.push_str(&format!("\nCooldown remaining: {r}."));
+                }
+                if *requires_manual_reset {
+                    tip.push_str("\nManual reset required after resolving the upstream check.");
+                }
+                QuotaBadgeInfo {
+                    label,
+                    tooltip: tip,
+                    tone: QuotaTone::Critical,
+                }
+            }
+            PoolHealthState::Cooldown {
+                reset_at_unix,
+                reason,
+            } => {
+                let rem = (*reset_at_unix > now_unix).then(|| {
+                    format_cooldown_remaining(reset_at_unix.saturating_sub(now_unix) as i64)
+                });
+                let label = match &rem {
+                    Some(r) => format!("Cooldown {r}"),
+                    None => "Cooldown".to_owned(),
+                };
+                let mut tip = if reason.trim().is_empty() {
+                    "Surface in pacing cooldown.".to_owned()
+                } else {
+                    format!("Surface cooldown: {reason}")
+                };
+                if let Some(ref r) = rem {
+                    tip.push_str(&format!(" ({r} remaining)"));
+                }
+                QuotaBadgeInfo {
+                    label,
+                    tooltip: tip,
+                    tone: QuotaTone::Warn,
+                }
+            }
             PoolHealthState::Exhausted { .. } => QuotaBadgeInfo {
                 label: if pct_str.is_empty() {
                     "Exhausted".to_owned()
@@ -1534,6 +2565,135 @@ fn compact_studio_btn(
     .inner
 }
 
+struct CompactPillOption<'a, T> {
+    value: T,
+    label: &'a str,
+    tone: Color32,
+    hover_tip: &'a str,
+}
+
+fn render_compact_pill_group<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    id_salt: impl std::hash::Hash,
+    current: &mut T,
+    options: &[CompactPillOption<'_, T>],
+) -> bool {
+    let rail_fill = if p.dark { p.plinth } else { p.header };
+    let pad_x = 7.0_f32;
+    let pad_y = 2.5_f32;
+    let mut changed = false;
+
+    ui.push_id(id_salt, |ui| {
+        egui::Frame::new()
+            .fill(rail_fill)
+            .stroke(egui::Stroke::new(0.85_f32, p.hairline))
+            .corner_radius(theme::RADIUS_SM)
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0_f32;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0_f32, 2.0_f32);
+
+                    let mut slots: Vec<(egui::Rect, egui::Response, &CompactPillOption<'_, T>)> =
+                        Vec::with_capacity(options.len());
+                    for opt in options {
+                        let measure = egui::WidgetText::from(design::semibold(
+                            opt.label,
+                            theme::CAPTION_TEXT,
+                        ))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let desired = egui::vec2(
+                            (measure.size().x + pad_x * 2.0_f32).ceil(),
+                            (measure.size().y + pad_y * 2.0_f32)
+                                .max(20.0_f32)
+                                .ceil(),
+                        );
+                        let (rect, resp) =
+                            ui.allocate_exact_size(desired, egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() && *current != opt.value {
+                            *current = opt.value;
+                            changed = true;
+                        }
+                        slots.push((rect, resp, opt));
+                    }
+
+                    let is_enabled = ui.is_enabled();
+                    for (rect, resp, opt) in slots {
+                        let active = *current == opt.value;
+                        let hovered = resp.hovered();
+                        let focused = resp.has_focus();
+                        let (fill, stroke, ink) = if active {
+                            let f = p.wash(opt.tone);
+                            let ink = p.ink_on(opt.tone, f);
+                            (f, egui::Stroke::new(0.85_f32, p.border_for(opt.tone)), ink)
+                        } else if hovered {
+                            (p.hover.gamma_multiply(0.78_f32), egui::Stroke::NONE, p.text)
+                        } else {
+                            (Color32::TRANSPARENT, egui::Stroke::NONE, p.muted)
+                        };
+
+                        if ui.is_rect_visible(rect) {
+                            let galley = egui::WidgetText::from(if active {
+                                design::semibold(opt.label, theme::CAPTION_TEXT).color(ink)
+                            } else {
+                                design::medium(opt.label, theme::CAPTION_TEXT).color(ink)
+                            })
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            );
+                            let painter = ui.painter();
+                            if fill != Color32::TRANSPARENT {
+                                painter.rect_filled(rect, theme::RADIUS_XS, fill);
+                            }
+                            let final_stroke = if focused {
+                                egui::Stroke::new(1.1_f32, p.ink(opt.tone))
+                            } else {
+                                stroke
+                            };
+                            if final_stroke != egui::Stroke::NONE {
+                                painter.rect_stroke(
+                                    rect,
+                                    theme::RADIUS_XS,
+                                    final_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let pos = egui::pos2(
+                                rect.center().x - galley.size().x * 0.5_f32,
+                                rect.center().y - galley.size().y * 0.5_f32,
+                            );
+                            painter.galley(pos, galley, ink);
+                        }
+
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                is_enabled,
+                                active,
+                                opt.label,
+                            )
+                        });
+                        if !opt.hover_tip.is_empty() {
+                            let _ = resp.on_hover_text(opt.hover_tip);
+                        }
+                    }
+                });
+            });
+    });
+
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_acp_model_combo(
     ui: &mut egui::Ui,
@@ -1609,11 +2769,22 @@ pub fn render_acp_agents_section(
     let agents = state.acp_agents_snapshot();
     let ready_count = agents
         .iter()
-        .filter(|a| a.installed && !(a.id == "codex" && a.transport != AcpTransport::StdioAcp))
+        .filter(|a| {
+            a.installed
+                && !(a.id == "codex"
+                    && !matches!(
+                        a.transport,
+                        AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+                    ))
+        })
         .count();
-    let has_probeable_stdio = agents
-        .iter()
-        .any(|a| a.installed && a.transport == AcpTransport::StdioAcp);
+    let has_probeable_stdio = agents.iter().any(|a| {
+        a.installed
+            && matches!(
+                a.transport,
+                AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+            )
+    });
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0_f32;
@@ -1683,8 +2854,12 @@ pub fn render_acp_agents_section(
         }
         let pref_slug = acp_pref_slug(&agent.id);
         let short_name = acp_short_name(agent);
-        let codex_cli_only =
-            agent.id == "codex" && agent.installed && agent.transport != AcpTransport::StdioAcp;
+        let codex_cli_only = agent.id == "codex"
+            && agent.installed
+            && !matches!(
+                agent.transport,
+                AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+            );
         let acp_ready = agent.installed && !codex_cli_only;
 
         let matching_pools: Vec<&EnrolledPool> = state
@@ -1827,6 +3002,34 @@ pub fn render_acp_agents_section(
                             .on_hover_text(&q.tooltip);
                     }
 
+                    if acp_ready {
+                        let safety_key = PoolSurfaceKind::canonical_preference_slug(&pref_slug);
+                        if let Some(safety) = state.surface_safety.get(&safety_key) {
+                            let primary_pool = matching_pools
+                                .iter()
+                                .copied()
+                                .find(|pl| {
+                                    pl.enabled
+                                        && pl
+                                            .plan_slug
+                                            .as_deref()
+                                            .and_then(parse_plan_tier_label)
+                                            .is_some()
+                                })
+                                .or_else(|| matching_pools.iter().copied().find(|pl| pl.enabled))
+                                .or_else(|| matching_pools.first().copied());
+                            render_surface_safety_pills(
+                                ui,
+                                p,
+                                primary_pool,
+                                safety,
+                                state.detected_browser_plan,
+                                state.bridge.extension.detected_model.as_deref(),
+                                compact,
+                            );
+                        }
+                    }
+
                     if let (Some(id), Some(display)) =
                         (active_model_id.as_deref(), active_model_display.as_deref())
                     {
@@ -1909,16 +3112,68 @@ fn clip_inline_url(url: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-const CHROME_ACP_SAFEGUARD_TIP: &str =
-    "Single reusable tab · max 1 concurrent Gemini Browser session · inter-task cooldown active";
+fn format_chrome_acp_safeguard_tip(safety: Option<&SurfaceSafetySnapshot>) -> String {
+    let env = safety
+        .map(|s| s.envelope)
+        .unwrap_or_else(|| SurfaceSafetyEnvelope::default_for(PoolSurfaceKind::GeminiWebTasks));
+    let tabs = env.max_concurrent_inflight.max(1);
+    let tab_word = if tabs == 1 { "tab" } else { "tabs" };
+    let spacing_secs = env.min_launch_spacing_ms.div_ceil(1000);
+    let mut parts = vec![
+        "Human-in-the-loop companion".to_owned(),
+        format!("{tabs} {tab_word}"),
+        format!(">={spacing_secs}s spacing"),
+    ];
+    match (env.max_requests_per_hour, env.max_requests_per_day) {
+        (Some(rph), Some(rpd)) => parts.push(format!("max {rph}/hr & {rpd}/day")),
+        (Some(rph), None) => parts.push(format!("max {rph}/hr")),
+        (None, Some(rpd)) => parts.push(format!("max {rpd}/day")),
+        (None, None) => {}
+    }
+    parts.join(" · ")
+}
 
 fn format_cooldown_remaining(remaining_secs: i64) -> String {
     let secs = remaining_secs.max(0);
-    if secs >= 60 {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
         format!("{}m {}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutdatedExtensionHint {
+    pill: String,
+    inline: &'static str,
+    tooltip: String,
+}
+
+fn chrome_acp_outdated_extension_hint(
+    status: &BrowserBridgeStatus,
+) -> Option<OutdatedExtensionHint> {
+    if !status.is_extension_outdated() {
+        return None;
+    }
+    let ver = status
+        .extension_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let ver_clean = ver.trim_start_matches(['v', 'V']);
+    let expected = EXPECTED_BROWSER_EXTENSION_VERSION;
+    let inline =
+        "Reload unpacked extension in chrome://extensions to clear stale MV3 Service Worker cache.";
+    Some(OutdatedExtensionHint {
+        pill: format!("EXT v{ver_clean} → v{expected}"),
+        inline,
+        tooltip: format!(
+            "Connected Chrome ACP Bridge extension reports v{ver_clean}, which is older than expected v{expected}. {inline}"
+        ),
+    })
 }
 
 /// Reusable Chrome ACP Bridge telemetry & 1-click launch strip shared by the Fabric panel,
@@ -1931,7 +3186,39 @@ pub fn render_chrome_acp_bridge_strip(
     state.poll_bridge_reactive(ui.ctx());
 
     let now_unix = ai_personas::neural::now();
-    let in_cooldown = state.bridge.extension.circuit_breaker_until_unix > now_unix;
+    let now_unix_u64 = now_unix.max(0) as u64;
+    let gemini_safety = state.surface_safety.get("gemini_web_tasks").cloned();
+    let fabric_breaker_until: i64 = gemini_safety
+        .as_ref()
+        .and_then(|s| {
+            s.circuit_breaker
+                .as_ref()
+                .map(|cb| cb.reset_at_unix)
+                .or(s.reset_at_unix)
+        })
+        .unwrap_or(0) as i64;
+    let fabric_manual_reset = gemini_safety.as_ref().is_some_and(|s| {
+        s.circuit_breaker
+            .as_ref()
+            .is_some_and(|cb| cb.requires_manual_reset)
+            || matches!(
+                &s.health,
+                PoolHealthState::CircuitOpen {
+                    requires_manual_reset: true,
+                    ..
+                }
+            )
+    });
+    let effective_cooldown_until = state
+        .bridge
+        .extension
+        .circuit_breaker_until_unix
+        .max(fabric_breaker_until);
+    let in_cooldown = effective_cooldown_until > now_unix
+        || fabric_manual_reset
+        || gemini_safety
+            .as_ref()
+            .is_some_and(|s| safety_has_active_breaker_or_cooldown(s, now_unix_u64));
     if in_cooldown {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
@@ -1940,13 +3227,15 @@ pub fn render_chrome_acp_bridge_strip(
     let cdp_live = state.bridge.cdp_url.is_some();
     let cdp_ready = cdp_live && state.bridge.cdp_script_ready;
 
-    let ext_model = state
+    let ext_model_owned = state
         .bridge
         .extension
         .detected_model
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ext_model = ext_model_owned.as_deref();
     let ext_tabs = state.bridge.extension.active_gemini_tabs;
     let ext_ver = state
         .bridge
@@ -1983,15 +3272,20 @@ pub fn render_chrome_acp_bridge_strip(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (br_badge, br_tone, br_dot, br_tip): (String, Color32, bool, String) = if in_cooldown {
-        let remaining = format_cooldown_remaining(
-            state
-                .bridge
-                .extension
-                .circuit_breaker_until_unix
-                .saturating_sub(now_unix),
-        );
-        let tip = match cooldown_reason {
+    let safeguard_tip = format_chrome_acp_safeguard_tip(gemini_safety.as_ref());
+
+    let (br_badge, br_tone, br_dot, mut br_tip): (String, Color32, bool, String) = if in_cooldown {
+        let remaining = if effective_cooldown_until > now_unix {
+            format_cooldown_remaining(effective_cooldown_until.saturating_sub(now_unix))
+        } else {
+            "manual reset".to_owned()
+        };
+        let fabric_reason = gemini_safety
+            .as_ref()
+            .and_then(|s| s.circuit_breaker.as_ref().map(|cb| cb.reason.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tip = match cooldown_reason.or(fabric_reason) {
             Some(reason) => format!(
                 "{reason}\nAutomated browser dispatch paused ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
             ),
@@ -2025,7 +3319,7 @@ pub fn render_chrome_acp_bridge_strip(
                     p.teal,
                     true,
                     format!(
-                        "Chrome MV3 Extension and CDP bridge are both live ({}). Gemini Browser tasks stream and call MCP live.\n{CHROME_ACP_SAFEGUARD_TIP}",
+                        "Chrome MV3 Extension and CDP bridge are both live ({}). Gemini Browser tasks stream and call MCP live.\n{safeguard_tip}",
                         details.join(" · ")
                     ),
                 )
@@ -2043,7 +3337,7 @@ pub fn render_chrome_acp_bridge_strip(
                     p.teal,
                     true,
                     format!(
-                        "Chrome MV3 Extension bridge connected ({}). Agents inside Gemini Browser stream and call MCP live.\n{CHROME_ACP_SAFEGUARD_TIP}",
+                        "Chrome MV3 Extension bridge connected ({}). Agents inside Gemini Browser stream and call MCP live.\n{safeguard_tip}",
                         details.join(" · ")
                     ),
                 )
@@ -2060,7 +3354,7 @@ pub fn render_chrome_acp_bridge_strip(
                     p.teal,
                     true,
                     format!(
-                        "Chrome DevTools Protocol bridge ready ({cdp_desc}). Gemini Browser tasks can drive Chrome directly over CDP.\n{CHROME_ACP_SAFEGUARD_TIP}"
+                        "Chrome DevTools Protocol bridge ready ({cdp_desc}). Gemini Browser tasks can drive Chrome directly over CDP.\n{safeguard_tip}"
                     ),
                 )
             }
@@ -2083,6 +3377,12 @@ pub fn render_chrome_acp_bridge_strip(
             }
         }
     };
+
+    let outdated_ext_hint = chrome_acp_outdated_extension_hint(&state.bridge.extension);
+    if let Some(ref hint) = outdated_ext_hint {
+        br_tip.push('\n');
+        br_tip.push_str(hint.inline);
+    }
 
     let mut telemetry_parts: Vec<String> = Vec::new();
     if ext_live {
@@ -2132,6 +3432,28 @@ pub fn render_chrome_acp_bridge_strip(
 
                 design::pill_tag(ui, &br_badge, br_tone, true, br_dot).on_hover_text(&br_tip);
 
+                if let Some(ref safety) = gemini_safety {
+                    let gemini_pool = state
+                        .pools
+                        .iter()
+                        .find(|pl| is_gemini_web_surface(&pl.surface) && pl.enabled)
+                        .or_else(|| {
+                            state
+                                .pools
+                                .iter()
+                                .find(|pl| is_gemini_web_surface(&pl.surface))
+                        });
+                    render_surface_safety_pills(
+                        ui,
+                        p,
+                        gemini_pool,
+                        safety,
+                        state.detected_browser_plan,
+                        ext_model,
+                        true,
+                    );
+                }
+
                 if !telemetry_summary.is_empty() {
                     ui.label(
                         RichText::new(&telemetry_summary)
@@ -2149,7 +3471,7 @@ pub fn render_chrome_acp_bridge_strip(
                 };
                 if compact_studio_btn(ui, p, "Launch ACP Chrome", launch_tone)
                     .on_hover_text(
-                        "Launch an isolated ACP-ready Chrome profile with CDP (:9222) and auto-load the Gemini ACP Bridge extension.",
+                        "Launch a dedicated non-default Chrome profile (~/.local/share/ai-personas/chrome-acp-profile) with CDP (:9222) — required by Chrome 136+ because the default ~/.config/google-chrome profile blocks --remote-debugging-port. Your already-signed-in Chrome works directly over :18090 once extensions/gemini-acp-bridge is loaded via chrome://extensions.",
                     )
                     .clicked()
                 {
@@ -2158,17 +3480,9 @@ pub fn render_chrome_acp_bridge_strip(
                 }
 
                 if in_cooldown {
-                    let has_ws = state.workspace_root.is_some();
-                    let reset_resp = ui
-                        .add_enabled_ui(has_ws, |ui| {
-                            compact_studio_btn(ui, p, "Reset Cooldown", Some(p.amber))
-                        })
-                        .inner
+                    let reset_resp = compact_studio_btn(ui, p, "Reset Cooldown", Some(p.amber))
                         .on_hover_text(
-                            "Clear the Chrome ACP circuit-breaker cooldown after resolving any check manually in Chrome, and immediately refresh workcell state.",
-                        )
-                        .on_disabled_hover_text(
-                            "Open a workspace to reset its Chrome ACP circuit-breaker cooldown.",
+                            "Clear the Chrome ACP & fabric.sqlite circuit-breaker cooldown after resolving any check manually in Chrome, and immediately refresh workcell state.",
                         );
                     if reset_resp.clicked() {
                         state.clear_browser_circuit_breaker_and_refresh();
@@ -2176,10 +3490,15 @@ pub fn render_chrome_acp_bridge_strip(
                     }
                 }
 
-                if compact_studio_btn(ui, p, "chrome://extensions", None)
-                    .on_hover_text(
+                let ext_btn_tone = outdated_ext_hint.as_ref().map(|_| p.amber);
+                let ext_btn_tip = outdated_ext_hint
+                    .as_ref()
+                    .map(|h| h.tooltip.as_str())
+                    .unwrap_or(
                         "Open chrome://extensions in Chrome/Chromium to enable Developer Mode or inspect the Gemini ACP Bridge extension.",
-                    )
+                    );
+                if compact_studio_btn(ui, p, "chrome://extensions", ext_btn_tone)
+                    .on_hover_text(ext_btn_tip)
                     .clicked()
                 {
                     state.open_chrome_extensions_async();
@@ -2194,6 +3513,109 @@ pub fn render_chrome_acp_bridge_strip(
                 }
             });
 
+            if let Some(ref hint) = outdated_ext_hint {
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    design::pill_tag(ui, &hint.pill, p.amber, true, false)
+                        .on_hover_text(&hint.tooltip);
+                    ui.label(
+                        RichText::new(hint.inline)
+                            .size(theme::CAPTION_TEXT)
+                            .color(p.ink(p.amber)),
+                    )
+                    .on_hover_text(&hint.tooltip);
+                });
+            }
+
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
+                ui.label(design::caption("SAFE PACE", p.muted));
+
+                let auto_tip = {
+                    let (auto_rph, auto_rpd, auto_spacing_ms) =
+                        if state.browser_budget_preset == BrowserBudgetPreset::Auto {
+                            gemini_safety
+                                .as_ref()
+                                .and_then(|s| {
+                                    Some((
+                                        s.envelope.max_requests_per_hour?,
+                                        s.envelope.max_requests_per_day?,
+                                        s.envelope.min_launch_spacing_ms,
+                                    ))
+                                })
+                                .unwrap_or_else(|| {
+                                    BrowserBudgetPreset::Auto.limits(state.detected_browser_plan)
+                                })
+                        } else {
+                            BrowserBudgetPreset::Auto.limits(state.detected_browser_plan)
+                        };
+                    let auto_spacing_secs = auto_spacing_ms.div_ceil(1000);
+                    let detected_plan_desc = state
+                        .detected_browser_plan
+                        .map(BrowserPlanTier::label)
+                        .or_else(|| {
+                            ext_model.and_then(parse_bridge_model_plan_tier).map(|tier| {
+                                match tier {
+                                    "Ultra" => "Google AI Ultra (bridge)",
+                                    "Pro" => "Google AI Pro (bridge)",
+                                    other => other,
+                                }
+                            })
+                        })
+                        .unwrap_or("not detected yet");
+                    format!(
+                        "Auto-match safe browser pace to your detected Gemini plan.\nDetected plan: {detected_plan_desc} · Resolved caps: >={auto_spacing_secs}s spacing · {auto_rph}/hr & {auto_rpd}/day"
+                    )
+                };
+                let pace_opts = [
+                    CompactPillOption {
+                        value: BrowserBudgetPreset::Auto,
+                        label: "Auto (Plan)",
+                        tone: p.teal,
+                        hover_tip: &auto_tip,
+                    },
+                    CompactPillOption {
+                        value: BrowserBudgetPreset::Conservative,
+                        label: "Conservative 6/hr",
+                        tone: p.teal,
+                        hover_tip: "Conservative pace: max 6/hr & 20/day with >=60s launch spacing (safest for Standard/Free accounts).",
+                    },
+                    CompactPillOption {
+                        value: BrowserBudgetPreset::BalancedPro,
+                        label: "Pro 10/hr",
+                        tone: p.accent,
+                        hover_tip: "Balanced Pro pace: max 10/hr & 40/day with >=45s launch spacing for Google AI Pro accounts.",
+                    },
+                    CompactPillOption {
+                        value: BrowserBudgetPreset::PowerUltra,
+                        label: "Ultra 12/hr",
+                        tone: p.accent,
+                        hover_tip: "Power Ultra pace: max 12/hr & 60/day with >=45s launch spacing for Google AI Ultra accounts.",
+                    },
+                ];
+                let mut preset = state.browser_budget_preset;
+                if render_compact_pill_group(
+                    ui,
+                    p,
+                    "chrome-acp-safe-pace",
+                    &mut preset,
+                    &pace_opts,
+                ) {
+                    state.set_browser_budget_preset_async(preset);
+                    ui.ctx().request_repaint();
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                }
+
+                design::pill_tag(ui, "1 tab · >=45s · 6h breaker", p.muted, true, false)
+                    .on_hover_text(
+                        "Immutable anti-abuse floors locked across every preset:\n• Max 1 concurrent Gemini browser tab\n• >=45s minimum launch spacing between dispatches\n• Automatic 6h+ circuit breaker on any unusual-traffic or rate-limit check",
+                    );
+            });
+
             ui.add_space(4.0_f32);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -2201,15 +3623,19 @@ pub fn render_chrome_acp_bridge_strip(
 
                 if compact_studio_btn(ui, p, "Gemini Task", Some(p.accent)).clicked() {
                     state.launch_warm_browser_async(SurfaceTarget::GeminiTasks);
+                    ui.ctx().request_repaint();
                 }
                 if compact_studio_btn(ui, p, "Gemini Chat", None).clicked() {
                     state.launch_warm_browser_async(SurfaceTarget::GeminiChat);
+                    ui.ctx().request_repaint();
                 }
                 if compact_studio_btn(ui, p, "Gemini Agent", None).clicked() {
                     state.launch_warm_browser_async(SurfaceTarget::GeminiAgent);
+                    ui.ctx().request_repaint();
                 }
                 if compact_studio_btn(ui, p, "Gemini Notebook", None).clicked() {
                     state.launch_warm_browser_async(SurfaceTarget::GeminiNotebook);
+                    ui.ctx().request_repaint();
                 }
             });
 
@@ -2327,6 +3753,64 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
         ui.add_space(8.0_f32);
 
         // ── Workspace & Lane Controls ──
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(0.85_f32, p.hairline))
+            .corner_radius(theme::RADIUS_SM)
+            .inner_margin(egui::Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    ui.label(design::caption("ROUTING STRATEGY", p.muted));
+
+                    let mut strategy = state.routing_strategy;
+                    let strategy_opts = [
+                        CompactPillOption {
+                            value: RoutingStrategy::MaxSubscriptionValue,
+                            label: "Max Value",
+                            tone: p.teal,
+                            hover_tip: "Prioritize included subscription plans, expiring credits, and local/Colab compute before metered APIs.",
+                        },
+                        CompactPillOption {
+                            value: RoutingStrategy::BalancedElastic,
+                            label: "Balanced",
+                            tone: p.accent,
+                            hover_tip: "Balance cost, live quota headroom, queue depth, and latency across all eligible pools.",
+                        },
+                        CompactPillOption {
+                            value: RoutingStrategy::StrictZeroRetention,
+                            label: "Zero-Retention",
+                            tone: p.blue,
+                            hover_tip: "Exclude consumer subscription plans; route strictly to paid zero-retention APIs or private self-hosted compute.",
+                        },
+                    ];
+                    if render_compact_pill_group(
+                        ui,
+                        &p,
+                        "fabric-routing-strategy",
+                        &mut strategy,
+                        &strategy_opts,
+                    ) {
+                        state.set_routing_strategy_async(strategy);
+                        ui.ctx().request_repaint();
+                        ui.ctx().request_repaint_after(Duration::from_millis(150));
+                    }
+
+                    if state.routing_strategy == RoutingStrategy::StrictZeroRetention
+                        || state.confidential_workspace
+                    {
+                        design::pill_tag(ui, "CONSUMER PLANS EXCLUDED", p.muted, true, false)
+                            .on_hover_text(
+                                "Confidential / zero-retention mode active: consumer subscriptions are excluded from routing.",
+                            );
+                    }
+                });
+            });
+
+        ui.add_space(6.0_f32);
+
         let mut confidential = state.confidential_workspace;
         if ui
             .checkbox(
@@ -2338,6 +3822,17 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
             .changed()
         {
             state.set_confidential_workspace(confidential);
+            if confidential {
+                if state.routing_strategy != RoutingStrategy::StrictZeroRetention {
+                    state.set_routing_strategy_async(RoutingStrategy::StrictZeroRetention);
+                    ui.ctx().request_repaint();
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                }
+            } else if state.routing_strategy == RoutingStrategy::StrictZeroRetention {
+                state.set_routing_strategy_async(RoutingStrategy::MaxSubscriptionValue);
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
         }
 
         let mut gemini_on = state.google_lanes.gemini_tasks_connected_app;
@@ -2475,11 +3970,17 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 );
             });
             ui.add_space(5.0_f32);
+            let now_unix_u64 = ai_personas::fabric::now_unix_secs();
+            let mut pending_breaker_resets: Vec<String> = Vec::new();
             for (idx, pool) in state.pools.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(4.0_f32);
                 }
                 let quota = quota_info_for_pool(state, &pool.pool_id, &pool.surface);
+                let safety_slug = PoolSurfaceKind::canonical_preference_slug(&pool.surface);
+                let safety = state.surface_safety.get(&safety_slug);
+                let has_active_breaker_or_cooldown = safety
+                    .is_some_and(|s| safety_has_active_breaker_or_cooldown(s, now_unix_u64));
                 egui::Frame::new()
                     .fill(p.panel)
                     .stroke(egui::Stroke::new(0.85_f32, p.hairline))
@@ -2523,8 +4024,33 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                                 design::pill_tag(ui, &q.label, q.tone.color(&p), true, false)
                                     .on_hover_text(&q.tooltip);
                             }
+                            if let Some(s) = safety {
+                                render_surface_safety_pills(
+                                    ui,
+                                    &p,
+                                    Some(pool),
+                                    s,
+                                    state.detected_browser_plan,
+                                    state.bridge.extension.detected_model.as_deref(),
+                                    false,
+                                );
+                            }
+                            if has_active_breaker_or_cooldown
+                                && compact_studio_btn(ui, &p, "Reset", Some(p.amber))
+                                    .on_hover_text(format!(
+                                        "Clear active circuit breaker / cooldown for {} in fabric.sqlite.",
+                                        pool.label
+                                    ))
+                                    .clicked()
+                            {
+                                pending_breaker_resets.push(safety_slug.clone());
+                            }
                         });
                     });
+            }
+            for slug in pending_breaker_resets {
+                state.clear_surface_circuit_breaker_and_refresh(&slug);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -2670,6 +4196,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
             }
             if let Some(target) = pending_launch {
                 state.launch_warm_browser_async(target);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -2786,4 +4313,205 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bridge_status(connected: bool, version: Option<&str>) -> BrowserBridgeStatus {
+        BrowserBridgeStatus {
+            connected,
+            extension_version: version.map(ToOwned::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chrome_acp_outdated_extension_hint_respects_connection_and_semver() {
+        assert!(chrome_acp_outdated_extension_hint(&bridge_status(false, Some("0.2.2"))).is_none());
+        assert!(chrome_acp_outdated_extension_hint(&bridge_status(false, None)).is_none());
+        assert!(chrome_acp_outdated_extension_hint(&bridge_status(true, None)).is_none());
+        assert!(chrome_acp_outdated_extension_hint(&bridge_status(true, Some("0.2.5"))).is_none());
+        assert!(chrome_acp_outdated_extension_hint(&bridge_status(true, Some("0.10.0"))).is_none());
+
+        let hint = chrome_acp_outdated_extension_hint(&bridge_status(true, Some("0.2.2")))
+            .expect("connected outdated 0.2.2 extension should produce hint");
+        assert_eq!(
+            hint.pill,
+            format!("EXT v0.2.2 → v{EXPECTED_BROWSER_EXTENSION_VERSION}")
+        );
+        assert_eq!(
+            hint.inline,
+            "Reload unpacked extension in chrome://extensions to clear stale MV3 Service Worker cache."
+        );
+        assert!(hint.tooltip.contains("0.2.2"));
+        assert!(hint.tooltip.contains(EXPECTED_BROWSER_EXTENSION_VERSION));
+    }
+
+    fn quota_window(headroom: f64, health: PoolHealthState, updated_unix: u64) -> QuotaWindow {
+        QuotaWindow {
+            pool_id: QuotaPoolId::new("google", "gemini_web_tasks", "test"),
+            window_name: "default".to_owned(),
+            headroom,
+            remaining_units: None,
+            total_units: None,
+            reset_at_unix: None,
+            server_clock_skew_secs: 0,
+            health,
+            queue_depth: 0,
+            ewma_latency_ms: 1500.0,
+            marginal_usd: 0.0,
+            updated_unix,
+        }
+    }
+
+    #[test]
+    fn summarize_quota_windows_treats_expired_limits_as_healthy() {
+        let now = 1_800_000_000_u64;
+
+        // 5-hour-old expired pacing cooldown summarizes cleanly as healthy.
+        let expired_cooldown = quota_window(
+            0.85,
+            PoolHealthState::Cooldown {
+                reset_at_unix: now - 18_000,
+                reason: "browser inter-task pacing cooldown".to_owned(),
+            },
+            now - 18_000,
+        );
+        let info = summarize_quota_windows_at(&[&expired_cooldown], None, false, now)
+            .expect("expired cooldown should summarize as healthy");
+        assert_eq!(info.tone, QuotaTone::Good);
+        assert_eq!(info.label, "85% quota");
+
+        // Exact boundary (reset_at_unix == now) is also routable/healthy.
+        let boundary_cooldown = quota_window(
+            1.0,
+            PoolHealthState::Cooldown {
+                reset_at_unix: now,
+                reason: "browser inter-task pacing cooldown".to_owned(),
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&boundary_cooldown], None, true, now)
+            .expect("boundary expired cooldown should summarize as healthy");
+        assert_eq!(info.tone, QuotaTone::Good);
+        assert_eq!(info.label, "100%");
+
+        // Expired Exhausted and RateLimited windows summarize as healthy.
+        let expired_exhausted = quota_window(
+            0.75,
+            PoolHealthState::Exhausted {
+                reset_at_unix: now - 60,
+            },
+            now - 60,
+        );
+        let info = summarize_quota_windows_at(&[&expired_exhausted], None, false, now)
+            .expect("expired exhausted window should summarize as healthy");
+        assert_eq!(info.tone, QuotaTone::Good);
+        assert_eq!(info.label, "75% quota");
+
+        let expired_rate_limited = quota_window(
+            0.90,
+            PoolHealthState::RateLimited {
+                retry_after_unix: now - 30,
+            },
+            now - 30,
+        );
+        let info = summarize_quota_windows_at(&[&expired_rate_limited], None, false, now)
+            .expect("expired rate-limited window should summarize as healthy");
+        assert_eq!(info.tone, QuotaTone::Good);
+        assert_eq!(info.label, "90% quota");
+
+        // Active future Cooldown / Exhausted / RateLimited windows still show their warning/critical labels.
+        let active_cooldown = quota_window(
+            0.85,
+            PoolHealthState::Cooldown {
+                reset_at_unix: now + 125,
+                reason: "browser inter-task pacing cooldown".to_owned(),
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&active_cooldown], None, false, now)
+            .expect("active cooldown should produce cooldown badge");
+        assert_eq!(info.tone, QuotaTone::Warn);
+        assert_eq!(info.label, "Cooldown 2m 5s");
+        assert!(info.tooltip.contains("browser inter-task pacing cooldown"));
+
+        let active_exhausted = quota_window(
+            f64::NAN,
+            PoolHealthState::Exhausted {
+                reset_at_unix: now + 300,
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&active_exhausted], None, false, now)
+            .expect("active exhausted window should produce exhausted badge");
+        assert_eq!(info.tone, QuotaTone::Critical);
+        assert_eq!(info.label, "Exhausted");
+
+        let active_exhausted_pct = quota_window(
+            0.0,
+            PoolHealthState::Exhausted {
+                reset_at_unix: now + 300,
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&active_exhausted_pct], None, false, now)
+            .expect("active exhausted window with headroom should produce exhausted badge");
+        assert_eq!(info.tone, QuotaTone::Critical);
+        assert_eq!(info.label, "0% · exhausted");
+
+        let active_rate_limited = quota_window(
+            f64::NAN,
+            PoolHealthState::RateLimited {
+                retry_after_unix: now + 90,
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&active_rate_limited], None, false, now)
+            .expect("active rate-limited window should produce rate-limited badge");
+        assert_eq!(info.tone, QuotaTone::Warn);
+        assert_eq!(info.label, "Rate limited");
+
+        let active_rate_limited_pct = quota_window(
+            0.50,
+            PoolHealthState::RateLimited {
+                retry_after_unix: now + 90,
+            },
+            now,
+        );
+        let info = summarize_quota_windows_at(&[&active_rate_limited_pct], None, false, now)
+            .expect("active rate-limited window with headroom should produce limited badge");
+        assert_eq!(info.tone, QuotaTone::Warn);
+        assert_eq!(info.label, "50% · limited");
+
+        // Smoke-check live-clock entrypoint `summarize_quota_windows`.
+        let live_now = ai_personas::fabric::now_unix_secs();
+        let live_expired = quota_window(
+            0.80,
+            PoolHealthState::Cooldown {
+                reset_at_unix: live_now.saturating_sub(18_000),
+                reason: "browser inter-task pacing cooldown".to_owned(),
+            },
+            live_now.saturating_sub(18_000),
+        );
+        let info = summarize_quota_windows(&[&live_expired], None, false)
+            .expect("live expired cooldown should summarize as healthy");
+        assert_eq!(info.tone, QuotaTone::Good);
+        assert_eq!(info.label, "80% quota");
+
+        let live_active = quota_window(
+            0.80,
+            PoolHealthState::Cooldown {
+                reset_at_unix: live_now.saturating_add(600),
+                reason: "browser inter-task pacing cooldown".to_owned(),
+            },
+            live_now,
+        );
+        let info = summarize_quota_windows(&[&live_active], None, false)
+            .expect("live active cooldown should show cooldown");
+        assert_eq!(info.tone, QuotaTone::Warn);
+        assert!(info.label.starts_with("Cooldown "));
+    }
 }

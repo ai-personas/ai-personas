@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) const FILE_NAME: &str = ".runner-session.json";
+const RUNNER_LOCK_FILE_NAME: &str = "runner.lock";
 #[cfg(not(unix))]
 const LOCK_FILE_NAME: &str = ".runner-session.lock";
 
@@ -204,8 +205,116 @@ pub(super) fn locked_by_owner(file: &File) -> io::Result<bool> {
     Ok(!crate::platform::try_lock_shared(file)?)
 }
 
+fn try_lock_runner_for_cleanup(root: &Path) -> Option<File> {
+    let lock_path = root.join(RUNNER_LOCK_FILE_NAME);
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return None;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let runner_lock = opts.open(&lock_path).ok()?;
+    #[cfg(unix)]
+    let opened_meta = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = runner_lock.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        meta
+    };
+    #[cfg(windows)]
+    {
+        let meta = runner_lock.metadata().ok()?;
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return None;
+        }
+    }
+    if !matches!(crate::platform::try_lock_exclusive(&runner_lock), Ok(true)) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(path_meta) = std::fs::symlink_metadata(&lock_path) else {
+            crate::platform::unlock_file(&runner_lock);
+            return None;
+        };
+        if !path_meta.is_file()
+            || path_meta.nlink() != 1
+            || path_meta.dev() != opened_meta.dev()
+            || path_meta.ino() != opened_meta.ino()
+        {
+            crate::platform::unlock_file(&runner_lock);
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok(path_meta) = std::fs::symlink_metadata(&lock_path) else {
+            crate::platform::unlock_file(&runner_lock);
+            return None;
+        };
+        if crate::platform::is_reparse_or_symlink(&path_meta) || !path_meta.is_file() {
+            crate::platform::unlock_file(&runner_lock);
+            return None;
+        }
+    }
+    Some(runner_lock)
+}
+
+fn cleanup_stale_session_files(root: &Path, path: &Path, lock_file: Option<&File>) {
+    // Release the shared lock acquired by `locked_by_owner` before taking any
+    // exclusive lock: Windows `LockFileEx` fails with `WouldBlock` when
+    // upgrading a shared lock in place on the same file handle.
+    if let Some(lock_file) = lock_file {
+        crate::platform::unlock_file(lock_file);
+    }
+    // Acquire a non-blocking exclusive lock on `runner.lock` before unlinking
+    // stale session/worker files so we never delete files belonging to a live
+    // or starting runner.
+    let Some(runner_lock) = try_lock_runner_for_cleanup(root) else {
+        return;
+    };
+    match lock_file {
+        Some(lock_file) => {
+            if matches!(crate::platform::try_lock_exclusive(lock_file), Ok(true)) {
+                #[cfg(unix)]
+                let should_unlink = match (lock_file.metadata(), std::fs::metadata(path)) {
+                    (Ok(fd_meta), Ok(path_meta)) => {
+                        crate::platform::file_identity_key(&fd_meta)
+                            == crate::platform::file_identity_key(&path_meta)
+                    }
+                    _ => false,
+                };
+                #[cfg(not(unix))]
+                let should_unlink = true;
+                if should_unlink {
+                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_file(root.join(".runner-workers.json"));
+                }
+                crate::platform::unlock_file(lock_file);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(root.join(".runner-workers.json"));
+        }
+    }
+    crate::platform::unlock_file(&runner_lock);
+}
+
 fn current(root: &Path) -> Result<Option<RunnerSession>> {
-    let file = match File::open(root.join(FILE_NAME)) {
+    let path = root.join(FILE_NAME);
+    let file = match File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
@@ -213,23 +322,45 @@ fn current(root: &Path) -> Result<Option<RunnerSession>> {
     #[cfg(unix)]
     {
         if !locked_by_owner(&file)? {
+            cleanup_stale_session_files(root, &path, Some(&file));
             return Ok(None);
         }
         let session = serde_json::from_reader(&file)?;
-        Ok(locked_by_owner(&file)?.then_some(session))
+        if !locked_by_owner(&file)? {
+            cleanup_stale_session_files(root, &path, Some(&file));
+            return Ok(None);
+        }
+        Ok(Some(session))
     }
     #[cfg(not(unix))]
     {
-        let lock = match File::open(root.join(LOCK_FILE_NAME)) {
+        let lock_path = root.join(LOCK_FILE_NAME);
+        let lock = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .or_else(|_| File::open(&lock_path))
+        {
             Ok(lock) => lock,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                drop(file);
+                cleanup_stale_session_files(root, &path, None);
+                return Ok(None);
+            }
             Err(err) => return Err(err.into()),
         };
         if !locked_by_owner(&lock)? {
+            drop(file);
+            cleanup_stale_session_files(root, &path, Some(&lock));
             return Ok(None);
         }
         let session = serde_json::from_reader(&file)?;
-        Ok(locked_by_owner(&lock)?.then_some(session))
+        if !locked_by_owner(&lock)? {
+            drop(file);
+            cleanup_stale_session_files(root, &path, Some(&lock));
+            return Ok(None);
+        }
+        Ok(Some(session))
     }
 }
 

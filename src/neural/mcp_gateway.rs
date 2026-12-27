@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,9 +30,12 @@ pub const EMBEDDED_MCP_PORT_POOL_END: u16 = 18099;
 pub const BROWSER_BRIDGE_HEADER: &str = "x-ai-personas-bridge";
 pub const BROWSER_BRIDGE_HEADER_VALUE: &str = "gemini-acp-v1";
 const BROWSER_BRIDGE_TTL_SECS: i64 = 60;
-const MAX_BROWSER_ACP_EVENTS: usize = 512;
+const MAX_BROWSER_ACP_EVENTS: usize = 128;
+const MAX_BROWSER_ACP_EVENT_TEXT_CHARS: usize = 256;
+const RECENTLY_CLEARED_TASK_WINDOW: Duration = Duration::from_secs(5);
+const RECENTLY_CLEARED_TASK_RETENTION: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserAcpSessionInfo {
     pub task_id: String,
     #[serde(default)]
@@ -60,6 +63,8 @@ pub struct BrowserBridgeStatus {
     pub active_gemini_tabs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_plan: Option<String>,
     #[serde(default)]
     pub last_heartbeat_unix: i64,
     #[serde(default)]
@@ -69,7 +74,325 @@ pub struct BrowserBridgeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_reason: Option<String>,
     #[serde(default)]
+    pub circuit_breaker_cleared_at_unix: i64,
+    #[serde(default)]
     pub last_browser_task_unix: i64,
+}
+
+pub const EXPECTED_BROWSER_EXTENSION_VERSION: &str = "0.2.5";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExtensionPreIdent<'a> {
+    Numeric(u128),
+    AlphaNum(&'a str),
+}
+
+impl Ord for ExtensionPreIdent<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for ExtensionPreIdent<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedExtensionVersion<'a> {
+    core: [u64; 4],
+    prerelease: Vec<ExtensionPreIdent<'a>>,
+}
+
+fn parse_extension_version(raw: &str) -> Option<ParsedExtensionVersion<'_>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if s.is_empty() {
+        return None;
+    }
+
+    let (without_build, build_meta) = match s.split_once('+') {
+        Some((head, meta)) => (head, Some(meta)),
+        None => (s, None),
+    };
+    if let Some(meta) = build_meta {
+        if meta.is_empty() {
+            return None;
+        }
+        for ident in meta.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+    }
+
+    let (core_str, prerelease_str) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
+
+    let mut core = [0u64; 4];
+    let mut seg_count = 0usize;
+    for seg in core_str.split('.') {
+        if seg_count >= 4
+            || seg.is_empty()
+            || !seg.bytes().all(|b| b.is_ascii_digit())
+            || (seg.len() > 1 && seg.starts_with('0'))
+        {
+            return None;
+        }
+        core[seg_count] = seg.parse::<u64>().ok()?;
+        seg_count += 1;
+    }
+    if seg_count == 0 {
+        return None;
+    }
+
+    let mut prerelease = Vec::new();
+    if let Some(pre) = prerelease_str {
+        if pre.is_empty() {
+            return None;
+        }
+        for ident in pre.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                if ident.len() > 1 && ident.starts_with('0') {
+                    return None;
+                }
+                prerelease.push(ExtensionPreIdent::Numeric(ident.parse::<u128>().ok()?));
+            } else {
+                prerelease.push(ExtensionPreIdent::AlphaNum(ident));
+            }
+        }
+    }
+
+    Some(ParsedExtensionVersion { core, prerelease })
+}
+
+/// Compare two extension version strings using SemVer 2.0.0 precedence plus Chrome MV3
+/// 1–4 numeric core segments, optional leading `v`/`V`, ignored `+build` metadata, and
+/// standard pre-release ordering. Returns `None` if either version is empty or malformed.
+pub fn compare_extension_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let pa = parse_extension_version(a)?;
+    let pb = parse_extension_version(b)?;
+    match pa.core.cmp(&pb.core) {
+        std::cmp::Ordering::Equal => {}
+        ord => return Some(ord),
+    }
+    match (pa.prerelease.is_empty(), pb.prerelease.is_empty()) {
+        (true, true) => Some(std::cmp::Ordering::Equal),
+        (false, true) => Some(std::cmp::Ordering::Less),
+        (true, false) => Some(std::cmp::Ordering::Greater),
+        (false, false) => Some(pa.prerelease.cmp(&pb.prerelease)),
+    }
+}
+
+/// Returns `true` only when `reported` parses cleanly and is strictly older than `expected`.
+/// Fails closed (`false`) on `None`, empty, malformed, equal, or newer versions.
+pub fn is_extension_version_outdated(reported: Option<&str>, expected: &str) -> bool {
+    let Some(rep) = reported.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        compare_extension_versions(rep, expected),
+        Some(std::cmp::Ordering::Less)
+    )
+}
+
+impl BrowserBridgeStatus {
+    pub fn is_extension_outdated(&self) -> bool {
+        self.connected
+            && is_extension_version_outdated(
+                self.extension_version.as_deref(),
+                EXPECTED_BROWSER_EXTENSION_VERSION,
+            )
+    }
+}
+
+fn is_ascii_version_token(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let mut parts = tok.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(minor), None) => !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn is_gemini_frontier_ultra_codename(low: &str) -> bool {
+    let normalized = low.replace(['_', '-'], " ");
+    let tokens: Vec<&str> = normalized
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':')))
+        .collect();
+    for i in 0..tokens.len() {
+        if tokens[i] != "gemini" {
+            continue;
+        }
+        if let Some(&next) = tokens.get(i + 1) {
+            if matches!(next, "carbon" | "neon" | "hydrogen") {
+                return true;
+            }
+            if is_ascii_version_token(next) {
+                if let Some(&codename) = tokens.get(i + 2) {
+                    if matches!(codename, "carbon" | "neon" | "hydrogen") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_generic_browser_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low == "gemini" {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix("gemini").map(str::trim) {
+        let rest = rest
+            .trim_start_matches(['·', '•', ':', '-', '|'])
+            .trim();
+        if matches!(rest, "chat" | "task" | "agent" | "notebook" | "app" | "web") {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_replace_detected_model(existing: Option<&str>, incoming: &str) -> bool {
+    let incoming = incoming.trim();
+    if incoming.is_empty() {
+        return false;
+    }
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(cur) if cur == incoming => false,
+        Some(cur) if is_generic_browser_model(incoming) && !is_generic_browser_model(cur) => false,
+        Some(_) => true,
+    }
+}
+
+fn normalize_detected_browser_plan(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low.contains("ultra") || is_gemini_frontier_ultra_codename(&low) {
+        Some("ultra")
+    } else if low.contains("advanced") {
+        Some("advanced")
+    } else if low == "pro"
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "pro")
+        || low.contains("geminipro")
+    {
+        Some("pro")
+    } else if low.contains("standard")
+        || low == "free"
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "free")
+    {
+        Some("standard")
+    } else {
+        None
+    }
+}
+
+fn infer_browser_plan_from_model(model: &str) -> Option<&'static str> {
+    normalize_detected_browser_plan(model)
+}
+
+fn sync_browser_detected_plan(
+    status: &mut BrowserBridgeStatus,
+    explicit_plan: Option<&str>,
+    incoming_model: Option<&str>,
+) -> bool {
+    let prev_plan = status.detected_plan.clone();
+    let normalized_explicit = explicit_plan.and_then(normalize_detected_browser_plan);
+    let clean_model = incoming_model.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(m) = clean_model {
+        if should_replace_detected_model(status.detected_model.as_deref(), m) {
+            status.detected_model = Some(m.to_owned());
+        }
+    }
+
+    if let Some(plan) = normalized_explicit {
+        status.detected_plan = Some(plan.to_owned());
+    } else if let Some(inferred) = clean_model.and_then(infer_browser_plan_from_model) {
+        let cur_norm = status
+            .detected_plan
+            .as_deref()
+            .and_then(normalize_detected_browser_plan);
+        // Guard: if detected_plan was explicitly reported as "standard" (upsell CTA detected),
+        // model inference must NEVER override "standard" up to "ultra" or "pro".
+        let should_upgrade = match cur_norm {
+            Some("standard") => false,
+            Some(cur) => browser_plan_rank(inferred) > browser_plan_rank(cur),
+            None => true,
+        };
+        if should_upgrade {
+            status.detected_plan = Some(inferred.to_owned());
+        }
+    }
+
+    status.detected_plan != prev_plan
+}
+
+fn browser_plan_rank(plan: &str) -> u8 {
+    match normalize_detected_browser_plan(plan) {
+        Some("ultra") => 3,
+        Some("pro") | Some("advanced") => 2,
+        Some("standard") => 1,
+        _ => 0,
+    }
+}
+
+fn browser_plan_tier_from_detected(plan: &str) -> Option<crate::fabric::BrowserPlanTier> {
+    match normalize_detected_browser_plan(plan)? {
+        "ultra" => Some(crate::fabric::BrowserPlanTier::Ultra),
+        "pro" | "advanced" => Some(crate::fabric::BrowserPlanTier::Pro),
+        "standard" => Some(crate::fabric::BrowserPlanTier::Standard),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,27 +415,124 @@ pub struct AcpBrowserEvent {
     pub payload: Option<Value>,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveBrowserClaim {
+    claimant_id: String,
+    #[allow(dead_code)]
+    claimed_at_unix: i64,
+}
+
+#[derive(Clone, Debug)]
+struct BrowserApiError {
+    status: u16,
+    body: Value,
+}
+
+impl BrowserApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            body: json!({ "ok": false, "error": msg.into() }),
+        }
+    }
+
+    fn conflict_already_claimed(msg: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            body: json!({
+                "ok": false,
+                "already_claimed": true,
+                "conflict": true,
+                "error": msg.into(),
+            }),
+        }
+    }
+
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            body: json!({
+                "ok": false,
+                "conflict": true,
+                "error": msg.into(),
+            }),
+        }
+    }
+
+    fn circuit_breaker_open(breaker_until_unix: i64, reason: impl Into<String>) -> Self {
+        let reason_str = reason.into();
+        let error_msg = format!("Gemini Browser ACP circuit breaker is open: {reason_str}");
+        Self {
+            status: 429,
+            body: json!({
+                "ok": false,
+                "circuit_breaker_open": true,
+                "breaker_until_unix": breaker_until_unix,
+                "reason": reason_str,
+                "error": error_msg,
+            }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct BrowserBridgeRuntime {
     status: BrowserBridgeStatus,
     hydrated: bool,
+    last_persisted_unix: i64,
     next_seq: u64,
     events: VecDeque<AcpBrowserEvent>,
+    active_claims: BTreeMap<String, ActiveBrowserClaim>,
+    recently_cleared_tasks: BTreeMap<String, std::time::Instant>,
+}
+
+impl BrowserBridgeRuntime {
+    fn mark_task_cleared(&mut self, task_id: &str) {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let now_inst = std::time::Instant::now();
+        self.recently_cleared_tasks.retain(|_, cleared_at| {
+            now_inst.saturating_duration_since(*cleared_at) < RECENTLY_CLEARED_TASK_RETENTION
+        });
+        self.recently_cleared_tasks.insert(tid.to_owned(), now_inst);
+    }
+
+    fn clear_recent_tombstone(&mut self, task_id: &str) {
+        let tid = task_id.trim();
+        if !tid.is_empty() {
+            self.recently_cleared_tasks.remove(tid);
+        }
+    }
+}
+
+fn is_task_recently_cleared(
+    recently_cleared: &BTreeMap<String, std::time::Instant>,
+    task_id: &str,
+    heartbeat_started: std::time::Instant,
+    now_inst: std::time::Instant,
+) -> bool {
+    let tid = task_id.trim();
+    recently_cleared.get(tid).is_some_and(|cleared_at| {
+        *cleared_at >= heartbeat_started
+            || now_inst.saturating_duration_since(*cleared_at) < RECENTLY_CLEARED_TASK_WINDOW
+    })
 }
 
 static BROWSER_BRIDGE_STATES: OnceLock<Mutex<BTreeMap<PathBuf, BrowserBridgeRuntime>>> =
     OnceLock::new();
 static BROWSER_BRIDGE_GEN: AtomicU64 = AtomicU64::new(0);
 static BROWSER_STREAM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BROWSER_CLAIM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-const DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS: u64 = 900;
+pub const DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS: u64 = crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS;
+pub const SEVERE_BROWSER_CIRCUIT_BREAKER_SECS: u64 = 86_400;
 const DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON: &str =
     "Google unusual traffic or rate-limit check detected";
 
-fn parse_browser_max_concurrency(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 3)
+fn parse_browser_max_concurrency(_raw: Option<&str>) -> usize {
+    1
 }
 
 pub fn browser_max_concurrency() -> usize {
@@ -120,21 +540,76 @@ pub fn browser_max_concurrency() -> usize {
     parse_browser_max_concurrency(raw.as_deref())
 }
 
-fn default_browser_circuit_breaker_secs() -> u64 {
+pub fn default_browser_circuit_breaker_secs() -> u64 {
     std::env::var("AI_PERSONAS_BROWSER_CIRCUIT_BREAKER_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS)
-        .clamp(60, 7200)
+        .clamp(
+            crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS,
+            SEVERE_BROWSER_CIRCUIT_BREAKER_SECS,
+        )
+}
+
+fn browser_circuit_breaker_min_secs(reason: &str) -> u64 {
+    if is_browser_unusual_traffic_error(reason)
+        || crate::fabric::detect_abuse_or_tos_signal(None, reason).is_some()
+    {
+        crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
+    } else {
+        60
+    }
+}
+
+pub fn is_severe_browser_safety_error(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("account suspended")
+        || low.contains("account disabled")
+        || low.contains("account locked")
+        || low.contains("account restricted")
+        || low.contains("account has been disabled")
+        || low.contains("account has been suspended")
+        || low.contains("account terminated")
+        || low.contains("account banned")
+        || low.contains("policy violation")
+        || low.contains("terms of service")
+        || low.contains("tos violation")
+        || low.contains("automated queries")
+        || low.contains("abuse detected")
+        || low.contains("suspicious activity")
+        || low.contains("signed out")
+        || low.contains("sign-out")
+        || low.contains("sign out")
+        || low.contains("sign-in required")
+        || low.contains("sign in required")
+        || low.contains("login required")
+        || low.contains("session expired")
+        || low.contains("accounts.google.com")
 }
 
 pub fn is_browser_unusual_traffic_error(text: &str) -> bool {
+    if is_severe_browser_safety_error(text)
+        || crate::fabric::detect_abuse_or_tos_signal(None, text).is_some()
+    {
+        return true;
+    }
     let low = text.to_ascii_lowercase();
     low.contains("unusual traffic")
         || low.contains("verify you")
+        || low.contains("human verification")
+        || low.contains("are you a robot")
         || low.contains("/sorry")
         || low.contains("recaptcha")
+        || low.contains("hcaptcha")
+        || low.contains("captcha")
         || low.contains("too many requests")
+        || low.contains("http 429")
+        || low.contains("status 429")
+        || low.contains("rate limit")
+        || low.contains("rate-limit")
+        || low.contains("quota exceeded")
+        || low.contains("usage limit")
+        || low.contains("automated queries")
 }
 
 pub fn browser_bridge_generation() -> u64 {
@@ -201,12 +676,32 @@ fn hydrate_browser_bridge_runtime(rt: &mut BrowserBridgeRuntime, key: &Path) {
                 rt.status.extension_version = disk.extension_version;
                 rt.status.active_gemini_tabs = disk.active_gemini_tabs;
                 rt.status.detected_model = disk.detected_model;
+                if disk.detected_plan.is_some() {
+                    rt.status.detected_plan = disk.detected_plan;
+                }
                 rt.status.last_heartbeat_unix = disk.last_heartbeat_unix;
                 rt.status.active_sessions = disk.active_sessions;
+            } else if rt.status.detected_plan.is_none() && disk.detected_plan.is_some() {
+                rt.status.detected_plan = disk.detected_plan;
             }
-            if disk.circuit_breaker_until_unix > rt.status.circuit_breaker_until_unix {
+            if disk.circuit_breaker_cleared_at_unix > rt.status.circuit_breaker_cleared_at_unix
+                && disk.circuit_breaker_until_unix == 0
+            {
+                rt.status.circuit_breaker_until_unix = 0;
+                rt.status.circuit_breaker_reason = None;
+                rt.status.circuit_breaker_cleared_at_unix = disk.circuit_breaker_cleared_at_unix;
+            } else if disk.circuit_breaker_until_unix > rt.status.circuit_breaker_until_unix {
                 rt.status.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
                 rt.status.circuit_breaker_reason = disk.circuit_breaker_reason;
+                rt.status.circuit_breaker_cleared_at_unix = rt
+                    .status
+                    .circuit_breaker_cleared_at_unix
+                    .max(disk.circuit_breaker_cleared_at_unix);
+            } else {
+                rt.status.circuit_breaker_cleared_at_unix = rt
+                    .status
+                    .circuit_breaker_cleared_at_unix
+                    .max(disk.circuit_breaker_cleared_at_unix);
             }
             rt.status.last_browser_task_unix =
                 rt.status.last_browser_task_unix.max(disk.last_browser_task_unix);
@@ -215,20 +710,191 @@ fn hydrate_browser_bridge_runtime(rt: &mut BrowserBridgeRuntime, key: &Path) {
     rt.hydrated = true;
 }
 
+fn fabric_browser_circuit_breaker_overlay(
+    now_unix: u64,
+) -> (Option<(i64, String)>, Option<i64>) {
+    let Ok(reg) = crate::fabric::FabricRegistry::open_default() else {
+        return (None, None);
+    };
+    if let Ok(Some(cb)) = reg.active_surface_circuit_breaker("gemini_web_tasks", now_unix) {
+        let effective_until = if cb.requires_manual_reset && cb.reset_at_unix <= now_unix {
+            now_unix.saturating_add(60)
+        } else {
+            cb.reset_at_unix
+        };
+        return (
+            Some((effective_until.min(i64::MAX as u64) as i64, cb.reason)),
+            None,
+        );
+    }
+    let cleared_at = reg
+        .browser_budget_snapshot(now_unix)
+        .ok()
+        .and_then(|snap| snap.breaker_cleared_at_unix)
+        .map(|u| u.min(i64::MAX as u64) as i64);
+    (None, cleared_at)
+}
+
+fn browser_budget_status_json(status: Option<&BrowserBridgeStatus>) -> Value {
+    let now_u = crate::fabric::now_unix_secs();
+    let now_s = crate::neural::now();
+    let status_cb_until = status
+        .filter(|st| st.circuit_breaker_until_unix > now_s)
+        .map(|st| st.circuit_breaker_until_unix as u64);
+    let status_cb_reason = if status_cb_until.is_some() {
+        status
+            .and_then(|st| st.circuit_breaker_reason.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let status_cb_cleared_at = status
+        .filter(|st| st.circuit_breaker_cleared_at_unix > 0)
+        .map(|st| st.circuit_breaker_cleared_at_unix as u64);
+
+    if let Some(snap) = crate::fabric::FabricRegistry::open_default()
+        .ok()
+        .and_then(|reg| reg.browser_budget_snapshot(now_u).ok())
+    {
+        let breaker_until_unix = match (snap.breaker_until_unix, status_cb_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let breaker_reason = if breaker_until_unix.is_some() {
+            snap.breaker_reason
+                .filter(|s| !s.trim().is_empty())
+                .or(status_cb_reason)
+        } else {
+            None
+        };
+        let breaker_cleared_at_unix = if breaker_until_unix.is_some() {
+            snap.breaker_cleared_at_unix
+        } else {
+            match (snap.breaker_cleared_at_unix, status_cb_cleared_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        };
+        let next_allowed_unix = match (snap.next_allowed_unix, breaker_until_unix) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        return json!({
+            "hourly_used": snap.hourly_used,
+            "hourly_cap": snap.hourly_cap,
+            "daily_used": snap.daily_used,
+            "daily_cap": snap.daily_cap,
+            "min_spacing_secs": snap.min_spacing_secs,
+            "plan_tier": snap.plan_tier,
+            "preset": snap.preset,
+            "effective_preset": snap.effective_preset,
+            "next_allowed_unix": next_allowed_unix,
+            "next_budget_slot_unix": snap.next_budget_slot_unix,
+            "breaker_until_unix": breaker_until_unix,
+            "breaker_reason": breaker_reason,
+            "breaker_cleared_at_unix": breaker_cleared_at_unix,
+        });
+    }
+
+    let min_spacing_secs = workcell::browser_inter_task_cooldown_secs_in(None);
+    let plan_tier = status
+        .and_then(|st| st.detected_plan.as_deref())
+        .and_then(normalize_detected_browser_plan)
+        .map(|p| match p {
+            "ultra" => "ultra",
+            "pro" | "advanced" => "pro",
+            _ => "standard",
+        })
+        .unwrap_or("standard");
+    let local_spacing_until = status
+        .filter(|st| st.last_browser_task_unix > 0 && min_spacing_secs > 0)
+        .map(|st| (st.last_browser_task_unix as u64).saturating_add(min_spacing_secs))
+        .filter(|&u| u > now_u);
+    let next_allowed_unix = match (local_spacing_until, status_cb_until) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let breaker_cleared_at_unix = if status_cb_until.is_some() {
+        None
+    } else {
+        status_cb_cleared_at
+    };
+    json!({
+        "hourly_used": 0u32,
+        "hourly_cap": 6u32,
+        "daily_used": 0u32,
+        "daily_cap": 20u32,
+        "min_spacing_secs": min_spacing_secs,
+        "plan_tier": plan_tier,
+        "preset": "conservative",
+        "effective_preset": "conservative",
+        "next_allowed_unix": next_allowed_unix,
+        "next_budget_slot_unix": Value::Null,
+        "breaker_until_unix": status_cb_until,
+        "breaker_reason": status_cb_reason,
+        "breaker_cleared_at_unix": breaker_cleared_at_unix,
+    })
+}
+
+fn fabric_routing_and_budget_policy() -> (Option<String>, Option<String>) {
+    let Ok(reg) = crate::fabric::FabricRegistry::open_default() else {
+        return (None, None);
+    };
+    let routing_strategy = reg
+        .get_routing_strategy()
+        .ok()
+        .map(|s| s.as_str().to_owned());
+    let budget_preset = reg
+        .get_browser_budget_preset()
+        .ok()
+        .map(|p| p.as_str().to_owned());
+    (routing_strategy, budget_preset)
+}
+
 pub fn trigger_browser_circuit_breaker(
     workspace_root: &Path,
     cooldown_secs: u64,
     reason: &str,
 ) -> i64 {
     let key = canonical_workspace_key(workspace_root);
-    let clamped_secs = cooldown_secs.clamp(60, 7200) as i64;
-    let until_unix = crate::neural::now().saturating_add(clamped_secs);
+    let now_s = crate::neural::now();
     let clean_reason = reason.trim();
     let reason_owned = if clean_reason.is_empty() {
         DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned()
     } else {
         clean_reason.to_owned()
     };
+    let is_abuse = is_browser_unusual_traffic_error(&reason_owned)
+        || crate::fabric::detect_abuse_or_tos_signal(None, &reason_owned).is_some();
+    let min_secs = if is_abuse {
+        crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
+    } else {
+        60
+    };
+    let clamped_secs = cooldown_secs.clamp(min_secs, SEVERE_BROWSER_CIRCUIT_BREAKER_SECS);
+    let mut until_unix = now_s.saturating_add(clamped_secs as i64);
+
+    if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+        if is_abuse {
+            if let Ok(cb) =
+                reg.record_surface_abuse_breaker("gemini_web_tasks", None, &reason_owned)
+            {
+                let fabric_until = cb.reset_at_unix.min(i64::MAX as u64) as i64;
+                until_unix = until_unix.max(fabric_until);
+            }
+        } else if let Ok(reset_at) = reg.record_surface_rate_limit(
+            "gemini_web_tasks",
+            None,
+            Some(clamped_secs),
+            &reason_owned,
+        ) {
+            let fabric_until = reset_at.min(i64::MAX as u64) as i64;
+            until_unix = until_unix.max(fabric_until);
+        }
+    }
+
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let snapshot = {
         let Ok(mut guard) = map.lock() else {
@@ -236,18 +902,24 @@ pub fn trigger_browser_circuit_breaker(
         };
         let rt = guard.entry(key.clone()).or_default();
         hydrate_browser_bridge_runtime(rt, &key);
-        rt.status.circuit_breaker_until_unix = until_unix;
+        rt.status.circuit_breaker_until_unix =
+            rt.status.circuit_breaker_until_unix.max(until_unix);
         rt.status.circuit_breaker_reason = Some(reason_owned);
+        rt.last_persisted_unix = now_s;
         rt.status.clone()
     };
     persist_browser_bridge_status(&key, &snapshot);
     bump_browser_bridge_generation();
     crate::neural::live::notify_studio_wakeup(workspace_root);
-    until_unix
+    snapshot.circuit_breaker_until_unix
 }
 
 pub fn clear_browser_circuit_breaker(workspace_root: &Path) {
     let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
+    if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+        let _ = reg.clear_surface_circuit_breaker("gemini_web_tasks");
+    }
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let snapshot = {
         let Ok(mut guard) = map.lock() else {
@@ -257,6 +929,8 @@ pub fn clear_browser_circuit_breaker(workspace_root: &Path) {
         hydrate_browser_bridge_runtime(rt, &key);
         rt.status.circuit_breaker_until_unix = 0;
         rt.status.circuit_breaker_reason = None;
+        rt.status.circuit_breaker_cleared_at_unix = now_s;
+        rt.last_persisted_unix = now_s;
         rt.status.clone()
     };
     persist_browser_bridge_status(&key, &snapshot);
@@ -311,44 +985,69 @@ pub fn browser_cooldown_remaining_secs(workspace_root: &Path, cooldown_secs: u64
 }
 
 fn touch_browser_bridge_activity(workspace_root: &Path, detected_model: Option<&str>) {
+    touch_browser_bridge_activity_with_plan(workspace_root, detected_model, None);
+}
+
+fn touch_browser_bridge_activity_with_plan(
+    workspace_root: &Path,
+    detected_model: Option<&str>,
+    detected_plan: Option<&str>,
+) {
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
-    let clean_model = detected_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let explicit_plan = detected_plan.and_then(normalize_detected_browser_plan);
+    let clean_model = detected_model.map(str::trim).filter(|s| !s.is_empty());
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let snapshot_to_persist = {
+    let (meaningful_change, snapshot_to_persist, plan_to_record) = {
         let Ok(mut guard) = map.lock() else {
             return;
         };
         let rt = guard.entry(key.clone()).or_default();
         hydrate_browser_bridge_runtime(rt, &key);
+        let prev_connected = rt.status.connected;
         let prev_hb = rt.status.last_heartbeat_unix;
-        let model_changed = clean_model
-            .as_ref()
-            .is_some_and(|m| rt.status.detected_model.as_deref() != Some(m.as_str()));
-        if let Some(m) = clean_model {
-            rt.status.detected_model = Some(m);
-        }
+        let prev_model = rt.status.detected_model.clone();
+        let plan_changed = sync_browser_detected_plan(&mut rt.status, explicit_plan, clean_model);
+        let model_changed = rt.status.detected_model != prev_model;
         rt.status.connected = true;
         rt.status.last_heartbeat_unix = prev_hb.max(now_s);
-        if rt.status.last_heartbeat_unix > prev_hb || model_changed {
+        let changed = !prev_connected || model_changed || plan_changed;
+        let persist = changed || now_s.saturating_sub(rt.last_persisted_unix) >= 10;
+        let snap = if persist {
+            rt.last_persisted_unix = now_s;
             Some(rt.status.clone())
         } else {
             None
-        }
+        };
+        let sync_fabric_plan =
+            rt.status.detected_plan.is_some() && (plan_changed || explicit_plan.is_some());
+        let plan_for_fabric = if sync_fabric_plan {
+            rt.status.detected_plan.clone()
+        } else {
+            None
+        };
+        (changed, snap, plan_for_fabric)
     };
-    bump_browser_bridge_generation();
+    if let Some(plan) = plan_to_record {
+        if let Some(tier) = browser_plan_tier_from_detected(&plan) {
+            if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                let _ = reg.record_detected_browser_plan(tier);
+            }
+        }
+    }
     if let Some(status) = snapshot_to_persist {
         persist_browser_bridge_status(&key, &status);
     }
-    crate::neural::live::notify_studio_wakeup(workspace_root);
+    if meaningful_change {
+        bump_browser_bridge_generation();
+        crate::neural::live::notify_studio_wakeup(workspace_root);
+    }
 }
 
 pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
+    let now_u = crate::fabric::now_unix_secs();
     let in_mem = BROWSER_BRIDGE_STATES
         .get()
         .and_then(|map| map.lock().ok())
@@ -362,13 +1061,33 @@ pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
             } else {
                 mem.clone()
             };
-            if disk.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
-                merged.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
-                merged.circuit_breaker_reason = disk.circuit_breaker_reason.clone();
+            if merged.detected_plan.is_none() {
+                merged.detected_plan = mem.detected_plan.clone().or(disk.detected_plan.clone());
             }
-            if mem.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
-                merged.circuit_breaker_until_unix = mem.circuit_breaker_until_unix;
-                merged.circuit_breaker_reason = mem.circuit_breaker_reason.clone();
+            if disk.circuit_breaker_cleared_at_unix > mem.circuit_breaker_cleared_at_unix
+                && disk.circuit_breaker_until_unix == 0
+            {
+                merged.circuit_breaker_until_unix = 0;
+                merged.circuit_breaker_reason = None;
+                merged.circuit_breaker_cleared_at_unix = disk.circuit_breaker_cleared_at_unix;
+            } else if mem.circuit_breaker_cleared_at_unix > disk.circuit_breaker_cleared_at_unix
+                && mem.circuit_breaker_until_unix == 0
+            {
+                merged.circuit_breaker_until_unix = 0;
+                merged.circuit_breaker_reason = None;
+                merged.circuit_breaker_cleared_at_unix = mem.circuit_breaker_cleared_at_unix;
+            } else {
+                if disk.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
+                    merged.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
+                    merged.circuit_breaker_reason = disk.circuit_breaker_reason.clone();
+                }
+                if mem.circuit_breaker_until_unix > merged.circuit_breaker_until_unix {
+                    merged.circuit_breaker_until_unix = mem.circuit_breaker_until_unix;
+                    merged.circuit_breaker_reason = mem.circuit_breaker_reason.clone();
+                }
+                merged.circuit_breaker_cleared_at_unix = mem
+                    .circuit_breaker_cleared_at_unix
+                    .max(disk.circuit_breaker_cleared_at_unix);
             }
             merged.last_browser_task_unix =
                 mem.last_browser_task_unix.max(disk.last_browser_task_unix);
@@ -378,8 +1097,30 @@ pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
         (None, Some(disk)) => disk,
         (None, None) => BrowserBridgeStatus::default(),
     };
+    let (fabric_cb, fabric_cleared_at) = fabric_browser_circuit_breaker_overlay(now_u);
+    if let Some((fabric_until, fabric_reason)) = fabric_cb {
+        if fabric_until > out.circuit_breaker_until_unix {
+            out.circuit_breaker_until_unix = fabric_until;
+            if !fabric_reason.trim().is_empty() {
+                out.circuit_breaker_reason = Some(fabric_reason);
+            }
+        } else if out.circuit_breaker_until_unix > now_s
+            && out.circuit_breaker_reason.is_none()
+            && !fabric_reason.trim().is_empty()
+        {
+            out.circuit_breaker_reason = Some(fabric_reason);
+        }
+    }
+    if let Some(cleared) = fabric_cleared_at {
+        out.circuit_breaker_cleared_at_unix =
+            out.circuit_breaker_cleared_at_unix.max(cleared);
+    }
     out.connected = out.last_heartbeat_unix > 0
         && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+    if !out.connected {
+        out.active_sessions.clear();
+        out.active_gemini_tabs = 0;
+    }
     if out.circuit_breaker_until_unix <= now_s {
         out.circuit_breaker_until_unix = 0;
         out.circuit_breaker_reason = None;
@@ -389,6 +1130,145 @@ pub fn browser_bridge_status(workspace_root: &Path) -> BrowserBridgeStatus {
 
 pub fn is_browser_bridge_connected(workspace_root: &Path) -> bool {
     browser_bridge_status(workspace_root).connected
+}
+
+/// Cross-process live Browser-ACP Bridge status for `workspace_root`.
+/// Returns `browser_bridge_status(workspace_root)` immediately if connected; otherwise probes
+/// any live loopback gateway discovered for `workspace_root` (`GET /workcell/api/bridge/status`).
+pub fn browser_bridge_status_live(workspace_root: &Path) -> BrowserBridgeStatus {
+    let local = browser_bridge_status(workspace_root);
+    if local.connected {
+        return local;
+    }
+    if let Some(ep) = discover_live_workspace_gateway(workspace_root) {
+        if let Some((200, body)) = stdlib_loopback_http_get(
+            "127.0.0.1",
+            ep.port,
+            "/workcell/api/bridge/status",
+            "",
+            Duration::from_millis(150),
+        ) {
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                if let Some(bridge_val) = val.get("bridge") {
+                    if let Ok(remote) =
+                        serde_json::from_value::<BrowserBridgeStatus>(bridge_val.clone())
+                    {
+                        return remote;
+                    }
+                }
+            }
+        }
+    }
+    local
+}
+
+fn consider_connected_bridge_candidate(
+    best: &mut Option<BrowserBridgeStatus>,
+    candidate: BrowserBridgeStatus,
+) {
+    if !candidate.connected {
+        return;
+    }
+    let replace = match best {
+        None => true,
+        Some(cur) => {
+            let cand_rank = (
+                candidate.is_extension_outdated(),
+                candidate.last_heartbeat_unix,
+            );
+            let cur_rank = (cur.is_extension_outdated(), cur.last_heartbeat_unix);
+            cand_rank > cur_rank
+        }
+    };
+    if replace {
+        *best = Some(candidate);
+    }
+}
+
+/// Probe local state, in-process bridge state, `<cwd>/.agents/browser_bridge_status.json`,
+/// and the specified loopback `ports` (`GET /workcell/api/bridge/status`, 80ms timeout per port)
+/// to return the best connected `BrowserBridgeStatus` (preferring outdated extensions so
+/// operators are warned, then the latest `last_heartbeat_unix`).
+pub fn probe_browser_bridge_status_on_ports(
+    workspace_root: Option<&Path>,
+    ports: &[u16],
+) -> Option<BrowserBridgeStatus> {
+    let mut best: Option<BrowserBridgeStatus> = None;
+
+    if let Some(root) = workspace_root {
+        consider_connected_bridge_candidate(&mut best, browser_bridge_status(root));
+    }
+    consider_connected_bridge_candidate(&mut best, any_browser_bridge_status());
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_key = canonical_workspace_key(&cwd);
+        let already_checked =
+            workspace_root.is_some_and(|root| canonical_workspace_key(root) == cwd_key);
+        if !already_checked && browser_bridge_status_path(&cwd_key).is_file() {
+            consider_connected_bridge_candidate(&mut best, browser_bridge_status(&cwd));
+        }
+    }
+
+    let mut probed_ports = Vec::with_capacity(ports.len());
+    for &port in ports {
+        if port == 0 || probed_ports.contains(&port) {
+            continue;
+        }
+        probed_ports.push(port);
+        if let Some((200, body)) = stdlib_loopback_http_get(
+            "127.0.0.1",
+            port,
+            "/workcell/api/bridge/status",
+            "",
+            Duration::from_millis(80),
+        ) {
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                if let Some(bridge_val) = val.get("bridge") {
+                    if let Ok(mut remote) =
+                        serde_json::from_value::<BrowserBridgeStatus>(bridge_val.clone())
+                    {
+                        let now_s = crate::neural::now();
+                        if remote.last_heartbeat_unix > 0
+                            && now_s.saturating_sub(remote.last_heartbeat_unix)
+                                > BROWSER_BRIDGE_TTL_SECS
+                        {
+                            remote.connected = false;
+                        }
+                        consider_connected_bridge_candidate(&mut best, remote);
+                    }
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Probe local state and the default embedded MCP gateway loopback port pool
+/// (`EMBEDDED_MCP_PORT_POOL_START..=EMBEDDED_MCP_PORT_POOL_END`) for a live Browser-ACP bridge.
+pub fn probe_live_browser_bridge_status(
+    workspace_root: Option<&Path>,
+) -> Option<BrowserBridgeStatus> {
+    let mut ports: Vec<u16> = Vec::with_capacity(
+        usize::from(EMBEDDED_MCP_PORT_POOL_END - EMBEDDED_MCP_PORT_POOL_START) + 3,
+    );
+    if let Some(root) = workspace_root {
+        let key = canonical_workspace_key(root);
+        if let Some(meta_port) = read_gateway_meta_port(&key) {
+            ports.push(meta_port);
+        }
+        if let Some(cfg_port) = read_mcp_config_port(&key) {
+            if !ports.contains(&cfg_port) {
+                ports.push(cfg_port);
+            }
+        }
+    }
+    for port in EMBEDDED_MCP_PORT_POOL_START..=EMBEDDED_MCP_PORT_POOL_END {
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    probe_browser_bridge_status_on_ports(workspace_root, &ports)
 }
 
 pub fn check_browser_bridge_connected(workspace_root: &Path, mcp_url: Option<&str>) -> bool {
@@ -437,26 +1317,124 @@ pub fn check_browser_bridge_connected(workspace_root: &Path, mcp_url: Option<&st
 /// Returns the most recently active Browser-ACP Bridge status across any workspace gateway in this process.
 pub fn any_browser_bridge_status() -> BrowserBridgeStatus {
     let now_s = crate::neural::now();
-    let Some(map) = BROWSER_BRIDGE_STATES.get() else {
-        return BrowserBridgeStatus::default();
-    };
-    let Ok(guard) = map.lock() else {
-        return BrowserBridgeStatus::default();
-    };
-    guard
-        .values()
-        .max_by_key(|rt| rt.status.last_heartbeat_unix)
-        .map(|rt| {
-            let mut out = rt.status.clone();
-            out.connected = out.last_heartbeat_unix > 0
-                && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
-            if out.circuit_breaker_until_unix <= now_s {
-                out.circuit_breaker_until_unix = 0;
-                out.circuit_breaker_reason = None;
-            }
-            out
+    let now_u = crate::fabric::now_unix_secs();
+    let mut out = BROWSER_BRIDGE_STATES
+        .get()
+        .and_then(|map| map.lock().ok())
+        .and_then(|guard| {
+            guard
+                .values()
+                .max_by_key(|rt| rt.status.last_heartbeat_unix)
+                .map(|rt| rt.status.clone())
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let (fabric_cb, fabric_cleared_at) = fabric_browser_circuit_breaker_overlay(now_u);
+    if let Some((fabric_until, fabric_reason)) = fabric_cb {
+        if fabric_until > out.circuit_breaker_until_unix {
+            out.circuit_breaker_until_unix = fabric_until;
+            if !fabric_reason.trim().is_empty() {
+                out.circuit_breaker_reason = Some(fabric_reason);
+            }
+        }
+    }
+    if let Some(cleared) = fabric_cleared_at {
+        out.circuit_breaker_cleared_at_unix =
+            out.circuit_breaker_cleared_at_unix.max(cleared);
+    }
+    out.connected = out.last_heartbeat_unix > 0
+        && now_s.saturating_sub(out.last_heartbeat_unix) <= BROWSER_BRIDGE_TTL_SECS;
+    if !out.connected {
+        out.active_sessions.clear();
+        out.active_gemini_tabs = 0;
+    }
+    if out.circuit_breaker_until_unix <= now_s {
+        out.circuit_breaker_until_unix = 0;
+        out.circuit_breaker_reason = None;
+    }
+    out
+}
+
+fn active_browser_claim_owner(workspace_root: &Path, task_id: &str) -> Option<String> {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return None;
+    }
+    let key = canonical_workspace_key(workspace_root);
+    let map = BROWSER_BRIDGE_STATES.get()?;
+    let guard = map.lock().ok()?;
+    guard
+        .get(&key)
+        .and_then(|rt| rt.active_claims.get(tid))
+        .map(|c| c.claimant_id.clone())
+}
+
+fn set_active_browser_claim(workspace_root: &Path, task_id: &str, claimant_id: &str) {
+    let tid = task_id.trim();
+    let cid = claimant_id.trim();
+    if tid.is_empty() || cid.is_empty() {
+        return;
+    }
+    let key = canonical_workspace_key(workspace_root);
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let rt = guard.entry(key).or_default();
+        rt.clear_recent_tombstone(tid);
+        rt.active_claims.insert(
+            tid.to_owned(),
+            ActiveBrowserClaim {
+                claimant_id: cid.to_owned(),
+                claimed_at_unix: crate::neural::now(),
+            },
+        );
+    }
+}
+
+fn clear_active_browser_claim(workspace_root: &Path, task_id: &str) {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let key = canonical_workspace_key(workspace_root);
+    if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+        if let Ok(mut guard) = map.lock() {
+            if let Some(rt) = guard.get_mut(&key) {
+                rt.clear_recent_tombstone(tid);
+                rt.active_claims.remove(tid);
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_browser_task_runtime_state(workspace_root: &Path, task_id: &str) {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let key = canonical_workspace_key(workspace_root);
+    let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let snapshot_to_persist = {
+        let Ok(mut guard) = map.lock() else {
+            return;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        hydrate_browser_bridge_runtime(rt, &key);
+        rt.active_claims.remove(tid);
+        rt.mark_task_cleared(tid);
+        let before = rt.status.active_sessions.len();
+        rt.status
+            .active_sessions
+            .retain(|s| s.task_id.trim() != tid);
+        if rt.status.active_sessions.len() != before {
+            Some(rt.status.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(status) = snapshot_to_persist {
+        bump_browser_bridge_generation();
+        persist_browser_bridge_status(&key, &status);
+        crate::neural::live::notify_studio_wakeup(workspace_root);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -473,26 +1451,65 @@ pub fn record_browser_acp_event(
 ) -> u64 {
     let key = canonical_workspace_key(workspace_root);
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let Ok(mut guard) = map.lock() else {
-        return 0;
+    let (seq, snapshot_to_persist) = {
+        let Ok(mut guard) = map.lock() else {
+            return 0;
+        };
+        let rt = guard.entry(key.clone()).or_default();
+        rt.next_seq = rt.next_seq.saturating_add(1);
+        let seq = rt.next_seq;
+        let truncated_text = text.map(|s| {
+            if s.chars().count() > MAX_BROWSER_ACP_EVENT_TEXT_CHARS {
+                let mut out: String = s
+                    .chars()
+                    .take(MAX_BROWSER_ACP_EVENT_TEXT_CHARS.saturating_sub(1))
+                    .collect();
+                out.push('…');
+                out
+            } else {
+                s
+            }
+        });
+        rt.events.push_back(AcpBrowserEvent {
+            seq,
+            ts_ms: now_epoch_ms(),
+            task_id: task_id.to_owned(),
+            session_update: session_update.to_owned(),
+            text: truncated_text,
+            model_id,
+            model_name,
+            tool_name,
+            status,
+            payload,
+        });
+        while rt.events.len() > MAX_BROWSER_ACP_EVENTS {
+            rt.events.pop_front();
+        }
+        let mut persist = None;
+        let tid = task_id.trim();
+        if !tid.is_empty()
+            && matches!(
+                session_update,
+                "task_completed" | "task_failed" | "task_cancelled"
+            )
+        {
+            hydrate_browser_bridge_runtime(rt, &key);
+            rt.active_claims.remove(tid);
+            rt.mark_task_cleared(tid);
+            let before = rt.status.active_sessions.len();
+            rt.status
+                .active_sessions
+                .retain(|s| s.task_id.trim() != tid);
+            if rt.status.active_sessions.len() != before {
+                persist = Some(rt.status.clone());
+            }
+        }
+        (seq, persist)
     };
-    let rt = guard.entry(key).or_default();
-    rt.next_seq = rt.next_seq.saturating_add(1);
-    let seq = rt.next_seq;
-    rt.events.push_back(AcpBrowserEvent {
-        seq,
-        ts_ms: now_epoch_ms(),
-        task_id: task_id.to_owned(),
-        session_update: session_update.to_owned(),
-        text,
-        model_id,
-        model_name,
-        tool_name,
-        status,
-        payload,
-    });
-    while rt.events.len() > MAX_BROWSER_ACP_EVENTS {
-        rt.events.pop_front();
+    if let Some(status) = snapshot_to_persist {
+        bump_browser_bridge_generation();
+        persist_browser_bridge_status(&key, &status);
+        crate::neural::live::notify_studio_wakeup(workspace_root);
     }
     seq
 }
@@ -826,6 +1843,7 @@ pub fn discover_live_workspace_gateway(workspace_root: &Path) -> Option<Workspac
         if let Some(ep) = probe_workspace_mcp_gateway(meta_port, &key) {
             return Some(ep);
         }
+        let _ = std::fs::remove_file(key.join(".agents").join("mcp_gateway.json"));
     }
     if let Some(cfg_port) = read_mcp_config_port(&key) {
         if !probed.contains(&cfg_port) {
@@ -870,13 +1888,26 @@ pub fn probe_chrome_cdp_version(cdp_url: &str) -> Option<String> {
     let port = parsed.port_or_known_default()?;
     let timeout = Duration::from_millis(150);
 
-    if matches!(scheme, "http" | "ws") {
-        if let Some((200, body)) =
-            stdlib_loopback_http_get(bare_host, port, "/json/version", "", timeout)
-        {
+    if matches!(scheme, "http" | "ws" | "wss") {
+        let http_host = if bare_host.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1"
+        } else {
+            bare_host
+        };
+        let resp = stdlib_loopback_http_get(http_host, port, "/json/version", "", timeout).or_else(
+            || {
+                (http_host != bare_host)
+                    .then(|| {
+                        stdlib_loopback_http_get(bare_host, port, "/json/version", "", timeout)
+                    })
+                    .flatten()
+            },
+        );
+        if let Some((200, body)) = resp {
             if let Ok(val) = serde_json::from_str::<Value>(&body) {
                 if let Some(browser) = val
                     .get("Browser")
+                    .or_else(|| val.get("User-Agent"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1070,6 +2101,48 @@ pub fn active_workspace_mcp_url(workspace_root: &Path) -> Option<String> {
         .map(|entry| format!("http://127.0.0.1:{}/mcp", entry.handle.port()))
 }
 
+/// Return the active non-empty bootstrap bearer token for the MCP gateway owning
+/// `workspace_root`, checking the in-process registry first and falling back to an
+/// existing `.agents/mcp_config.json` token bound to the live gateway port.
+pub(crate) fn active_gateway_bootstrap_token(workspace_root: &Path) -> Option<String> {
+    let key = canonical_workspace_key(workspace_root);
+    if let Some(registry) = WORKSPACE_MCP_GATEWAYS.get() {
+        if let Ok(guard) = registry.lock() {
+            if let Some(existing) = guard.get(&key) {
+                let tok = existing.bootstrap_token.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(port) = read_gateway_meta_port(&key).or_else(|| read_mcp_config_port(&key)) {
+        if let Some(tok) = read_existing_mcp_config_token(&key, port) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+/// Shuts down and unregisters the in-process embedded MCP gateway for `workspace_root`,
+/// releasing its listening port and cleaning up `.agents/mcp_gateway.json` if owned by this process.
+pub fn shutdown_workspace_mcp_gateway(workspace_root: &Path) {
+    let key = canonical_workspace_key(workspace_root);
+    let removed = {
+        let Some(registry) = WORKSPACE_MCP_GATEWAYS.get() else {
+            return;
+        };
+        let Ok(mut guard) = registry.lock() else {
+            return;
+        };
+        if let Some(entry) = guard.get(&key) {
+            entry.handle.cleanup_listener_and_meta_once();
+        }
+        guard.remove(&key)
+    };
+    drop(removed);
+}
+
 pub fn notify_workspace_consultation(workspace_root: &Path) {
     let Some(registry) = WORKSPACE_MCP_GATEWAYS.get() else {
         return;
@@ -1105,10 +2178,49 @@ pub struct McpGatewayConfig {
 
 pub struct McpGatewayHandle {
     pub local_addr: SocketAddr,
+    workspace_root: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     pub consultation_notify: watch::Sender<u64>,
     #[allow(dead_code)]
     oauth_state: Arc<Mutex<OAuthState>>,
+    cleaned_up: AtomicBool,
+}
+
+fn cleanup_gateway_meta_if_owned(workspace_root: &Path, port: u16) {
+    let meta_path = workspace_root.join(".agents").join("mcp_gateway.json");
+    let Ok(raw) = std::fs::read(&meta_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return;
+    };
+    let recorded_pid = val.get("pid").and_then(Value::as_u64);
+    let recorded_port = val.get("port").and_then(Value::as_u64);
+    if recorded_pid == Some(u64::from(std::process::id()))
+        && recorded_port == Some(u64::from(port))
+    {
+        let _ = std::fs::remove_file(&meta_path);
+    }
+}
+
+fn remove_registered_gateway_if_matching(workspace_root: &Path, port: u16) {
+    let Some(registry) = WORKSPACE_MCP_GATEWAYS.get() else {
+        return;
+    };
+    let removed = {
+        let Ok(mut guard) = registry.lock() else {
+            return;
+        };
+        if guard
+            .get(workspace_root)
+            .is_some_and(|entry| entry.handle.port() == port)
+        {
+            guard.remove(workspace_root)
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 impl McpGatewayHandle {
@@ -1121,8 +2233,30 @@ impl McpGatewayHandle {
         let _ = self.consultation_notify.send(next);
     }
 
-    pub fn shutdown(&self) {
+    fn cleanup_listener_and_meta_once(&self) -> bool {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let _ = self.shutdown_tx.send(true);
+        cleanup_gateway_meta_if_owned(&self.workspace_root, self.port());
+        true
+    }
+
+    fn cleanup_runtime_registration(&self) {
+        if !self.cleanup_listener_and_meta_once() {
+            return;
+        }
+        remove_registered_gateway_if_matching(&self.workspace_root, self.port());
+    }
+
+    pub fn shutdown(&self) {
+        self.cleanup_runtime_registration();
+    }
+}
+
+impl Drop for McpGatewayHandle {
+    fn drop(&mut self) {
+        self.cleanup_runtime_registration();
     }
 }
 
@@ -1202,6 +2336,7 @@ pub async fn spawn_mcp_gateway(
         .map_err(|e| format!("failed to read MCP gateway local_addr: {e}"))?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (consultation_notify, consultation_rx) = watch::channel(0u64);
+    let workspace_root = canonical_workspace_key(&config.workspace_root);
     let cfg = Arc::new(config);
     let oauth_state = Arc::new(Mutex::new(OAuthState::default()));
     let oauth_handle = Arc::clone(&oauth_state);
@@ -1265,9 +2400,11 @@ pub async fn spawn_mcp_gateway(
 
     Ok(McpGatewayHandle {
         local_addr,
+        workspace_root,
         shutdown_tx,
         consultation_notify,
         oauth_state: oauth_handle,
+        cleaned_up: AtomicBool::new(false),
     })
 }
 
@@ -1398,7 +2535,10 @@ async fn handle_connection(
         .filter(|s| !s.is_empty());
     let wants_pna = headers
         .get("access-control-request-private-network")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || headers
+            .get("access-control-request-local-network")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let is_loopback_host = is_loopback_host_header(headers.get("host").map(String::as_str));
     let cors_headers = format_cors_headers(validated_origin, wants_pna, false);
     let preflight_headers = format_cors_headers(validated_origin, wants_pna, true);
@@ -1666,22 +2806,45 @@ async fn handle_connection(
         }
         if method == "GET" && path == "/workcell/api/bridge/status" {
             let status = browser_bridge_status(&cfg.workspace_root);
-            let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let (queued_count, running_count) = count_active_browser_tasks(&cfg.workspace_root);
             let canon_root = canonical_workspace_key(&cfg.workspace_root);
-            let (cb_until, cb_reason) = match browser_circuit_breaker_state(&cfg.workspace_root) {
-                Some((until, reason)) => (until, Some(reason)),
-                None => (0, None),
+            let (cb_until, cb_reason) = if status.circuit_breaker_until_unix > 0 {
+                let reason = status
+                    .circuit_breaker_reason
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned());
+                (status.circuit_breaker_until_unix, Some(reason))
+            } else {
+                (0, None)
             };
+            let browser_budget = browser_budget_status_json(Some(&status));
+            let (routing_strategy, budget_preset) = fabric_routing_and_budget_policy();
+            let browser_budget_preset = budget_preset.or_else(|| {
+                browser_budget
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
             let resp = json!({
                 "ok": true,
                 "port": port,
                 "pid": std::process::id(),
                 "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
                 "workspace_root": canon_root.to_string_lossy(),
-                "bridge": status,
-                "active_browser_tasks": pending.len(),
+                "bridge": &status,
+                "expected_extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "extension_outdated": status.is_extension_outdated(),
+                "detected_plan": &status.detected_plan,
+                "routing_strategy": routing_strategy,
+                "browser_budget_preset": browser_budget_preset,
+                "active_browser_tasks": running_count + queued_count,
+                "running_browser_tasks": running_count,
+                "queued_browser_tasks": queued_count,
                 "circuit_breaker_until_unix": cb_until,
                 "circuit_breaker_reason": cb_reason,
+                "circuit_breaker_cleared_at_unix": status.circuit_breaker_cleared_at_unix,
+                "browser_budget": browser_budget,
                 "max_browser_concurrency": browser_max_concurrency(),
             });
             write_http_no_store(
@@ -1696,24 +2859,48 @@ async fn handle_connection(
         }
         if method == "POST" && path == "/workcell/api/bridge/heartbeat" {
             let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            let status = update_browser_bridge_heartbeat(&cfg.workspace_root, &parsed);
-            let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
+            let incoming_sessions =
+                parse_incoming_active_sessions(&parsed).unwrap_or_default();
             let cancelled_tasks =
-                collect_terminal_session_tasks(&cfg.workspace_root, &status.active_sessions);
+                collect_terminal_session_tasks(&cfg.workspace_root, &incoming_sessions);
+            let _ = update_browser_bridge_heartbeat(&cfg.workspace_root, &parsed);
+            let status = browser_bridge_status(&cfg.workspace_root);
+            let pending = collect_pending_browser_tasks(&cfg.workspace_root).unwrap_or_default();
             let canon_root = canonical_workspace_key(&cfg.workspace_root);
-            let (cb_until, cb_reason) = match browser_circuit_breaker_state(&cfg.workspace_root) {
-                Some((until, reason)) => (until, Some(reason)),
-                None => (0, None),
+            let (cb_until, cb_reason) = if status.circuit_breaker_until_unix > 0 {
+                let reason = status
+                    .circuit_breaker_reason
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned());
+                (status.circuit_breaker_until_unix, Some(reason))
+            } else {
+                (0, None)
             };
+            let browser_budget = browser_budget_status_json(Some(&status));
+            let (routing_strategy, budget_preset) = fabric_routing_and_budget_policy();
+            let browser_budget_preset = budget_preset.or_else(|| {
+                browser_budget
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
             let resp = json!({
                 "ok": true,
                 "port": port,
                 "pid": std::process::id(),
                 "workspace_root": canon_root.to_string_lossy(),
                 "server_time_unix": crate::neural::now(),
-                "bridge": status,
+                "bridge": &status,
+                "expected_extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "extension_outdated": status.is_extension_outdated(),
+                "detected_plan": &status.detected_plan,
+                "routing_strategy": routing_strategy,
+                "browser_budget_preset": browser_budget_preset,
                 "circuit_breaker_until_unix": cb_until,
                 "circuit_breaker_reason": cb_reason,
+                "circuit_breaker_cleared_at_unix": status.circuit_breaker_cleared_at_unix,
+                "browser_budget": browser_budget,
                 "max_browser_concurrency": browser_max_concurrency(),
                 "pending_tasks": pending,
                 "cancelled_tasks": cancelled_tasks,
@@ -1736,16 +2923,17 @@ async fn handle_connection(
                 .unwrap_or(false);
             let resp = if clear {
                 clear_browser_circuit_breaker(&cfg.workspace_root);
+                let status = browser_bridge_status(&cfg.workspace_root);
+                let browser_budget = browser_budget_status_json(Some(&status));
                 json!({
                     "ok": true,
-                    "circuit_breaker_until_unix": 0,
+                    "circuit_breaker_until_unix": status.circuit_breaker_until_unix,
+                    "circuit_breaker_reason": status.circuit_breaker_reason,
+                    "circuit_breaker_cleared_at_unix": status.circuit_breaker_cleared_at_unix,
+                    "browser_budget": browser_budget,
+                    "max_browser_concurrency": browser_max_concurrency(),
                 })
             } else {
-                let cooldown_secs = parsed
-                    .get("cooldown_secs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(default_browser_circuit_breaker_secs)
-                    .clamp(60, 7200);
                 let reason = parsed
                     .get("reason")
                     .and_then(Value::as_str)
@@ -1753,6 +2941,17 @@ async fn handle_connection(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON)
                     .to_owned();
+                let default_secs = if is_severe_browser_safety_error(&reason) {
+                    SEVERE_BROWSER_CIRCUIT_BREAKER_SECS
+                } else {
+                    default_browser_circuit_breaker_secs()
+                };
+                let min_secs = browser_circuit_breaker_min_secs(&reason);
+                let cooldown_secs = parsed
+                    .get("cooldown_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_secs)
+                    .clamp(min_secs, SEVERE_BROWSER_CIRCUIT_BREAKER_SECS);
                 let task_id = parsed
                     .get("task_id")
                     .and_then(Value::as_str)
@@ -1778,10 +2977,22 @@ async fn handle_connection(
                         "reason": reason,
                     })),
                 );
+                let status = browser_bridge_status(&cfg.workspace_root);
+                let effective_until = status.circuit_breaker_until_unix.max(until);
+                let effective_reason = status
+                    .circuit_breaker_reason
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| reason.clone());
+                let browser_budget = browser_budget_status_json(Some(&status));
                 json!({
                     "ok": true,
-                    "circuit_breaker_until_unix": until,
+                    "circuit_breaker_until_unix": effective_until,
+                    "circuit_breaker_reason": effective_reason,
+                    "circuit_breaker_cleared_at_unix": status.circuit_breaker_cleared_at_unix,
                     "reason": reason,
+                    "browser_budget": browser_budget,
+                    "max_browser_concurrency": browser_max_concurrency(),
                 })
             };
             write_http_no_store(
@@ -1866,9 +3077,9 @@ async fn handle_connection(
                 Err(err) => {
                     write_http_no_store(
                         &mut stream,
-                        400,
+                        err.status,
                         "application/json",
-                        &json!({"ok": false, "error": err}).to_string(),
+                        &err.body.to_string(),
                         &cors_headers,
                     )
                     .await;
@@ -2031,7 +3242,7 @@ async fn handle_connection(
         }
         if method == "POST" && path == "/workcell/api/fail" {
             let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            match handle_browser_fail(&cfg.workspace_root, &parsed) {
+            match handle_browser_fail(&cfg.workspace_root, Some(port), &parsed) {
                 Ok(val) => {
                     write_http_no_store(
                         &mut stream,
@@ -2045,9 +3256,9 @@ async fn handle_connection(
                 Err(err) => {
                     write_http_no_store(
                         &mut stream,
-                        400,
+                        err.status,
                         "application/json",
-                        &json!({"ok": false, "error": err}).to_string(),
+                        &err.body.to_string(),
                         &cors_headers,
                     )
                     .await;
@@ -2802,7 +4013,7 @@ fn verify_non_loopback_mcp_bearer(
     if bearer.starts_with("ap_lease_") {
         let token_hash = workcell::hash_lease_token(bearer);
         let now_s = crate::neural::now();
-        if let Ok(store) = Store::open(&cfg.workspace_root) {
+        if let Ok(store) = Store::open_lightweight(&cfg.workspace_root) {
             let valid: Option<i64> = rusqlite::OptionalExtension::optional(store.db.query_row(
                 "SELECT 1 FROM delegated_tasks
                  WHERE lease_token_hash = ?1
@@ -3018,7 +4229,7 @@ async fn handle_consult_tool(
         .map(|a| a.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect())
         .unwrap_or_default();
 
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let mut store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let resolved_target: String = match explicit_target {
         Some(t) => t.to_owned(),
         None => store
@@ -3091,7 +4302,7 @@ fn handle_poll_tool(
     args: &Value,
 ) -> Result<Value, String> {
     let cid = args.get("consultation_id").and_then(Value::as_str).ok_or_else(|| "missing consultation_id".to_owned())?;
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     workcell::verify_consultation_auth(&store.db, cid, bearer, gateway_verified).map_err(|e| e.to_string())?;
     let view = workcell::poll_consultation(&store.db, cid).map_err(|e| e.to_string())?;
     serde_json::to_value(view).map_err(|e| e.to_string())
@@ -3104,7 +4315,7 @@ fn handle_claim_tool(
     args: &Value,
 ) -> Result<Value, String> {
     let task_id = args.get("task_id").and_then(Value::as_str);
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let mut store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let view = store
         .transaction(|tx| workcell::claim_task_with_auth(tx, task_id, lease_token, gateway_verified))
         .map_err(|e| e.to_string())?;
@@ -3137,7 +4348,7 @@ fn handle_report_progress_tool(
         .or_else(|| args.get("message"))
         .and_then(Value::as_str)
         .ok_or_else(|| "missing milestone".to_owned())?;
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let mut store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let receipt = store
         .transaction(|tx| {
             workcell::report_task_progress_with_auth(
@@ -3185,7 +4396,7 @@ fn handle_complete_task_tool(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let mut store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let receipt = store
         .transaction(|tx| {
             workcell::complete_task_via_mcp_with_auth(
@@ -3198,6 +4409,8 @@ fn handle_complete_task_tool(
             )
         })
         .map_err(|e| e.to_string())?;
+    workcell::signal_workcell_completed(&receipt.task_id);
+    clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
     crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
@@ -3238,7 +4451,7 @@ fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool
         return String::new();
     };
     let vary = if is_preflight {
-        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network, Access-Control-Request-Local-Network"
     } else {
         "Origin"
     };
@@ -3269,16 +4482,178 @@ fn mode_for_browser_surface(surface: &str, explicit_mode: Option<&str>) -> Strin
         .unwrap_or_else(|| "task".to_owned())
 }
 
+fn resolve_chrome_extension_browser_target<'a>(
+    surface: &'a str,
+    execution_surface: Option<&'a str>,
+    execution_transport: Option<&str>,
+) -> Option<(&'a str, web_handoff::SurfaceTarget)> {
+    if let Some(transport) = execution_transport.map(str::trim).filter(|s| !s.is_empty()) {
+        if !transport.eq_ignore_ascii_case("chrome_extension") {
+            return None;
+        }
+    }
+    if let Some(exec_surface) = execution_surface.map(str::trim).filter(|s| !s.is_empty()) {
+        return web_handoff::SurfaceTarget::from_surface_str(exec_surface)
+            .map(|target| (exec_surface, target));
+    }
+    let clean_surface = surface.trim();
+    web_handoff::SurfaceTarget::from_surface_str(clean_surface)
+        .map(|target| (clean_surface, target))
+}
+
+fn is_terminal_browser_session_phase(phase: &str) -> bool {
+    let p = phase.trim().to_ascii_lowercase();
+    matches!(
+        p.as_str(),
+        "completed"
+            | "cancelled"
+            | "failed"
+            | "error"
+            | "handed_off"
+            | "standby"
+            | "ready"
+            | "connected"
+            | "idle"
+            | "paused_cooldown"
+            | "tool:personas_complete_task"
+    )
+}
+
+fn parse_incoming_active_sessions(payload: &Value) -> Option<Vec<BrowserAcpSessionInfo>> {
+    payload
+        .get("active_sessions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        })
+}
+
+fn filter_active_browser_sessions(
+    workspace_root: &Path,
+    sessions: Vec<BrowserAcpSessionInfo>,
+) -> Vec<BrowserAcpSessionInfo> {
+    let store = Store::open_lightweight(workspace_root).ok();
+    sessions
+        .into_iter()
+        .filter(|sess| {
+            if is_terminal_browser_session_phase(&sess.phase) {
+                return false;
+            }
+            let tid = sess.task_id.trim();
+            if tid.is_empty() {
+                return false;
+            }
+            if let Some(ref st) = store {
+                match rusqlite::OptionalExtension::optional(st.db.query_row(
+                    "SELECT status FROM delegated_tasks WHERE task_id = ?1",
+                    rusqlite::params![tid],
+                    |r| r.get::<_, String>(0),
+                )) {
+                    Ok(Some(status)) => {
+                        if !matches!(
+                            status.as_str(),
+                            "queued" | "running" | "waiting_consultation"
+                        ) {
+                            return false;
+                        }
+                    }
+                    Ok(None) => return false,
+                    Err(_) => {}
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+pub fn count_active_browser_tasks(workspace_root: &Path) -> (usize, usize) {
+    let Ok(store) = Store::open_lightweight(workspace_root) else {
+        return (0, 0);
+    };
+    let has_exec = Store::delegated_tasks_has_execution_columns(&store.db);
+    let sql = if has_exec {
+        "SELECT surface, status, lease_expires_at, execution_surface, execution_transport
+         FROM delegated_tasks
+         WHERE status IN ('queued', 'running', 'waiting_consultation')"
+    } else {
+        "SELECT surface, status, lease_expires_at, NULL, NULL
+         FROM delegated_tasks
+         WHERE status IN ('queued', 'running', 'waiting_consultation')"
+    };
+    let Ok(mut stmt) = store.db.prepare(sql) else {
+        return (0, 0);
+    };
+    let now_s = crate::neural::now();
+    let mut queued_count = 0usize;
+    let mut running_count = 0usize;
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    }) {
+        for row in rows.flatten() {
+            let (surface, status, lease_exp, exec_surface, exec_transport) = row;
+            if lease_exp > 0 && now_s > lease_exp {
+                continue;
+            }
+            if resolve_chrome_extension_browser_target(
+                &surface,
+                exec_surface.as_deref(),
+                exec_transport.as_deref(),
+            )
+            .is_none()
+            {
+                continue;
+            }
+            if status == "queued" {
+                queued_count = queued_count.saturating_add(1);
+            } else if matches!(status.as_str(), "running" | "waiting_consultation") {
+                running_count = running_count.saturating_add(1);
+            }
+        }
+    }
+    (queued_count, running_count)
+}
+
 fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> BrowserBridgeStatus {
     let key = canonical_workspace_key(workspace_root);
     let now_s = crate::neural::now();
+    let heartbeat_started = std::time::Instant::now();
+    let filtered_sessions = parse_incoming_active_sessions(payload)
+        .map(|incoming| filter_active_browser_sessions(workspace_root, incoming));
+    let explicit_plan = payload
+        .get("detected_plan")
+        .and_then(Value::as_str)
+        .and_then(normalize_detected_browser_plan);
+    let incoming_model = payload
+        .get("detected_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let snapshot = {
+    let (snapshot, meaningful_change, should_persist, should_sync_fabric_plan) = {
         let Ok(mut guard) = map.lock() else {
             return BrowserBridgeStatus::default();
         };
         let rt = guard.entry(key.clone()).or_default();
         hydrate_browser_bridge_runtime(rt, &key);
+        let now_inst = std::time::Instant::now();
+        rt.recently_cleared_tasks.retain(|_, cleared_at| {
+            now_inst.saturating_duration_since(*cleared_at) < RECENTLY_CLEARED_TASK_RETENTION
+        });
+        let prev_connected = rt.status.connected;
+        let prev_bridge_id = rt.status.bridge_id.clone();
+        let prev_browser = rt.status.browser.clone();
+        let prev_ext_ver = rt.status.extension_version.clone();
+        let prev_tabs = rt.status.active_gemini_tabs;
+        let prev_model = rt.status.detected_model.clone();
+        let prev_sessions = rt.status.active_sessions.clone();
         rt.status.connected = true;
         rt.status.last_heartbeat_unix = now_s;
         if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -3293,21 +4668,63 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         if let Some(n) = payload.get("active_gemini_tabs").and_then(Value::as_u64) {
             rt.status.active_gemini_tabs = n as usize;
         }
-        if let Some(v) = payload.get("detected_model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            rt.status.detected_model = Some(v.to_owned());
-        }
-        if let Some(arr) = payload.get("active_sessions").and_then(Value::as_array) {
-            let sessions: Vec<BrowserAcpSessionInfo> = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect();
+        let plan_changed =
+            sync_browser_detected_plan(&mut rt.status, explicit_plan, incoming_model);
+        let recently_cleared = &rt.recently_cleared_tasks;
+        if let Some(mut sessions) = filtered_sessions {
+            sessions.retain(|sess| {
+                !is_task_recently_cleared(
+                    recently_cleared,
+                    &sess.task_id,
+                    heartbeat_started,
+                    now_inst,
+                )
+            });
             rt.status.active_sessions = sessions;
+        } else {
+            rt.status.active_sessions.retain(|sess| {
+                !is_task_recently_cleared(
+                    recently_cleared,
+                    &sess.task_id,
+                    heartbeat_started,
+                    now_inst,
+                )
+            });
         }
-        rt.status.clone()
+        let changed = !prev_connected
+            || rt.status.bridge_id != prev_bridge_id
+            || rt.status.browser != prev_browser
+            || rt.status.extension_version != prev_ext_ver
+            || rt.status.active_gemini_tabs != prev_tabs
+            || rt.status.detected_model != prev_model
+            || plan_changed
+            || rt.status.active_sessions != prev_sessions;
+        let persist = changed || now_s.saturating_sub(rt.last_persisted_unix) >= 10;
+        if persist {
+            rt.last_persisted_unix = now_s;
+        }
+        let sync_fabric_plan =
+            rt.status.detected_plan.is_some() && (plan_changed || explicit_plan.is_some());
+        (rt.status.clone(), changed, persist, sync_fabric_plan)
     };
-    bump_browser_bridge_generation();
-    persist_browser_bridge_status(&key, &snapshot);
-    crate::neural::live::notify_studio_wakeup(workspace_root);
+    if should_sync_fabric_plan {
+        if let Some(tier) = snapshot
+            .detected_plan
+            .as_deref()
+            .and_then(browser_plan_tier_from_detected)
+        {
+            if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                let _ = reg.record_detected_browser_plan(tier);
+            }
+        }
+    }
+    if should_persist {
+        persist_browser_bridge_status(&key, &snapshot);
+    }
+    if meaningful_change {
+        bump_browser_bridge_generation();
+        crate::neural::live::notify_studio_wakeup(workspace_root);
+    }
     snapshot
 }
 
@@ -3318,7 +4735,7 @@ fn collect_terminal_session_tasks(
     if active_sessions.is_empty() {
         return Vec::new();
     }
-    let Ok(store) = Store::open(workspace_root) else {
+    let Ok(store) = Store::open_lightweight(workspace_root) else {
         return Vec::new();
     };
     let mut seen = std::collections::BTreeSet::new();
@@ -3344,6 +4761,24 @@ fn collect_terminal_session_tasks(
             }
         }
     }
+    if !out.is_empty() {
+        let key = canonical_workspace_key(workspace_root);
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                if let Some(rt) = guard.get_mut(&key) {
+                    for item in &out {
+                        if let Some(tid) = item.get("task_id").and_then(Value::as_str) {
+                            rt.active_claims.remove(tid);
+                            rt.mark_task_cleared(tid);
+                            rt.status
+                                .active_sessions
+                                .retain(|s| s.task_id.trim() != tid);
+                        }
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -3351,7 +4786,31 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
     if browser_circuit_breaker_state(workspace_root).is_some() {
         return Ok(Vec::new());
     }
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let now_u = crate::fabric::now_unix_secs();
+    let fabric_reg = crate::fabric::FabricRegistry::open_default().ok();
+    let fabric_budget = if let Some(ref reg) = fabric_reg {
+        if reg
+            .active_surface_circuit_breaker("gemini_web_tasks", now_u)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        match reg.browser_budget_snapshot(now_u) {
+            Ok(snap) => {
+                if snap.breaker_until_unix.is_some() {
+                    return Ok(Vec::new());
+                }
+                Some(snap)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let snapshot =
         workcell::list_tasks_and_consultations(&store.db, None).map_err(|e| e.to_string())?;
     let now_s = crate::neural::now();
@@ -3368,20 +4827,16 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         if !matches!(status, "queued" | "running" | "waiting_consultation") {
             continue;
         }
-        let exec_transport = task
-            .get("execution_transport")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if matches!(exec_transport, "chrome_cdp" | "cli_acp_failover") {
-            continue;
-        }
         let lease_exp = task.get("lease_expires_at").and_then(Value::as_i64).unwrap_or(0);
         if lease_exp > 0 && now_s > lease_exp {
             continue;
         }
-        let surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
-        let Some(target) = web_handoff::SurfaceTarget::from_surface_str(surface) else {
+        let orig_surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
+        let exec_surface = task.get("execution_surface").and_then(Value::as_str);
+        let exec_transport = task.get("execution_transport").and_then(Value::as_str);
+        let Some((_, target)) =
+            resolve_chrome_extension_browser_target(orig_surface, exec_surface, exec_transport)
+        else {
             continue;
         };
         let tid = task.get("task_id").and_then(Value::as_str).unwrap_or("");
@@ -3389,7 +4844,10 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
             continue;
         }
         if matches!(status, "running" | "waiting_consultation") {
-            if exec_transport == "chrome_extension" {
+            if exec_transport
+                .map(str::trim)
+                .is_some_and(|t| t.eq_ignore_ascii_case("chrome_extension"))
+            {
                 running_ext_count = running_ext_count.saturating_add(1);
             }
             continue;
@@ -3406,11 +4864,79 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
     // Oldest queued tasks first so dispatch order is FIFO within the safe concurrency bound.
     queued_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    // Enforce persistent fabric.sqlite adaptive browser budget preset caps (up to the 15/hr & 75/day
+    // hard ceiling) and jittered inter-task pacing, while allowing a task that was just accounted for
+    // at actuation time (`record_browser_dispatch`) to be claimed immediately by the extension unless
+    // an active post-completion cooldown/limit exists.
+    let oldest_tid = queued_candidates[0].1.as_str();
+    let already_accounted_for = fabric_reg.as_ref().is_some_and(|reg| {
+        let latest_tid: Option<String> = rusqlite::OptionalExtension::optional(
+            reg.db.query_row(
+                "SELECT detail FROM surface_usage_events
+                 WHERE surface = 'gemini_web_tasks' AND outcome = 'browser_dispatch'
+                 ORDER BY event_id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            ),
+        )
+        .ok()
+        .flatten()
+        .flatten();
+        if latest_tid.as_deref().map(str::trim) != Some(oldest_tid) {
+            return false;
+        }
+        let has_active_quota_limit = reg
+            .list_pools()
+            .ok()
+            .zip(reg.list_quota_windows().ok())
+            .is_some_and(|(pools, windows)| {
+                let matching: std::collections::BTreeSet<_> = pools
+                    .into_iter()
+                    .filter(|p| {
+                        crate::fabric::PoolSurfaceKind::from_slug(&p.surface)
+                            == Some(crate::fabric::PoolSurfaceKind::GeminiWebTasks)
+                    })
+                    .map(|p| p.pool_id)
+                    .collect();
+                windows.into_iter().any(|w| {
+                    matching.contains(&w.pool_id)
+                        && w.health.active_limit_until(now_u).is_some_and(|u| u > now_u)
+                })
+            });
+        !has_active_quota_limit
+    });
+
+    if !already_accounted_for {
+        if let Some(ref budget) = fabric_budget {
+            if budget.hourly_used >= budget.hourly_cap || budget.daily_used >= budget.daily_cap {
+                return Ok(Vec::new());
+            }
+            if budget.next_allowed_unix.is_some_and(|u| u > now_u) {
+                return Ok(Vec::new());
+            }
+        }
+        let local_cd = fabric_budget
+            .as_ref()
+            .map(|b| b.min_spacing_secs)
+            .unwrap_or_else(|| workcell::browser_inter_task_cooldown_secs_in(fabric_reg.as_ref()));
+        if local_cd > 0 && browser_cooldown_remaining_secs(workspace_root, local_cd) > 0 {
+            return Ok(Vec::new());
+        }
+    }
+
     let mut out = Vec::with_capacity(slots_free.min(queued_candidates.len()));
     for (_, tid, task, target) in queued_candidates.into_iter().take(slots_free) {
-        let surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
+        let orig_surface = task
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let browser_surface = target.surface_key();
         let actor = task.get("actor").and_then(Value::as_str).unwrap_or("persona");
-        let mode = mode_for_browser_surface(surface, task.get("mode").and_then(Value::as_str));
+        let mode = mode_for_browser_surface(
+            browser_surface,
+            task.get("mode").and_then(Value::as_str),
+        );
         let model = task
             .get("effective_model")
             .or_else(|| task.get("requested_model"))
@@ -3420,7 +4946,7 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         let bootstrap = web_handoff::format_browser_acp_bootstrap_prompt(
             &tid,
             actor,
-            surface,
+            browser_surface,
             &mode,
             model,
             &[],
@@ -3429,6 +4955,19 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         );
         let mut entry = task.clone();
         if let Some(obj) = entry.as_object_mut() {
+            obj.insert(
+                "surface".to_owned(),
+                Value::String(browser_surface.to_owned()),
+            );
+            obj.insert("requested_surface".to_owned(), Value::String(orig_surface));
+            obj.insert(
+                "execution_surface".to_owned(),
+                Value::String(browser_surface.to_owned()),
+            );
+            obj.insert(
+                "execution_transport".to_owned(),
+                Value::String("chrome_extension".to_owned()),
+            );
             obj.insert("mode".to_owned(), Value::String(mode.clone()));
             obj.insert(
                 "target_url".to_owned(),
@@ -3451,14 +4990,57 @@ fn handle_browser_claim(
     workspace_root: &PathBuf,
     port: u16,
     payload: &Value,
-) -> Result<Value, String> {
+) -> Result<Value, BrowserApiError> {
     let task_id = payload
         .get("task_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing task_id".to_owned())?;
-    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+        .ok_or_else(|| BrowserApiError::bad_request("missing task_id"))?;
+
+    // Reject browser claims immediately with HTTP 429 while a local or fabric circuit breaker is
+    // open, closing the <4s race window between a breaker trip and the next extension heartbeat.
+    if let Some((until_unix, reason)) = browser_circuit_breaker_state(workspace_root) {
+        return Err(BrowserApiError::circuit_breaker_open(until_unix, reason));
+    }
+    let now_u = crate::fabric::now_unix_secs();
+    if let Some(cb) = crate::fabric::FabricRegistry::open_default()
+        .ok()
+        .and_then(|r| {
+            r.active_surface_circuit_breaker(
+                crate::fabric::PoolSurfaceKind::GeminiWebTasks.surface_slug(),
+                now_u,
+            )
+            .ok()
+            .flatten()
+        })
+    {
+        let until_unix = if cb.requires_manual_reset && cb.reset_at_unix <= now_u {
+            now_u.saturating_add(60).min(i64::MAX as u64) as i64
+        } else {
+            cb.reset_at_unix.min(i64::MAX as u64) as i64
+        };
+        let reason = if cb.reason.trim().is_empty() {
+            DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON.to_owned()
+        } else {
+            cb.reason
+        };
+        return Err(BrowserApiError::circuit_breaker_open(until_unix, reason));
+    }
+    let claimant_id = payload
+        .get("claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let handoff_from_claimant_id = payload
+        .get("handoff_from_claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)
+        .map_err(BrowserApiError::bad_request)?;
 
     let model_id = payload
         .get("model_id")
@@ -3473,8 +5055,150 @@ fn handle_browser_claim(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let detected_model = {
+        let dm = payload
+            .get("detected_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (dm, model_name.as_deref()) {
+            (Some(d), Some(m)) => {
+                if is_generic_browser_model(d) && !is_generic_browser_model(m) {
+                    Some(m.to_owned())
+                } else {
+                    Some(d.to_owned())
+                }
+            }
+            (Some(d), None) => Some(d.to_owned()),
+            (None, Some(m)) => Some(m.to_owned()),
+            (None, None) => None,
+        }
+    };
+    let detected_plan = payload
+        .get("detected_plan")
+        .and_then(Value::as_str)
+        .and_then(normalize_detected_browser_plan);
 
-    touch_browser_bridge_activity(workspace_root, model_name.as_deref());
+    let _claim_guard = BROWSER_CLAIM_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut st = Store::open_lightweight(workspace_root)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let tx = st
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    workcell::verify_active_task_lease(&tx, task_id, &lease)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&tx);
+    let existing_row: Option<(String, Option<String>, Option<String>)> = if has_exec_cols {
+        rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT status, execution_surface, execution_transport FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+    } else {
+        rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT status, NULL, NULL FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+    };
+    let Some((current_status, current_exec_surface, current_transport)) = existing_row else {
+        return Err(BrowserApiError::bad_request(format!(
+            "unknown delegated task '{task_id}'"
+        )));
+    };
+    let clean_transport = current_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(transport) = clean_transport {
+        if transport != "chrome_extension" {
+            return Err(BrowserApiError::conflict_already_claimed(format!(
+                "delegated task '{task_id}' is already claimed by transport '{transport}'"
+            )));
+        }
+    }
+
+    let existing_owner = active_browser_claim_owner(workspace_root, task_id);
+    let mut is_handoff = false;
+    if current_status != "queued" {
+        if let Some(ref owner) = existing_owner {
+            let same_owner = claimant_id.as_deref() == Some(owner.as_str());
+            let handoff_matches = handoff_from_claimant_id.as_deref() == Some(owner.as_str());
+            if handoff_matches {
+                is_handoff = true;
+            } else if !same_owner {
+                return Err(BrowserApiError::conflict_already_claimed(format!(
+                    "delegated task '{task_id}' is already claimed by active claimant '{owner}'"
+                )));
+            }
+        } else if clean_transport == Some("chrome_extension") {
+            return Err(BrowserApiError::conflict_already_claimed(format!(
+                "delegated task '{task_id}' is already running under chrome_extension"
+            )));
+        }
+    }
+
+    let view = workcell::claim_task_with_auth(&tx, Some(task_id), &lease, false)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let requested_surface = view.surface.trim().to_owned();
+    let effective_browser_surface = current_exec_surface
+        .as_deref()
+        .and_then(web_handoff::SurfaceTarget::from_surface_str)
+        .or_else(|| web_handoff::SurfaceTarget::from_surface_str(&view.surface))
+        .map(|target| target.surface_key().to_owned())
+        .unwrap_or_else(|| "gemini_web_tasks".to_owned());
+
+    if has_exec_cols {
+        let claimed_rows = tx
+            .execute(
+                "UPDATE delegated_tasks
+                 SET execution_surface = ?2,
+                     execution_transport = 'chrome_extension',
+                     updated = ?3
+                 WHERE task_id = ?1
+                   AND status IN ('queued', 'running', 'waiting_consultation')
+                   AND (execution_transport IS NULL OR TRIM(execution_transport) = '' OR TRIM(execution_transport) = 'chrome_extension')",
+                rusqlite::params![task_id, &effective_browser_surface, crate::neural::now()],
+            )
+            .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+        if claimed_rows == 0 {
+            return Err(BrowserApiError::conflict_already_claimed(format!(
+                "delegated task '{task_id}' is already claimed by another transport"
+            )));
+        }
+    }
+    if let Some(m_id) = model_id.as_deref().or(model_name.as_deref()) {
+        workcell::update_task_effective_model(&tx, task_id, m_id, model_name.as_deref());
+    }
+
+    tx.commit()
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    if let Some(ref cid) = claimant_id {
+        if current_status == "queued" || existing_owner.is_none() || is_handoff {
+            set_active_browser_claim(workspace_root, task_id, cid);
+        }
+    } else if current_status == "queued" {
+        clear_active_browser_claim(workspace_root, task_id);
+    }
+    drop(_claim_guard);
+
+    touch_browser_bridge_activity_with_plan(
+        workspace_root,
+        detected_model.as_deref(),
+        detected_plan,
+    );
 
     let prev = crate::neural::live::read_workcell(workspace_root, task_id);
     let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
@@ -3482,17 +5206,9 @@ fn handle_browser_claim(
     let prev_model = prev.as_ref().and_then(|p| p.workcell_model.clone());
     let prev_model_name = prev.as_ref().and_then(|p| p.workcell_model_name.clone());
 
-    let mut st = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    let view = st
-        .transaction(|tx| workcell::claim_task_with_auth(tx, Some(task_id), &lease, false))
-        .map_err(|e| e.to_string())?;
-    let claimed = serde_json::to_value(view).map_err(|e| e.to_string())?;
+    let claimed = serde_json::to_value(view)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
 
-    let surface = claimed
-        .get("surface")
-        .and_then(Value::as_str)
-        .unwrap_or("gemini_web_tasks")
-        .to_owned();
     let actor = claimed
         .get("actor")
         .and_then(Value::as_str)
@@ -3528,24 +5244,13 @@ fn handle_browser_claim(
     .and_then(|v| v.get("mode").and_then(Value::as_str).map(ToOwned::to_owned));
 
     let mode = mode_for_browser_surface(
-        &surface,
+        &effective_browser_surface,
         payload
             .get("mode")
             .or_else(|| payload.get("surface_mode"))
             .and_then(Value::as_str)
             .or(manifest_mode.as_deref()),
     );
-
-    workcell::update_task_execution_provenance(
-        &st.db,
-        task_id,
-        Some(&surface),
-        Some("chrome_extension"),
-        None,
-    );
-    if let Some(m_id) = model_id.as_deref().or(model_name.as_deref()) {
-        workcell::update_task_effective_model(&st.db, task_id, m_id, model_name.as_deref());
-    }
 
     let claim_banner = format!(
         "ACP · Gemini Browser ({mode}) claimed · launching session…"
@@ -3570,7 +5275,7 @@ fn handle_browser_claim(
     crate::neural::live::write_workcell_progress_with_model(
         workspace_root,
         task_id,
-        &surface,
+        &effective_browser_surface,
         prev_bytes.max(claim_banner.len() as u64),
         None,
         Some(merged_reasoning),
@@ -3581,8 +5286,8 @@ fn handle_browser_claim(
     crate::neural::live::write_workcell_execution_meta(
         workspace_root,
         task_id,
-        &surface,
-        Some(surface.clone()),
+        &effective_browser_surface,
+        Some(effective_browser_surface.clone()),
         Some("chrome_extension".to_owned()),
         None,
     );
@@ -3603,7 +5308,7 @@ fn handle_browser_claim(
     let bootstrap_prompt = web_handoff::format_browser_acp_bootstrap_prompt(
         task_id,
         &actor,
-        &surface,
+        &effective_browser_surface,
         &mode,
         model_name.as_deref().or(model_id.as_deref()),
         &workspace_files,
@@ -3611,10 +5316,19 @@ fn handle_browser_claim(
         expected_output.as_deref(),
     );
 
+    let response_requested_surface = if requested_surface.is_empty() {
+        effective_browser_surface.clone()
+    } else {
+        requested_surface
+    };
+
     Ok(json!({
         "ok": true,
         "task_id": task_id,
-        "surface": surface,
+        "surface": effective_browser_surface,
+        "requested_surface": response_requested_surface,
+        "execution_surface": effective_browser_surface,
+        "execution_transport": "chrome_extension",
         "mode": mode,
         "actor": actor,
         "mcp_url": format!("http://127.0.0.1:{port}/mcp"),
@@ -3645,18 +5359,55 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let detected_model = {
+        let dm = payload
+            .get("detected_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (dm, model_name.as_deref()) {
+            (Some(d), Some(m)) => {
+                if is_generic_browser_model(d) && !is_generic_browser_model(m) {
+                    Some(m.to_owned())
+                } else {
+                    Some(d.to_owned())
+                }
+            }
+            (Some(d), None) => Some(d.to_owned()),
+            (None, Some(m)) => Some(m.to_owned()),
+            (None, None) => None,
+        }
+    };
+    let detected_plan = payload
+        .get("detected_plan")
+        .and_then(Value::as_str)
+        .and_then(normalize_detected_browser_plan);
 
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    let row: Option<(String, String, String)> =
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&store.db);
+    let row: Option<(String, Option<String>, String, String)> = if has_exec_cols {
         rusqlite::OptionalExtension::optional(store.db.query_row(
-            "SELECT surface, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            "SELECT surface, execution_surface, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
             rusqlite::params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ))
-        .map_err(|e| e.to_string())?;
-    let Some((surface, status, stored_hash)) = row else {
+        .map_err(|e| e.to_string())?
+    } else {
+        rusqlite::OptionalExtension::optional(store.db.query_row(
+            "SELECT surface, NULL, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ))
+        .map_err(|e| e.to_string())?
+    };
+    let Some((surface, exec_surface, status, stored_hash)) = row else {
         return Err(format!("unknown delegated task '{task_id}'"));
     };
+    let effective_surface = exec_surface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(surface.as_str());
     if matches!(
         status.as_str(),
         "completed" | "cancelled" | "failed" | "uncertain"
@@ -3664,7 +5415,12 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         if !ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
             return Err("invalid lease token".to_owned());
         }
-        touch_browser_bridge_activity(workspace_root, model_name.as_deref());
+        clear_browser_task_runtime_state(workspace_root, task_id);
+        touch_browser_bridge_activity_with_plan(
+            workspace_root,
+            detected_model.as_deref(),
+            detected_plan,
+        );
         return Ok(json!({
             "ok": true,
             "ignored": true,
@@ -3675,7 +5431,12 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
     }
 
     workcell::verify_active_task_lease(&store.db, task_id, &lease).map_err(|e| e.to_string())?;
-    touch_browser_bridge_activity(workspace_root, model_name.as_deref());
+    workcell::renew_active_task_lease(&store.db, task_id, 600, 7200);
+    touch_browser_bridge_activity_with_plan(
+        workspace_root,
+        detected_model.as_deref(),
+        detected_plan,
+    );
 
     let delta = payload
         .get("delta")
@@ -3773,7 +5534,7 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         crate::neural::live::write_workcell_progress_with_model(
             workspace_root,
             task_id,
-            &surface,
+            effective_surface,
             stream_bytes,
             preview.clone(),
             reasoning.clone(),
@@ -3819,13 +5580,33 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
     }))
 }
 
-fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, String> {
+fn handle_browser_fail(
+    workspace_root: &Path,
+    port_opt: Option<u16>,
+    payload: &Value,
+) -> Result<Value, BrowserApiError> {
     let task_id = payload
         .get("task_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing task_id".to_owned())?;
+        .ok_or_else(|| BrowserApiError::bad_request("missing task_id"))?;
+    let claimant_id = payload
+        .get("claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let handoff_from_claimant_id = payload
+        .get("handoff_from_claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let no_failover = payload
+        .get("no_failover")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let error_summary = payload
         .get("error")
         .or_else(|| payload.get("reason"))
@@ -3835,43 +5616,106 @@ fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Browser workcell execution failed");
-    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
+    let partial_output = payload
+        .get("partial_output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)
+        .map_err(BrowserApiError::bad_request)?;
 
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
-    workcell::verify_active_task_lease(&store.db, task_id, &lease).map_err(|e| e.to_string())?;
-    let receipt = store
-        .transaction(|tx| {
-            workcell::fail_task_via_mcp_with_auth(tx, task_id, &lease, false, error_summary)
-        })
-        .map_err(|e| e.to_string())?;
+    let _claim_guard = BROWSER_CLAIM_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
-    let receipt_val = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
-    record_browser_acp_event(
-        workspace_root,
-        &receipt.task_id,
-        "task_failed",
-        Some(error_summary.to_owned()),
-        None,
-        None,
-        None,
-        Some("failed".to_owned()),
-        Some(receipt_val.clone()),
-    );
+    let mut store = Store::open_lightweight(workspace_root)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    workcell::verify_active_task_lease(&tx, task_id, &lease)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&tx);
+    let (current_exec_surface, current_transport): (Option<String>, Option<String>) =
+        if has_exec_cols {
+            rusqlite::OptionalExtension::optional(tx.query_row(
+                "SELECT execution_surface, execution_transport FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![task_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            ))
+            .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+    let clean_transport = current_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(transport) = clean_transport {
+        if transport != "chrome_extension" {
+            return Err(BrowserApiError::conflict(format!(
+                "cannot fail task '{task_id}': owned by transport '{transport}', not 'chrome_extension'"
+            )));
+        }
+    }
+
+    if let Some(owner) = active_browser_claim_owner(workspace_root, task_id) {
+        let owner_matches = claimant_id.as_deref() == Some(owner.as_str())
+            || handoff_from_claimant_id.as_deref() == Some(owner.as_str());
+        if !owner_matches {
+            let presented = claimant_id.as_deref().unwrap_or("<none>");
+            return Err(BrowserApiError::conflict(format!(
+                "cannot fail task '{task_id}': owned by active claimant '{owner}', not '{presented}'"
+            )));
+        }
+    }
+
+    let (work, actor, surface, brief_digest): (String, String, String, String) = tx
+        .query_row(
+            "SELECT work, actor, surface, brief_digest FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    let effective_surface = current_exec_surface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| surface.clone());
+
+    // Trip the persistent circuit breaker FIRST on safety/abuse signals so subsequent dispatches
+    // and failover surface selection observe the open breaker immediately.
     let trigger_cb = payload
         .get("unusual_traffic")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || is_browser_unusual_traffic_error(error_summary);
     let cb_until = if trigger_cb {
+        let default_cb = if is_severe_browser_safety_error(error_summary) {
+            SEVERE_BROWSER_CIRCUIT_BREAKER_SECS
+        } else {
+            default_browser_circuit_breaker_secs()
+        };
         let cb_secs = payload
             .get("cooldown_secs")
             .and_then(Value::as_u64)
-            .unwrap_or_else(default_browser_circuit_breaker_secs);
+            .unwrap_or(default_cb)
+            .clamp(
+                crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS,
+                SEVERE_BROWSER_CIRCUIT_BREAKER_SECS,
+            );
         let until = trigger_browser_circuit_breaker(workspace_root, cb_secs, error_summary);
         record_browser_acp_event(
             workspace_root,
-            &receipt.task_id,
+            task_id,
             "circuit_breaker_triggered",
             Some(error_summary.to_owned()),
             None,
@@ -3888,6 +5732,251 @@ fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, 
         None
     };
 
+    let failover_mcp_url = port_opt
+        .map(|p| format!("http://127.0.0.1:{p}/mcp"))
+        .or_else(|| active_workspace_mcp_url(workspace_root))
+        .or_else(|| discover_live_workspace_gateway(workspace_root).map(|ep| ep.mcp_url));
+    let is_browser_failover_eligible = workcell::is_gemini_browser_surface(&effective_surface)
+        || clean_transport == Some("chrome_extension");
+    let fallback_desc = if !no_failover && is_browser_failover_eligible && failover_mcp_url.is_some()
+    {
+        let mut exclude: Vec<&str> = Vec::with_capacity(2);
+        if !surface.trim().is_empty() {
+            exclude.push(surface.as_str());
+        }
+        if !effective_surface.trim().is_empty()
+            && !effective_surface.eq_ignore_ascii_case(&surface)
+        {
+            exclude.push(effective_surface.as_str());
+        }
+        workcell::select_fallback_acp_surface(&exclude, crate::fabric::now_unix_secs())
+    } else {
+        None
+    };
+
+    if let (Some(desc), Some(mcp_url)) = (fallback_desc, failover_mcp_url) {
+        let ts = crate::neural::now();
+        let cause = workcell::summarize_failover_cause(error_summary);
+        let failover_reason = format!(
+            "Browser extension failed ({cause}); failed over to {}",
+            desc.id
+        );
+        let changed = if has_exec_cols {
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET status = 'running',
+                     execution_surface = ?2,
+                     execution_transport = 'cli_acp_failover',
+                     failover_reason = ?3,
+                     revision = revision + 1,
+                     updated = ?4
+                 WHERE task_id = ?1
+                   AND status IN ('queued', 'running', 'waiting_consultation')",
+                rusqlite::params![task_id, &desc.id, &failover_reason, ts],
+            )
+            .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+        } else {
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET status = 'running', revision = revision + 1, updated = ?2
+                 WHERE task_id = ?1
+                   AND status IN ('queued', 'running', 'waiting_consultation')",
+                rusqlite::params![task_id, ts],
+            )
+            .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+        };
+        if changed > 0 {
+            let expired_consultations = tx
+                .execute(
+                    "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+                    rusqlite::params![task_id],
+                )
+                .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+            let failover_payload = json!({
+                "task_id": task_id,
+                "milestone": failover_reason,
+                "requested_surface": surface,
+                "execution_surface": desc.id,
+                "execution_transport": "cli_acp_failover",
+                "failover_reason": failover_reason,
+                "reported_at": ts,
+            });
+            if let Ok(payload_bytes) = serde_json::to_vec(&failover_payload) {
+                if let Ok(digest) =
+                    crate::neural::store::put_bytes(&tx, "application/json", &payload_bytes)
+                {
+                    let _ = tx.execute(
+                        "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                        rusqlite::params![
+                            &work,
+                            format!("workcell:{task_id}"),
+                            &actor,
+                            workcell::TASK_PROGRESS_EVENT_KIND,
+                            digest,
+                            ts,
+                        ],
+                    );
+                }
+            }
+
+            let brief_val: Value = rusqlite::OptionalExtension::optional(tx.query_row(
+                "SELECT bytes FROM objects WHERE digest = ?1",
+                rusqlite::params![&brief_digest],
+                |r| r.get::<_, Vec<u8>>(0),
+            ))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| json!({}));
+            let brief = brief_val
+                .get("brief")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let expected_output = brief_val
+                .get("expected_output")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let manifest_mode = std::fs::read(
+                workspace_root
+                    .join(".agents")
+                    .join("workcells")
+                    .join(format!("{task_id}.json")),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v| v.get("mode").and_then(Value::as_str).map(ToOwned::to_owned));
+            let mode = mode_for_browser_surface(&effective_surface, manifest_mode.as_deref());
+            let working_directory = workcell::resolve_authorized_task_workdir(
+                &tx,
+                Some(task_id),
+                &lease,
+                false,
+            )
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+
+            tx.commit()
+                .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+            drop(_claim_guard);
+
+            clear_browser_task_runtime_state(workspace_root, task_id);
+            record_browser_task_activity(workspace_root);
+            if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                let _ = reg.record_browser_pacing(
+                    workcell::browser_inter_task_cooldown_with_jitter_secs_in(Some(&reg)),
+                    crate::fabric::now_unix_secs(),
+                );
+            }
+            if expired_consultations > 0 {
+                notify_workspace_consultation(workspace_root);
+            }
+
+            let exec_surface_id = desc.id.clone();
+            let spec = workcell::BrowserFailoverSpec {
+                workspace_root: workspace_root.to_path_buf(),
+                working_directory,
+                task_id: task_id.to_owned(),
+                work,
+                actor,
+                requested_surface: surface,
+                mode,
+                brief,
+                expected_output,
+                lease_token: lease.clone(),
+                mcp_url,
+                fallback_desc: desc,
+                reason: failover_reason.clone(),
+                already_claimed_in_db: true,
+            };
+
+            if let Err(spawn_err) = workcell::spawn_browser_cli_acp_failover(spec) {
+                let combined_err =
+                    format!("{error_summary} (CLI ACP failover spawn failed: {spawn_err})");
+                let _ = Store::open_lightweight(workspace_root).and_then(|mut st| {
+                    st.transaction(|tx2| {
+                        workcell::fail_task_via_mcp_with_auth(
+                            tx2,
+                            task_id,
+                            &lease,
+                            false,
+                            &combined_err,
+                        )
+                    })
+                });
+                crate::neural::live::remove_workcell(workspace_root, task_id);
+                crate::neural::runner::notify_workspace_wakeup(workspace_root);
+                crate::neural::live::notify_studio_wakeup(workspace_root);
+                return Err(BrowserApiError::bad_request(combined_err));
+            }
+
+            record_browser_acp_event(
+                workspace_root,
+                task_id,
+                "task_failover",
+                Some(failover_reason.clone()),
+                None,
+                None,
+                None,
+                Some("failover_running".to_owned()),
+                Some(json!({
+                    "execution_surface": exec_surface_id,
+                    "execution_transport": "cli_acp_failover",
+                    "failover_reason": failover_reason,
+                })),
+            );
+            touch_browser_bridge_activity(workspace_root, None);
+            crate::neural::runner::notify_workspace_wakeup(workspace_root);
+            crate::neural::live::notify_studio_wakeup(workspace_root);
+
+            let mut resp = json!({
+                "ok": true,
+                "task_id": task_id,
+                "status": "failover_running",
+                "failed_over": true,
+                "execution_surface": exec_surface_id,
+                "execution_transport": "cli_acp_failover",
+                "failover_reason": failover_reason,
+            });
+            if let Some(until) = cb_until {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("circuit_breaker_until_unix".to_owned(), json!(until));
+                }
+            }
+            return Ok(resp);
+        }
+    }
+
+    let receipt = workcell::fail_task_with_partial_via_mcp_with_auth(
+        &tx,
+        task_id,
+        &lease,
+        false,
+        error_summary,
+        partial_output.as_deref(),
+    )
+    .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    tx.commit()
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    drop(_claim_guard);
+
+    clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
+    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    let receipt_val = serde_json::to_value(&receipt)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    record_browser_acp_event(
+        workspace_root,
+        &receipt.task_id,
+        "task_failed",
+        Some(error_summary.to_owned()),
+        None,
+        None,
+        None,
+        Some("failed".to_owned()),
+        Some(receipt_val.clone()),
+    );
+
     touch_browser_bridge_activity(workspace_root, None);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     crate::neural::live::notify_studio_wakeup(workspace_root);
@@ -3896,6 +5985,7 @@ fn handle_browser_fail(workspace_root: &Path, payload: &Value) -> Result<Value, 
         "ok": true,
         "task_id": receipt.task_id,
         "status": receipt.status,
+        "failed_over": false,
         "receipt": receipt_val,
     });
     if let Some(until) = cb_until {
@@ -3935,7 +6025,7 @@ async fn handle_browser_acp_tool(
 
     let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
 
-    if let Ok(store) = Store::open(workspace_root) {
+    if let Ok(store) = Store::open_lightweight(workspace_root) {
         if let Ok(Some((status, stored_hash))) = rusqlite::OptionalExtension::optional(
             store.db.query_row(
                 "SELECT status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
@@ -3950,6 +6040,7 @@ async fn handle_browser_acp_tool(
                 if !ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
                     return Err("invalid lease token".to_owned());
                 }
+                clear_browser_task_runtime_state(workspace_root, task_id);
                 touch_browser_bridge_activity(workspace_root, None);
                 return Ok(json!({
                     "ok": false,
@@ -3960,6 +6051,9 @@ async fn handle_browser_acp_tool(
                     "tool": tool,
                     "error": format!("task '{task_id}' is already in terminal state '{status}'"),
                 }));
+            }
+            if ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
+                workcell::renew_active_task_lease(&store.db, task_id, 600, 7200);
             }
         }
     }
@@ -4060,7 +6154,7 @@ async fn handle_browser_acp_tool(
 }
 
 fn handle_workcell_state(workspace_root: &Path) -> Result<Value, String> {
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let mut snapshot =
         workcell::list_tasks_and_consultations(&store.db, None).map_err(|e| e.to_string())?;
     if let Some(tasks) = snapshot.get_mut("tasks").and_then(Value::as_array_mut) {
@@ -4071,8 +6165,16 @@ fn handle_workcell_state(workspace_root: &Path) -> Result<Value, String> {
                 .map(ToOwned::to_owned)
             {
                 let surface = task
-                    .get("surface")
+                    .get("execution_surface")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        task.get("surface")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("gemini_web_tasks");
                 let mode = mode_for_browser_surface(
                     surface,
@@ -4113,9 +6215,11 @@ fn handle_workcell_envelope_submit(workspace_root: &Path, body: &[u8]) -> Result
             None => return Err("missing envelope_json or envelope".to_owned()),
         },
     };
-    let mut store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let mut store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let receipt = web_handoff::ingest_inbound_envelope(&mut store, &raw_envelope, lease_token)
         .map_err(|e| e.to_string())?;
+    workcell::signal_workcell_completed(&receipt.task_id);
+    clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
     crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
@@ -4421,7 +6525,7 @@ fn handle_workspace_list_tool(
     gateway_verified: bool,
     args: &Value,
 ) -> Result<Value, String> {
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let task_id = args.get("task_id").and_then(Value::as_str);
     let workdir = workcell::resolve_authorized_task_workdir(
         &store.db,
@@ -4481,7 +6585,7 @@ fn handle_workspace_search_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "query is required".to_owned())?;
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let task_id = args.get("task_id").and_then(Value::as_str);
     let workdir = workcell::resolve_authorized_task_workdir(
         &store.db,
@@ -4566,7 +6670,7 @@ fn handle_workspace_read_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .ok_or_else(|| "path is required".to_owned())?;
-    let store = Store::open(workspace_root).map_err(|e| e.to_string())?;
+    let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let task_id = args.get("task_id").and_then(Value::as_str);
     let workdir = workcell::resolve_authorized_task_workdir(
         &store.db,
@@ -4661,7 +6765,9 @@ fn http_reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "Error",
@@ -4958,6 +7064,9 @@ mod workspace_tools_tests {
 
     #[test]
     fn chrome_extension_origin_validator_and_browser_acp_bridge_loop_work() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(is_valid_chrome_extension_origin(
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
         ));
@@ -4970,7 +7079,9 @@ mod workspace_tools_tests {
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/path"
         ));
 
-        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let (tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
         let manifest_dir = state_dir.join(".agents").join("workcells");
         std::fs::create_dir_all(&manifest_dir).expect("create manifest dir");
         std::fs::write(
@@ -5200,7 +7311,12 @@ mod workspace_tools_tests {
 
     #[test]
     fn browser_bridge_status_persists_to_disk_with_60s_ttl() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
         let ws_live = tmp.path().join("ws_live");
         let ws_disk = tmp.path().join("ws_disk");
         let ws_stale = tmp.path().join("ws_stale");
@@ -5258,7 +7374,12 @@ mod workspace_tools_tests {
 
     #[test]
     fn browser_stream_verifies_lease_and_returns_terminal_abort() {
-        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
 
         let bad = handle_browser_stream(
             &state_dir,
@@ -5343,9 +7464,50 @@ mod workspace_tools_tests {
         assert_eq!(tool_abort["task_status"], "cancelled");
     }
 
+    struct ScopedTestEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedTestEnv {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
+
+        fn set<V: AsRef<std::ffi::OsStr>>(&mut self, key: &'static str, val: V) {
+            if !self.saved.iter().any(|(k, _)| *k == key) {
+                self.saved.push((key, std::env::var_os(key)));
+            }
+            std::env::set_var(key, val);
+        }
+
+        #[allow(dead_code)]
+        fn remove(&mut self, key: &'static str) {
+            if !self.saved.iter().any(|(k, _)| *k == key) {
+                self.saved.push((key, std::env::var_os(key)));
+            }
+            std::env::remove_var(key);
+        }
+    }
+
+    impl Drop for ScopedTestEnv {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.iter().rev() {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
     #[test]
     fn http_fail_cors_pna_oauth_basic_non_loopback_auth_and_heartbeat_work() {
-        let (_tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
         crate::neural::live::write_workcell_progress(
             &state_dir,
             &task_id,
@@ -5460,6 +7622,7 @@ mod workspace_tools_tests {
         let fail_body = json!({
             "task_id": task_id,
             "lease_token": lease_token,
+            "no_failover": true,
             "error": "Gemini tab crashed mid-turn"
         })
         .to_string();
@@ -5592,7 +7755,12 @@ mod workspace_tools_tests {
 
     #[test]
     fn circuit_breaker_persists_across_disk_reload_heartbeats_and_http_cooldown_route() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
         let ws = tmp.path().join("ws_cb");
         std::fs::create_dir_all(&ws).expect("ws_cb");
 
@@ -5661,6 +7829,7 @@ mod workspace_tools_tests {
         let after_clear = browser_bridge_status(&ws);
         assert_eq!(after_clear.circuit_breaker_until_unix, 0);
         assert!(after_clear.circuit_breaker_reason.is_none());
+        assert!(after_clear.circuit_breaker_cleared_at_unix > 0);
         assert!(after_clear.connected);
         assert!(after_clear.last_browser_task_unix > 0);
 
@@ -5711,7 +7880,8 @@ mod workspace_tools_tests {
         let st_val: Value = serde_json::from_str(&body).expect("status json");
         assert_eq!(st_val["circuit_breaker_until_unix"], cd_until);
         assert_eq!(st_val["circuit_breaker_reason"], "reCAPTCHA gate triggered");
-        assert!(st_val["max_browser_concurrency"].as_u64().unwrap_or(0) >= 1);
+        assert!(st_val["browser_budget"].is_object());
+        assert_eq!(st_val["max_browser_concurrency"], 1);
 
         let hb_req = json!({ "bridge_id": "ext-http-cb", "active_gemini_tabs": 1 }).to_string();
         let (st, _, body) = raw_http_request(
@@ -5725,7 +7895,35 @@ mod workspace_tools_tests {
         let hb_val: Value = serde_json::from_str(&body).expect("hb json");
         assert_eq!(hb_val["circuit_breaker_until_unix"], cd_until);
         assert_eq!(hb_val["circuit_breaker_reason"], "reCAPTCHA gate triggered");
-        assert!(hb_val["max_browser_concurrency"].as_u64().unwrap_or(0) >= 1);
+        assert!(hb_val["browser_budget"].is_object());
+        assert_eq!(hb_val["max_browser_concurrency"], 1);
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let st_after_hb: Value = serde_json::from_str(&body).expect("status after hb json");
+        assert_eq!(st_after_hb["bridge"]["connected"], true);
+        assert_eq!(st_after_hb["bridge"]["active_gemini_tabs"], 1);
+        assert_eq!(
+            st_after_hb["bridge"]["circuit_breaker_until_unix"],
+            st_after_hb["circuit_breaker_until_unix"]
+        );
+
+        // Chrome 142+ Local Network Access preflight header must emit PNA allow header.
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "OPTIONS /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-ai-personas-bridge\r\nAccess-Control-Request-Local-Network: true\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 204);
+        assert!(
+            hdrs.to_ascii_lowercase()
+                .contains("access-control-allow-private-network: true"),
+            "expected PNA allow header for Chrome 142+ LNA preflight, got: {hdrs}"
+        );
 
         let clr_body = json!({ "clear": true }).to_string();
         let (st, _, body) = raw_http_request(
@@ -5739,12 +7937,14 @@ mod workspace_tools_tests {
         let clr_val: Value = serde_json::from_str(&body).expect("clear json");
         assert_eq!(clr_val["ok"], true);
         assert_eq!(clr_val["circuit_breaker_until_unix"], 0);
+        assert!(clr_val["circuit_breaker_cleared_at_unix"].as_i64().unwrap_or(0) > 0);
         assert!(browser_circuit_breaker_state(&state_dir).is_none());
 
         // POST /workcell/api/fail with unusual traffic reason automatically triggers circuit breaker
         let fail_body = json!({
             "task_id": task_id,
             "lease_token": lease_token,
+            "no_failover": true,
             "error": "Our systems have detected unusual traffic from your computer network (/sorry)"
         })
         .to_string();
@@ -5766,13 +7966,19 @@ mod workspace_tools_tests {
 
     #[test]
     fn collect_pending_browser_tasks_enforces_circuit_breaker_and_bounded_slots() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_browser_max_concurrency(None), 1);
         assert_eq!(parse_browser_max_concurrency(Some("0")), 1);
-        assert_eq!(parse_browser_max_concurrency(Some("2")), 2);
-        assert_eq!(parse_browser_max_concurrency(Some("9")), 3);
+        assert_eq!(parse_browser_max_concurrency(Some("2")), 1);
+        assert_eq!(parse_browser_max_concurrency(Some("9")), 1);
         assert_eq!(parse_browser_max_concurrency(Some("bad")), 1);
 
         let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", &fabric_db);
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).expect("state_dir");
 
@@ -5875,5 +8081,2836 @@ mod workspace_tools_tests {
         let next_pending = collect_pending_browser_tasks(&state_dir).expect("collect next");
         assert_eq!(next_pending.len(), 1);
         assert_eq!(next_pending[0]["task_id"], tid2);
+
+        // Exhausting the 6/hr browser budget in fabric.sqlite suppresses pending dispatch
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+        let now_u = crate::fabric::now_unix_secs();
+        for i in 0..6 {
+            reg.record_browser_dispatch(&format!("wc_cap_{i}"), now_u.saturating_sub(120 + i))
+                .expect("record dispatch");
+        }
+        let budget_blocked =
+            collect_pending_browser_tasks(&state_dir).expect("collect when budget exhausted");
+        assert!(
+            budget_blocked.is_empty(),
+            "must return empty when 6/hr browser budget is exhausted: {budget_blocked:?}"
+        );
+    }
+
+    #[test]
+    fn bridge_status_counts_running_and_queued_browser_tasks_accurately() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid_browser = String::new();
+        let mut lease_browser = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_status" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_st', 'w_status', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r1 = workcell::dispatch_task(
+                tx,
+                "w_status",
+                "maya",
+                "inv_st",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Active browser task".to_owned()),
+                    brief: "Run in Gemini browser".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r_failover = workcell::dispatch_task(
+                tx,
+                "w_status",
+                "alex",
+                "inv_st",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("CLI failover task".to_owned()),
+                    brief: "Must not count as active browser task".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id=?1",
+                rusqlite::params![&r1.task_id],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='running', execution_transport='cli_acp_failover' WHERE task_id=?1",
+                rusqlite::params![&r_failover.task_id],
+            )?;
+            tid_browser = r1.task_id;
+            lease_browser = r1.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_status_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        assert_eq!(count_active_browser_tasks(&state_dir), (1, 0));
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let status_queued: Value = serde_json::from_str(&body).expect("status json");
+        assert_eq!(status_queued["active_browser_tasks"], 1);
+        assert_eq!(status_queued["queued_browser_tasks"], 1);
+        assert_eq!(status_queued["running_browser_tasks"], 0);
+
+        let claim = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_browser,
+                "lease_token": lease_browser,
+                "claimant_id": "tab-status-1"
+            }),
+        )
+        .expect("claim succeeds");
+        assert_eq!(claim["ok"], true);
+
+        assert_eq!(count_active_browser_tasks(&state_dir), (0, 1));
+        assert!(
+            collect_pending_browser_tasks(&state_dir)
+                .expect("collect pending")
+                .is_empty(),
+            "slot gating for pending_tasks must remain unchanged while task is running"
+        );
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let status_running: Value = serde_json::from_str(&body).expect("status running json");
+        assert!(status_running["active_browser_tasks"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(status_running["active_browser_tasks"], 1);
+        assert_eq!(status_running["running_browser_tasks"], 1);
+        assert_eq!(status_running["queued_browser_tasks"], 0);
+
+        let complete_body = json!({
+            "task_id": tid_browser,
+            "lease_token": lease_browser,
+            "summary": "Finished browser workcell task",
+            "artifacts": []
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/complete HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{complete_body}",
+                complete_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "complete body: {body}");
+
+        assert_eq!(count_active_browser_tasks(&state_dir), (0, 0));
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let status_done: Value = serde_json::from_str(&body).expect("status done json");
+        assert_eq!(status_done["active_browser_tasks"], 0);
+        assert_eq!(status_done["running_browser_tasks"], 0);
+        assert_eq!(status_done["queued_browser_tasks"], 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn browser_claim_guard_rejects_duplicate_claimant_allows_same_or_handoff_and_guards_fail() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid_ext = String::new();
+        let mut lease_ext = String::new();
+        let mut tid_ho = String::new();
+        let mut lease_ho = String::new();
+        let mut tid_cdp = String::new();
+        let mut lease_cdp = String::new();
+        let mut tid_fo = String::new();
+        let mut lease_fo = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_claim_guard" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_cg', 'w_claim_guard', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let mk_input = |title: &str| workcell::WorkcellDispatchInput {
+                surface: "gemini_web_tasks".to_owned(),
+                title: Some(title.to_owned()),
+                brief: format!("Brief for {title}"),
+                expected_output: None,
+                lease_ttl_secs: Some(600),
+                confidential_workspace: false,
+                mode: Some("task".to_owned()),
+                model: None,
+                parent_task_id: None,
+            };
+            let r_ext = workcell::dispatch_task(
+                tx,
+                "w_claim_guard",
+                "maya",
+                "inv_cg",
+                None,
+                &mk_input("ext task"),
+            )?;
+            let r_ho = workcell::dispatch_task(
+                tx,
+                "w_claim_guard",
+                "maya",
+                "inv_cg",
+                None,
+                &mk_input("handoff fail task"),
+            )?;
+            let r_cdp = workcell::dispatch_task(
+                tx,
+                "w_claim_guard",
+                "maya",
+                "inv_cg",
+                None,
+                &mk_input("cdp task"),
+            )?;
+            let r_fo = workcell::dispatch_task(
+                tx,
+                "w_claim_guard",
+                "maya",
+                "inv_cg",
+                None,
+                &mk_input("failover task"),
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id=?1",
+                rusqlite::params![&r_ext.task_id],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id=?1",
+                rusqlite::params![&r_ho.task_id],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='running', execution_transport='chrome_cdp' WHERE task_id=?1",
+                rusqlite::params![&r_cdp.task_id],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='running', execution_transport='cli_acp_failover' WHERE task_id=?1",
+                rusqlite::params![&r_fo.task_id],
+            )?;
+            tid_ext = r_ext.task_id;
+            lease_ext = r_ext.lease_token;
+            tid_ho = r_ho.task_id;
+            lease_ho = r_ho.lease_token;
+            tid_cdp = r_cdp.task_id;
+            lease_cdp = r_cdp.lease_token;
+            tid_fo = r_fo.task_id;
+            lease_fo = r_fo.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_cg_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. First claim succeeds and records tab-1 as owner
+        let first = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-1"
+            }),
+        )
+        .expect("first claim should succeed");
+        assert_eq!(first["ok"], true);
+        assert_eq!(
+            active_browser_claim_owner(&state_dir, &tid_ext).as_deref(),
+            Some("tab-1")
+        );
+
+        // 2. Duplicate claim with different claimant_id returns 409 already_claimed without clobbering owner
+        let dup = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-2"
+            }),
+        )
+        .expect_err("duplicate claimant must be rejected");
+        assert_eq!(dup.status, 409);
+        assert_eq!(dup.body["ok"], false);
+        assert_eq!(dup.body["already_claimed"], true);
+        assert_eq!(dup.body["conflict"], true);
+        assert_eq!(
+            active_browser_claim_owner(&state_dir, &tid_ext).as_deref(),
+            Some("tab-1")
+        );
+
+        // Also verify HTTP 409 over POST /workcell/api/claim
+        let dup_http = json!({
+            "task_id": tid_ext,
+            "lease_token": lease_ext,
+            "claimant_id": "tab-2"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/claim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dup_http}",
+                dup_http.len()
+            ),
+        );
+        assert_eq!(st, 409);
+        let dup_val: Value = serde_json::from_str(&body).expect("409 json");
+        assert_eq!(dup_val["already_claimed"], true);
+        assert_eq!(dup_val["conflict"], true);
+
+        // 3. Same claimant_id idempotent re-claim succeeds
+        let same = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-1"
+            }),
+        )
+        .expect("same claimant re-claim should succeed");
+        assert_eq!(same["ok"], true);
+
+        // 4. Legitimate handoff from tab-1 to tab-3 succeeds and transfers ownership
+        let handoff = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-3",
+                "handoff_from_claimant_id": "tab-1"
+            }),
+        )
+        .expect("matching handoff should succeed");
+        assert_eq!(handoff["ok"], true);
+        assert_eq!(
+            active_browser_claim_owner(&state_dir, &tid_ext).as_deref(),
+            Some("tab-3")
+        );
+
+        // 5. Cross-claimant handle_browser_fail from old owner tab-1 returns 409 without failing live task
+        let bad_fail = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-1",
+                "error": "stale parent tab closed"
+            }),
+        )
+        .expect_err("cross-claimant fail must return 409");
+        assert_eq!(bad_fail.status, 409);
+        assert_eq!(bad_fail.body["conflict"], true);
+
+        // 5b. Omitting claimant_id when an active owner exists must also return 409
+        let no_claimant_fail = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "error": "omitted claimant_id attempt"
+            }),
+        )
+        .expect_err("omitted claimant_id fail must return 409 when active owner exists");
+        assert_eq!(no_claimant_fail.status, 409);
+        assert_eq!(no_claimant_fail.body["conflict"], true);
+
+        let fail_http = json!({
+            "task_id": tid_ext,
+            "lease_token": lease_ext,
+            "claimant_id": "tab-1",
+            "error": "stale parent tab closed"
+        })
+        .to_string();
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{fail_http}",
+                fail_http.len()
+            ),
+        );
+        assert_eq!(st, 409);
+
+        let store_check = Store::open(&state_dir).expect("open store");
+        let live_status: String = store_check
+            .db
+            .query_row(
+                "SELECT status FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![&tid_ext],
+                |r| r.get(0),
+            )
+            .expect("query status");
+        assert_eq!(live_status, "running");
+
+        // 6. Active owner tab-3 failing succeeds and clears active_claims
+        let owner_fail = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_ext,
+                "lease_token": lease_ext,
+                "claimant_id": "tab-3",
+                "no_failover": true,
+                "error": "real owner failure"
+            }),
+        )
+        .expect("real owner fail should succeed");
+        assert_eq!(owner_fail["ok"], true);
+        assert_eq!(owner_fail["status"], "failed");
+        assert!(active_browser_claim_owner(&state_dir, &tid_ext).is_none());
+
+        // 6b. Child tab failing before calling /claim succeeds when handoff_from_claimant_id matches active owner
+        handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": tid_ho,
+                "lease_token": lease_ho,
+                "claimant_id": "ext-1:tab:1"
+            }),
+        )
+        .expect("parent claim should succeed");
+        let bad_ho_fail = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_ho,
+                "lease_token": lease_ho,
+                "claimant_id": "ext-1:tab:2",
+                "handoff_from_claimant_id": "ext-1:tab:999",
+                "error": "mismatched handoff parent"
+            }),
+        )
+        .expect_err("mismatched handoff_from_claimant_id must return 409");
+        assert_eq!(bad_ho_fail.status, 409);
+        let child_ho_fail = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_ho,
+                "lease_token": lease_ho,
+                "claimant_id": "ext-1:tab:2",
+                "handoff_from_claimant_id": "ext-1:tab:1",
+                "no_failover": true,
+                "error": "notebook child tab closed before claim"
+            }),
+        )
+        .expect("matching handoff_from_claimant_id fail should succeed");
+        assert_eq!(child_ho_fail["ok"], true);
+        assert_eq!(child_ho_fail["status"], "failed");
+        assert!(active_browser_claim_owner(&state_dir, &tid_ho).is_none());
+
+        // 7. chrome_cdp and cli_acp_failover tasks return 409 without clobbering execution_transport
+        for (tid, lease, expected_transport) in [
+            (&tid_cdp, &lease_cdp, "chrome_cdp"),
+            (&tid_fo, &lease_fo, "cli_acp_failover"),
+        ] {
+            let conflict = handle_browser_claim(
+                &state_dir,
+                port,
+                &json!({
+                    "task_id": tid,
+                    "lease_token": lease,
+                    "claimant_id": "tab-hijack"
+                }),
+            )
+            .expect_err("non-extension transport must reject browser claim with 409");
+            assert_eq!(conflict.status, 409);
+            assert_eq!(conflict.body["already_claimed"], true);
+            assert_eq!(conflict.body["conflict"], true);
+            let db_transport: Option<String> = store_check
+                .db
+                .query_row(
+                    "SELECT execution_transport FROM delegated_tasks WHERE task_id = ?1",
+                    rusqlite::params![tid],
+                    |r| r.get(0),
+                )
+                .expect("query transport");
+            assert_eq!(db_transport.as_deref(), Some(expected_transport));
+
+            let fail_conflict = handle_browser_fail(
+                &state_dir,
+                None,
+                &json!({
+                    "task_id": tid,
+                    "lease_token": lease,
+                    "claimant_id": "tab-stale",
+                    "error": "stale browser tab attempting to fail failover/cdp task"
+                }),
+            )
+            .expect_err("non-extension transport must reject browser fail with 409");
+            assert_eq!(fail_conflict.status, 409);
+            assert_eq!(fail_conflict.body["conflict"], true);
+            let db_status: String = store_check
+                .db
+                .query_row(
+                    "SELECT status FROM delegated_tasks WHERE task_id = ?1",
+                    rusqlite::params![tid],
+                    |r| r.get(0),
+                )
+                .expect("query status");
+            assert_eq!(db_status, "running");
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn heartbeat_filters_stale_sessions_and_prunes_on_complete_and_disconnect() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid_live = String::new();
+        let mut lease_live = String::new();
+        let mut tid_done = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_hb_filter" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_hbf', 'w_hb_filter', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r_live = workcell::dispatch_task(
+                tx,
+                "w_hb_filter",
+                "maya",
+                "inv_hbf",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Live task".to_owned()),
+                    brief: "Active streaming session".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r_done = workcell::dispatch_task(
+                tx,
+                "w_hb_filter",
+                "alex",
+                "inv_hbf",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Completed task".to_owned()),
+                    brief: "Already completed".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='completed' WHERE task_id=?1",
+                rusqlite::params![&r_done.task_id],
+            )?;
+            tid_live = r_live.task_id;
+            lease_live = r_live.lease_token;
+            tid_done = r_done.task_id;
+            Ok(())
+        })
+        .expect("create store");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_hbf_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        let hb_body = json!({
+            "bridge_id": "ext-filter-test",
+            "active_gemini_tabs": 2,
+            "active_sessions": [
+                { "task_id": tid_live, "mode": "task", "phase": "streaming" },
+                { "task_id": tid_live, "mode": "task", "phase": "cancelled" },
+                { "task_id": tid_live, "mode": "task", "phase": "tool:personas_complete_task" },
+                { "task_id": tid_done, "mode": "task", "phase": "streaming" }
+            ]
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_body}",
+                hb_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "hb body: {body}");
+        let hb_val: Value = serde_json::from_str(&body).expect("hb json");
+
+        let cancelled = hb_val["cancelled_tasks"]
+            .as_array()
+            .expect("cancelled_tasks array");
+        assert!(
+            cancelled
+                .iter()
+                .any(|c| c["task_id"] == tid_done && c["status"] == "completed"),
+            "terminal incoming sessions must still be reported in cancelled_tasks: {cancelled:?}"
+        );
+
+        let stored = browser_bridge_status(&state_dir);
+        assert_eq!(
+            stored.active_sessions.len(),
+            1,
+            "only active non-terminal sessions should be stored: {:?}",
+            stored.active_sessions
+        );
+        assert_eq!(stored.active_sessions[0].task_id, tid_live);
+        assert_eq!(stored.active_sessions[0].phase, "streaming");
+
+        // TOCTOU tombstone guard: a task cleared in runtime state must not resurrect via a
+        // stale heartbeat even while SQLite still shows it open, unless freshly re-claimed.
+        clear_browser_task_runtime_state(&state_dir, &tid_live);
+        let stale_hb = update_browser_bridge_heartbeat(
+            &state_dir,
+            &json!({
+                "bridge_id": "ext-filter-test",
+                "active_gemini_tabs": 2,
+                "active_sessions": [
+                    { "task_id": tid_live, "mode": "task", "phase": "streaming" }
+                ]
+            }),
+        );
+        assert!(
+            stale_hb.active_sessions.is_empty(),
+            "recently cleared task must not resurrect as a ghost session: {:?}",
+            stale_hb.active_sessions
+        );
+        set_active_browser_claim(&state_dir, &tid_live, "tab-reclaim");
+        let reclaimed_hb = update_browser_bridge_heartbeat(
+            &state_dir,
+            &json!({
+                "bridge_id": "ext-filter-test",
+                "active_gemini_tabs": 2,
+                "active_sessions": [
+                    { "task_id": tid_live, "mode": "task", "phase": "streaming" }
+                ]
+            }),
+        );
+        assert_eq!(reclaimed_hb.active_sessions.len(), 1);
+        assert_eq!(reclaimed_hb.active_sessions[0].task_id, tid_live);
+
+        // Completing tid_live immediately prunes it from active_sessions
+        let comp_body = json!({
+            "task_id": tid_live,
+            "lease_token": lease_live,
+            "summary": "Done",
+            "artifacts": []
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/complete HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{comp_body}",
+                comp_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "complete body: {body}");
+        assert!(
+            browser_bridge_status(&state_dir).active_sessions.is_empty(),
+            "completed task must be immediately pruned from active_sessions"
+        );
+
+        // Disconnected status clears stale active_sessions and zeroes active_gemini_tabs
+        let ws_disc = tmp.path().join("ws_disc");
+        std::fs::create_dir_all(&ws_disc).expect("ws_disc");
+        let stale_status = BrowserBridgeStatus {
+            connected: true,
+            active_gemini_tabs: 4,
+            last_heartbeat_unix: crate::neural::now() - 180,
+            active_sessions: vec![BrowserAcpSessionInfo {
+                task_id: tid_live.clone(),
+                mode: "task".to_owned(),
+                phase: "streaming".to_owned(),
+                model_name: None,
+                tab_url: None,
+                stream_bytes: 12,
+            }],
+            ..BrowserBridgeStatus::default()
+        };
+        persist_browser_bridge_status(&canonical_workspace_key(&ws_disc), &stale_status);
+        let disc = browser_bridge_status(&ws_disc);
+        assert!(!disc.connected);
+        assert_eq!(disc.active_gemini_tabs, 0);
+        assert!(disc.active_sessions.is_empty());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn gateway_meta_cleaned_on_drop_and_stale_file_unlinked_on_rediscovery() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws_meta_cleanup");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let canon = canonical_workspace_key(&ws);
+        let meta_path = canon.join(".agents").join("mcp_gateway.json");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        {
+            let handle = rt
+                .block_on(spawn_mcp_gateway(
+                    0,
+                    McpGatewayConfig {
+                        workspace_root: ws.clone(),
+                        public_base_url: None,
+                        allowed_public_hosts: Vec::new(),
+                        bootstrap_bearer_token: Some("ap_boot_drop_test".to_owned()),
+                    },
+                ))
+                .expect("spawn gateway");
+            let ep = endpoint_for_port(&canon, handle.port(), "ap_boot_drop_test");
+            write_workspace_gateway_meta(&canon, &ep).expect("write gateway meta");
+            assert!(meta_path.is_file());
+        }
+        assert!(
+            !meta_path.exists(),
+            "Drop on McpGatewayHandle must remove owned mcp_gateway.json"
+        );
+
+        // ABA double-cleanup guard: after explicit shutdown(), Drop must be a strict no-op
+        // and never clobber a rebound gateway's mcp_gateway.json on the same port.
+        {
+            let handle = rt
+                .block_on(spawn_mcp_gateway(
+                    0,
+                    McpGatewayConfig {
+                        workspace_root: ws.clone(),
+                        public_base_url: None,
+                        allowed_public_hosts: Vec::new(),
+                        bootstrap_bearer_token: Some("ap_boot_aba_test".to_owned()),
+                    },
+                ))
+                .expect("spawn aba gateway");
+            let ep = endpoint_for_port(&canon, handle.port(), "ap_boot_aba_test");
+            write_workspace_gateway_meta(&canon, &ep).expect("write aba meta");
+            handle.shutdown();
+            assert!(!meta_path.exists(), "explicit shutdown must clean meta");
+            write_workspace_gateway_meta(&canon, &ep).expect("rewrite meta for rebound gateway");
+            drop(handle);
+        }
+        assert!(
+            meta_path.is_file(),
+            "Drop after shutdown() must not clobber rebound mcp_gateway.json"
+        );
+        let _ = std::fs::remove_file(&meta_path);
+
+        let dead_port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind temp port");
+            l.local_addr().expect("addr").port()
+        };
+        std::fs::create_dir_all(canon.join(".agents")).expect("agents dir");
+        std::fs::write(
+            &meta_path,
+            json!({
+                "port": dead_port,
+                "pid": 999_999_999u64,
+                "workspace_root": canon.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("write foreign stale meta");
+        {
+            let _other_handle = rt
+                .block_on(spawn_mcp_gateway(
+                    0,
+                    McpGatewayConfig {
+                        workspace_root: ws.clone(),
+                        public_base_url: None,
+                        allowed_public_hosts: Vec::new(),
+                        bootstrap_bearer_token: Some("ap_boot_foreign_test".to_owned()),
+                    },
+                ))
+                .expect("spawn second gateway");
+        }
+        assert!(
+            meta_path.is_file(),
+            "Drop must NOT delete mcp_gateway.json owned by another pid/port"
+        );
+
+        assert!(discover_live_workspace_gateway(&ws).is_none());
+        assert!(
+            !meta_path.exists(),
+            "discover_live_workspace_gateway must unlink stale mcp_gateway.json pointing to a dead port"
+        );
+    }
+
+    #[test]
+    fn shutdown_workspace_mcp_gateway_unregisters_cleans_meta_and_releases_port() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws_shutdown");
+        std::fs::create_dir_all(&ws).expect("ws");
+
+        let ep = ensure_workspace_mcp_gateway(&ws).expect("ensure gateway");
+        assert!(ep.gateway_meta_path.is_file());
+        assert_eq!(active_workspace_mcp_url(&ws), Some(ep.mcp_url.clone()));
+
+        shutdown_workspace_mcp_gateway(&ws);
+        assert!(
+            active_workspace_mcp_url(&ws).is_none(),
+            "shutdown_workspace_mcp_gateway must remove entry from WORKSPACE_MCP_GATEWAYS"
+        );
+        assert!(
+            !ep.gateway_meta_path.exists(),
+            "shutdown_workspace_mcp_gateway must clean up .agents/mcp_gateway.json"
+        );
+
+        let mut released = false;
+        for _ in 0..50 {
+            if probe_workspace_mcp_gateway(ep.port, &ws).is_none() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            released,
+            "shutdown_workspace_mcp_gateway must release the listening port"
+        );
+
+        // Second call must be a safe, deadlock-free no-op.
+        shutdown_workspace_mcp_gateway(&ws);
+    }
+
+    #[test]
+    fn probe_chrome_cdp_version_queries_http_json_version_for_ws_urls() {
+        use std::io::{Read as _, Write as _};
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"Browser":"Chrome/159.0.0.0","Protocol-Version":"1.3"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let version = probe_chrome_cdp_version(&format!(
+            "ws://127.0.0.1:{port}/devtools/browser/test-id"
+        ));
+        assert_eq!(version.as_deref(), Some("Chrome/159.0.0.0"));
+        let _ = server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_extension_fail_atomically_triggers_cli_acp_failover() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let workdir = tmp.path().join("project");
+        let mock_bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        std::fs::create_dir_all(&mock_bin_dir).expect("mock_bin_dir");
+
+        let mock_gemini = mock_bin_dir.join("gemini");
+        std::fs::write(
+            &mock_gemini,
+            "#!/bin/sh\nwhile IFS= read -r _line; do :; done\n",
+        )
+        .expect("write mock gemini");
+        std::fs::set_permissions(&mock_gemini, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock gemini");
+
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        env.set(
+            "AI_PERSONAS_CUSTOM_ACP_AGENTS",
+            tmp.path().join("no_custom_acp_agents.json"),
+        );
+        env.set("PATH", &mock_bin_dir);
+        env.set("GEMINI_CLI_BIN", &mock_gemini);
+        env.remove("AGY_BIN");
+        env.remove("CODEX_BIN");
+        env.remove("OPENCODE_BIN");
+        env.remove("CLAUDE_BIN");
+
+        let mut task_id = String::new();
+        let mut lease_token = String::new();
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        let mut store = Store::create(&state_dir, |tx| {
+            crate::neural::store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str }),
+                None,
+            )?;
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_ext_fo" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_fo', 'w_ext_fo', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r = workcell::dispatch_task(
+                tx,
+                "w_ext_fo",
+                "maya",
+                "inv_fo",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Browser failover test".to_owned()),
+                    brief: "Verify extension fail atomically transitions to CLI ACP".to_owned(),
+                    expected_output: Some("Summary".to_owned()),
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id=?1",
+                rusqlite::params![&r.task_id],
+            )?;
+            task_id = r.task_id;
+            lease_token = r.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_fo_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        let claim = handle_browser_claim(
+            &state_dir,
+            port,
+            &json!({
+                "task_id": task_id,
+                "lease_token": lease_token,
+                "claimant_id": "tab-fo-1"
+            }),
+        )
+        .expect("claim browser task");
+        assert_eq!(claim["ok"], true);
+
+        // Insert a pending consultation to verify atomic expiry on failover
+        let consult_id = store
+            .transaction(|tx| {
+                let (cid, _) = workcell::open_consultation(
+                    tx,
+                    &task_id,
+                    &lease_token,
+                    "maya",
+                    "Need confirmation?",
+                    &[],
+                )?;
+                Ok(cid)
+            })
+            .expect("request consultation");
+
+        let fail_body = json!({
+            "task_id": task_id,
+            "lease_token": lease_token,
+            "claimant_id": "tab-fo-1",
+            "error": "Our systems have detected unusual traffic from your computer network (/sorry)"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{fail_body}",
+                fail_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "POST /workcell/api/fail failover body: {body}");
+        let val: Value = serde_json::from_str(&body).expect("failover json");
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["status"], "failover_running");
+        assert_eq!(val["failed_over"], true);
+        assert_eq!(val["execution_surface"], "gemini_cli");
+        assert_eq!(val["execution_transport"], "cli_acp_failover");
+        assert!(
+            val["failover_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("gemini_cli")),
+            "expected failover_reason mentioning gemini_cli, got: {val}"
+        );
+        assert!(
+            val["circuit_breaker_until_unix"].as_i64().unwrap_or(0) > crate::neural::now(),
+            "safety signal must trip persistent circuit breaker before failover: {val}"
+        );
+        assert!(browser_circuit_breaker_state(&state_dir).is_some());
+        assert!(active_browser_claim_owner(&state_dir, &task_id).is_none());
+
+        let (db_surface, db_transport, db_reason): (Option<String>, Option<String>, Option<String>) =
+            store
+                .db
+                .query_row(
+                    "SELECT execution_surface, execution_transport, failover_reason
+                     FROM delegated_tasks WHERE task_id = ?1",
+                    rusqlite::params![&task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .expect("query failover row");
+        assert_eq!(db_surface.as_deref(), Some("gemini_cli"));
+        assert_eq!(db_transport.as_deref(), Some("cli_acp_failover"));
+        assert!(db_reason.as_deref().is_some_and(|r| r.contains("gemini_cli")));
+
+        let consult_status: String = store
+            .db
+            .query_row(
+                "SELECT status FROM delegated_consultations WHERE consultation_id = ?1",
+                rusqlite::params![&consult_id],
+                |r| r.get(0),
+            )
+            .expect("query consultation status");
+        assert_eq!(consult_status, "expired");
+
+        let _ = workcell::shutdown_active_workcells(Some(&mut store), &state_dir, "test cleanup");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn detected_plan_heartbeat_ingestion_persists_without_clobbering_active_limits() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", &fabric_db);
+        let ws = tmp.path().join("ws_plan");
+        std::fs::create_dir_all(&ws).expect("ws_plan");
+
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini Ultra · 3.1 Pro"),
+            Some("ultra")
+        );
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini Advanced"),
+            Some("advanced")
+        );
+        assert_eq!(normalize_detected_browser_plan("Gemini 3.1 Pro"), Some("pro"));
+        assert_eq!(normalize_detected_browser_plan("Google AI Pro"), Some("pro"));
+        assert_eq!(normalize_detected_browser_plan("free"), Some("standard"));
+        assert_eq!(normalize_detected_browser_plan("standard"), Some("standard"));
+        assert_eq!(normalize_detected_browser_plan("Gemini 2.5 Flash"), None);
+        assert_eq!(
+            infer_browser_plan_from_model("Gemini Ultra · 3.1 Pro"),
+            Some("ultra")
+        );
+        assert!(browser_plan_rank("ultra") > browser_plan_rank("pro"));
+        assert!(browser_plan_rank("pro") > browser_plan_rank("standard"));
+        assert_eq!(
+            browser_plan_tier_from_detected("ultra"),
+            Some(crate::fabric::BrowserPlanTier::Ultra)
+        );
+        assert_eq!(
+            browser_plan_tier_from_detected("advanced"),
+            Some(crate::fabric::BrowserPlanTier::Pro)
+        );
+        assert_eq!(
+            browser_plan_tier_from_detected("standard"),
+            Some(crate::fabric::BrowserPlanTier::Standard)
+        );
+
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+        let limit_until = reg
+            .record_surface_rate_limit("gemini_web_tasks", None, Some(600), "429 active limit")
+            .expect("record active rate limit");
+        assert!(limit_until > crate::fabric::now_unix_secs());
+
+        // Model-inferred heartbeat detects "ultra" from "Gemini Ultra · 3.1 Pro" and persists without clobbering active limits.
+        let hb_inferred = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-plan-1",
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini Ultra · 3.1 Pro"
+            }),
+        );
+        assert_eq!(hb_inferred.detected_plan.as_deref(), Some("ultra"));
+        let snap_ultra = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("budget snapshot after ultra heartbeat");
+        let snap_ultra_val = serde_json::to_value(&snap_ultra).expect("serialize snapshot");
+        assert_eq!(snap_ultra_val["plan_tier"], "ultra");
+        assert!(
+            snap_ultra.next_allowed_unix.unwrap_or(0) >= limit_until,
+            "persisting detected_plan must not clobber active rate limit: {snap_ultra:?}"
+        );
+
+        // Model-only heartbeat with lower-rank model ("Gemini 3.1 Pro" -> "pro") must NOT downgrade "ultra".
+        let hb_no_downgrade = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-plan-1",
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini 3.1 Pro"
+            }),
+        );
+        assert_eq!(
+            hb_no_downgrade.detected_plan.as_deref(),
+            Some("ultra"),
+            "model-only heartbeat must not downgrade detected_plan"
+        );
+        let snap_still_ultra = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("budget snapshot after model-only heartbeat");
+        assert_eq!(
+            serde_json::to_value(&snap_still_ultra).expect("serialize")["plan_tier"],
+            "ultra"
+        );
+
+        // Keepalive heartbeat without detected_plan or detected_model must never overwrite Some with None.
+        let hb_keepalive = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-plan-1",
+                "active_gemini_tabs": 1
+            }),
+        );
+        assert_eq!(hb_keepalive.detected_plan.as_deref(), Some("ultra"));
+
+        // Explicit detected_plan always updates (e.g. account switched to Pro) while keeping active limits intact.
+        let hb_explicit = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-plan-1",
+                "active_gemini_tabs": 1,
+                "detected_plan": "pro",
+                "detected_model": "Gemini 3.1 Pro"
+            }),
+        );
+        assert_eq!(hb_explicit.detected_plan.as_deref(), Some("pro"));
+        let snap_pro = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("budget snapshot after explicit pro heartbeat");
+        assert_eq!(
+            serde_json::to_value(&snap_pro).expect("serialize")["plan_tier"],
+            "pro"
+        );
+        assert!(
+            snap_pro.next_allowed_unix.unwrap_or(0) >= limit_until,
+            "explicit detected_plan update must preserve active rate limit: {snap_pro:?}"
+        );
+
+        // Activity touch upgrades from pro -> ultra on Ultra model string and never downgrades on Pro.
+        touch_browser_bridge_activity(&ws, Some("Gemini Ultra · 3.1 Pro"));
+        assert_eq!(
+            browser_bridge_status(&ws).detected_plan.as_deref(),
+            Some("ultra")
+        );
+        touch_browser_bridge_activity(&ws, Some("Gemini 3.1 Pro"));
+        assert_eq!(
+            browser_bridge_status(&ws).detected_plan.as_deref(),
+            Some("ultra")
+        );
+    }
+
+    #[test]
+    fn frontier_codename_plan_detection_standard_guard_and_claim_ingestion() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", &fabric_db);
+        env.set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+
+        // 1. Strict "gemini"-prefixed frontier codenames -> Ultra; bare codenames & generic labels -> None
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini Carbon"),
+            Some("ultra")
+        );
+        assert_eq!(
+            infer_browser_plan_from_model("Gemini Carbon"),
+            Some("ultra")
+        );
+        assert_eq!(
+            browser_plan_tier_from_detected("Gemini Carbon"),
+            Some(crate::fabric::BrowserPlanTier::Ultra)
+        );
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini Neon"),
+            Some("ultra")
+        );
+        assert_eq!(
+            browser_plan_tier_from_detected("Gemini Neon"),
+            Some(crate::fabric::BrowserPlanTier::Ultra)
+        );
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini 4 Hydrogen"),
+            Some("ultra")
+        );
+        assert_eq!(
+            infer_browser_plan_from_model("Gemini 4 Hydrogen"),
+            Some("ultra")
+        );
+        assert_eq!(
+            browser_plan_tier_from_detected("Gemini 4 Hydrogen"),
+            Some(crate::fabric::BrowserPlanTier::Ultra)
+        );
+        assert_eq!(
+            normalize_detected_browser_plan("Gemini 4.0 Hydrogen"),
+            Some("ultra")
+        );
+
+        assert_eq!(normalize_detected_browser_plan("Carbon"), None);
+        assert_eq!(infer_browser_plan_from_model("Carbon"), None);
+        assert_eq!(normalize_detected_browser_plan("NEON"), None);
+        assert_eq!(normalize_detected_browser_plan("Hydrogen"), None);
+        assert_eq!(normalize_detected_browser_plan("Gemini · Task"), None);
+        assert_eq!(infer_browser_plan_from_model("Gemini · Task"), None);
+        assert_eq!(normalize_detected_browser_plan("Gemini · Carbon"), None);
+
+        // 2. Explicit "standard" (upsell CTA detected) is NEVER overridden by model inference
+        let ws_std = tmp.path().join("ws_std_guard");
+        std::fs::create_dir_all(&ws_std).expect("ws_std");
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+
+        let hb_std = update_browser_bridge_heartbeat(
+            &ws_std,
+            &json!({
+                "bridge_id": "ext-std-1",
+                "active_gemini_tabs": 1,
+                "detected_plan": "standard",
+                "detected_model": "Gemini Carbon"
+            }),
+        );
+        assert_eq!(hb_std.detected_plan.as_deref(), Some("standard"));
+        assert_eq!(hb_std.detected_model.as_deref(), Some("Gemini Carbon"));
+
+        // Follow-up model-only heartbeat / activity touch must NOT upgrade explicit "standard" to "ultra"/"pro"
+        let hb_model_only = update_browser_bridge_heartbeat(
+            &ws_std,
+            &json!({
+                "bridge_id": "ext-std-1",
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini 4 Hydrogen"
+            }),
+        );
+        assert_eq!(
+            hb_model_only.detected_plan.as_deref(),
+            Some("standard"),
+            "model inference must never override explicit standard plan"
+        );
+        touch_browser_bridge_activity(&ws_std, Some("Gemini 3.1 Pro"));
+        assert_eq!(
+            browser_bridge_status(&ws_std).detected_plan.as_deref(),
+            Some("standard")
+        );
+        let snap_std = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("budget snapshot after standard guard");
+        assert_eq!(
+            serde_json::to_value(&snap_std).expect("serialize")["plan_tier"],
+            "standard"
+        );
+
+        // Generic "Gemini · Task" must not clobber specific detected_model
+        let hb_generic = update_browser_bridge_heartbeat(
+            &ws_std,
+            &json!({
+                "bridge_id": "ext-std-1",
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini · Task"
+            }),
+        );
+        assert_eq!(hb_generic.detected_model.as_deref(), Some("Gemini 3.1 Pro"));
+
+        // 3. /workcell/api/claim ingests optional detected_plan & detected_model into sync_browser_detected_plan
+        let ws_claim = tmp.path().join("ws_claim_plan");
+        std::fs::create_dir_all(&ws_claim).expect("ws_claim");
+        let mut claim_tid = String::new();
+        let mut claim_lease = String::new();
+        let _store = Store::create(&ws_claim, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_claim_plan" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_claim_plan', 'w_claim_plan', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let disp = workcell::dispatch_task(
+                tx,
+                "w_claim_plan",
+                "maya",
+                "inv_claim_plan",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Claim plan sync test".to_owned()),
+                    brief: "Verify /claim detected_plan ingestion".to_owned(),
+                    expected_output: Some("Done".to_owned()),
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            claim_tid = disp.task_id;
+            claim_lease = disp.lease_token;
+            Ok(())
+        })
+        .expect("create claim store");
+
+        let claim_resp = handle_browser_claim(
+            &ws_claim,
+            18090,
+            &json!({
+                "task_id": claim_tid,
+                "lease_token": claim_lease,
+                "claimant_id": "ext-claim-1:tab:7",
+                "model_id": "gemini-carbon",
+                "model_name": "Gemini Carbon",
+                "detected_model": "Gemini Carbon",
+                "detected_plan": "ultra"
+            }),
+        )
+        .expect("claim with detected_plan");
+        assert_eq!(claim_resp["ok"], true);
+
+        let claim_bridge = browser_bridge_status(&ws_claim);
+        assert_eq!(claim_bridge.detected_plan.as_deref(), Some("ultra"));
+        assert_eq!(claim_bridge.detected_model.as_deref(), Some("Gemini Carbon"));
+        let snap_claim = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("budget snapshot after claim");
+        assert_eq!(
+            serde_json::to_value(&snap_claim).expect("serialize")["plan_tier"],
+            "ultra"
+        );
+    }
+
+    #[test]
+    fn authoritative_browser_budget_and_breaker_sync_across_status_heartbeat_cooldown() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        env.set("AI_PERSONAS_BROWSER_MAX_CONCURRENCY", "4");
+        assert_eq!(browser_max_concurrency(), 1);
+
+        let ws = tmp.path().join("ws_budget_sync");
+        std::fs::create_dir_all(&ws).expect("ws_budget_sync");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: ws.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_budget_sync".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        let assert_full_budget_shape = |budget: &Value| {
+            let obj = budget.as_object().expect("browser_budget must be object");
+            for key in [
+                "hourly_used",
+                "hourly_cap",
+                "daily_used",
+                "daily_cap",
+                "min_spacing_secs",
+                "plan_tier",
+                "preset",
+                "effective_preset",
+                "next_allowed_unix",
+                "next_budget_slot_unix",
+                "breaker_until_unix",
+                "breaker_reason",
+                "breaker_cleared_at_unix",
+            ] {
+                assert!(
+                    obj.contains_key(key),
+                    "browser_budget missing required key '{key}': {budget}"
+                );
+            }
+        };
+
+        // 1. Heartbeat ingests detected_plan and returns authoritative budget & policy fields
+        let hb_req = json!({
+            "bridge_id": "ext-sync-1",
+            "active_gemini_tabs": 1,
+            "detected_plan": "ultra",
+            "detected_model": "Gemini Ultra · 3.1 Pro"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_req}",
+                hb_req.len()
+            ),
+        );
+        assert_eq!(st, 200, "heartbeat body: {body}");
+        let hb_val: Value = serde_json::from_str(&body).expect("hb json");
+        assert_eq!(hb_val["max_browser_concurrency"], 1);
+        assert_eq!(hb_val["detected_plan"], "ultra");
+        assert_eq!(hb_val["bridge"]["detected_plan"], "ultra");
+        assert!(hb_val["routing_strategy"].is_string());
+        assert!(hb_val["browser_budget_preset"].is_string());
+        assert_full_budget_shape(&hb_val["browser_budget"]);
+        assert_eq!(hb_val["browser_budget"]["plan_tier"], "ultra");
+
+        // 2. Status matches heartbeat
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200, "status body: {body}");
+        let st_val: Value = serde_json::from_str(&body).expect("status json");
+        assert_eq!(st_val["max_browser_concurrency"], 1);
+        assert_eq!(st_val["detected_plan"], "ultra");
+        assert_eq!(st_val["routing_strategy"], hb_val["routing_strategy"]);
+        assert_eq!(
+            st_val["browser_budget_preset"],
+            hb_val["browser_budget_preset"]
+        );
+        assert_full_budget_shape(&st_val["browser_budget"]);
+        assert_eq!(st_val["browser_budget"]["plan_tier"], "ultra");
+
+        // 3. Cooldown trigger returns full budget, reason, circuit_breaker_reason, cleared_at, concurrency=1
+        let cd_req = json!({
+            "cooldown_secs": 300,
+            "reason": "reCAPTCHA challenge"
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/cooldown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cd_req}",
+                cd_req.len()
+            ),
+        );
+        assert_eq!(st, 200, "cooldown body: {body}");
+        let cd_val: Value = serde_json::from_str(&body).expect("cd json");
+        assert_eq!(cd_val["ok"], true);
+        assert_eq!(cd_val["max_browser_concurrency"], 1);
+        assert_eq!(cd_val["reason"], "reCAPTCHA challenge");
+        assert_eq!(cd_val["circuit_breaker_reason"], "reCAPTCHA challenge");
+        assert!(cd_val
+            .as_object()
+            .expect("cd object")
+            .contains_key("circuit_breaker_cleared_at_unix"));
+        assert_full_budget_shape(&cd_val["browser_budget"]);
+        let cb_until = cd_val["circuit_breaker_until_unix"].as_i64().unwrap_or(0);
+        assert!(cb_until > crate::neural::now());
+        assert_eq!(
+            cd_val["browser_budget"]["breaker_until_unix"].as_i64(),
+            Some(cb_until)
+        );
+
+        // 4. Subsequent heartbeat and status both agree 100% on breaker & budget
+        let hb_keep = json!({ "bridge_id": "ext-sync-1", "active_gemini_tabs": 1 }).to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_keep}",
+                hb_keep.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let hb_cb: Value = serde_json::from_str(&body).expect("hb_cb json");
+        assert_eq!(hb_cb["circuit_breaker_until_unix"], cb_until);
+        assert_eq!(hb_cb["bridge"]["circuit_breaker_until_unix"], cb_until);
+        assert_eq!(
+            hb_cb["browser_budget"]["breaker_until_unix"].as_i64(),
+            Some(cb_until)
+        );
+        assert_eq!(hb_cb["circuit_breaker_reason"], "reCAPTCHA challenge");
+        assert_eq!(hb_cb["max_browser_concurrency"], 1);
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let st_cb: Value = serde_json::from_str(&body).expect("st_cb json");
+        assert_eq!(st_cb["circuit_breaker_until_unix"], cb_until);
+        assert_eq!(st_cb["bridge"]["circuit_breaker_until_unix"], cb_until);
+        assert_eq!(
+            st_cb["browser_budget"]["breaker_until_unix"].as_i64(),
+            Some(cb_until)
+        );
+
+        // 5. Cooldown clear returns full budget, cleared_at, concurrency=1, and syncs across heartbeat & status
+        let clr_req = json!({ "clear": true }).to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/cooldown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{clr_req}",
+                clr_req.len()
+            ),
+        );
+        assert_eq!(st, 200, "clear body: {body}");
+        let clr_val: Value = serde_json::from_str(&body).expect("clr json");
+        assert_eq!(clr_val["ok"], true);
+        assert_eq!(clr_val["circuit_breaker_until_unix"], 0);
+        assert!(clr_val["circuit_breaker_reason"].is_null());
+        let cleared_at = clr_val["circuit_breaker_cleared_at_unix"]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cleared_at > 0);
+        assert_eq!(clr_val["max_browser_concurrency"], 1);
+        assert_full_budget_shape(&clr_val["browser_budget"]);
+        assert!(clr_val["browser_budget"]["breaker_until_unix"].is_null());
+        assert_eq!(
+            clr_val["browser_budget"]["breaker_cleared_at_unix"].as_i64(),
+            Some(cleared_at)
+        );
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_keep}",
+                hb_keep.len()
+            ),
+        );
+        assert_eq!(st, 200);
+        let hb_clr: Value = serde_json::from_str(&body).expect("hb_clr json");
+        assert_eq!(hb_clr["circuit_breaker_until_unix"], 0);
+        assert_eq!(hb_clr["bridge"]["circuit_breaker_until_unix"], 0);
+        assert_eq!(hb_clr["circuit_breaker_cleared_at_unix"], cleared_at);
+        assert_eq!(hb_clr["bridge"]["circuit_breaker_cleared_at_unix"], cleared_at);
+        assert!(hb_clr["browser_budget"]["breaker_until_unix"].is_null());
+        assert_eq!(
+            hb_clr["browser_budget"]["breaker_cleared_at_unix"].as_i64(),
+            Some(cleared_at)
+        );
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200);
+        let st_clr: Value = serde_json::from_str(&body).expect("st_clr json");
+        assert_eq!(st_clr["circuit_breaker_until_unix"], 0);
+        assert_eq!(st_clr["bridge"]["circuit_breaker_until_unix"], 0);
+        assert_eq!(st_clr["circuit_breaker_cleared_at_unix"], cleared_at);
+        assert_eq!(st_clr["bridge"]["circuit_breaker_cleared_at_unix"], cleared_at);
+        assert!(st_clr["browser_budget"]["breaker_until_unix"].is_null());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn spilled_over_browser_task_full_lifecycle_preserves_execution_surface() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        env.set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+
+        assert_eq!(
+            resolve_chrome_extension_browser_target(
+                "antigravity",
+                Some("gemini_web_tasks"),
+                Some("chrome_extension"),
+            ),
+            Some(("gemini_web_tasks", web_handoff::SurfaceTarget::GeminiTasks))
+        );
+        assert_eq!(
+            resolve_chrome_extension_browser_target(
+                "auto",
+                Some("gemini_web_notebook"),
+                Some("chrome_extension"),
+            ),
+            Some((
+                "gemini_web_notebook",
+                web_handoff::SurfaceTarget::GeminiNotebook
+            ))
+        );
+        for non_ext in [
+            "cli_acp_failover",
+            "stdio_acp",
+            "claude_headless",
+            "codex_app_server",
+            "chrome_cdp",
+        ] {
+            assert!(
+                resolve_chrome_extension_browser_target(
+                    "antigravity",
+                    Some("gemini_web_tasks"),
+                    Some(non_ext),
+                )
+                .is_none(),
+                "transport '{non_ext}' must be rejected for chrome_extension browser targets"
+            );
+        }
+        assert!(resolve_chrome_extension_browser_target("antigravity", None, None).is_none());
+
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid_spill = String::new();
+        let mut lease_spill = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_spill" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_spill', 'w_spill', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r_spill = workcell::dispatch_task(
+                tx,
+                "w_spill",
+                "maya",
+                "inv_spill",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "antigravity".to_owned(),
+                    title: Some("Spilled-over browser task".to_owned()),
+                    brief: "Execute spilled-over task via Gemini Chrome extension".to_owned(),
+                    expected_output: Some("Grounded result".to_owned()),
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r_cli = workcell::dispatch_task(
+                tx,
+                "w_spill",
+                "alex",
+                "inv_spill",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "antigravity".to_owned(),
+                    title: Some("Normal CLI task".to_owned()),
+                    brief: "Runs on stdio_acp, not browser".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: None,
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET status='queued',
+                     execution_surface='gemini_web_tasks',
+                     execution_transport='chrome_extension'
+                 WHERE task_id=?1",
+                rusqlite::params![&r_spill.task_id],
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks
+                 SET status='running',
+                     execution_surface='antigravity',
+                     execution_transport='stdio_acp'
+                 WHERE task_id=?1",
+                rusqlite::params![&r_cli.task_id],
+            )?;
+            tid_spill = r_spill.task_id;
+            lease_spill = r_spill.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        // 1. count_active_browser_tasks sees the spilled-over queued task and ignores stdio_acp
+        assert_eq!(count_active_browser_tasks(&state_dir), (1, 0));
+
+        // 2. collect_pending_browser_tasks surfaces it with browser surface + requested_surface
+        let pending = collect_pending_browser_tasks(&state_dir).expect("collect pending");
+        assert_eq!(pending.len(), 1, "expected 1 pending spilled-over task: {pending:?}");
+        assert_eq!(pending[0]["task_id"], tid_spill);
+        assert_eq!(pending[0]["surface"], "gemini_web_tasks");
+        assert_eq!(pending[0]["requested_surface"], "antigravity");
+        assert_eq!(pending[0]["execution_surface"], "gemini_web_tasks");
+        assert_eq!(pending[0]["execution_transport"], "chrome_extension");
+        assert!(pending[0]["acp_bootstrap_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("surface: gemini_web_tasks"));
+
+        // 3. handle_browser_claim preserves execution_surface='gemini_web_tasks' (never clobbers back to 'antigravity')
+        let claim = handle_browser_claim(
+            &state_dir,
+            18090,
+            &json!({
+                "task_id": tid_spill,
+                "lease_token": lease_spill,
+                "claimant_id": "tab-spill-1",
+                "model_id": "gemini-3.1-pro",
+                "model_name": "Gemini 3.1 Pro"
+            }),
+        )
+        .expect("claim spilled-over task");
+        assert_eq!(claim["ok"], true);
+        assert_eq!(claim["surface"], "gemini_web_tasks");
+        assert_eq!(claim["requested_surface"], "antigravity");
+        assert_eq!(claim["execution_surface"], "gemini_web_tasks");
+        assert_eq!(claim["execution_transport"], "chrome_extension");
+        assert!(claim["acp_bootstrap_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("surface: gemini_web_tasks"));
+
+        let st_check = Store::open(&state_dir).expect("open store");
+        let (db_req_surface, db_exec_surface, db_transport, db_status): (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = st_check
+            .db
+            .query_row(
+                "SELECT surface, execution_surface, execution_transport, status
+                 FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![&tid_spill],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("query spilled row after claim");
+        assert_eq!(db_req_surface, "antigravity");
+        assert_eq!(db_exec_surface.as_deref(), Some("gemini_web_tasks"));
+        assert_eq!(db_transport.as_deref(), Some("chrome_extension"));
+        assert_eq!(db_status, "running");
+
+        assert_eq!(count_active_browser_tasks(&state_dir), (0, 1));
+        assert!(
+            collect_pending_browser_tasks(&state_dir)
+                .expect("collect while spilled running")
+                .is_empty(),
+            "running spilled-over task must occupy the single browser concurrency slot"
+        );
+
+        let live_after_claim = crate::neural::live::read_workcell(&state_dir, &tid_spill)
+            .expect("live workcell after claim");
+        assert_eq!(
+            live_after_claim.workcell_execution_surface.as_deref(),
+            Some("gemini_web_tasks")
+        );
+        assert_eq!(
+            live_after_claim.workcell_execution_transport.as_deref(),
+            Some("chrome_extension")
+        );
+
+        // 4. handle_browser_stream prefers execution_surface over requested surface
+        let stream = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": tid_spill,
+                "lease_token": lease_spill,
+                "delta": "Streaming spilled-over browser workcell output...",
+                "is_thought": false
+            }),
+        )
+        .expect("stream spilled-over task");
+        assert_eq!(stream["ok"], true);
+        let live_after_stream = crate::neural::live::read_workcell(&state_dir, &tid_spill)
+            .expect("live workcell after stream");
+        assert_eq!(
+            live_after_stream.workcell_execution_surface.as_deref(),
+            Some("gemini_web_tasks"),
+            "expected live workcell execution_surface to remain gemini_web_tasks"
+        );
+        let live_json = serde_json::to_value(&live_after_stream).expect("serialize live progress");
+        assert!(
+            live_json["invocation"]
+                .as_str()
+                .is_some_and(|inv| inv.contains("gemini_web_tasks")),
+            "expected live invocation to prefer execution_surface: {:?}",
+            live_json["invocation"]
+        );
+        assert!(live_after_stream
+            .live_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Streaming spilled-over browser workcell output"));
+
+        // 4b. handle_workcell_state prefers execution_surface
+        let state_snap = handle_workcell_state(&state_dir).expect("workcell state");
+        let spilled_entry = state_snap["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|t| t["task_id"] == tid_spill)
+            .expect("spilled task in state");
+        assert_eq!(spilled_entry["execution_surface"], "gemini_web_tasks");
+        assert!(spilled_entry["atomic_prompt"]
+            .as_str()
+            .is_some_and(|p| p.contains(&tid_spill)));
+
+        // 5. Completion transitions cleanly and clears active browser counts & live stream
+        let completed = handle_complete_task_tool(
+            &state_dir,
+            &lease_spill,
+            false,
+            &json!({
+                "task_id": tid_spill,
+                "summary": "Spilled-over browser task completed cleanly",
+                "artifacts": []
+            }),
+        )
+        .expect("complete spilled-over task");
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(count_active_browser_tasks(&state_dir), (0, 0));
+        assert!(crate::neural::live::read_workcell(&state_dir, &tid_spill).is_none());
+
+        let (done_status, done_exec_surface): (String, Option<String>) = st_check
+            .db
+            .query_row(
+                "SELECT status, execution_surface FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![&tid_spill],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query spilled row after completion");
+        assert_eq!(done_status, "completed");
+        assert_eq!(done_exec_surface.as_deref(), Some("gemini_web_tasks"));
+    }
+
+    fn spawn_mock_bridge_http_server(
+        healthz_body: String,
+        bridge_status_body: String,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking mock listener");
+        let port = listener.local_addr().expect("mock local_addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let (status_line, body) = if path == "/healthz" {
+                            ("HTTP/1.1 200 OK", healthz_body.as_str())
+                        } else if path == "/workcell/api/bridge/status" {
+                            ("HTTP/1.1 200 OK", bridge_status_body.as_str())
+                        } else {
+                            ("HTTP/1.1 404 Not Found", r#"{"ok":false}"#)
+                        };
+                        let resp = format!(
+                            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn expected_browser_extension_version_matches_manifest_json() {
+        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("extensions/gemini-acp-bridge/manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let val: Value = serde_json::from_str(&raw).expect("manifest.json must be valid JSON");
+        let manifest_ver = val
+            .get("version")
+            .and_then(Value::as_str)
+            .expect("manifest.json missing string version");
+        assert_eq!(
+            manifest_ver, EXPECTED_BROWSER_EXTENSION_VERSION,
+            "EXPECTED_BROWSER_EXTENSION_VERSION must match extensions/gemini-acp-bridge/manifest.json"
+        );
+    }
+
+    #[test]
+    fn extension_semver_comparison_and_outdated_matrix() {
+        use std::cmp::Ordering as CmpOrd;
+
+        // Equal cases (leading v/V, ignored +build, Chrome MV3 1-4 segment zero-padding).
+        for (a, b) in [
+            ("0.2.5", "0.2.5"),
+            ("v0.2.5", "0.2.5"),
+            ("V0.2.5+build.42", "0.2.5+other.9"),
+            ("0.2.5.0", "0.2.5"),
+            ("1", "1.0.0.0"),
+            ("0.2.5-rc.1+sha.abc", "0.2.5-rc.1+sha.def"),
+        ] {
+            assert_eq!(
+                compare_extension_versions(a, b),
+                Some(CmpOrd::Equal),
+                "expected {a} == {b}"
+            );
+        }
+
+        // Strict ordering cases including numeric minor/patch (0.10.0 > 0.2.5) and 4-segment MV3.
+        for (older, newer) in [
+            ("0.2.2", "0.2.5"),
+            ("0.2.4", "0.2.5"),
+            ("0.2", "0.2.5"),
+            ("0.2.5", "0.2.5.1"),
+            ("0.2.5", "0.10.0"),
+            ("0.2.5", "1.0.0"),
+            ("0.2.5-alpha", "0.2.5-alpha.1"),
+            ("0.2.5-alpha.1", "0.2.5-alpha.beta"),
+            ("0.2.5-alpha.beta", "0.2.5-beta"),
+            ("0.2.5-beta", "0.2.5-beta.2"),
+            ("0.2.5-beta.2", "0.2.5-beta.11"),
+            ("0.2.5-beta.11", "0.2.5-rc.1"),
+            ("0.2.5-rc.1", "0.2.5"),
+        ] {
+            assert_eq!(
+                compare_extension_versions(older, newer),
+                Some(CmpOrd::Less),
+                "expected {older} < {newer}"
+            );
+            assert_eq!(
+                compare_extension_versions(newer, older),
+                Some(CmpOrd::Greater),
+                "expected {newer} > {older}"
+            );
+        }
+
+        // Empty / malformed versions must return None.
+        for bad in [
+            "",
+            "   ",
+            "v",
+            "dev",
+            "unknown",
+            "0.2.5.1.2",
+            "0..2",
+            ".1.2",
+            "1.2.",
+            "0.2.5-",
+            "0.2.5+",
+            "vv0.2.5",
+            "0.2.5-alpha..1",
+            "0.2.5+meta..1",
+            "0.02.5",
+            "0.2.5-01",
+            "0.2.5 bad",
+        ] {
+            assert_eq!(
+                compare_extension_versions(bad, "0.2.5"),
+                None,
+                "expected malformed '{bad}' to return None"
+            );
+            assert!(
+                !is_extension_version_outdated(Some(bad), "0.2.5"),
+                "malformed '{bad}' must fail closed (false)"
+            );
+        }
+
+        // Outdated matrix (fail-closed on None/equal/newer; true strictly when older).
+        assert!(!is_extension_version_outdated(None, "0.2.5"));
+        assert!(!is_extension_version_outdated(Some("0.2.5"), "0.2.5"));
+        assert!(!is_extension_version_outdated(Some("v0.2.5+build.1"), "0.2.5"));
+        assert!(!is_extension_version_outdated(Some("0.2.6"), "0.2.5"));
+        assert!(!is_extension_version_outdated(Some("0.10.0"), "0.2.5"));
+        assert!(is_extension_version_outdated(Some("0.2.4"), "0.2.5"));
+        assert!(is_extension_version_outdated(Some("0.2.2"), "0.2.5"));
+        assert!(is_extension_version_outdated(Some("v0.2.0"), "0.2.5"));
+        assert!(is_extension_version_outdated(Some("0.2.5-rc.1"), "0.2.5"));
+
+        // BrowserBridgeStatus::is_extension_outdated requires connected == true and never serializes to disk.
+        let disconnected_old = BrowserBridgeStatus {
+            connected: false,
+            extension_version: Some("0.2.2".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert!(!disconnected_old.is_extension_outdated());
+
+        let connected_old = BrowserBridgeStatus {
+            connected: true,
+            extension_version: Some("0.2.2".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert!(connected_old.is_extension_outdated());
+        let serialized = serde_json::to_value(&connected_old).expect("serialize status");
+        assert!(
+            serialized.get("extension_outdated").is_none(),
+            "extension_outdated must be computed dynamically and not persisted to disk"
+        );
+
+        let connected_current = BrowserBridgeStatus {
+            connected: true,
+            extension_version: Some(EXPECTED_BROWSER_EXTENSION_VERSION.to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert!(!connected_current.is_extension_outdated());
+    }
+
+    #[test]
+    fn bridge_status_and_heartbeat_report_expected_version_and_outdated_flag() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let ws = tmp.path().join("ws_ext_ver");
+        std::fs::create_dir_all(&ws).expect("ws_ext_ver");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: ws.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_ext_ver".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. Disconnected status reports expected_extension_version and extension_outdated=false.
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200, "status body: {body}");
+        let v0: Value = serde_json::from_str(&body).expect("status json");
+        assert_eq!(
+            v0["expected_extension_version"],
+            EXPECTED_BROWSER_EXTENSION_VERSION
+        );
+        assert_eq!(v0["extension_outdated"], false);
+
+        // 2. Heartbeat with outdated version 0.2.2 sets extension_outdated=true in both endpoints.
+        let hb_old = json!({
+            "bridge_id": "ext-ver-1",
+            "browser": "Chrome",
+            "extension_version": "0.2.2",
+            "active_gemini_tabs": 1
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_old}",
+                hb_old.len()
+            ),
+        );
+        assert_eq!(st, 200, "hb_old body: {body}");
+        let hb_old_val: Value = serde_json::from_str(&body).expect("hb_old json");
+        assert_eq!(
+            hb_old_val["expected_extension_version"],
+            EXPECTED_BROWSER_EXTENSION_VERSION
+        );
+        assert_eq!(hb_old_val["extension_outdated"], true);
+        assert_eq!(hb_old_val["bridge"]["extension_version"], "0.2.2");
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200, "status old body: {body}");
+        let st_old_val: Value = serde_json::from_str(&body).expect("st_old json");
+        assert_eq!(
+            st_old_val["expected_extension_version"],
+            EXPECTED_BROWSER_EXTENSION_VERSION
+        );
+        assert_eq!(st_old_val["extension_outdated"], true);
+
+        // Persisted disk file must not contain extension_outdated.
+        let disk_raw = std::fs::read_to_string(
+            canonical_workspace_key(&ws)
+                .join(".agents")
+                .join("browser_bridge_status.json"),
+        )
+        .expect("read persisted status");
+        assert!(
+            !disk_raw.contains("extension_outdated"),
+            "persisted browser_bridge_status.json must not include extension_outdated"
+        );
+
+        // 3. Heartbeat upgraded to EXPECTED_BROWSER_EXTENSION_VERSION clears extension_outdated.
+        let hb_cur = json!({
+            "bridge_id": "ext-ver-1",
+            "browser": "Chrome",
+            "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+            "active_gemini_tabs": 1
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hb_cur}",
+                hb_cur.len()
+            ),
+        );
+        assert_eq!(st, 200, "hb_cur body: {body}");
+        let hb_cur_val: Value = serde_json::from_str(&body).expect("hb_cur json");
+        assert_eq!(
+            hb_cur_val["expected_extension_version"],
+            EXPECTED_BROWSER_EXTENSION_VERSION
+        );
+        assert_eq!(hb_cur_val["extension_outdated"], false);
+
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!("GET /workcell/api/bridge/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(st, 200, "status cur body: {body}");
+        let st_cur_val: Value = serde_json::from_str(&body).expect("st_cur json");
+        assert_eq!(st_cur_val["extension_outdated"], false);
+
+        handle.shutdown();
+        let ws_key = canonical_workspace_key(&ws);
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&ws_key);
+            }
+        }
+    }
+
+    #[test]
+    fn probe_browser_bridge_status_on_ports_finds_live_gateway_and_disk_fallback() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.clear();
+            }
+        }
+
+        let now_s = crate::neural::now();
+
+        // 1. Disk fallback when no ports are scanned.
+        let ws_disk = tmp.path().join("ws_probe_disk");
+        std::fs::create_dir_all(&ws_disk).expect("ws_probe_disk");
+        let disk_status = BrowserBridgeStatus {
+            connected: true,
+            bridge_id: Some("disk-fallback-bridge".to_owned()),
+            browser: Some("Chrome".to_owned()),
+            extension_version: Some(EXPECTED_BROWSER_EXTENSION_VERSION.to_owned()),
+            active_gemini_tabs: 1,
+            last_heartbeat_unix: now_s,
+            ..BrowserBridgeStatus::default()
+        };
+        persist_browser_bridge_status(&canonical_workspace_key(&ws_disk), &disk_status);
+
+        let from_disk = probe_browser_bridge_status_on_ports(Some(&ws_disk), &[])
+            .expect("should find connected disk fallback");
+        assert!(from_disk.connected);
+        assert_eq!(
+            from_disk.bridge_id.as_deref(),
+            Some("disk-fallback-bridge")
+        );
+        assert!(!from_disk.is_extension_outdated());
+
+        // 2. Live loopback port scanner finds connected gateway and prefers outdated extension.
+        let current_body = json!({
+            "ok": true,
+            "bridge": {
+                "connected": true,
+                "bridge_id": "live-gw-current",
+                "browser": "Chrome",
+                "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "active_gemini_tabs": 1,
+                "last_heartbeat_unix": now_s,
+                "active_sessions": []
+            }
+        })
+        .to_string();
+        let outdated_body = json!({
+            "ok": true,
+            "bridge": {
+                "connected": true,
+                "bridge_id": "live-gw-outdated",
+                "browser": "Chrome",
+                "extension_version": "0.2.2",
+                "active_gemini_tabs": 1,
+                "last_heartbeat_unix": now_s - 5,
+                "active_sessions": []
+            }
+        })
+        .to_string();
+
+        let (port_cur, stop_cur, join_cur) =
+            spawn_mock_bridge_http_server(r#"{"ok":true}"#.to_owned(), current_body);
+        let (port_old, stop_old, join_old) =
+            spawn_mock_bridge_http_server(r#"{"ok":true}"#.to_owned(), outdated_body);
+
+        let found_cur = probe_browser_bridge_status_on_ports(None, &[port_cur])
+            .expect("should find live current gateway on port_cur");
+        assert_eq!(found_cur.bridge_id.as_deref(), Some("live-gw-current"));
+        assert!(!found_cur.is_extension_outdated());
+
+        let found_best = probe_browser_bridge_status_on_ports(None, &[port_cur, port_old])
+            .expect("should find live gateways on port_cur + port_old");
+        assert_eq!(
+            found_best.bridge_id.as_deref(),
+            Some("live-gw-outdated"),
+            "probe must prefer outdated connected extension so operator gets warning"
+        );
+        assert!(found_best.is_extension_outdated());
+
+        stop_cur.store(true, Ordering::Relaxed);
+        stop_old.store(true, Ordering::Relaxed);
+        join_cur.join().expect("join mock cur");
+        join_old.join().expect("join mock old");
+    }
+
+    #[test]
+    fn update_browser_bridge_heartbeat_repersists_every_10s_under_4s_keepalives() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let ws = tmp.path().join("ws_hb_10s");
+        std::fs::create_dir_all(&ws).expect("ws_hb_10s");
+        let key = canonical_workspace_key(&ws);
+
+        let payload = json!({
+            "bridge_id": "ext-keepalive-4s",
+            "browser": "Chrome",
+            "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+            "active_gemini_tabs": 1
+        });
+        let first = update_browser_bridge_heartbeat(&ws, &payload);
+        assert!(first.connected);
+
+        let now_s = crate::neural::now();
+
+        // Simulate 4s keepalives where last disk persist was 12s ago and previous heartbeat was 4s ago.
+        // Before the fix, `last_persisted_unix.max(prev_heartbeat_unix)` evaluated to `now_s - 4`,
+        // preventing disk re-persistence forever under identical 4s heartbeats.
+        {
+            let map = BROWSER_BRIDGE_STATES.get().expect("bridge map initialized");
+            let mut guard = map.lock().expect("lock bridge map");
+            let rt = guard.get_mut(&key).expect("rt entry present");
+            rt.last_persisted_unix = now_s - 12;
+            rt.status.last_heartbeat_unix = now_s - 4;
+            let mut stale_disk = rt.status.clone();
+            stale_disk.last_heartbeat_unix = now_s - 12;
+            persist_browser_bridge_status(&key, &stale_disk);
+        }
+
+        let after_12s = update_browser_bridge_heartbeat(&ws, &payload);
+        assert!(after_12s.connected);
+        let persisted_after_12s = read_persisted_browser_bridge_status(&key)
+            .expect("disk status must exist after 12s keepalive");
+        assert!(
+            persisted_after_12s.last_heartbeat_unix >= now_s,
+            "expected disk status to re-persist once >=10s elapsed since last_persisted_unix (got {}, now={})",
+            persisted_after_12s.last_heartbeat_unix,
+            now_s
+        );
+
+        // Verify throttle still suppresses writes when <10s have elapsed since last_persisted_unix.
+        {
+            let map = BROWSER_BRIDGE_STATES.get().expect("bridge map initialized");
+            let mut guard = map.lock().expect("lock bridge map");
+            let rt = guard.get_mut(&key).expect("rt entry present");
+            rt.last_persisted_unix = now_s - 4;
+            rt.status.last_heartbeat_unix = now_s - 4;
+            let mut recent_disk = rt.status.clone();
+            recent_disk.last_heartbeat_unix = now_s - 4;
+            persist_browser_bridge_status(&key, &recent_disk);
+        }
+
+        let _ = update_browser_bridge_heartbeat(&ws, &payload);
+        let persisted_after_4s =
+            read_persisted_browser_bridge_status(&key).expect("disk status after 4s");
+        assert_eq!(
+            persisted_after_4s.last_heartbeat_unix,
+            now_s - 4,
+            "identical keepalive <10s since last persist must remain throttled"
+        );
+
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&key);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_bridge_status_live_probes_loopback_gateway_when_disk_stale() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let ws = tmp.path().join("ws_live_probe");
+        std::fs::create_dir_all(&ws).expect("ws_live_probe");
+        let key = canonical_workspace_key(&ws);
+        if let Some(map) = BROWSER_BRIDGE_STATES.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&key);
+            }
+        }
+
+        let now_s = crate::neural::now();
+        let stale_disk = BrowserBridgeStatus {
+            connected: true,
+            bridge_id: Some("stale-disk-bridge".to_owned()),
+            browser: Some("Chrome".to_owned()),
+            extension_version: Some("0.2.2".to_owned()),
+            active_gemini_tabs: 1,
+            last_heartbeat_unix: now_s - 300,
+            ..BrowserBridgeStatus::default()
+        };
+        persist_browser_bridge_status(&key, &stale_disk);
+
+        // Local disk-only check sees stale timestamp and reports disconnected.
+        assert!(!browser_bridge_status(&ws).connected);
+
+        let healthz_body = json!({
+            "ok": true,
+            "workspace_root": key.to_string_lossy(),
+        })
+        .to_string();
+        let bridge_body = json!({
+            "ok": true,
+            "bridge": {
+                "connected": true,
+                "bridge_id": "cross-proc-live-bridge",
+                "browser": "Chrome",
+                "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "active_gemini_tabs": 2,
+                "detected_plan": "ultra",
+                "last_heartbeat_unix": now_s,
+                "active_sessions": []
+            }
+        })
+        .to_string();
+        let (mock_port, stop_srv, join_srv) =
+            spawn_mock_bridge_http_server(healthz_body, bridge_body);
+
+        // Advertise the mock gateway port in `.agents/mcp_gateway.json` for discovery.
+        std::fs::create_dir_all(key.join(".agents")).expect("create .agents");
+        std::fs::write(
+            key.join(".agents").join("mcp_gateway.json"),
+            json!({ "port": mock_port }).to_string(),
+        )
+        .expect("write mcp_gateway.json");
+
+        let live = browser_bridge_status_live(&ws);
+        assert!(
+            live.connected,
+            "browser_bridge_status_live must probe loopback gateway when disk status is stale"
+        );
+        assert_eq!(live.bridge_id.as_deref(), Some("cross-proc-live-bridge"));
+        assert_eq!(
+            live.extension_version.as_deref(),
+            Some(EXPECTED_BROWSER_EXTENSION_VERSION)
+        );
+        assert_eq!(live.active_gemini_tabs, 2);
+
+        stop_srv.store(true, Ordering::Relaxed);
+        join_srv.join().expect("join mock live server");
+
+        // After the remote gateway stops, browser_bridge_status_live falls back cleanly to local.
+        let fallback = browser_bridge_status_live(&ws);
+        assert!(!fallback.connected);
+    }
+
+    #[test]
+    fn browser_fail_preserves_partial_output_in_result_digest() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let state_dir = tmp.path().join("state_partial_fail");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid_with = String::new();
+        let mut lease_with = String::new();
+        let mut tid_without = String::new();
+        let mut lease_without = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_partial_fail" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_pf', 'w_partial_fail', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r1 = workcell::dispatch_task(
+                tx,
+                "w_partial_fail",
+                "maya",
+                "inv_pf",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Task with partial output".to_owned()),
+                    brief: "Generate architectural review".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r2 = workcell::dispatch_task(
+                tx,
+                "w_partial_fail",
+                "alex",
+                "inv_pf",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Task without partial output".to_owned()),
+                    brief: "Generate summary".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tid_with = r1.task_id;
+            lease_with = r1.lease_token;
+            tid_without = r2.task_id;
+            lease_without = r2.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        let partial_text = "Section 1 findings: heartbeat throttle skipped disk persistence";
+        let resp_with = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_with,
+                "lease_token": lease_with,
+                "no_failover": true,
+                "error": "Gemini tab interrupted after partial stream",
+                "partial_output": partial_text,
+            }),
+        )
+        .expect("handle_browser_fail with partial_output");
+        assert_eq!(resp_with["ok"], true);
+        assert_eq!(resp_with["status"], "failed");
+        assert_eq!(resp_with["failed_over"], false);
+        let digest_with = resp_with["receipt"]["result_digest"]
+            .as_str()
+            .expect("result_digest for failed task");
+
+        let resp_without = handle_browser_fail(
+            &state_dir,
+            None,
+            &json!({
+                "task_id": tid_without,
+                "lease_token": lease_without,
+                "no_failover": true,
+                "error": "Gemini tab crashed before output",
+                "partial_output": "   ",
+            }),
+        )
+        .expect("handle_browser_fail without partial_output");
+        assert_eq!(resp_without["ok"], true);
+        let digest_without = resp_without["receipt"]["result_digest"]
+            .as_str()
+            .expect("result_digest without partial");
+
+        let st_check = Store::open(&state_dir).expect("open store");
+        let bytes_with: Vec<u8> = st_check
+            .db
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest = ?1",
+                rusqlite::params![digest_with],
+                |r| r.get(0),
+            )
+            .expect("read result_digest object with partial_output");
+        let payload_with: Value = serde_json::from_slice(&bytes_with).expect("parse result json");
+        assert_eq!(payload_with["status"], "failed");
+        assert_eq!(
+            payload_with["summary"],
+            "Gemini tab interrupted after partial stream"
+        );
+        assert_eq!(payload_with["partial_output"], partial_text);
+
+        let bytes_without: Vec<u8> = st_check
+            .db
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest = ?1",
+                rusqlite::params![digest_without],
+                |r| r.get(0),
+            )
+            .expect("read result_digest object without partial_output");
+        let payload_without: Value =
+            serde_json::from_slice(&bytes_without).expect("parse result json without partial");
+        assert_eq!(payload_without["status"], "failed");
+        assert!(
+            payload_without.get("partial_output").is_none(),
+            "empty/whitespace partial_output must be omitted from result_payload"
+        );
+    }
+
+    #[test]
+    fn handle_browser_claim_rejects_with_429_while_circuit_breaker_is_open() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", &fabric_db);
+
+        // Verify 6h ToS floor on default_browser_circuit_breaker_secs() and unusual-traffic helper,
+        // while preserving 60s minimum for non-unusual-traffic operator cooldowns.
+        env.set("AI_PERSONAS_BROWSER_CIRCUIT_BREAKER_SECS", "60");
+        assert_eq!(
+            default_browser_circuit_breaker_secs(),
+            crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
+        );
+        env.remove("AI_PERSONAS_BROWSER_CIRCUIT_BREAKER_SECS");
+        assert_eq!(
+            default_browser_circuit_breaker_secs(),
+            crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
+        );
+        assert_eq!(
+            browser_circuit_breaker_min_secs("Google unusual traffic detected"),
+            crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
+        );
+        assert_eq!(browser_circuit_breaker_min_secs("operator maintenance pause"), 60);
+
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut task_id = String::new();
+        let mut lease_token = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_claim_cb" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_claim_cb', 'w_claim_cb', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let disp = workcell::dispatch_task(
+                tx,
+                "w_claim_cb",
+                "maya",
+                "inv_claim_cb",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Browser claim breaker guard test".to_owned()),
+                    brief: "Verify POST /workcell/api/claim rejects while breaker is open"
+                        .to_owned(),
+                    expected_output: Some("Done".to_owned()),
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            task_id = disp.task_id;
+            lease_token = disp.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir.clone(),
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_claim_cb_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. Trip unusual-traffic circuit breaker (60s requested -> clamped to 6h floor)
+        let now_before = crate::neural::now();
+        let until = trigger_browser_circuit_breaker(
+            &state_dir,
+            60,
+            "Google unusual traffic detected",
+        );
+        assert!(
+            until >= now_before + crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS as i64 - 5,
+            "unusual-traffic breaker must enforce 6h floor, got until={until} vs now={now_before}"
+        );
+
+        let claim_payload = json!({
+            "task_id": task_id,
+            "lease_token": lease_token,
+            "claimant_id": "ext-cb-1:tab:1"
+        });
+
+        // Direct handler check returns 429 + circuit_breaker_open: true
+        let direct_err = handle_browser_claim(&state_dir, port, &claim_payload)
+            .expect_err("claim must be rejected while circuit breaker is open");
+        assert_eq!(direct_err.status, 429);
+        assert_eq!(direct_err.body["ok"], false);
+        assert_eq!(direct_err.body["circuit_breaker_open"], true);
+        assert_eq!(direct_err.body["breaker_until_unix"].as_i64(), Some(until));
+        assert_eq!(
+            direct_err.body["reason"].as_str(),
+            Some("Google unusual traffic detected")
+        );
+
+        // HTTP POST /workcell/api/claim also returns 429 + circuit_breaker_open: true
+        let claim_body = claim_payload.to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/claim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{claim_body}",
+                claim_body.len()
+            ),
+        );
+        assert_eq!(st, 429, "expected HTTP 429 during open breaker, body: {body}");
+        let val: Value = serde_json::from_str(&body).expect("429 json");
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["circuit_breaker_open"], true);
+        assert_eq!(val["breaker_until_unix"].as_i64(), Some(until));
+        assert_eq!(val["reason"].as_str(), Some("Google unusual traffic detected"));
+
+        // Task must remain running (unclaimed) while breaker is open
+        let st_check = Store::open(&state_dir).expect("open store");
+        let db_status: String = st_check
+            .db
+            .query_row(
+                "SELECT status FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![&task_id],
+                |r| r.get(0),
+            )
+            .expect("query task status");
+        assert_eq!(db_status, "running");
+        assert!(active_browser_claim_owner(&state_dir, &task_id).is_none());
+
+        // 2. Fabric-only circuit breaker (local cleared) still rejects POST /workcell/api/claim with 429
+        clear_browser_circuit_breaker(&state_dir);
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+        reg.record_surface_abuse_breaker("gemini_web_tasks", None, "fabric captcha gate")
+            .expect("trip fabric abuse breaker");
+        let (st_fab, _, body_fab) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/claim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{claim_body}",
+                claim_body.len()
+            ),
+        );
+        assert_eq!(
+            st_fab, 429,
+            "expected HTTP 429 during fabric-only open breaker, body: {body_fab}"
+        );
+        let val_fab: Value = serde_json::from_str(&body_fab).expect("fabric 429 json");
+        assert_eq!(val_fab["ok"], false);
+        assert_eq!(val_fab["circuit_breaker_open"], true);
+        assert!(val_fab["breaker_until_unix"].as_i64().unwrap_or(0) > crate::neural::now());
+        assert_eq!(val_fab["reason"].as_str(), Some("fabric captcha gate"));
+
+        // 3. Clearing the breaker allows POST /workcell/api/claim to succeed with 200
+        clear_browser_circuit_breaker(&state_dir);
+        let (st_ok, _, body_ok) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/claim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{claim_body}",
+                claim_body.len()
+            ),
+        );
+        assert_eq!(
+            st_ok, 200,
+            "claim should succeed after breaker clear, body: {body_ok}"
+        );
+        let ok_val: Value = serde_json::from_str(&body_ok).expect("200 json");
+        assert_eq!(ok_val["ok"], true);
+
+        handle.shutdown();
     }
 }

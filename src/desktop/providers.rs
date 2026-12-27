@@ -63,6 +63,7 @@ pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
             AccessMode::ColabCli => "Google Colab CLI",
             AccessMode::GeminiApiKey => "Google Gemini API key",
             AccessMode::RemoteEndpoint => "Remote GPU endpoint",
+            AccessMode::Acp => "ACP CLI harness",
         })
 }
 

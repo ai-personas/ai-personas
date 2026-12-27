@@ -85,15 +85,13 @@ pub(super) fn paint_works_column<'a>(
 
     // Center a lone Work/Tea Hearth vertically; top-align when 2+ works are present
     // so Columns 1, 2, and 3 share one crisp top baseline.
-    let height_key = ui.id().with((
-        "col2-works-content-h",
-        works.first().map(|w| w.id.as_str()),
-        works.len(),
-        card_w as i32,
-    ));
+    let height_key = ui.id().with("col2-works-content-h");
+    let width_px = card_w.round() as i32;
     let can_center = works.len() == 1 && col_rect.height() > 260.0_f32;
     let prev_measured = if can_center {
-        ui.ctx().data(|d| d.get_temp::<f32>(height_key))
+        ui.ctx()
+            .data(|d| d.get_temp::<(i32, f32)>(height_key))
+            .and_then(|(saved_w, saved_h)| (saved_w == width_px).then_some(saved_h))
     } else {
         None
     };
@@ -161,8 +159,14 @@ pub(super) fn paint_works_column<'a>(
                         }
                     }
                     let content_h = (ui.cursor().min.y - start_y).max(0.0_f32);
-                    if can_center {
-                        let _ = design::update_layout_height_bounded(ui.ctx(), height_key, content_h);
+                    if can_center && content_h.is_finite() {
+                        let changed =
+                            prev_measured.is_none_or(|prev| (prev - content_h).abs() > 1.0_f32);
+                        if changed {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(height_key, (width_px, content_h)));
+                            super::request_bounded_overflow_repaint(ui.ctx(), height_key);
+                        }
                     }
                     ui.add_space(if stacked_works { 4.0_f32 } else { 8.0_f32 });
                 });
@@ -1172,7 +1176,6 @@ fn paint_octagonal_atelier_table<'a>(
 
     // 1. Warm amber radial lamplight halo behind the octagon (single Mesh, skipped on software GL)
     if !soft_gl {
-        let mut halo = egui::Mesh::default();
         let rx = (rect.width() * 0.46_f32).max(52.0_f32);
         let ry = (rect.height() * 0.48_f32).max(52.0_f32);
         let peak = if dark {
@@ -1180,8 +1183,9 @@ fn paint_octagonal_atelier_table<'a>(
         } else {
             0.075_f32 + 0.025_f32 * hearth_breath
         };
-        append_radial_pool(&mut halo, center, rx, ry, p.amber.gamma_multiply(peak), 24);
-        painter.add(Shape::mesh(halo));
+        design::paint_pooled_mesh(&painter, 26, 24, |halo| {
+            append_radial_pool(halo, center, rx, ry, p.amber.gamma_multiply(peak), 24);
+        });
     }
 
     // 2. Machined 8-sided Octagonal Atelier Table

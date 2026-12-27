@@ -1879,6 +1879,7 @@ pub(super) struct ChatCompletions {
     finish_reason: Option<String>,
     saw_done: bool,
     usage: Usage,
+    observed_id_slot: Option<i64>,
     measured_tok_s: Option<f64>,
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
@@ -1919,6 +1920,7 @@ impl ChatCompletions {
             finish_reason: None,
             saw_done: false,
             usage: Usage::default(),
+            observed_id_slot: None,
             measured_tok_s: None,
             diagnostic: None,
             remote_error_event: None,
@@ -2207,6 +2209,9 @@ impl ChatCompletions {
         // carrying non-null `usage`, `timings`, `error`, non-empty `refusal`,
         // `token_ids`, or non-empty `tool_calls`/`annotations`).
         if let Ok(fast) = serde_json::from_str::<FastChunk<'_>>(trimmed) {
+            if let Some(slot) = fast.id_slot {
+                self.observed_id_slot = Some(slot);
+            }
             let _ = (
                 fast.object,
                 fast.created,
@@ -2214,7 +2219,6 @@ impl ChatCompletions {
                 fast.obfuscation,
                 fast.system_fingerprint,
                 fast.service_tier,
-                fast.id_slot,
                 fast.prompt_progress,
                 fast.usage,
                 fast.prompt_logprobs,
@@ -2296,6 +2300,9 @@ impl ChatCompletions {
             if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
                 self.id = Some(id.to_owned());
             }
+        }
+        if let Some(slot) = v.get("id_slot").and_then(Value::as_i64) {
+            self.observed_id_slot = Some(slot);
         }
         if let Some(model_val) = v.get("model").filter(|m| !m.is_null()) {
             match model_val.as_str() {
@@ -2523,6 +2530,7 @@ impl ChatCompletions {
             usage.actual_cost_microusd = None;
         }
         r.usage = usage;
+        r.observed_id_slot = self.observed_id_slot;
         let safe_finish_reason = self.finish_reason.as_deref().map(|reason| match reason {
             "stop" => "stop",
             "length" => "length",
@@ -2540,6 +2548,9 @@ impl ChatCompletions {
             "measured_decode_tok_s": self.measured_tok_s,
             "saw_done": self.saw_done,
         });
+        if let Some(slot) = self.observed_id_slot {
+            progress["observed_id_slot"] = json!(slot);
+        }
         if cached_exceeded_input {
             progress["usage_note"] = json!("cached_tokens_exceeded_input_dropped");
         }

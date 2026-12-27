@@ -35,8 +35,8 @@ pub(super) fn tune_read_connection(db: &Connection) {
     for pragma in [
         "PRAGMA query_only = ON;",
         "PRAGMA temp_store = MEMORY;",
-        "PRAGMA mmap_size = 2147418112;",
-        "PRAGMA cache_size = -16384;",
+        "PRAGMA mmap_size = 0;",
+        "PRAGMA cache_size = -2048;",
     ] {
         let _ = db.execute_batch(pragma);
     }
@@ -801,6 +801,8 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
         is_abandoned,
         http_status: None,
         is_colab_disconnect: false,
+        is_local_acp_pacing: false,
+        is_local_acp_velocity_pacing: false,
         receipt_problem: None,
         input_evidence: "completion_unconfirmed",
         images: Vec::new(),
@@ -838,8 +840,20 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
                                     || low.contains("502")))
                                 || (low.contains("502") && low.contains("bad gateway"))
                         });
+                    let stream_progress = parsed.stream_progress.as_ref().filter(|v| !v.is_null());
+                    let is_local_acp_pacing =
+                        ai_personas::provider::acp::is_local_acp_concurrency_pacing_backoff(
+                            parsed.http_status,
+                            stream_progress,
+                        );
+                    let is_local_acp_velocity_pacing = is_local_acp_pacing
+                        && crate::desktop::llm_tracker::store::stream_progress_has_velocity_pacing(
+                            stream_progress,
+                        );
                     call.http_status = parsed.http_status;
                     call.is_colab_disconnect = err_is_colab_dc;
+                    call.is_local_acp_pacing = is_local_acp_pacing;
+                    call.is_local_acp_velocity_pacing = is_local_acp_velocity_pacing;
                     if parsed.audit.is_none()
                         && parsed.dispatch_observation.is_some()
                         && parsed.error.is_some()

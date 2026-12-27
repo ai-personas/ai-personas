@@ -22,18 +22,18 @@ pub use syntax::code;
 pub(super) use syntax::{code_view, language_label};
 
 const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
-const MAX_LARGE_MARKDOWN_ENTRIES: usize = 2;
-const MAX_LARGE_MARKDOWN_BYTES: usize = 32 * 1024 * 1024;
-const MAX_EXCERPT_CACHE_ENTRIES: usize = 512;
-const MAX_PARSED_MARKDOWN_ENTRIES: usize = 128;
-const MAX_FAST_PTR_ENTRIES: usize = 256;
+const MAX_LARGE_MARKDOWN_ENTRIES: usize = 1;
+const MAX_LARGE_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXCERPT_CACHE_ENTRIES: usize = 128;
+const MAX_PARSED_MARKDOWN_ENTRIES: usize = 32;
+const MAX_PARSED_MARKDOWN_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FAST_PTR_ENTRIES: usize = 32;
 const FULL_FINGERPRINT_THRESHOLD: usize = 4096;
 
 type ParsedEvents = Arc<[(Event<'static>, std::ops::Range<usize>)]>;
+type ContentKey128 = (u64, u64, usize);
 
 struct ExcerptEntry {
-    source: Arc<str>,
-    limit: usize,
     output: String,
     stamp: u64,
 }
@@ -41,19 +41,86 @@ struct ExcerptEntry {
 #[derive(Default)]
 struct ExcerptCache {
     clock: u64,
-    entries: HashMap<(u64, usize, usize), ExcerptEntry>,
+    entries: HashMap<(ContentKey128, usize), ExcerptEntry>,
 }
 
 struct ParsedEntry {
-    source: Arc<str>,
     events: ParsedEvents,
+    bytes: usize,
     stamp: u64,
 }
 
 #[derive(Default)]
 struct ParsedMarkdownCache {
     clock: u64,
-    entries: HashMap<(u64, usize), ParsedEntry>,
+    total_bytes: usize,
+    entries: HashMap<ContentKey128, ParsedEntry>,
+}
+
+impl ParsedMarkdownCache {
+    fn get(&mut self, key: &ContentKey128) -> Option<ParsedEvents> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.stamp = self.clock;
+        Some(Arc::clone(&entry.events))
+    }
+
+    fn insert(
+        &mut self,
+        key: ContentKey128,
+        events: ParsedEvents,
+        bytes: usize,
+    ) -> Vec<ParsedEvents> {
+        let mut evicted_events = Vec::new();
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            evicted_events.push(prev.events);
+        }
+        if bytes > MAX_PARSED_MARKDOWN_TOTAL_BYTES {
+            return evicted_events;
+        }
+        if self.entries.len() >= MAX_PARSED_MARKDOWN_ENTRIES {
+            for entry in evict_oldest_entries(
+                &mut self.entries,
+                |entry| entry.stamp,
+                MAX_PARSED_MARKDOWN_ENTRIES * 3 / 4,
+            ) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                evicted_events.push(entry.events);
+            }
+        }
+        if self.total_bytes.saturating_add(bytes) > MAX_PARSED_MARKDOWN_TOTAL_BYTES
+            && !self.entries.is_empty()
+        {
+            let mut ranked: Vec<(u64, ContentKey128)> = self
+                .entries
+                .iter()
+                .map(|(&k, v)| (v.stamp, k))
+                .collect();
+            ranked.sort_unstable_by_key(|&(stamp, _)| stamp);
+            for (_, old_key) in ranked {
+                if self.total_bytes.saturating_add(bytes) <= MAX_PARSED_MARKDOWN_TOTAL_BYTES {
+                    break;
+                }
+                if let Some(old) = self.entries.remove(&old_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                    evicted_events.push(old.events);
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        self.entries.insert(
+            key,
+            ParsedEntry {
+                events,
+                bytes,
+                stamp,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        evicted_events
+    }
 }
 
 fn content_digest(text: &str) -> u64 {
@@ -61,6 +128,98 @@ fn content_digest(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// 128-bit dual-digest plus exact byte length, allowing caches to identify
+/// documents without pinning multi-hundred-KiB source buffers in RAM.
+fn content_digest_128(text: &str) -> ContentKey128 {
+    use std::hash::{Hash, Hasher};
+    let bytes = text.as_bytes();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h1);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0x9E37_79B9_7F4A_7C15_u64.hash(&mut h2);
+    bytes.len().hash(&mut h2);
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+            let w = u64::from_le_bytes(arr);
+            h2.write_u64(w.rotate_left(17) ^ 0xBF58_476D_1CE4_E5B9_u64);
+        }
+    }
+    if !rem.is_empty() {
+        rem.hash(&mut h2);
+    }
+    0x94D0_49BB_1331_11EB_u64.hash(&mut h2);
+    (h1.finish(), h2.finish(), bytes.len())
+}
+
+fn estimate_parsed_events_bytes(events: &ParsedEvents) -> usize {
+    let mut bytes = events
+        .len()
+        .saturating_mul(std::mem::size_of::<(Event<'static>, std::ops::Range<usize>)>())
+        .saturating_add(64);
+    for (ev, _) in events.iter() {
+        match ev {
+            Event::Text(s)
+            | Event::Code(s)
+            | Event::Html(s)
+            | Event::InlineHtml(s)
+            | Event::FootnoteReference(s)
+            | Event::InlineMath(s)
+            | Event::DisplayMath(s) => {
+                bytes = bytes.saturating_add(s.len());
+            }
+            Event::Start(tag) => match tag {
+                Tag::Link {
+                    dest_url,
+                    title,
+                    id,
+                    ..
+                }
+                | Tag::Image {
+                    dest_url,
+                    title,
+                    id,
+                    ..
+                } => {
+                    bytes = bytes
+                        .saturating_add(dest_url.len())
+                        .saturating_add(title.len())
+                        .saturating_add(id.len());
+                }
+                Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(lang)) => {
+                    bytes = bytes.saturating_add(lang.len());
+                }
+                Tag::FootnoteDefinition(label) => {
+                    bytes = bytes.saturating_add(label.len());
+                }
+                Tag::Heading {
+                    id,
+                    classes,
+                    attrs,
+                    ..
+                } => {
+                    if let Some(id) = id {
+                        bytes = bytes.saturating_add(id.len());
+                    }
+                    for c in classes {
+                        bytes = bytes.saturating_add(c.len());
+                    }
+                    for (k, v) in attrs {
+                        bytes = bytes.saturating_add(k.len());
+                        if let Some(v) = v {
+                            bytes = bytes.saturating_add(v.len());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    bytes
 }
 
 /// O(1) sampled content fingerprint used to validate steady-state `(ptr, len)`
@@ -98,21 +257,28 @@ fn fast_ptr_markdown_cache() -> &'static Mutex<Vec<FastPtrEntry>> {
     CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_FAST_PTR_ENTRIES)))
 }
 
+fn forget_fast_ptr_events(evicted: &[ParsedEvents]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let mut guard = fast_ptr_markdown_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|entry| !evicted.iter().any(|old| Arc::ptr_eq(&entry.events, old)));
+}
+
 fn remember_fast_ptr_events(ptr: usize, len: usize, fingerprint: u64, events: &ParsedEvents) {
     let mut guard = fast_ptr_markdown_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(pos) = guard
-        .iter()
-        .position(|e| e.ptr == ptr && e.len == len && e.fingerprint == fingerprint)
-    {
-        if pos > 0 {
-            let entry = guard.remove(pos);
-            guard.insert(0, entry);
-        }
+    if let Some(pos) = guard.iter().position(|e| e.ptr == ptr && e.len == len) {
+        let mut entry = guard.remove(pos);
+        entry.fingerprint = fingerprint;
+        entry.events = Arc::clone(events);
+        guard.insert(0, entry);
         return;
     }
-    if guard.len() >= MAX_FAST_PTR_ENTRIES {
+    while guard.len() >= MAX_FAST_PTR_ENTRIES {
         guard.pop();
     }
     guard.insert(
@@ -130,9 +296,9 @@ fn evict_oldest_entries<K: Eq + std::hash::Hash + Copy, V>(
     entries: &mut HashMap<K, V>,
     stamp_of: impl Fn(&V) -> u64,
     keep_at_most: usize,
-) {
+) -> Vec<V> {
     if entries.len() <= keep_at_most {
-        return;
+        return Vec::new();
     }
     let mut ranked: Vec<(u64, K)> = entries
         .iter()
@@ -140,9 +306,13 @@ fn evict_oldest_entries<K: Eq + std::hash::Hash + Copy, V>(
         .collect();
     ranked.sort_unstable_by_key(|&(stamp, _)| stamp);
     let drop_count = entries.len().saturating_sub(keep_at_most);
+    let mut evicted = Vec::with_capacity(drop_count);
     for (_, key) in ranked.into_iter().take(drop_count) {
-        entries.remove(&key);
+        if let Some(val) = entries.remove(&key) {
+            evicted.push(val);
+        }
     }
+    evicted
 }
 
 fn excerpt_cache() -> &'static Mutex<ExcerptCache> {
@@ -173,9 +343,8 @@ fn parse_markdown_events(text: &str) -> ParsedEvents {
         .into()
 }
 
-fn large_markdown_cache() -> &'static Mutex<VecDeque<((u64, usize), Arc<str>, ParsedEvents)>> {
-    static CACHE: OnceLock<Mutex<VecDeque<((u64, usize), Arc<str>, ParsedEvents)>>> =
-        OnceLock::new();
+fn large_markdown_cache() -> &'static Mutex<VecDeque<(ContentKey128, ParsedEvents)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(ContentKey128, ParsedEvents)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LARGE_MARKDOWN_ENTRIES)))
 }
 
@@ -201,18 +370,15 @@ fn cached_markdown_events(text: &str) -> ParsedEvents {
             }
         }
 
-        let key = (content_digest(text), len);
+        let key = content_digest_128(text);
         if len > MAX_CACHED_MARKDOWN_BYTES {
             {
                 let mut guard = large_markdown_cache()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(pos) = guard
-                    .iter()
-                    .position(|(k, src, _)| *k == key && src.as_ref() == text)
-                {
+                if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
                     if let Some(entry) = guard.remove(pos) {
-                        let events = Arc::clone(&entry.2);
+                        let events = Arc::clone(&entry.1);
                         guard.push_back(entry);
                         drop(guard);
                         remember_fast_ptr_events(ptr, len, fp, &events);
@@ -224,23 +390,24 @@ fn cached_markdown_events(text: &str) -> ParsedEvents {
             let mut guard = large_markdown_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|(k, src, _)| *k == key && src.as_ref() == text)
-            {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
                 if let Some(entry) = guard.remove(pos) {
-                    let existing = Arc::clone(&entry.2);
+                    let existing = Arc::clone(&entry.1);
                     guard.push_back(entry);
                     drop(guard);
                     remember_fast_ptr_events(ptr, len, fp, &existing);
                     return existing;
                 }
             }
+            let mut evicted_events = Vec::new();
             while guard.len() >= MAX_LARGE_MARKDOWN_ENTRIES {
-                guard.pop_front();
+                if let Some((_, evicted)) = guard.pop_front() {
+                    evicted_events.push(evicted);
+                }
             }
-            guard.push_back((key, Arc::from(text), Arc::clone(&events)));
+            guard.push_back((key, Arc::clone(&events)));
             drop(guard);
+            forget_fast_ptr_events(&evicted_events);
             remember_fast_ptr_events(ptr, len, fp, &events);
             return events;
         }
@@ -248,42 +415,24 @@ fn cached_markdown_events(text: &str) -> ParsedEvents {
             let mut guard = parsed_markdown_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let cache = &mut *guard;
-            if let Some(entry) = cache.entries.get_mut(&key) {
-                if entry.source.as_ref() == text {
-                    cache.clock = cache.clock.wrapping_add(1);
-                    entry.stamp = cache.clock;
-                    let events = Arc::clone(&entry.events);
-                    drop(guard);
-                    remember_fast_ptr_events(ptr, len, fp, &events);
-                    return events;
-                }
+            if let Some(events) = guard.get(&key) {
+                drop(guard);
+                remember_fast_ptr_events(ptr, len, fp, &events);
+                return events;
             }
         }
         let events = parse_markdown_events(text);
-        let mut guard = parsed_markdown_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache = &mut *guard;
-        if cache.entries.len() >= MAX_PARSED_MARKDOWN_ENTRIES && !cache.entries.contains_key(&key) {
-            evict_oldest_entries(
-                &mut cache.entries,
-                |entry| entry.stamp,
-                MAX_PARSED_MARKDOWN_ENTRIES * 3 / 4,
-            );
+        let bytes = estimate_parsed_events_bytes(&events);
+        let evicted_events = {
+            let mut guard = parsed_markdown_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(key, Arc::clone(&events), bytes)
+        };
+        forget_fast_ptr_events(&evicted_events);
+        if bytes <= MAX_PARSED_MARKDOWN_TOTAL_BYTES {
+            remember_fast_ptr_events(ptr, len, fp, &events);
         }
-        cache.clock = cache.clock.wrapping_add(1);
-        let stamp = cache.clock;
-        cache.entries.insert(
-            key,
-            ParsedEntry {
-                source: Arc::from(text),
-                events: Arc::clone(&events),
-                stamp,
-            },
-        );
-        drop(guard);
-        remember_fast_ptr_events(ptr, len, fp, &events);
         return events;
     }
     parse_markdown_events(text)
@@ -324,18 +473,16 @@ pub fn excerpt(text: &str, limit: usize) -> String {
     if text.len() > MAX_CACHED_MARKDOWN_BYTES {
         return compute_excerpt(text, limit);
     }
-    let key = (content_digest(text), text.len(), limit);
+    let key = (content_digest_128(text), limit);
     {
         let mut guard = excerpt_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cache = &mut *guard;
         if let Some(entry) = cache.entries.get_mut(&key) {
-            if entry.source.as_ref() == text && entry.limit == limit {
-                cache.clock = cache.clock.wrapping_add(1);
-                entry.stamp = cache.clock;
-                return entry.output.clone();
-            }
+            cache.clock = cache.clock.wrapping_add(1);
+            entry.stamp = cache.clock;
+            return entry.output.clone();
         }
     }
     let output = compute_excerpt(text, limit);
@@ -344,7 +491,7 @@ pub fn excerpt(text: &str, limit: usize) -> String {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = &mut *guard;
     if cache.entries.len() >= MAX_EXCERPT_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
-        evict_oldest_entries(
+        let _ = evict_oldest_entries(
             &mut cache.entries,
             |entry| entry.stamp,
             MAX_EXCERPT_CACHE_ENTRIES * 3 / 4,
@@ -355,8 +502,6 @@ pub fn excerpt(text: &str, limit: usize) -> String {
     cache.entries.insert(
         key,
         ExcerptEntry {
-            source: Arc::from(text),
-            limit,
             output: output.clone(),
             stamp,
         },
@@ -538,4 +683,83 @@ pub(crate) struct MarkdownViewOptions<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MarkdownRenderReport {
     pub match_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpt_entry_does_not_pin_source_buffer() {
+        // ExcerptEntry holds only the short `output: String` and `stamp: u64`,
+        // never a full `source: Arc<str>` (which would add 16 bytes to the struct
+        // and pin up to 256 KiB per cached entry).
+        assert_eq!(
+            std::mem::size_of::<ExcerptEntry>(),
+            std::mem::size_of::<String>() + std::mem::size_of::<u64>()
+        );
+        assert_eq!(
+            std::mem::size_of::<ParsedEntry>(),
+            std::mem::size_of::<ParsedEvents>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<u64>()
+        );
+
+        let large_a = format!("# Heading A\n\n{}", "alpha ".repeat(20_000));
+        let large_b = format!("# Heading B\n\n{}", "bravo ".repeat(20_000));
+        assert_ne!(content_digest_128(&large_a), content_digest_128(&large_b));
+        assert_eq!(content_digest_128(&large_a), content_digest_128(&large_a));
+
+        let ex_a = excerpt(&large_a, 80);
+        let ex_b = excerpt(&large_b, 80);
+        assert!(ex_a.starts_with("Heading A"));
+        assert!(ex_b.starts_with("Heading B"));
+        assert!(ex_a.len() <= 256);
+    }
+
+    #[test]
+    fn parsed_markdown_cache_enforces_4mib_total_byte_budget() {
+        let mut cache = ParsedMarkdownCache::default();
+        let empty_events: ParsedEvents = Vec::new().into();
+        let chunk_bytes = 600 * 1024; // 600 KiB per entry -> 6 MiB across 10 entries.
+
+        for i in 0..10_u64 {
+            let key = (i + 1, i.wrapping_mul(31) + 7, chunk_bytes);
+            let _ = cache.insert(key, Arc::clone(&empty_events), chunk_bytes);
+            assert!(
+                cache.total_bytes <= MAX_PARSED_MARKDOWN_TOTAL_BYTES,
+                "total_bytes {} exceeded 4 MiB cap",
+                cache.total_bytes
+            );
+            let actual_sum: usize = cache.entries.values().map(|e| e.bytes).sum();
+            assert_eq!(cache.total_bytes, actual_sum);
+        }
+
+        // At 600 KiB each under a 4 MiB (4096 KiB) budget, at most 6 entries fit (3600 KiB).
+        assert_eq!(cache.entries.len(), 6);
+        assert_eq!(cache.total_bytes, 6 * chunk_bytes);
+
+        // Touching the oldest surviving entry (i = 4) promotes its LRU recency.
+        let promoted_key = (5, 4_u64.wrapping_mul(31) + 7, chunk_bytes);
+        assert!(cache.get(&promoted_key).is_some());
+
+        // Inserting one more 600 KiB entry evicts i = 5 rather than the promoted i = 4.
+        let extra_key = (99, 123, chunk_bytes);
+        let evicted = cache.insert(extra_key, Arc::clone(&empty_events), chunk_bytes);
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.entries.contains_key(&promoted_key));
+        assert!(cache.entries.contains_key(&extra_key));
+        assert!(cache.total_bytes <= MAX_PARSED_MARKDOWN_TOTAL_BYTES);
+
+        // An oversized entry above the 4 MiB budget is not cached and does not wipe existing entries.
+        let prev_len = cache.entries.len();
+        let prev_bytes = cache.total_bytes;
+        let _ = cache.insert(
+            (777, 888, MAX_PARSED_MARKDOWN_TOTAL_BYTES + 1),
+            Arc::clone(&empty_events),
+            MAX_PARSED_MARKDOWN_TOTAL_BYTES + 1,
+        );
+        assert_eq!(cache.entries.len(), prev_len);
+        assert_eq!(cache.total_bytes, prev_bytes);
+    }
 }

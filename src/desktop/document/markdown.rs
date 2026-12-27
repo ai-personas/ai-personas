@@ -10,8 +10,9 @@ use super::tables::{
     render_table_block, table_cell_format, TableCell, TableCellImage, TableState,
 };
 use super::{
-    cached_markdown_events, content_digest, evict_oldest_entries, MarkdownRenderReport,
-    MarkdownStyle, MarkdownViewOptions, SectionMarkerTone, MAX_CACHED_MARKDOWN_BYTES,
+    cached_markdown_events, content_digest, content_digest_128, evict_oldest_entries,
+    ContentKey128, MarkdownRenderReport, MarkdownStyle, MarkdownViewOptions, SectionMarkerTone,
+    MAX_CACHED_MARKDOWN_BYTES,
 };
 use crate::desktop::renderers::{chrome_kit, diagram, search_kit};
 use crate::desktop::{design, html_view, theme};
@@ -25,17 +26,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_INLINE_DIAGRAM_BYTES: usize = 128 * 1024;
 const MAX_HTML_FRAGMENT_CACHE_ENTRIES: usize = 64;
+const MAX_HTML_FRAGMENT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
 struct HtmlFragmentEntry {
-    source: Arc<str>,
     fragment: Arc<html_view::PassiveFragment>,
+    bytes: usize,
     stamp: u64,
 }
 
 #[derive(Default)]
 struct HtmlFragmentCache {
     clock: u64,
-    entries: HashMap<(u64, usize), HtmlFragmentEntry>,
+    total_bytes: usize,
+    entries: HashMap<ContentKey128, HtmlFragmentEntry>,
 }
 
 fn html_fragment_cache() -> &'static Mutex<HtmlFragmentCache> {
@@ -47,42 +50,68 @@ fn cached_html_fragment(html: &str) -> Arc<html_view::PassiveFragment> {
     if html.len() > MAX_CACHED_MARKDOWN_BYTES {
         return Arc::new(html_view::PassiveFragment::parse(html));
     }
-    let key = (content_digest(html), html.len());
+    let key = content_digest_128(html);
     {
         let mut guard = html_fragment_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cache = &mut *guard;
         if let Some(entry) = cache.entries.get_mut(&key) {
-            if entry.source.as_ref() == html {
-                cache.clock = cache.clock.wrapping_add(1);
-                entry.stamp = cache.clock;
-                return Arc::clone(&entry.fragment);
-            }
+            cache.clock = cache.clock.wrapping_add(1);
+            entry.stamp = cache.clock;
+            return Arc::clone(&entry.fragment);
         }
     }
     let fragment = Arc::new(html_view::PassiveFragment::parse(html));
+    let bytes = html.len().saturating_mul(2).saturating_add(256);
+    if bytes > MAX_HTML_FRAGMENT_TOTAL_BYTES {
+        return fragment;
+    }
     let mut guard = html_fragment_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = &mut *guard;
-    if cache.entries.len() >= MAX_HTML_FRAGMENT_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
-        evict_oldest_entries(
+    if let Some(prev) = cache.entries.remove(&key) {
+        cache.total_bytes = cache.total_bytes.saturating_sub(prev.bytes);
+    }
+    if cache.entries.len() >= MAX_HTML_FRAGMENT_CACHE_ENTRIES {
+        for evicted in evict_oldest_entries(
             &mut cache.entries,
             |entry| entry.stamp,
             MAX_HTML_FRAGMENT_CACHE_ENTRIES * 3 / 4,
-        );
+        ) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(evicted.bytes);
+        }
+    }
+    if cache.total_bytes.saturating_add(bytes) > MAX_HTML_FRAGMENT_TOTAL_BYTES
+        && !cache.entries.is_empty()
+    {
+        let mut ranked: Vec<(u64, ContentKey128)> = cache
+            .entries
+            .iter()
+            .map(|(&k, v)| (v.stamp, k))
+            .collect();
+        ranked.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (_, old_key) in ranked {
+            if cache.total_bytes.saturating_add(bytes) <= MAX_HTML_FRAGMENT_TOTAL_BYTES {
+                break;
+            }
+            if let Some(old) = cache.entries.remove(&old_key) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
+            }
+        }
     }
     cache.clock = cache.clock.wrapping_add(1);
     let stamp = cache.clock;
     cache.entries.insert(
         key,
         HtmlFragmentEntry {
-            source: Arc::from(html),
             fragment: Arc::clone(&fragment),
+            bytes,
             stamp,
         },
     );
+    cache.total_bytes = cache.total_bytes.saturating_add(bytes);
     fragment
 }
 

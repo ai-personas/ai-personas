@@ -1007,7 +1007,7 @@ impl App {
                                 });
                             });
 
-                            // 3-Beat Curtain of Birth Ribbon (E0 -> M0 -> E1 Adopt & Retire Seed)
+                            // 3-Beat Curtain of Birth Ribbon (E0 -> E1 Forge Compass -> E1 Adopt & Retire Seed)
                             ui.add_space(8.0_f32);
                             let ribbon_bg = if dark {
                                 p.plinth.lerp_to_gamma(Color32::from_rgb(24, 21, 28), 0.50_f32)
@@ -1029,7 +1029,7 @@ impl App {
                                                 .size(11.5_f32)
                                                 .color(p.muted_subtle()),
                                         );
-                                        modal_pill(ui, "M0 Forge Compass", PURPLE);
+                                        modal_pill(ui, "E1 Forge Compass", PURPLE);
                                         ui.label(
                                             RichText::new("→")
                                                 .size(11.5_f32)
@@ -1173,13 +1173,13 @@ impl App {
                             ui.add_space(8.0_f32);
                             let char_label = form_label(
                                 ui,
-                                "Attributed Seed Portrait (E0 · retired after M0 adoption)",
+                                "Attributed Seed Portrait (E0 · retired after E1 adoption)",
                             );
                             ui.add(
                                 egui::TextEdit::multiline(seed)
                                     .hint_text(
                                         RichText::new(
-                                            "Author contrastive OCEAN + VAD drives AND restraints (what they push on, what they hold back on). No job titles or fake memories — retired to archive once M0 adopts…",
+                                            "Author contrastive OCEAN + VAD drives AND restraints (what they push on, what they hold back on). No job titles or fake memories — retired to archive once Epoch 1 (E1) is adopted…",
                                         )
                                         .color(placeholder_color(dark)),
                                     )
@@ -1190,7 +1190,7 @@ impl App {
                             ui.add_space(3.0_f32);
                             ui.label(
                                 RichText::new(
-                                    "Private birth room · seed is retired to archive after M0 adoption and never injected as a hidden prompt.",
+                                    "Private birth room · seed is retired to archive after Epoch 1 (E1) adoption and never injected as a hidden prompt.",
                                 )
                                 .size(11.5_f32)
                                 .color(p.muted_subtle()),

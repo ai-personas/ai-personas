@@ -2057,6 +2057,8 @@ fn before_choice(
         ("outside_step_status", "Outside-step register observations"),
         ("followed_peer_choices", "Observed peer choices"),
         ("previous_comparison", "Earlier comparison as remembered then"),
+        ("delegated_workcell_results", "Delegated workcell completions"),
+        ("runtime_rejections", "Runtime decision rejections"),
     ] {
         if let Some(value) = scenario.get(name) {
             details(ui, label, value);

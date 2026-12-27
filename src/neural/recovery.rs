@@ -37,7 +37,10 @@ fn is_error_event_diagnostic(d: &crate::provider::StreamDiagnostic) -> bool {
             "provider_error" | "provider_failed" | "remote_or_unsupported_output"
         )
         && d.remote_error_code != Some("insufficient_quota")
-        && d.remote_error_type != Some("insufficient_quota")
+        && !matches!(
+            d.remote_error_type,
+            Some("insufficient_quota" | "billing_error")
+        )
 }
 
 fn temporary_overload_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
@@ -74,24 +77,87 @@ fn premature_stream_eof(d: &crate::provider::StreamDiagnostic) -> bool {
     d.stage == "stream_eof" && d.rule == "eof_unfinished_or_uncompleted"
 }
 
-fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
-    // Rely primarily on canonical `error_type` / `error_code` normalized by
-    // `provider::http_error`, keeping only minimal un-normalized hard-quota signals.
-    let hard_quota_message = d.message.as_deref().is_some_and(|msg| {
-        let lower = msg.to_ascii_lowercase();
-        lower.contains("free-models-per-day")
-            || lower.contains("insufficient credits")
-            || lower.contains("compute_units_exhausted")
+fn diagnostic_has_rate_limit_context(
+    d: &crate::provider::HttpErrorDiagnostic,
+    http_status: Option<u16>,
+) -> bool {
+    http_status == Some(429)
+        || d.error_type == Some("rate_limit_error")
+        || d.error_code == Some("rate_limit_exceeded")
+        || d.message
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("resource_exhausted"))
+}
+
+pub(in crate::neural) fn is_hard_quota_message(msg: &str, rate_limited_context: bool) -> bool {
+    crate::provider::HttpErrorDiagnostic::is_hard_quota_message(msg, rate_limited_context)
+}
+
+fn is_hard_quota_diagnostic_with_status(
+    d: &crate::provider::HttpErrorDiagnostic,
+    http_status: Option<u16>,
+) -> bool {
+    let rate_limited_context = diagnostic_has_rate_limit_context(d, http_status);
+    matches!(d.error_type, Some("insufficient_quota" | "billing_error"))
+        || matches!(d.error_code, Some("insufficient_quota"))
+        || d.message
+            .as_deref()
+            .is_some_and(|m| is_hard_quota_message(m, rate_limited_context))
+}
+
+#[cfg(test)]
+pub(in crate::neural) fn is_hard_quota_diagnostic(
+    d: &crate::provider::HttpErrorDiagnostic,
+) -> bool {
+    is_hard_quota_diagnostic_with_status(d, None)
+}
+
+pub(in crate::neural) fn is_hard_quota_provider_error(error: &ProviderError) -> bool {
+    let ProviderError::Attempt { receipt, .. } = error else {
+        return false;
+    };
+    if receipt.http_status == Some(402) {
+        return true;
+    }
+    if receipt
+        .http_diagnostic
+        .as_ref()
+        .is_some_and(|d| is_hard_quota_diagnostic_with_status(d, receipt.http_status))
+    {
+        return true;
+    }
+    let stream_rate_limited_status = receipt.stream_diagnostic.as_ref().and_then(|sd| {
+        (sd.remote_error_type == Some("rate_limit_error")
+            || sd.remote_error_code == Some("rate_limit_exceeded"))
+        .then_some(429)
     });
-    hard_quota_message
+    if receipt.stream_error_diagnostic.as_ref().is_some_and(|d| {
+        is_hard_quota_diagnostic_with_status(d, stream_rate_limited_status.or(receipt.http_status))
+    }) {
+        return true;
+    }
+    receipt.stream_diagnostic.as_ref().is_some_and(|sd| {
+        sd.remote_error_code == Some("insufficient_quota")
+            || matches!(
+                sd.remote_error_type,
+                Some("insufficient_quota" | "billing_error")
+            )
+    })
+}
+
+fn non_retryable_http_error_with_status(
+    d: &crate::provider::HttpErrorDiagnostic,
+    http_status: Option<u16>,
+) -> bool {
+    // Rely primarily on canonical `error_type` / `error_code` normalized by
+    // `provider::http_error`, keeping un-normalized hard-quota signals as backup.
+    is_hard_quota_diagnostic_with_status(d, http_status)
         || matches!(
             d.error_type,
             Some(
-                "insufficient_quota"
-                    | "authentication_error"
+                "authentication_error"
                     | "permission_error"
                     | "invalid_request_error"
-                    | "billing_error"
                     | "request_too_large"
                     | "not_found_error"
                     | "exceed_context_size_error"
@@ -100,8 +166,7 @@ fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
         || matches!(
             d.error_code,
             Some(
-                "insufficient_quota"
-                    | "invalid_api_key"
+                "invalid_api_key"
                     | "model_not_found"
                     | "context_length_exceeded"
                     | "exceed_context_size_error"
@@ -111,6 +176,11 @@ fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
                     | "invalid_encrypted_content"
             )
         )
+}
+
+#[cfg(test)]
+fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
+    non_retryable_http_error_with_status(d, None)
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -245,6 +315,25 @@ fn rate_limit_retry_after_seconds(
     best
 }
 
+fn diagnostic_retry_delay_seconds(
+    d: &crate::provider::HttpErrorDiagnostic,
+    current_unix: i64,
+) -> Option<i64> {
+    let current_u64 = u64::try_from(current_unix.max(0)).unwrap_or(0);
+    let raw_secs: Option<u64> = d
+        .resets_at_unix
+        .filter(|&ts| ts > current_u64)
+        .map(|ts| ts.saturating_sub(current_u64))
+        .or_else(|| d.resets_in_seconds.filter(|&s| s > 0))
+        .or_else(|| d.retry_delay_secs.filter(|&s| s > 0))
+        .or_else(|| {
+            d.retry_after_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| ms.saturating_add(999) / 1000)
+        });
+    raw_secs.map(|s| i64::try_from(s).unwrap_or(86_400).clamp(1, 86_400))
+}
+
 pub(in crate::neural) fn apply_deterministic_jitter(
     base_delay: i64,
     actor: &str,
@@ -271,6 +360,45 @@ pub(in crate::neural) fn apply_deterministic_jitter(
         0
     };
     base_delay.saturating_add(extra)
+}
+
+fn acp_exact_retry_unix(receipt: &crate::provider::AttemptReceipt) -> Option<i64> {
+    let progress = receipt.stream_progress.as_ref()?;
+    if progress.get("wire").and_then(Value::as_str) != Some("acp_stdio") {
+        return None;
+    }
+    let ts = progress
+        .get("earliest_retry_unix")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        })?;
+    (ts > 0).then_some(ts)
+}
+
+pub(in crate::neural) fn deterministic_persona_stagger_secs(
+    actor: &str,
+    invocation: &str,
+    failures: u64,
+    max_stagger_secs: i64,
+) -> i64 {
+    if max_stagger_secs <= 1 {
+        return max_stagger_secs.max(1);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(actor.as_bytes());
+    mix(invocation.as_bytes());
+    mix(&failures.to_le_bytes());
+    let span = u64::try_from(max_stagger_secs).unwrap_or(1).max(1);
+    1 + i64::try_from(hash % span).unwrap_or(0)
 }
 
 /// If the host wall clock stepped backward after `stored_not_before` was written
@@ -599,6 +727,12 @@ pub fn schedule(
     if probe || receipt.response_completed {
         return Ok(ScheduleOutcome::NotEligible);
     }
+    let stream_rate_limited_status = receipt.stream_diagnostic.as_ref().and_then(|sd| {
+        (sd.remote_error_type == Some("rate_limit_error")
+            || sd.remote_error_code == Some("rate_limit_exceeded"))
+        .then_some(429)
+    });
+    let stream_http_status = stream_rate_limited_status.or(receipt.http_status);
     let is_temporary_overload = receipt.stream_diagnostic.as_ref().is_some_and(|sd| {
         temporary_overload(sd)
             || (is_error_event_diagnostic(sd)
@@ -609,7 +743,7 @@ pub fn schedule(
     }) && !receipt
         .stream_error_diagnostic
         .as_ref()
-        .is_some_and(non_retryable_http_error);
+        .is_some_and(|d| non_retryable_http_error_with_status(d, stream_http_status));
     let transient_terminal_failed = matches!(
         receipt.reported_terminal_status,
         Some(ReportedTerminalStatus::Failed)
@@ -626,11 +760,11 @@ pub fn schedule(
         ) if !receipt
             .http_diagnostic
             .as_ref()
-            .is_some_and(non_retryable_http_error)
+            .is_some_and(|d| non_retryable_http_error_with_status(d, receipt.http_status))
             && !receipt
                 .stream_error_diagnostic
                 .as_ref()
-                .is_some_and(non_retryable_http_error) =>
+                .is_some_and(|d| non_retryable_http_error_with_status(d, stream_http_status)) =>
         {
             "network"
         }
@@ -647,7 +781,7 @@ pub fn schedule(
                 && !receipt
                     .stream_error_diagnostic
                     .as_ref()
-                    .is_some_and(non_retryable_http_error) =>
+                    .is_some_and(|d| non_retryable_http_error_with_status(d, stream_http_status)) =>
         {
             "network"
         }
@@ -656,27 +790,43 @@ pub fn schedule(
         // server error (via standalone error or response.failed). Quota,
         // authentication, context-size, and request errors keep their disposition.
         (Failure::RemoteFailure, Some(200)) if is_temporary_overload => "provider_overload",
-        // Transient HTTP 429 rate limits before any stream event, excluding
-        // quota exhaustion, authentication, permission, and invalid-request errors.
+        // Transient HTTP 429 rate limits before any stream event (or synthetic
+        // acp_stdio cooling/pacing 429s that preserve streamed event counts),
+        // excluding quota exhaustion, authentication, permission, and invalid-request errors.
         (Failure::HttpStatus, Some(429))
-            if receipt.event_count == 0
-                && receipt
-                    .http_diagnostic
+            if (receipt.event_count == 0
+                || (receipt
+                    .stream_progress
                     .as_ref()
-                    .is_none_or(|d| d.body_complete && !non_retryable_http_error(d)) =>
+                    .and_then(|sp| sp.get("wire"))
+                    .and_then(Value::as_str)
+                    == Some("acp_stdio")
+                    && !receipt.response_completed))
+                && receipt.http_diagnostic.as_ref().is_none_or(|d| {
+                    d.body_complete && !non_retryable_http_error_with_status(d, Some(429))
+                }) =>
         {
             "rate_limit"
         }
         // A proxy or upstream can return a non-JSON error page or a structured
         // temporary server/unavailable/overloaded JSON error (including HTTP 408,
-        // 529, and Cloudflare 520-526/530 payloads) before any SSE event arrives.
+        // 529, and Cloudflare 520-526/530 payloads) before any SSE event arrives,
+        // or acp_stdio can return a synthetic HTTP 503 for non-JSON/empty output
+        // while preserving observed stream event counts.
         // Exclude explicit quota, auth, permission, and request errors.
         (Failure::HttpStatus, Some(408 | 500 | 502..=504 | 520..=526 | 529 | 530))
-            if receipt.event_count == 0
-                && receipt
-                    .http_diagnostic
+            if (receipt.event_count == 0
+                || (receipt
+                    .stream_progress
                     .as_ref()
-                    .is_none_or(|d| !d.body_complete || !non_retryable_http_error(d)) =>
+                    .and_then(|sp| sp.get("wire"))
+                    .and_then(Value::as_str)
+                    == Some("acp_stdio")
+                    && !receipt.response_completed))
+                && receipt.http_diagnostic.as_ref().is_none_or(|d| {
+                    !d.body_complete
+                        || !non_retryable_http_error_with_status(d, receipt.http_status)
+                }) =>
         {
             "gateway_http"
         }
@@ -746,45 +896,633 @@ pub fn schedule(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| failure("inference recovery count overflow"))?;
-    if failures > MAX_CONSECUTIVE_RECOVERY_ATTEMPTS {
+    let is_pure_local_acp_pacing = matches!(
+        crate::provider::acp::classify_local_acp_pacing_backoff(
+            receipt.http_status,
+            receipt.stream_progress.as_ref(),
+        ),
+        crate::provider::acp::SyntheticAcp429BackoffDisposition::SuppressFriction
+    );
+    let max_attempts = if is_pure_local_acp_pacing {
+        64u64
+    } else {
+        MAX_CONSECUTIVE_RECOVERY_ATTEMPTS
+    };
+    if failures > max_attempts {
         return Ok(ScheduleOutcome::Exhausted {
             consecutive_failures: failures,
-            max_attempts: MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
+            max_attempts,
             cause,
         });
     }
     // Space attempts during sustained outages without hammering storage or
-    // providers; the interval saturates at 300s and caps at
-    // MAX_CONSECUTIVE_RECOVERY_ATTEMPTS before pausing for operator attention.
+    // providers; the interval saturates at 300s and caps at `max_attempts`
+    // before pausing for operator attention. When ACP supplies an exact
+    // `earliest_retry_unix`, wake right after that rollover with bounded
+    // per-persona stagger instead of a generic exponential delay or 3600s cap.
     // Scheduling remains subject to all controls and explicit stops.
     const BACKOFF_SECONDS: &[i64] = &[5, 10, 20, 40, 60, 120, 300];
     let idx = usize::try_from(failures - 1)
         .unwrap_or(BACKOFF_SECONDS.len() - 1)
         .min(BACKOFF_SECONDS.len() - 1);
     let current_unix = now();
-    let server_retry_after = receipt
-        .rate_limit
-        .as_ref()
-        .and_then(|rl| rate_limit_retry_after_seconds(rl, current_unix));
-    let base_delay = BACKOFF_SECONDS[idx].max(server_retry_after.unwrap_or(0));
-    let delay_seconds = apply_deterministic_jitter(base_delay, actor, invocation, failures);
+    let (delay_seconds, acp_exact_meta) = if let Some(target_unix) = acp_exact_retry_unix(receipt) {
+        let exact_wait = target_unix.saturating_sub(current_unix).clamp(1, 86_400);
+        let base_wait = if is_pure_local_acp_pacing || target_unix > current_unix {
+            exact_wait
+        } else {
+            BACKOFF_SECONDS[idx]
+        };
+        let max_stagger = if base_wait < 30 { 15 } else { 30 };
+        let stagger = deterministic_persona_stagger_secs(actor, invocation, failures, max_stagger);
+        (
+            base_wait.saturating_add(stagger),
+            Some((target_unix, stagger)),
+        )
+    } else {
+        let header_retry_after = receipt
+            .rate_limit
+            .as_ref()
+            .and_then(|rl| rate_limit_retry_after_seconds(rl, current_unix));
+        let body_retry_after = receipt
+            .http_diagnostic
+            .as_ref()
+            .and_then(|d| diagnostic_retry_delay_seconds(d, current_unix))
+            .or_else(|| {
+                receipt
+                    .stream_error_diagnostic
+                    .as_ref()
+                    .and_then(|d| diagnostic_retry_delay_seconds(d, current_unix))
+            });
+        let server_retry_after = match (header_retry_after, body_retry_after) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let base_delay = BACKOFF_SECONDS[idx].max(server_retry_after.unwrap_or(0));
+        (
+            apply_deterministic_jitter(base_delay, actor, invocation, failures),
+            None,
+        )
+    };
     let not_before_unix = current_unix
         .checked_add(delay_seconds)
         .ok_or_else(|| failure("inference recovery time overflow"))?;
-    store::event(db, work, "runtime", actor, "inference_recovery_scheduled", &json!({
-        "failed_invocation":invocation,
-        "failed_receipt":receipt_reference,
-        "cause":cause,"http_status":receipt.http_status,
-        "consecutive_failures":failures,
-        "max_consecutive_failures":MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
-        "delay_seconds":delay_seconds,
-        "not_before_unix":not_before_unix,
-        "fresh_inference":true,
-        "prior_response_adopted":false,
-        "external_operations_replayed":false,
-        "remote_stop_confirmed":receipt.remote_stop_confirmed,
-        "remote_effects_and_charges_may_remain":receipt.remote_effects_and_charges_may_remain,
-        "meaning":"A transport or temporary service failure left no complete decision and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply. This does not establish remote termination or zero charges."
-    }), Some(invocation))?;
+    let mut payload = json!({
+        "failed_invocation": invocation,
+        "failed_receipt": receipt_reference,
+        "cause": cause,
+        "http_status": receipt.http_status,
+        "consecutive_failures": failures,
+        "max_consecutive_failures": max_attempts,
+        "delay_seconds": delay_seconds,
+        "not_before_unix": not_before_unix,
+        "fresh_inference": true,
+        "prior_response_adopted": false,
+        "external_operations_replayed": false,
+        "remote_stop_confirmed": receipt.remote_stop_confirmed,
+        "remote_effects_and_charges_may_remain": receipt.remote_effects_and_charges_may_remain,
+        "meaning": "A transport or temporary service failure left no complete decision and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply. This does not establish remote termination or zero charges."
+    });
+    if let (Some((target_unix, stagger)), Some(obj)) = (acp_exact_meta, payload.as_object_mut()) {
+        obj.insert("earliest_retry_unix".to_owned(), json!(target_unix));
+        obj.insert("stagger_seconds".to_owned(), json!(stagger));
+        obj.insert(
+            "local_acp_pacing".to_owned(),
+            json!(is_pure_local_acp_pacing),
+        );
+    }
+    store::event(
+        db,
+        work,
+        "runtime",
+        actor,
+        "inference_recovery_scheduled",
+        &payload,
+        Some(invocation),
+    )?;
     Ok(ScheduleOutcome::Scheduled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_diag(
+        error_type: Option<&'static str>,
+        error_code: Option<&'static str>,
+        message: Option<&str>,
+    ) -> crate::provider::HttpErrorDiagnostic {
+        crate::provider::HttpErrorDiagnostic {
+            body_bytes_observed: 128,
+            body_sha256: "0".repeat(64),
+            body_complete: true,
+            json_observed: true,
+            error_type,
+            error_code,
+            unsupported_parameter: None,
+            message: message.map(str::to_owned),
+            message_redacted: false,
+            resets_at_unix: None,
+            resets_in_seconds: None,
+            retry_after_ms: None,
+            retry_delay_secs: None,
+        }
+    }
+
+    #[test]
+    fn non_retryable_http_error_catches_hard_quota_exhaustion_messages() {
+        let hard_quota_messages = [
+            "The usage limit has been reached. Please try again later.",
+            "You've hit your usage limit for gpt-5.4.",
+            "Error code: usage_limit_reached",
+            "You exceeded your current quota, please check your plan and billing details.",
+            "Quota exceeded for metric: limit: 0",
+            "Your credit balance is too low to access the Anthropic API.",
+            "Billing hard limit has been reached.",
+            "Rate limit exceeded: free-models-per-day.",
+            "Insufficient credits to complete request.",
+            "compute_units_exhausted on Colab runtime",
+        ];
+        for msg in hard_quota_messages {
+            let d = http_diag(Some("rate_limit_error"), None, Some(msg));
+            assert!(
+                non_retryable_http_error(&d),
+                "expected non_retryable_http_error=true for message: {msg}"
+            );
+            assert!(
+                is_hard_quota_diagnostic(&d),
+                "expected is_hard_quota_diagnostic=true for message: {msg}"
+            );
+        }
+
+        // Ordinary transient RPM/TPM 429 rate limits must remain retryable.
+        let transient_429 = http_diag(
+            Some("rate_limit_error"),
+            Some("rate_limit_exceeded"),
+            Some("Rate limit reached for requests per min (RPM). Please try again in 2s."),
+        );
+        assert!(
+            !non_retryable_http_error(&transient_429),
+            "transient 429 RPM rate limit must remain retryable"
+        );
+        assert!(!is_hard_quota_diagnostic(&transient_429));
+    }
+
+    #[test]
+    fn recovery_gates_limit_zero_and_aligns_hard_quota_phrases() {
+        // HTTP 400 validation containing "limit: 0" must NOT be classified as hard quota.
+        let http_400_validation = http_diag(
+            Some("invalid_request_error"),
+            None,
+            Some("limit: 0 is invalid"),
+        );
+        assert!(!is_hard_quota_diagnostic(&http_400_validation));
+        assert!(!is_hard_quota_diagnostic_with_status(
+            &http_400_validation,
+            Some(400)
+        ));
+
+        let untyped_400 = http_diag(None, None, Some("limit: 0 is invalid"));
+        assert!(!is_hard_quota_diagnostic_with_status(
+            &untyped_400,
+            Some(400)
+        ));
+
+        // Non-zero limits like "limit: 05" and "limit: 0.5" must NOT be classified as hard quota.
+        for msg in [
+            "Rate limit reached: limit: 05 per minute",
+            "Rate limit reached: limit: 0.5 req/s",
+        ] {
+            let d = http_diag(Some("rate_limit_error"), Some("rate_limit_exceeded"), Some(msg));
+            assert!(!is_hard_quota_diagnostic(&d), "msg={msg}");
+            assert!(!non_retryable_http_error(&d), "msg={msg}");
+        }
+
+        // HTTP 429 / RESOURCE_EXHAUSTED with "limit: 0" IS hard quota.
+        let untyped_429 = http_diag(None, None, Some("Quota exceeded, limit: 0"));
+        assert!(is_hard_quota_diagnostic_with_status(
+            &untyped_429,
+            Some(429)
+        ));
+        assert!(non_retryable_http_error_with_status(
+            &untyped_429,
+            Some(429)
+        ));
+
+        let resource_exhausted = http_diag(None, None, Some("RESOURCE_EXHAUSTED: metric limit: 0"));
+        assert!(is_hard_quota_diagnostic(&resource_exhausted));
+
+        // Anthropic HTTP 400 credit balance + aligned phrases from error_classify match unconditionally.
+        for msg in [
+            "Your credit balance is too low to access the Anthropic API.",
+            "Organization spending limit reached.",
+            "Daily free limit reached.",
+        ] {
+            let d = http_diag(Some("invalid_request_error"), None, Some(msg));
+            assert!(is_hard_quota_diagnostic(&d), "msg={msg}");
+        }
+    }
+
+    fn test_acp_429_error(
+        invocation_id: &str,
+        retry_after_seconds: Option<u64>,
+        progress: Option<Value>,
+    ) -> ProviderError {
+        let audit = crate::provider::RequestAudit {
+            invocation_id: invocation_id.to_owned(),
+            prompt_sha256: "0".repeat(64),
+            prompt_bytes: 128,
+            reusable_prefix_bytes: None,
+            stable_user_prefix_bytes: None,
+            user_checkpoint_boundaries: Vec::new(),
+            prompt_cache_key: None,
+            preferred_slot_id: None,
+            input_history: None,
+            schema_sha256: "1".repeat(64),
+            schema_bytes: 64,
+            instructions_sha256: "2".repeat(64),
+            request_sha256: "3".repeat(64),
+            request_bytes: 256,
+            configuration_sha256: "4".repeat(64),
+            transport_profile: crate::provider::AccessMode::Acp.profile().to_owned(),
+            max_output_tokens: None,
+            temperature: None,
+            presence_penalty: None,
+            wire_reasoning_effort: None,
+            enable_thinking: None,
+            server_reasoning_budget: None,
+            account_sha256: None,
+            image_inputs: Vec::new(),
+        };
+        let receipt = crate::provider::AttemptReceipt {
+            audit,
+            intake_expires_at_unix: None,
+            intake_prelaunch_checked_at_unix: None,
+            dispatch_may_have_begun: false,
+            http_status: Some(429),
+            http_diagnostic: None,
+            rate_limit: retry_after_seconds.map(|secs| crate::provider::RateLimitDiagnostic {
+                retry_after_seconds: Some(secs),
+                ..Default::default()
+            }),
+            network_diagnostic: None,
+            stream_bytes_observed: 0,
+            stream_eof: false,
+            event_count: 0,
+            response_completed: false,
+            reported_terminal_status: None,
+            stream_diagnostic: None,
+            stream_error_diagnostic: None,
+            stream_progress: progress,
+            response_id: None,
+            response_id_sha256: None,
+            private_output_items: None,
+            web_search: None,
+            reported_effort: None,
+            previous_reported_effort: None,
+            requested_model: Some("default".to_owned()),
+            reported_model: None,
+            usage: crate::provider::Usage::default(),
+            elapsed_ms: 50,
+            remote_stop_confirmed: false,
+            remote_effects_and_charges_may_remain: false,
+            colab_runtime: None,
+            observed_id_slot: None,
+        };
+        ProviderError::Attempt {
+            failure: Failure::HttpStatus,
+            receipt: Box::new(receipt),
+        }
+    }
+
+    fn insert_failed_invocation(db: &Connection, actor: &str, inv_id: &str) -> String {
+        let snap_digest = store::put(db, &json!({"work": "w1", "inv": inv_id})).expect("snap");
+        let rcpt_digest = store::put(db, &json!({"receipt_for": inv_id})).expect("rcpt");
+        let ts = now();
+        db.execute(
+            "INSERT INTO invocations(id, work, actor, state, snapshot, receipt, created, updated)
+             VALUES(?1, 'w1', ?2, 'provider_failed', ?3, ?4, ?5, ?5)",
+            params![inv_id, actor, snap_digest, rcpt_digest, ts],
+        )
+        .expect("insert failed invocation");
+        format!("object:{rcpt_digest}")
+    }
+
+    #[test]
+    fn schedule_honors_exact_acp_earliest_retry_unix_with_bounded_persona_stagger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        // 1. Exact earliest_retry_unix = now + 1800 wakes in [now + 1801, now + 1830],
+        //    and 10 actors stagger across distinct offsets without stampede.
+        let base_now = now();
+        let target_1800 = base_now + 1800;
+        let mut offsets = std::collections::BTreeSet::new();
+        for idx in 0..10 {
+            let actor = format!("persona-{idx}");
+            let inv = format!("inv-stagger-{idx}");
+            let rcpt_ref = insert_failed_invocation(db, &actor, &inv);
+            let err = test_acp_429_error(
+                &inv,
+                Some(1800),
+                Some(json!({
+                    "wire": "acp_stdio",
+                    "earliest_retry_unix": target_1800,
+                    "excluded": [
+                        { "agent": "opencode", "reason": "velocity_capped", "window": "hour", "retry_after_unix": target_1800 }
+                    ]
+                })),
+            );
+            let outcome = schedule(db, "w1", &actor, &inv, &rcpt_ref, &err, false).expect("schedule");
+            assert_eq!(outcome, ScheduleOutcome::Scheduled);
+            let rec = scheduled(db, &inv).expect("scheduled").expect("event");
+            let not_before = rec["not_before_unix"].as_i64().expect("not_before_unix");
+            let stagger = rec["stagger_seconds"].as_i64().expect("stagger_seconds");
+            assert_eq!(rec["earliest_retry_unix"].as_i64(), Some(target_1800));
+            assert_eq!(rec["local_acp_pacing"].as_bool(), Some(true));
+            assert!(
+                (1..=30).contains(&stagger),
+                "stagger out of 1..=30 for {actor}: {stagger}"
+            );
+            assert!(
+                not_before >= target_1800 + 1 && not_before <= target_1800 + 30,
+                "not_before={not_before} outside [target+1, target+30] for {actor}"
+            );
+            offsets.insert(not_before - target_1800);
+        }
+        assert!(
+            offsets.len() >= 5,
+            "10 actors must stagger across distinct offsets to avoid stampede, got {offsets:?}"
+        );
+
+        // 2. Failure #8 with earliest_retry_unix = now + 12 (local ACP pacing) wakes in
+        //    [now + 13, now + 27], NOT 300s exponential saturation, and 15 pure local ACP
+        //    pacing retries all stay Scheduled (max_attempts = 64).
+        let pacing_actor = "pacing-persona";
+        for attempt in 1..=15u64 {
+            let inv = format!("inv-pacing-{attempt}");
+            let rcpt_ref = insert_failed_invocation(db, pacing_actor, &inv);
+            let call_now = now();
+            let target_short = call_now + 12;
+            let err = test_acp_429_error(
+                &inv,
+                Some(12),
+                Some(json!({
+                    "wire": "acp_stdio",
+                    "earliest_retry_unix": target_short,
+                    "excluded": [
+                        { "agent": "opencode", "reason": "velocity_capped", "window": "minute", "retry_after_unix": target_short }
+                    ]
+                })),
+            );
+            let outcome =
+                schedule(db, "w1", pacing_actor, &inv, &rcpt_ref, &err, false).expect("schedule");
+            assert_eq!(
+                outcome,
+                ScheduleOutcome::Scheduled,
+                "pure local ACP pacing attempt #{attempt} must remain Scheduled"
+            );
+            let rec = scheduled(db, &inv).expect("scheduled").expect("event");
+            assert_eq!(rec["consecutive_failures"].as_u64(), Some(attempt));
+            assert_eq!(rec["max_consecutive_failures"].as_u64(), Some(64));
+            if attempt == 8 {
+                let not_before = rec["not_before_unix"].as_i64().expect("not_before_unix");
+                let delay = rec["delay_seconds"].as_i64().expect("delay_seconds");
+                let stagger = rec["stagger_seconds"].as_i64().expect("stagger_seconds");
+                assert!(
+                    (1..=15).contains(&stagger),
+                    "short wait stagger must be in 1..=15, got {stagger}"
+                );
+                assert!(
+                    not_before >= call_now + 13 && not_before <= call_now + 27,
+                    "failure #8 must wake in [now+13, now+27], got not_before={not_before}, call_now={call_now}"
+                );
+                assert!(
+                    delay <= 27,
+                    "failure #8 must not fall back to 300s backoff, got delay={delay}"
+                );
+            }
+        }
+
+        // 3. Daily cap rollover at now + 14_400 is NOT truncated to 3600s even if
+        //    RateLimitDiagnostic::retry_after_seconds was clamped to 3600.
+        let daily_actor = "daily-cap-persona";
+        let daily_inv = "inv-daily-1";
+        let daily_rcpt = insert_failed_invocation(db, daily_actor, daily_inv);
+        let daily_now = now();
+        let target_daily = daily_now + 14_400;
+        let daily_err = test_acp_429_error(
+            daily_inv,
+            Some(3600),
+            Some(json!({
+                "wire": "acp_stdio",
+                "earliest_retry_unix": target_daily,
+                "excluded": [
+                    { "agent": "opencode", "reason": "cooling_or_unroutable", "retry_after_unix": target_daily }
+                ]
+            })),
+        );
+        assert_eq!(
+            schedule(db, "w1", daily_actor, daily_inv, &daily_rcpt, &daily_err, false)
+                .expect("daily schedule"),
+            ScheduleOutcome::Scheduled
+        );
+        let daily_rec = scheduled(db, daily_inv).expect("scheduled").expect("event");
+        let daily_not_before = daily_rec["not_before_unix"]
+            .as_i64()
+            .expect("daily not_before_unix");
+        let daily_delay = daily_rec["delay_seconds"]
+            .as_i64()
+            .expect("daily delay_seconds");
+        assert!(
+            daily_not_before >= target_daily + 1 && daily_not_before <= target_daily + 30,
+            "daily rollover must not be truncated to 3600s: not_before={daily_not_before}, target={target_daily}"
+        );
+        assert!(
+            daily_delay > 3_600 && daily_delay >= 14_350,
+            "daily delay must not be truncated to 3600s, got {daily_delay}"
+        );
+        assert_eq!(daily_rec["local_acp_pacing"].as_bool(), Some(false));
+
+        // 4. Genuine upstream 429 still exhausts after MAX_CONSECUTIVE_RECOVERY_ATTEMPTS (12).
+        let upstream_actor = "upstream-429-persona";
+        for attempt in 1..=13u64 {
+            let inv = format!("inv-upstream-{attempt}");
+            let rcpt_ref = insert_failed_invocation(db, upstream_actor, &inv);
+            let err = test_acp_429_error(
+                &inv,
+                Some(30),
+                Some(json!({
+                    "wire": "acp_stdio",
+                    "attempts": [
+                        { "agent": "gemini_cli", "status": "rate_limited", "http_status": 429 }
+                    ]
+                })),
+            );
+            let outcome =
+                schedule(db, "w1", upstream_actor, &inv, &rcpt_ref, &err, false).expect("schedule");
+            if attempt <= MAX_CONSECUTIVE_RECOVERY_ATTEMPTS {
+                assert_eq!(outcome, ScheduleOutcome::Scheduled);
+            } else {
+                assert_eq!(
+                    outcome,
+                    ScheduleOutcome::Exhausted {
+                        consecutive_failures: 13,
+                        max_attempts: MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
+                        cause: "rate_limit",
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_honors_body_retry_delay_secs_and_stream_billing_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        let make_direct_wire_429 = |inv_id: &str,
+                                    retry_after_header: Option<u64>,
+                                    body_retry_delay_secs: Option<u64>|
+         -> ProviderError {
+            let mut d = http_diag(
+                Some("rate_limit_error"),
+                Some("rate_limit_exceeded"),
+                Some("Rate limit exceeded; please retry after delay."),
+            );
+            d.retry_delay_secs = body_retry_delay_secs;
+            let audit = crate::provider::RequestAudit {
+                invocation_id: inv_id.to_owned(),
+                prompt_sha256: "0".repeat(64),
+                prompt_bytes: 128,
+                reusable_prefix_bytes: None,
+                stable_user_prefix_bytes: None,
+                user_checkpoint_boundaries: Vec::new(),
+                prompt_cache_key: None,
+                preferred_slot_id: None,
+                input_history: None,
+                schema_sha256: "1".repeat(64),
+                schema_bytes: 64,
+                instructions_sha256: "2".repeat(64),
+                request_sha256: "3".repeat(64),
+                request_bytes: 256,
+                configuration_sha256: "4".repeat(64),
+                transport_profile: crate::provider::AccessMode::GeminiApiKey.profile().to_owned(),
+                max_output_tokens: None,
+                temperature: None,
+                presence_penalty: None,
+                wire_reasoning_effort: None,
+                enable_thinking: None,
+                server_reasoning_budget: None,
+                account_sha256: None,
+                image_inputs: Vec::new(),
+            };
+            let receipt = crate::provider::AttemptReceipt {
+                audit,
+                intake_expires_at_unix: None,
+                intake_prelaunch_checked_at_unix: None,
+                dispatch_may_have_begun: false,
+                http_status: Some(429),
+                http_diagnostic: Some(d),
+                rate_limit: retry_after_header.map(|secs| crate::provider::RateLimitDiagnostic {
+                    retry_after_seconds: Some(secs),
+                    ..Default::default()
+                }),
+                network_diagnostic: None,
+                stream_bytes_observed: 0,
+                stream_eof: false,
+                event_count: 0,
+                response_completed: false,
+                reported_terminal_status: None,
+                stream_diagnostic: None,
+                stream_error_diagnostic: None,
+                stream_progress: None,
+                response_id: None,
+                response_id_sha256: None,
+                private_output_items: None,
+                web_search: None,
+                reported_effort: None,
+                previous_reported_effort: None,
+                requested_model: Some("gemini-2.5-pro".to_owned()),
+                reported_model: None,
+                usage: crate::provider::Usage::default(),
+                elapsed_ms: 80,
+                remote_stop_confirmed: false,
+                remote_effects_and_charges_may_remain: false,
+                colab_runtime: None,
+                observed_id_slot: None,
+            };
+            ProviderError::Attempt {
+                failure: Failure::HttpStatus,
+                receipt: Box::new(receipt),
+            }
+        };
+
+        // 1. Body `http_diagnostic.retry_delay_secs = 42` with no Retry-After header wakes in
+        //    [42, 50] (+0..20% deterministic jitter), NOT 5s BACKOFF_SECONDS[0].
+        let inv1 = "inv-dw-body-42";
+        let rcpt1 = insert_failed_invocation(db, "dw-actor", inv1);
+        let err1 = make_direct_wire_429(inv1, None, Some(42));
+        assert_eq!(
+            schedule(db, "w1", "dw-actor", inv1, &rcpt1, &err1, false).expect("schedule"),
+            ScheduleOutcome::Scheduled
+        );
+        let rec1 = scheduled(db, inv1).expect("scheduled").expect("event");
+        let delay1 = rec1["delay_seconds"].as_i64().expect("delay_seconds");
+        assert!(
+            (42..=50).contains(&delay1),
+            "expected body retry_delay_secs=42 (+0..20% jitter), got delay={delay1}"
+        );
+
+        // 2. When header retry-after (10s) < body retry_delay_secs (42s), `.max(...)` honors 42s.
+        let inv2 = "inv-dw-max-42";
+        let rcpt2 = insert_failed_invocation(db, "dw-actor-2", inv2);
+        let err2 = make_direct_wire_429(inv2, Some(10), Some(42));
+        assert_eq!(
+            schedule(db, "w1", "dw-actor-2", inv2, &rcpt2, &err2, false).expect("schedule"),
+            ScheduleOutcome::Scheduled
+        );
+        let rec2 = scheduled(db, inv2).expect("scheduled").expect("event");
+        let delay2 = rec2["delay_seconds"].as_i64().expect("delay_seconds");
+        assert!(
+            (42..=50).contains(&delay2),
+            "expected max(header=10, body=42) (+0..20% jitter), got delay={delay2}"
+        );
+
+        // 3. `stream_diagnostic.remote_error_type == Some("billing_error")` is treated as hard
+        //    quota (excluded from retryable error events and classified as hard quota).
+        let sd_billing = crate::provider::StreamDiagnostic {
+            stage: "event",
+            event_index: Some(1),
+            event_type: Some("error"),
+            event_type_sha256: None,
+            remote_error_type: Some("billing_error"),
+            remote_error_code: None,
+            remote_error_type_sha256: None,
+            remote_error_code_sha256: None,
+            incomplete_reason: None,
+            incomplete_reason_sha256: None,
+            item_status: None,
+            rule: "provider_error",
+            field: None,
+        };
+        assert!(!is_error_event_diagnostic(&sd_billing));
+        let mut billing_err = make_direct_wire_429("inv-stream-billing", None, None);
+        if let ProviderError::Attempt { receipt, .. } = &mut billing_err {
+            receipt.http_status = Some(200);
+            receipt.http_diagnostic = None;
+            receipt.stream_diagnostic = Some(sd_billing);
+        }
+        assert!(is_hard_quota_provider_error(&billing_err));
+    }
 }

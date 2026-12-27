@@ -16,6 +16,8 @@ pub(super) use model::{Builder, Node, StageModel};
 
 const TOOL_SCRIM_ID: &str = "stage-tool-scrim";
 const TOOL_SHEET_ID: &str = "stage-tool-sheet";
+const DELIVERY_READER_SCRIM_ID: &str = "stage-delivery-reader-scrim";
+const DELIVERY_READER_SHEET_ID: &str = "stage-delivery-reader-sheet";
 const WORKSPACE_SLUG_MAX_W: f32 = 248.0_f32;
 
 /// Humanize raw hyphenated/underscored workspace slugs (`"workshop-tea"` → `"Workshop Tea"`)
@@ -160,6 +162,10 @@ pub(crate) enum Action {
     CloseTool,
     /// Open an asset/record reference in the file sheet.
     OpenResource(String),
+    /// Open a delivery in the 1-Click Delivery Reader overlay (optionally targeting an artifact).
+    OpenDeliveryReader { reference: String, artifact: Option<String> },
+    /// Background-prefetch a delivery's primary artifact for instant 1-click reading.
+    PrefetchDelivery(String),
     /// Start following the workspace.
     Run,
     /// Ask the active run to finish.
@@ -300,6 +306,8 @@ pub(crate) struct Stage {
     /// `areas.child_layers(sheet_layer)` right after `win.show` prevents false-positive
     /// `higher_modal_open` deadlocks on the next frame.
     sheet_owned_sublayers: std::collections::HashSet<egui::LayerId>,
+    reader_owned_sublayers: std::collections::HashSet<egui::LayerId>,
+    colab_receipt_cache: Option<StageColabReceiptCache>,
     pub canvas: canvas::State,
     pub(crate) delta_view: canvas::StageDeltaView,
     dock_size_before_delta_expand: Option<stream::DockSize>,
@@ -417,15 +425,8 @@ impl Stage {
             .booting_colab_checked
             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
         {
-            self.booting_colab_state = ai_personas::colab_cli::runtime::load_colab_state().filter(
-                |ms| {
-                    ms.status.eq_ignore_ascii_case("bootstrapping")
-                        || ms
-                            .bootstrap_stage
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                },
-            );
+            self.booting_colab_state = ai_personas::colab_cli::runtime::load_colab_state()
+                .filter(|ms| ms.status.eq_ignore_ascii_case("bootstrapping"));
             self.booting_colab_checked = Some(std::time::Instant::now());
         }
     }
@@ -482,12 +483,9 @@ impl App {
         self.llm_tracker
             .set_context(Some(&self.root), focused_work.as_deref());
         let tracker_live = self.stage.model.pulse.live > 0 || self.running;
-        if self
+        let _ = self
             .llm_tracker
-            .poll(tracker_live, self.tool == Some(Tool::Usage))
-        {
-            ctx.request_repaint();
-        }
+            .poll(tracker_live, self.tool == Some(Tool::Usage));
         let mut actions = Actions::default();
         let palette_blocked = self.dialog.is_some()
             || self.workspace_find.open
@@ -590,6 +588,7 @@ impl App {
         let dialog_open = self.dialog.is_some();
         let overlay_open = dialog_open
             || self.tool.is_some()
+            || self.delivery_reader.is_open()
             || self.stage.palette.open
             || self.workspace_find.open
             || self.file_history.is_open()
@@ -791,20 +790,47 @@ impl App {
             }
             self.set_focus(focus);
         }
-        if palette_focused && self.tool.is_some() {
-            self.close_tool_sheet(ctx);
+        if palette_focused {
+            if self.tool.is_some() {
+                self.close_tool_sheet(ctx);
+            }
+            if self.delivery_reader.is_open() {
+                self.delivery_reader.close();
+                ctx.request_repaint();
+            }
         }
         self.apply_stage_actions(ctx, actions);
         self.stage.sync_dock_for_delta_expand(ctx, dock_size_override);
         if self.stage.stream.size != dock_size_before {
             ctx.request_repaint();
         }
-        // Single Stage repaint coordinator (active animations only; delta playback schedules its own step timer; strict 0.0 Hz idle).
+        // Single unified Stage animation + elapsed-clock repaint coordinator
+        // (delta playback schedules its own step timer; strict 0.0 Hz when idle/static).
         let ui_now = ctx.input(|i| i.time);
-        if self.stage.stream.is_animating(&self.stage.model, ui_now) {
-            ctx.request_repaint_after(design::calm_animation_interval(33));
+        let runner_live = self.stage.model.pulse.runner || self.runner_observed();
+        let any_live = self.stage_any_live();
+        let is_animating = if !any_live && !runner_live && design::is_software_gl() {
+            false
+        } else {
+            self.stage.stream.is_animating(&self.stage.model, ui_now)
+        };
+        if !design::is_software_gl() {
+            if is_animating {
+                ctx.request_repaint_after(design::calm_animation_interval(67));
+            } else if any_live {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        } else if any_live || is_animating {
+            let pixels = design::framebuffer_pixels();
+            let tick = if pixels >= 6_000_000 {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(1)
+            };
+            ctx.request_repaint_after(tick);
         }
         self.tool_sheet(ctx);
+        self.delivery_reader_sheet(ctx);
         if self.dialog.is_none()
             && !palette_was_open
             && !self.stage.palette.open
@@ -826,6 +852,11 @@ impl App {
                 {
                     self.close_tool_sheet(ctx);
                 }
+            } else if self.delivery_reader.is_open()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.delivery_reader.close();
+                ctx.request_repaint();
             } else if self.stage.stream.size == stream::DockSize::Expanded
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
@@ -855,6 +886,48 @@ impl App {
         });
     }
 
+    /// Whether any persona or workcell on the Stage is genuinely live right now.
+    /// Settles cleanly to `false` (0 Hz idle) once `!runner_live` and no fresh
+    /// active stream remains.
+    pub(super) fn stage_any_live(&self) -> bool {
+        let runner_live = self.stage.model.pulse.runner || self.runner_observed();
+        if runner_live {
+            return self.stage.model.pulse.live > 0
+                || self.stage.model.personas.iter().any(|p| p.state.is_live())
+                || !self.stage.model.active_workcells.is_empty();
+        }
+        let now_unix = ai_personas::neural::now();
+        const UNOBSERVED_FRESH_SECS: i64 = 10;
+        let has_fresh_persona_stream = self.stage.model.personas.iter().any(|p| {
+            p.state.is_live()
+                && p.stream_bytes > 0
+                && p.stream_observed_at.is_some_and(|ts| {
+                    ts > 0 && now_unix.saturating_sub(ts) <= UNOBSERVED_FRESH_SECS
+                })
+                && p.active_workcell.as_ref().is_none_or(|wc| {
+                    wc.execution_transport
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("chrome_extension"))
+                })
+        });
+        let has_fresh_workcell = self.stage.model.active_workcells.iter().any(|wc| {
+            wc.execution_transport
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| t.eq_ignore_ascii_case("chrome_extension"))
+                && wc.updated > 0
+                && now_unix.saturating_sub(wc.updated) <= UNOBSERVED_FRESH_SECS
+                && self.stage.model.persona(&wc.actor).is_none_or(|p| {
+                    p.stream_bytes > 0
+                        && p.stream_observed_at.is_some_and(|ts| {
+                            ts > 0 && now_unix.saturating_sub(ts) <= UNOBSERVED_FRESH_SECS
+                        })
+                })
+        });
+        has_fresh_persona_stream || has_fresh_workcell
+    }
+
     /// Centered editorial card shown while workspace data is loading or unavailable.
     fn stage_loading_panel(&mut self, ctx: &egui::Context, actions: &mut Actions) {
         let dark = self.layout.dark;
@@ -874,15 +947,13 @@ impl App {
                     .min(if has_error { 520.0_f32 } else { 420.0_f32 })
                     .max(1.0_f32);
                 let err_cap = has_error.then_some(((avail.height() - 250.0_f32).max(72.0_f32)) as i32);
-                let height_id = egui::Id::new((
-                    "stage-loading-card-h",
-                    error.as_deref(),
-                    !ws_name.is_empty(),
-                    card_w as i32,
-                    err_cap,
-                ));
+                let height_id = egui::Id::new("stage-loading-card-h");
+                let height_key = (error.clone(), !ws_name.is_empty(), card_w as i32, err_cap);
                 let fallback_h = if has_error { 232.0_f32 } else { 124.0_f32 };
-                let cached_h = ctx.data(|d| d.get_temp::<f32>(height_id));
+                let cached_h = ctx.data(|d| {
+                    d.get_temp::<((Option<String>, bool, i32, Option<i32>), f32)>(height_id)
+                        .and_then(|(k, h)| (k == height_key).then_some(h))
+                });
                 let sizing_pass = cached_h.is_none();
                 let prev_h = cached_h.unwrap_or(fallback_h);
                 let top_pad = if sizing_pass {
@@ -1066,10 +1137,17 @@ impl App {
                     } else {
                         fallback_h
                     };
-                    ctx.data_mut(|d| d.insert_temp(height_id, measured));
+                    ctx.data_mut(|d| {
+                        d.insert_temp(height_id, (height_key.clone(), measured));
+                        d.insert_temp(height_id.with("h"), measured);
+                    });
                     ctx.request_discard("center stage loading card");
                 } else {
-                    let _ = design::update_layout_height_bounded(ctx, height_id, actual_h);
+                    let updated =
+                        design::update_layout_height_bounded(ctx, height_id.with("h"), actual_h);
+                    if (updated - prev_h).abs() > 1.0_f32 {
+                        ctx.data_mut(|d| d.insert_temp(height_id, (height_key, updated)));
+                    }
                 }
                 ui.expand_to_include_rect(avail);
             });
@@ -1178,13 +1256,11 @@ impl App {
             self.stage.booting_colab_state = None;
             self.stage.booting_colab_checked = None;
         }
-        let live_colab_bootstrapping = self.stage.live_colab_state.as_ref().is_some_and(|ms| {
-            ms.status.eq_ignore_ascii_case("bootstrapping")
-                || ms
-                    .bootstrap_stage
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-        });
+        let live_colab_bootstrapping = self
+            .stage
+            .live_colab_state
+            .as_ref()
+            .is_some_and(|ms| ms.status.eq_ignore_ascii_case("bootstrapping"));
         if live_colab_bootstrapping {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -1283,6 +1359,8 @@ impl App {
                                 ui,
                                 &self.llm_tracker,
                                 &self.root,
+                                &self.canonical_root,
+                                &mut self.stage.colab_receipt_cache,
                                 route_is_colab,
                                 route_explicitly_non_colab,
                                 colab_topbar_status,
@@ -1615,7 +1693,12 @@ impl App {
                 .llm_tracker
                 .workspace_summary
                 .free_reqs_today
-                .filter(|_| !self.llm_tracker.workspace_summary.colab_low_cu_alert)
+                .filter(|_| {
+                    self.llm_tracker
+                        .workspace_summary
+                        .active_quota_is_openrouter_free
+                        && !self.llm_tracker.workspace_summary.colab_low_cu_alert
+                })
                 .map(|(used, cap, hit)| {
                     if hit && used < cap {
                         format!(" ({cap}/{cap} daily cap hit · {used} logged here)")
@@ -1931,6 +2014,7 @@ impl App {
 
     /// Open a deep tool for the current focus.
     pub(super) fn open_tool(&mut self, tool: Tool) {
+        self.delivery_reader.close();
         self.prioritize_for_tool(tool);
         self.sync_selection_from_focus();
         match tool {
@@ -2083,6 +2167,7 @@ impl App {
     /// Switch between sibling tools inside an open sheet without snapping
     /// the sheet's active work/persona back to Stage focus.
     fn switch_sheet_tool(&mut self, tool: Tool) {
+        self.delivery_reader.close();
         self.prioritize_for_tool(tool);
         match tool {
             Tool::Activity if !self.work.is_empty() => {
@@ -2109,6 +2194,10 @@ impl App {
         let sheet_layer = self
             .tool
             .map(|t| egui::LayerId::new(egui::Order::Foreground, egui::Id::new(tool_sheet_id(t))));
+        let reader_scrim_layer =
+            egui::LayerId::new(egui::Order::Middle, egui::Id::new(DELIVERY_READER_SCRIM_ID));
+        let reader_sheet_layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::new(DELIVERY_READER_SHEET_ID));
         !self.stage.palette.open
             && self.dialog.is_none()
             && !self.workspace_find.open
@@ -2131,12 +2220,20 @@ impl App {
                             && Some(layer) != sheet_layer
                             && !is_tool_sheet_layer(layer)
                             && !self.stage.sheet_owned_sublayers.contains(&layer)
-                            && sheet_layer.is_none_or(|sl| areas.parent_layer(layer) != Some(sl))
+                            && areas
+                                .parent_layer(layer)
+                                .is_none_or(|parent| {
+                                    Some(parent) != sheet_layer && !is_tool_sheet_layer(parent)
+                                })
+                            && layer != reader_scrim_layer
+                            && layer != reader_sheet_layer
+                            && !self.stage.reader_owned_sublayers.contains(&layer)
+                            && areas.parent_layer(layer) != Some(reader_sheet_layer)
                     })
             })
     }
 
-    fn close_tool_sheet(&mut self, ctx: &egui::Context) {
+    pub(super) fn close_tool_sheet(&mut self, ctx: &egui::Context) {
         self.tool = None;
         self.stage.artifacts_sidebar_init = false;
         self.stage.last_sheet_tool = None;
@@ -2170,8 +2267,23 @@ impl App {
                     self.close_tool_sheet(ctx);
                 }
                 Action::OpenResource(r) => {
+                    self.delivery_reader.close();
                     self.stage.artifacts_sidebar_init = false;
                     self.open_resource(ctx, r);
+                }
+                Action::OpenDeliveryReader { reference, artifact } => {
+                    self.open_delivery_reader(ctx, &reference, artifact.as_deref());
+                }
+                Action::PrefetchDelivery(reference) => {
+                    if let Some(d) = self
+                        .stage
+                        .model
+                        .deliveries
+                        .iter()
+                        .find(|d| d.reference == reference)
+                    {
+                        self.delivery_reader.prefetch(d, ctx);
+                    }
                 }
                 Action::Run => self.start_follow(ctx, None),
                 Action::FinishRun => match &self.runner_observation {
@@ -2385,6 +2497,7 @@ impl App {
                     ctx.request_repaint();
                 }
                 Action::Message { work, persona } => {
+                    self.delivery_reader.close();
                     self.open_home_message(&work, &persona);
                 }
                 Action::SendMessage { work, persona, text } => {
@@ -2701,6 +2814,9 @@ impl App {
                     if self.tool.is_some() {
                         self.close_tool_sheet(ctx);
                     }
+                    if self.delivery_reader.is_open() {
+                        self.delivery_reader.close();
+                    }
                     self.stage.stream.mode = mode;
                     self.stage.stream.set_size(stream::DockSize::Docked);
                     ctx.request_repaint();
@@ -2708,6 +2824,9 @@ impl App {
                 Action::ToggleDeltaStage => {
                     if self.tool.is_some() {
                         self.close_tool_sheet(ctx);
+                    }
+                    if self.delivery_reader.is_open() {
+                        self.delivery_reader.close();
                     }
                     if self.stage.delta_view.expanded {
                         self.stage.delta_view.collapse();
@@ -2733,6 +2852,9 @@ impl App {
                     if self.tool.is_some() {
                         self.close_tool_sheet(ctx);
                     }
+                    if self.delivery_reader.is_open() {
+                        self.delivery_reader.close();
+                    }
                     self.stage.delta_view.collapse();
                     self.stage.stream.select_flow_relay(relay_id, expand);
                     ctx.request_repaint();
@@ -2740,6 +2862,9 @@ impl App {
                 Action::ToggleFlowStage => {
                     if self.tool.is_some() {
                         self.close_tool_sheet(ctx);
+                    }
+                    if self.delivery_reader.is_open() {
+                        self.delivery_reader.close();
                     }
                     self.stage.delta_view.collapse();
                     if self.stage.stream.mode == stream::DockMode::FlowAndOutputs
@@ -2792,6 +2917,9 @@ impl App {
             }
             return;
         };
+        if self.delivery_reader.is_open() {
+            self.delivery_reader.close();
+        }
         if tool == Tool::Delivery
             && (self.layout.delivery.is_empty()
                 || self.stage.model.delivery(&self.layout.delivery).is_none())
@@ -2837,12 +2965,16 @@ impl App {
         let sheet_id = egui::Id::new(sheet_id_str);
         let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
         let sheet_layer = egui::LayerId::new(egui::Order::Foreground, sheet_id);
+        let reader_scrim_layer =
+            egui::LayerId::new(egui::Order::Middle, egui::Id::new(DELIVERY_READER_SCRIM_ID));
+        let reader_sheet_layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::new(DELIVERY_READER_SHEET_ID));
         // Detect any open top-level or child modal (including `file_history`, `activity_sources`,
         // `message_receipt`, `packet_changes`, `encounter`, `requested_activities`, `mesh_profile`,
         // `package_reviews`, `asset_feedback`, `library_search`, `question_history`,
         // `character_paths`, `operator_desk`, and `delivery_desk.{compare,cam,origins}`) via
         // explicit state flags plus dynamic `areas.visible_layer_ids()`, while excluding active
-        // egui popups owned by the sheet.
+        // egui popups owned by the sheet and any previous-frame Delivery Reader handoff layers.
         let (top_modal_open, candidate_modal_layers) = ctx.memory(|m| {
             let areas = m.areas();
             let layers: Vec<egui::LayerId> = areas
@@ -2855,6 +2987,10 @@ impl App {
                         && !is_tool_sheet_layer(layer)
                         && !self.stage.sheet_owned_sublayers.contains(&layer)
                         && areas.parent_layer(layer) != Some(sheet_layer)
+                        && layer != reader_scrim_layer
+                        && layer != reader_sheet_layer
+                        && !self.stage.reader_owned_sublayers.contains(&layer)
+                        && areas.parent_layer(layer) != Some(reader_sheet_layer)
                 })
                 .collect();
             (m.top_modal_layer().is_some(), layers)
@@ -3255,6 +3391,347 @@ impl App {
         }
     }
 
+    /// Floating 1-Click Delivery Reader overlay anchored strictly below the top bar.
+    fn delivery_reader_sheet(&mut self, ctx: &egui::Context) {
+        if !self.delivery_reader.is_open() || self.tool.is_some() {
+            if self.tool.is_some() && self.delivery_reader.is_open() {
+                self.delivery_reader.close();
+            }
+            if !self.stage.reader_owned_sublayers.is_empty() {
+                ctx.memory(|m| {
+                    let visible = m.areas().visible_layer_ids();
+                    self.stage
+                        .reader_owned_sublayers
+                        .retain(|l| visible.contains(l));
+                });
+            }
+            return;
+        }
+        let Some(active_ref) = self
+            .delivery_reader
+            .active_delivery_ref()
+            .map(str::to_owned)
+        else {
+            self.delivery_reader.close();
+            return;
+        };
+        let model = self.stage.model.clone();
+        let Some(delivery) = model
+            .deliveries
+            .iter()
+            .find(|d| d.reference == active_ref)
+        else {
+            self.delivery_reader.close();
+            return;
+        };
+
+        let dark = self.layout.dark;
+        let p = theme::Palette::new(dark);
+        let scope_work = self.stage.scope_work.as_deref();
+        let mut deliveries_list: Vec<&model::DeliveryNode> = model
+            .deliveries
+            .iter()
+            .filter(|d| scope_work.is_none_or(|sw| d.work == sw))
+            .collect();
+        if !deliveries_list.iter().any(|d| d.reference == delivery.reference) {
+            deliveries_list = model.deliveries.iter().collect();
+        }
+        let owner_name = if delivery.owner.is_empty() {
+            ""
+        } else {
+            model.label(&delivery.owner)
+        };
+        let owner_color = if delivery.owner.is_empty() {
+            p.muted
+        } else {
+            model
+                .persona(&delivery.owner)
+                .map(|person| person.color)
+                .unwrap_or_else(|| persona_color(&delivery.owner))
+        };
+
+        let screen = ctx.content_rect();
+        let top_y = self
+            .stage
+            .top_chrome_bottom
+            .max(screen.top() + 44.0_f32)
+            .min(screen.bottom() - 1.0_f32);
+        let sheet_viewport = egui::Rect::from_min_max(
+            egui::pos2(screen.left(), top_y),
+            screen.max,
+        );
+        let bounds = sheet_viewport.shrink(10.0_f32);
+        let avail_w = sheet_viewport.width().max(320.0_f32);
+        let avail_h = sheet_viewport.height().max(260.0_f32);
+        let sheet_w = (avail_w * 0.88_f32)
+            .min(1180.0_f32)
+            .min(bounds.width().max(1.0_f32))
+            .max(320.0_f32.min(bounds.width().max(1.0_f32)));
+        let sheet_h = (avail_h * 0.90_f32)
+            .min(bounds.height().max(1.0_f32))
+            .max(260.0_f32.min(bounds.height().max(1.0_f32)));
+        let sheet_size = egui::vec2(sheet_w, sheet_h);
+        let sheet_pos = egui::pos2(
+            bounds.center().x - sheet_size.x * 0.5_f32,
+            bounds.center().y - sheet_size.y * 0.5_f32,
+        );
+
+        let dismissable = self.can_dismiss_tool_sheet(ctx);
+        let scrim_id = egui::Id::new(DELIVERY_READER_SCRIM_ID);
+        let sheet_id = egui::Id::new(DELIVERY_READER_SHEET_ID);
+        let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
+        let sheet_layer = egui::LayerId::new(egui::Order::Foreground, sheet_id);
+        let tool_scrim_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(TOOL_SCRIM_ID));
+        let (top_modal_open, candidate_modal_layers) = ctx.memory(|m| {
+            let areas = m.areas();
+            let layers: Vec<egui::LayerId> = areas
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|&layer| {
+                    matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+                        && layer != scrim_layer
+                        && layer != sheet_layer
+                        && !self.stage.reader_owned_sublayers.contains(&layer)
+                        && areas.parent_layer(layer) != Some(sheet_layer)
+                        && layer != tool_scrim_layer
+                        && !is_tool_sheet_layer(layer)
+                        && !self.stage.sheet_owned_sublayers.contains(&layer)
+                        && areas
+                            .parent_layer(layer)
+                            .is_none_or(|parent| !is_tool_sheet_layer(parent))
+                })
+                .collect();
+            (m.top_modal_layer().is_some(), layers)
+        });
+        let child_modal_layer_open = candidate_modal_layers
+            .into_iter()
+            .any(|layer| !egui::Popup::is_id_open(ctx, layer.id));
+        let higher_modal_open = self.stage.palette.open
+            || self.dialog.is_some()
+            || self.workspace_find.open
+            || self.file_history.is_open()
+            || self.command_bench.open
+            || self.print_preview.is_some()
+            || self.export_dialog.is_some()
+            || self.intake.is_some()
+            || self.finding_notice.is_some()
+            || self.role_receipts.is_some()
+            || self.rejection.is_some()
+            || self.requested_activities.is_open()
+            || top_modal_open
+            || child_modal_layer_open;
+
+        let scrim_color = p.backdrop_scrim();
+        let scrim_clicked = egui::Area::new(scrim_id)
+            .order(egui::Order::Middle)
+            .fixed_pos(sheet_viewport.min)
+            .default_size(sheet_viewport.size())
+            .interactable(!higher_modal_open)
+            .movable(false)
+            .constrain(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(sheet_viewport.size());
+                ui.set_max_size(sheet_viewport.size());
+                let (_rect, resp) = ui.allocate_exact_size(
+                    sheet_viewport.size(),
+                    egui::Sense::click_and_drag(),
+                );
+                ui.painter().rect_filled(sheet_viewport, 0.0_f32, scrim_color);
+                resp.clicked()
+            })
+            .inner;
+
+        let mut win = egui::Window::new(format!("Delivery Reader · {}", delivery.title))
+            .id(sheet_id)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .fixed_pos(sheet_pos)
+            .fixed_size(sheet_size)
+            .constrain_to(bounds)
+            .frame(
+                egui::Frame::NONE
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .shadow(p.elevated_shadow()),
+            );
+        if higher_modal_open {
+            win = win.interactable(false);
+        }
+
+        let win_resp = win.show(ctx, |ui| {
+            ui.set_min_size(sheet_size);
+            ui.set_max_size(sheet_size);
+            self.delivery_reader.show(
+                ctx,
+                ui,
+                delivery,
+                &deliveries_list,
+                owner_name,
+                owner_color,
+                dark,
+            )
+        });
+        self.stage.reader_owned_sublayers =
+            ctx.memory(|m| m.areas().child_layers(sheet_layer).collect());
+
+        let sheet_rect = win_resp.as_ref().map(|r| r.response.rect);
+        let scrim_outside_sheet = sheet_rect.is_none_or(|rect| {
+            ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                .is_none_or(|pos| !rect.contains(pos))
+        });
+        let reader_action = win_resp
+            .and_then(|r| r.inner)
+            .unwrap_or(delivery_reader::DeliveryReaderAction::None);
+
+        use delivery_reader::DeliveryReaderAction;
+        match reader_action {
+            DeliveryReaderAction::None => {
+                if scrim_clicked
+                    && dismissable
+                    && !higher_modal_open
+                    && scrim_outside_sheet
+                    && !self.delivery_reader.opened_this_frame(ctx)
+                {
+                    self.delivery_reader.close();
+                    ctx.request_repaint();
+                }
+            }
+            DeliveryReaderAction::Close => {
+                self.delivery_reader.close();
+                ctx.request_repaint();
+            }
+            DeliveryReaderAction::StepDelivery(next_ref) => {
+                self.open_delivery_reader(ctx, &next_ref, None);
+            }
+            DeliveryReaderAction::OpenDeliveryDesk(deliv_ref, opt_art) => {
+                self.delivery_reader.close();
+                let work = model
+                    .delivery(&deliv_ref)
+                    .map(|d| d.work.clone())
+                    .unwrap_or_default();
+                if let Some(art_ref) = opt_art {
+                    if !work.is_empty() {
+                        self.return_to_issued_file(&delivery_desk::ReturnTo {
+                            package: deliv_ref,
+                            work,
+                            file: art_ref,
+                        });
+                    } else {
+                        self.open_issued_package(ctx, &deliv_ref);
+                    }
+                } else if !work.is_empty() {
+                    self.open_home_delivery(&deliv_ref, &work);
+                } else {
+                    self.open_issued_package(ctx, &deliv_ref);
+                }
+                ctx.request_repaint();
+            }
+            DeliveryReaderAction::OpenArtifactFull(deliv_ref, art_ref) => {
+                self.delivery_reader.close();
+                let art_name = model
+                    .delivery(&deliv_ref)
+                    .and_then(|d| d.artifacts.iter().find(|a| a.reference == art_ref))
+                    .map(|a| {
+                        if !a.path.is_empty() {
+                            a.path.clone()
+                        } else {
+                            a.name.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                self.open_named_resource(ctx, art_ref, Some((deliv_ref, art_name)));
+                ctx.request_repaint();
+            }
+            DeliveryReaderAction::AcceptDelivery(deliv_ref) => {
+                if self.busy {
+                    self.notice =
+                        "Studio is finishing an action — please click Accept again once idle."
+                            .into();
+                    ctx.request_repaint();
+                } else {
+                    let (brief, brief_amended) = delivery_review_brief(&model, &deliv_ref);
+                    if brief_amended {
+                        self.delivery_reader.close();
+                        let work = model
+                            .delivery(&deliv_ref)
+                            .map(|d| d.work.clone())
+                            .unwrap_or_default();
+                        if !work.is_empty() {
+                            self.open_home_delivery(&deliv_ref, &work);
+                        } else {
+                            self.open_issued_package(ctx, &deliv_ref);
+                        }
+                        self.notice = "The work brief was amended after this edition was issued. Confirm brief terms in Delivery desk before accepting.".into();
+                    } else {
+                        let mut review_actions = Actions::default();
+                        review_actions.push(Action::ReviewDelivery {
+                            delivery: deliv_ref,
+                            brief,
+                            reject: false,
+                            reason: "Accepted from Delivery Reader".to_owned(),
+                        });
+                        self.apply_stage_actions(ctx, review_actions);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            DeliveryReaderAction::ReturnDelivery { reference, note } => {
+                let trimmed_note = note.trim().to_owned();
+                if self.busy {
+                    if !trimmed_note.is_empty() {
+                        ctx.copy_text(trimmed_note.clone());
+                        self.notice = format!(
+                            "Studio is finishing an action — please retry Return once idle (note copied to clipboard: \"{}\").",
+                            model::clip(&trimmed_note, 120)
+                        );
+                    } else {
+                        self.notice =
+                            "Studio is finishing an action — please click Return again once idle."
+                                .into();
+                    }
+                    ctx.request_repaint();
+                } else {
+                    let (brief, brief_amended) = delivery_review_brief(&model, &reference);
+                    if brief_amended {
+                        self.delivery_reader.close();
+                        let work = model
+                            .delivery(&reference)
+                            .map(|d| d.work.clone())
+                            .unwrap_or_default();
+                        if !work.is_empty() {
+                            self.open_home_delivery(&reference, &work);
+                        } else {
+                            self.open_issued_package(ctx, &reference);
+                        }
+                        if !trimmed_note.is_empty() {
+                            ctx.copy_text(trimmed_note.clone());
+                            self.notice = format!(
+                                "The work brief was amended after this edition was issued. Confirm brief terms in Delivery desk before returning (note copied to clipboard: \"{}\").",
+                                model::clip(&trimmed_note, 120)
+                            );
+                        } else {
+                            self.notice = "The work brief was amended after this edition was issued. Confirm brief terms in Delivery desk before returning.".into();
+                        }
+                    } else {
+                        let mut review_actions = Actions::default();
+                        review_actions.push(Action::ReviewDelivery {
+                            delivery: reference,
+                            brief,
+                            reject: true,
+                            reason: trimmed_note,
+                        });
+                        self.apply_stage_actions(ctx, review_actions);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
     fn tool_sheet_identity(
         &self,
         tool: Tool,
@@ -3619,6 +4096,33 @@ fn format_colab_cu_burned(cu: f64) -> String {
     }
 }
 
+struct StageColabReceiptCache {
+    ws_dir: PathBuf,
+    calls_len: usize,
+    last_call_ts: u64,
+    receipt_last: Option<(u64, f64)>,
+    receipt_delta: Option<f64>,
+}
+
+fn delivery_review_brief(model: &StageModel, reference: &str) -> (String, bool) {
+    let Some(d) = model.delivery(reference) else {
+        return (String::new(), false);
+    };
+    let current_brief = model
+        .work(&d.work)
+        .map(|w| w.brief.trim())
+        .unwrap_or("");
+    let mandate = d.mandate.trim();
+    let brief = if !mandate.is_empty() {
+        mandate
+    } else {
+        current_brief
+    };
+    let brief_amended =
+        !mandate.is_empty() && !current_brief.is_empty() && mandate != current_brief;
+    (brief.to_owned(), brief_amended)
+}
+
 struct StageColabUsage {
     is_colab: bool,
     estimated_cu_burned: Option<f64>,
@@ -3633,6 +4137,8 @@ struct StageColabUsage {
 fn resolve_stage_colab_usage(
     tracker: &crate::desktop::llm_tracker::TrackerController,
     root: &std::path::Path,
+    canonical_root: &std::path::Path,
+    receipt_cache: &mut Option<StageColabReceiptCache>,
     route_is_colab: bool,
     route_explicitly_non_colab: bool,
     colab_hint: Option<&crate::desktop::llm_tracker::store::TopBarColabHint>,
@@ -3640,53 +4146,71 @@ fn resolve_stage_colab_usage(
     let ws_match = tracker
         .workspaces
         .iter()
-        .find(|w| w.dir.as_path() == root)
-        .or_else(|| {
-            let canon = std::fs::canonicalize(root).ok()?;
-            tracker.workspaces.iter().find(|w| w.dir == canon)
-        });
+        .find(|w| w.dir.as_path() == root || w.dir.as_path() == canonical_root);
 
     let ws_is_colab = ws_match.is_some_and(|w| w.is_colab_cli_configured);
-    let mut balance_points: Vec<(u64, f64)> = Vec::new();
-    if let Some(ws) = ws_match {
-        for call in &ws.calls {
-            let Some(bal) = call
-                .colab_runtime
-                .as_ref()
-                .and_then(|rt| rt.cu_balance_snapshot)
-                .filter(|b| b.is_finite() && *b >= 0.0_f64)
-            else {
-                continue;
-            };
-            let ts = call.updated_unix.max(call.created_unix);
-            if ts > 0 {
-                balance_points.push((ts, bal));
-            }
-        }
-    }
-    balance_points.sort_by_key(|&(ts, _)| ts);
-    let receipt_last = balance_points.last().copied();
-    let receipt_last_bal = receipt_last.map(|(_, b)| b);
-    let receipt_delta = if balance_points.len() >= 2 {
-        let first_ts = balance_points[0].0;
-        let last_ts = balance_points[balance_points.len() - 1].0;
-        if last_ts > first_ts {
-            const MAX_SESSION_GAP_SECS: u64 = 7200;
-            let mut drop_sum = 0.0_f64;
-            let mut prev = balance_points[0];
-            for &cur in &balance_points[1..] {
-                if cur.0.saturating_sub(prev.0) <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
-                    drop_sum += prev.1 - cur.1;
-                }
-                prev = cur;
-            }
-            drop_sum.is_finite().then_some(drop_sum.max(0.0_f64))
+    let (receipt_last, receipt_delta) = if let Some(ws) = ws_match {
+        let calls_len = ws.calls.len();
+        let last_call_ts = ws
+            .calls
+            .last()
+            .map(|c| c.updated_unix.max(c.created_unix))
+            .unwrap_or(0);
+        if let Some(cached) = receipt_cache.as_ref().filter(|c| {
+            c.ws_dir == ws.dir && c.calls_len == calls_len && c.last_call_ts == last_call_ts
+        }) {
+            (cached.receipt_last, cached.receipt_delta)
         } else {
-            None
+            let mut balance_points: Vec<(u64, f64)> = Vec::new();
+            for call in &ws.calls {
+                let Some(bal) = call
+                    .colab_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.cu_balance_snapshot)
+                    .filter(|b| b.is_finite() && *b >= 0.0_f64)
+                else {
+                    continue;
+                };
+                let ts = call.updated_unix.max(call.created_unix);
+                if ts > 0 {
+                    balance_points.push((ts, bal));
+                }
+            }
+            balance_points.sort_by_key(|&(ts, _)| ts);
+            let receipt_last = balance_points.last().copied();
+            let receipt_delta = if balance_points.len() >= 2 {
+                let first_ts = balance_points[0].0;
+                let last_ts = balance_points[balance_points.len() - 1].0;
+                if last_ts > first_ts {
+                    const MAX_SESSION_GAP_SECS: u64 = 7200;
+                    let mut drop_sum = 0.0_f64;
+                    let mut prev = balance_points[0];
+                    for &cur in &balance_points[1..] {
+                        if cur.0.saturating_sub(prev.0) <= MAX_SESSION_GAP_SECS && cur.1 <= prev.1 {
+                            drop_sum += prev.1 - cur.1;
+                        }
+                        prev = cur;
+                    }
+                    drop_sum.is_finite().then_some(drop_sum.max(0.0_f64))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            *receipt_cache = Some(StageColabReceiptCache {
+                ws_dir: ws.dir.clone(),
+                calls_len,
+                last_call_ts,
+                receipt_last,
+                receipt_delta,
+            });
+            (receipt_last, receipt_delta)
         }
     } else {
-        None
+        (None, None)
     };
+    let receipt_last_bal = receipt_last.map(|(_, b)| b);
 
     let rollup_colab = tracker
         .rollup
@@ -3796,6 +4320,8 @@ fn paint_stage_tracker_pill(
     ui: &mut Ui,
     tracker: &crate::desktop::llm_tracker::TrackerController,
     root: &std::path::Path,
+    canonical_root: &std::path::Path,
+    receipt_cache: &mut Option<StageColabReceiptCache>,
     route_is_colab: bool,
     route_explicitly_non_colab: bool,
     colab_status: ColabTopbarStatus,
@@ -3813,6 +4339,8 @@ fn paint_stage_tracker_pill(
     let colab = resolve_stage_colab_usage(
         tracker,
         root,
+        canonical_root,
+        receipt_cache,
         route_is_colab,
         route_explicitly_non_colab,
         colab_hint.as_ref(),
@@ -8911,7 +9439,7 @@ fn open_library_window_preserving_viewport(
     Ok(())
 }
 
-fn workspace_name(path: &std::path::Path) -> String {
+pub(super) fn workspace_name(path: &std::path::Path) -> String {
     let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if leaf == "state" {
         if let Some(parent) = path.parent().and_then(|p| p.file_name()) {

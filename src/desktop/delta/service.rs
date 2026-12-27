@@ -1,9 +1,9 @@
 //! Persistent background worker pool and bounded CPU/GPU LRU caches for visual deltas.
 //!
-//! Two dedicated worker threads own persistent read-only SQLite connections
+//! A dedicated worker thread owns a persistent read-only SQLite connection
 //! (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `PRAGMA query_only = ON`,
-//! `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -16384`,
-//! `PRAGMA mmap_size = 2147418112`)
+//! `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -2048`,
+//! `PRAGMA mmap_size = 0`)
 //! and never hold locks across UI frames. All CPU result caching and budgeted
 //! GPU texture uploads live strictly on the UI thread.
 
@@ -22,22 +22,23 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const WORKER_COUNT: usize = 2;
-const CPU_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const CPU_CACHE_MAX_ENTRIES: usize = 512;
-const GPU_POOL_MAX_BYTES: usize = 48 * 1024 * 1024;
-const GPU_POOL_MAX_TEXTURES: usize = 64;
+const WORKER_COUNT: usize = 1;
+const CPU_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const CPU_CACHE_MAX_ENTRIES: usize = 128;
+const GPU_POOL_MAX_BYTES: usize = 6 * 1024 * 1024;
+const GPU_POOL_MAX_TEXTURES: usize = 24;
 const MAX_POLL_RESULTS_PER_FRAME: usize = 8;
 const RESULT_CHANNEL_CAP: usize = 64;
 const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 2;
 const MAX_QUEUE_LEN: usize = 1024;
 const TRANSIENT_ERROR_TTL: Duration = Duration::from_secs(2);
 const TRANSIENT_ERROR_CAP: usize = 64;
-const BLOB_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
-const BLOB_CACHE_MAX_ENTRIES: usize = 16;
+const BLOB_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const BLOB_CACHE_MAX_ENTRIES: usize = 8;
 const MAX_BLOB_QUEUE_LEN: usize = 64;
 const BLOB_ERROR_TTL: Duration = Duration::from_secs(3);
 const BLOB_ERROR_CAP: usize = 32;
+const MAX_CONSECUTIVE_ERROR_FAILURES: u8 = 3;
 const REV_KEY_CACHE_MAX: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -347,7 +348,7 @@ impl TexturePool {
         if self.uploads_this_frame >= MAX_TEXTURE_UPLOADS_PER_FRAME {
             if !*deferred_repaint {
                 *deferred_repaint = true;
-                ctx.request_repaint();
+                crate::desktop::design::request_data_repaint(ctx);
             }
             return None;
         }
@@ -366,18 +367,30 @@ impl TexturePool {
     }
 }
 
+struct TransientDeltaError {
+    retry_after: Instant,
+    result: Arc<DeltaResult>,
+    failures: u8,
+}
+
+#[derive(Clone, Copy)]
+struct BlobFailureEntry {
+    retry_after: Instant,
+    failures: u8,
+}
+
 /// High-performance off-thread visual delta computation service with bounded
-/// UI-thread CPU result LRU (64 MiB / 512 entries) and budgeted GPU texture pool
-/// (48 MiB / 64 textures, max 2 uploads/frame).
+/// UI-thread CPU result LRU (8 MiB / 128 entries) and budgeted GPU texture pool
+/// (6 MiB / 24 textures, max 2 uploads/frame).
 pub struct DeltaService {
     ctx: egui::Context,
     shared: Arc<SharedQueue>,
     result_rx: Option<mpsc::Receiver<WorkerOutcome>>,
     cache: ByteLru<DeltaKey, Arc<DeltaResult>>,
     rev_keys: HashMap<u64, DeltaKey>,
-    transient_errors: HashMap<DeltaKey, (Instant, Arc<DeltaResult>)>,
+    transient_errors: HashMap<DeltaKey, TransientDeltaError>,
     blob_cache: ByteLru<String, Arc<[u8]>>,
-    blob_failed: HashMap<String, Instant>,
+    blob_failed: HashMap<String, BlobFailureEntry>,
     blob_too_large: HashMap<String, u64>,
     textures: TexturePool,
     deferred_repaint_requested: bool,
@@ -456,20 +469,41 @@ impl DeltaService {
                         self.cache.insert(key.clone(), result, heap_bytes);
                     } else {
                         // Do NOT permanently cache transient I/O / "Store unavailable" errors in LRU.
-                        // Retain a tiny bounded short-TTL cooldown entry to avoid 60Hz retry spin loops.
-                        self.transient_errors.retain(|_, (until, _)| *until > now);
-                        if self.transient_errors.len() >= TRANSIENT_ERROR_CAP {
-                            if let Some(oldest) = self
+                        // Retain a tiny bounded short-TTL cooldown entry to avoid 60Hz retry spin loops,
+                        // and stop automatic retries once consecutive failures hit the cap.
+                        let next_failures = self
+                            .transient_errors
+                            .get(&key)
+                            .map_or(1, |e| e.failures.saturating_add(1));
+                        if !self.transient_errors.contains_key(&key)
+                            && self.transient_errors.len() >= TRANSIENT_ERROR_CAP
+                        {
+                            let victim = self
                                 .transient_errors
                                 .iter()
-                                .min_by_key(|(_, (until, _))| *until)
-                                .map(|(k, _)| k.clone())
-                            {
+                                .filter(|(_, e)| {
+                                    e.failures < MAX_CONSECUTIVE_ERROR_FAILURES
+                                        && e.retry_after <= now
+                                })
+                                .min_by_key(|(_, e)| e.retry_after)
+                                .or_else(|| {
+                                    self.transient_errors
+                                        .iter()
+                                        .min_by_key(|(_, e)| e.retry_after)
+                                })
+                                .map(|(k, _)| k.clone());
+                            if let Some(oldest) = victim {
                                 self.transient_errors.remove(&oldest);
                             }
                         }
-                        self.transient_errors
-                            .insert(key.clone(), (now + TRANSIENT_ERROR_TTL, result));
+                        self.transient_errors.insert(
+                            key.clone(),
+                            TransientDeltaError {
+                                retry_after: now + TRANSIENT_ERROR_TTL,
+                                result,
+                                failures: next_failures,
+                            },
+                        );
                     }
                     drained_keys.push(key);
                 }
@@ -494,19 +528,38 @@ impl DeltaService {
                             self.blob_too_large.insert(digest.clone(), byte_len);
                         }
                         BlobReadOutcome::Failed => {
-                            self.blob_failed.retain(|_, until| *until > now);
-                            if self.blob_failed.len() >= BLOB_ERROR_CAP {
-                                if let Some(oldest) = self
+                            let next_failures = self
+                                .blob_failed
+                                .get(&digest)
+                                .map_or(1, |e| e.failures.saturating_add(1));
+                            if !self.blob_failed.contains_key(&digest)
+                                && self.blob_failed.len() >= BLOB_ERROR_CAP
+                            {
+                                let victim = self
                                     .blob_failed
                                     .iter()
-                                    .min_by_key(|(_, until)| **until)
-                                    .map(|(k, _)| k.clone())
-                                {
+                                    .filter(|(_, e)| {
+                                        e.failures < MAX_CONSECUTIVE_ERROR_FAILURES
+                                            && e.retry_after <= now
+                                    })
+                                    .min_by_key(|(_, e)| e.retry_after)
+                                    .or_else(|| {
+                                        self.blob_failed
+                                            .iter()
+                                            .min_by_key(|(_, e)| e.retry_after)
+                                    })
+                                    .map(|(k, _)| k.clone());
+                                if let Some(oldest) = victim {
                                     self.blob_failed.remove(&oldest);
                                 }
                             }
-                            self.blob_failed
-                                .insert(digest.clone(), now + BLOB_ERROR_TTL);
+                            self.blob_failed.insert(
+                                digest.clone(),
+                                BlobFailureEntry {
+                                    retry_after: now + BLOB_ERROR_TTL,
+                                    failures: next_failures,
+                                },
+                            );
                         }
                     }
                     drained_blobs.push(digest);
@@ -531,20 +584,20 @@ impl DeltaService {
         // If we saturated the per-frame drain cap, request one more frame to drain the remainder.
         if drained_count >= MAX_POLL_RESULTS_PER_FRAME && !self.deferred_repaint_requested {
             self.deferred_repaint_requested = true;
-            self.ctx.request_repaint();
+            crate::desktop::design::request_data_repaint(&self.ctx);
         }
     }
 
     /// O(1) UI-thread cache lookup with zero lock contention. Bumps LRU recency on hit.
     pub fn get(&mut self, key: &DeltaKey) -> Option<Arc<DeltaResult>> {
-        lookup_cached_delta(&mut self.cache, &mut self.transient_errors, &self.ctx, key)
+        lookup_cached_delta(&mut self.cache, &self.transient_errors, &self.ctx, key)
     }
 
     /// Zero-allocation O(1) UI-thread cache lookup keyed by `FileRevision` (reuses an
     /// internal `rev.id -> DeltaKey` cache and verifies path/digests without heap churn).
     pub fn get_for_rev(&mut self, rev: &FileRevision) -> Option<Arc<DeltaResult>> {
         let key = cached_rev_key(&mut self.rev_keys, rev);
-        lookup_cached_delta(&mut self.cache, &mut self.transient_errors, &self.ctx, key)
+        lookup_cached_delta(&mut self.cache, &self.transient_errors, &self.ctx, key)
     }
 
     /// Enqueues a delta computation at `priority` unless already cached or in-flight.
@@ -552,7 +605,7 @@ impl DeltaService {
         enqueue_delta_request(
             &self.shared,
             &self.cache,
-            &mut self.transient_errors,
+            &self.transient_errors,
             &self.ctx,
             Cow::Owned(key),
             priority,
@@ -565,7 +618,7 @@ impl DeltaService {
         enqueue_delta_request(
             &self.shared,
             &self.cache,
-            &mut self.transient_errors,
+            &self.transient_errors,
             &self.ctx,
             Cow::Borrowed(key),
             priority,
@@ -594,14 +647,14 @@ impl DeltaService {
     ) -> Option<Arc<DeltaResult>> {
         let key = cached_rev_key(&mut self.rev_keys, rev);
         if let Some(hit) =
-            lookup_cached_delta(&mut self.cache, &mut self.transient_errors, &self.ctx, key)
+            lookup_cached_delta(&mut self.cache, &self.transient_errors, &self.ctx, key)
         {
             return Some(hit);
         }
         enqueue_delta_request(
             &self.shared,
             &self.cache,
-            &mut self.transient_errors,
+            &self.transient_errors,
             &self.ctx,
             Cow::Borrowed(key),
             priority,
@@ -635,13 +688,15 @@ impl DeltaService {
                 return BlobFetchState::TooLarge;
             }
         }
-        if let Some(&until) = self.blob_failed.get(digest) {
-            let now = Instant::now();
-            if now < until {
-                ctx.request_repaint_after(until.saturating_duration_since(now));
+        if let Some(&entry) = self.blob_failed.get(digest) {
+            if entry.failures >= MAX_CONSECUTIVE_ERROR_FAILURES {
                 return BlobFetchState::Failed;
             }
-            self.blob_failed.remove(digest);
+            let now = Instant::now();
+            if now < entry.retry_after {
+                ctx.request_repaint_after(entry.retry_after.saturating_duration_since(now));
+                return BlobFetchState::Failed;
+            }
         }
         if self.shared.shutdown.load(Ordering::Acquire) {
             return BlobFetchState::Failed;
@@ -676,9 +731,18 @@ impl DeltaService {
         BlobFetchState::Loading
     }
 
-    /// Clears a cached transient failure cooldown for `digest` so the next lookup retries immediately.
+    /// Clears a cached transient/persistent failure entry and resets its consecutive failure
+    /// count for `digest` so the next lookup retries immediately.
     pub fn retry_blob(&mut self, digest: &str) {
         self.blob_failed.remove(digest);
+        self.ctx.request_repaint();
+    }
+
+    /// Clears a cached transient/persistent error entry and resets its consecutive failure
+    /// count for `key` so the next lookup retries immediately.
+    #[allow(dead_code)]
+    pub fn retry_delta(&mut self, key: &DeltaKey) {
+        self.transient_errors.remove(key);
         self.ctx.request_repaint();
     }
 
@@ -768,20 +832,22 @@ fn cached_rev_key<'a>(
 
 fn lookup_cached_delta(
     cache: &mut ByteLru<DeltaKey, Arc<DeltaResult>>,
-    transient_errors: &mut HashMap<DeltaKey, (Instant, Arc<DeltaResult>)>,
+    transient_errors: &HashMap<DeltaKey, TransientDeltaError>,
     ctx: &egui::Context,
     key: &DeltaKey,
 ) -> Option<Arc<DeltaResult>> {
     if let Some(hit) = cache.get(key) {
         return Some(Arc::clone(hit));
     }
-    if let Some((until, res)) = transient_errors.get(key) {
-        let now = Instant::now();
-        if now < *until {
-            ctx.request_repaint_after(until.saturating_duration_since(now));
-            return Some(Arc::clone(res));
+    if let Some(entry) = transient_errors.get(key) {
+        if entry.failures >= MAX_CONSECUTIVE_ERROR_FAILURES {
+            return Some(Arc::clone(&entry.result));
         }
-        transient_errors.remove(key);
+        let now = Instant::now();
+        if now < entry.retry_after {
+            ctx.request_repaint_after(entry.retry_after.saturating_duration_since(now));
+            return Some(Arc::clone(&entry.result));
+        }
     }
     None
 }
@@ -789,7 +855,7 @@ fn lookup_cached_delta(
 fn enqueue_delta_request(
     shared: &SharedQueue,
     cache: &ByteLru<DeltaKey, Arc<DeltaResult>>,
-    transient_errors: &mut HashMap<DeltaKey, (Instant, Arc<DeltaResult>)>,
+    transient_errors: &HashMap<DeltaKey, TransientDeltaError>,
     ctx: &egui::Context,
     key: Cow<'_, DeltaKey>,
     priority: Priority,
@@ -798,13 +864,15 @@ fn enqueue_delta_request(
     if cache.contains_key(key_ref) {
         return;
     }
-    if let Some((until, _)) = transient_errors.get(key_ref) {
-        let now = Instant::now();
-        if now < *until {
-            ctx.request_repaint_after(until.saturating_duration_since(now));
+    if let Some(entry) = transient_errors.get(key_ref) {
+        if entry.failures >= MAX_CONSECUTIVE_ERROR_FAILURES {
             return;
         }
-        transient_errors.remove(key_ref);
+        let now = Instant::now();
+        if now < entry.retry_after {
+            ctx.request_repaint_after(entry.retry_after.saturating_duration_since(now));
+            return;
+        }
     }
     if shared.shutdown.load(Ordering::Acquire) {
         return;
@@ -932,8 +1000,8 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
         "PRAGMA query_only = ON;\n\
          PRAGMA trusted_schema = OFF;\n\
          PRAGMA temp_store = MEMORY;\n\
-         PRAGMA cache_size = -16384;\n\
-         PRAGMA mmap_size = 2147418112;",
+         PRAGMA cache_size = -2048;\n\
+         PRAGMA mmap_size = 0;",
     );
     Ok(conn)
 }
@@ -1069,14 +1137,17 @@ fn worker_loop(
     ctx: egui::Context,
     tx: mpsc::SyncSender<WorkerOutcome>,
 ) {
+    const WORKER_IDLE_SHRINK_DELAY: Duration = Duration::from_secs(5);
     let mut conn: Option<Connection> = None;
+    let mut idle_shrunk = true;
+    let mut idle_since: Option<Instant> = None;
     let interrupt_guard = InterruptSlotGuard {
         shared: Arc::clone(&shared),
         worker_idx,
     };
 
     loop {
-        let work = {
+        let maybe_work = {
             let mut state = shared
                 .state
                 .lock()
@@ -1091,13 +1162,28 @@ fn worker_loop(
                         state.blob_in_flight.remove(&blob_job.digest);
                         continue;
                     }
-                    break WorkerJob::Blob(blob_job);
+                    idle_since = None;
+                    break Some(WorkerJob::Blob(blob_job));
                 }
                 let Some(candidate) = state.heap.pop() else {
-                    state = shared
-                        .cvar
-                        .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if conn.is_some() && !idle_shrunk {
+                        let started = *idle_since.get_or_insert_with(Instant::now);
+                        let elapsed = started.elapsed();
+                        if elapsed >= WORKER_IDLE_SHRINK_DELAY {
+                            break None;
+                        }
+                        let wait_for = WORKER_IDLE_SHRINK_DELAY.saturating_sub(elapsed);
+                        let (guard, _) = shared
+                            .cvar
+                            .wait_timeout(state, wait_for)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state = guard;
+                    } else {
+                        state = shared
+                            .cvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                     continue;
                 };
 
@@ -1119,8 +1205,18 @@ fn worker_loop(
                     continue;
                 }
 
-                break WorkerJob::Delta(candidate);
+                idle_since = None;
+                break Some(WorkerJob::Delta(candidate));
             }
+        };
+
+        let Some(work) = maybe_work else {
+            if let Some(db) = conn.as_ref() {
+                let _ = db.execute_batch("PRAGMA shrink_memory;");
+            }
+            idle_shrunk = true;
+            idle_since = None;
+            continue;
         };
 
         if shared.shutdown.load(Ordering::Acquire) {
@@ -1140,6 +1236,9 @@ fn worker_loop(
                     interrupt_guard.set(None);
                 }
             }
+        }
+        if conn.is_some() {
+            idle_shrunk = false;
         }
 
         match work {
@@ -1184,7 +1283,7 @@ fn worker_loop(
                     return;
                 }
                 blob_guard.disarm();
-                ctx.request_repaint();
+                crate::desktop::design::request_data_repaint(&ctx);
             }
             WorkerJob::Delta(job) => {
                 let mut in_flight_guard =
@@ -1259,8 +1358,17 @@ fn worker_loop(
                 }
                 // Handed off cleanly to the UI channel; `poll_results` will remove `key` from `in_flight`.
                 in_flight_guard.disarm();
-                // Only wake the UI when a freshly computed DeltaResult is actually delivered.
-                ctx.request_repaint();
+                // Wake immediately on HW GL for Interactive user clicks; on SW GL coalesce
+                // burst completions into a single 4K frame; pace Visible/Prefetch via data repaint.
+                if job.priority == Priority::Interactive {
+                    if crate::desktop::design::is_software_gl() {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    } else {
+                        ctx.request_repaint();
+                    }
+                } else {
+                    crate::desktop::design::request_data_repaint(&ctx);
+                }
             }
         }
     }

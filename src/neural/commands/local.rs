@@ -31,8 +31,8 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 
-const DEFAULT_EXCERPT_BYTES: usize = 8192;
-const MAX_INLINE_STREAM_BYTES: usize = 24_576;
+const DEFAULT_EXCERPT_BYTES: usize = 16_384;
+const MAX_INLINE_STREAM_BYTES: usize = 32_768;
 const MAX_CAPTURED_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 const WORKSPACE_BIN_DIRS: &[&str] = &[
     ".bin",
@@ -1039,8 +1039,12 @@ pub struct Run {
     /// Inline UTF-8 text piped to stdin when `stdin` is omitted (e.g. script source for `python3 -` or piped text data). NEVER pass CLI flags or file paths here — put those in `arguments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_text: Option<String>,
-    /// Streams to include inline as UTF-8 text (capped at 24 KiB head+tail; full stream is always retained as an object).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    /// Streams to include inline as UTF-8 text (`["stdout","stderr"]`; also accepts `true`/`false` or `"stdout"`/`"stderr"`/`"both"`; capped at 32 KiB head+tail; full stream is always retained as an object).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "deserialize_return_text"
+    )]
     pub return_text: BTreeSet<Stream>,
     /// Optional process deadline in seconds; omit for no deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1068,6 +1072,69 @@ impl Directory {
 pub enum Stream {
     Stdout,
     Stderr,
+}
+
+fn parse_return_text_token<E: serde::de::Error>(
+    raw: &str,
+) -> std::result::Result<BTreeSet<Stream>, E> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stdout" => Ok(BTreeSet::from([Stream::Stdout])),
+        "stderr" => Ok(BTreeSet::from([Stream::Stderr])),
+        "both" => Ok(BTreeSet::from([Stream::Stdout, Stream::Stderr])),
+        _ => Err(E::invalid_value(
+            serde::de::Unexpected::Str(raw),
+            &"\"stdout\", \"stderr\", \"both\", boolean, null, or an array of stream names",
+        )),
+    }
+}
+
+fn deserialize_return_text<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeSet<Stream>, D::Error> {
+    struct ReturnTextVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ReturnTextVisitor {
+        type Value = BTreeSet<Stream>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "an array of stream names ([\"stdout\",\"stderr\"]), a stream string (\"stdout\"|\"stderr\"|\"both\"), a boolean, or null",
+            )
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(BTreeSet::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(BTreeSet::new())
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            if v {
+                Ok(BTreeSet::from([Stream::Stdout, Stream::Stderr]))
+            } else {
+                Ok(BTreeSet::new())
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            parse_return_text_token(v)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = BTreeSet::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                out.extend(parse_return_text_token::<A::Error>(&item)?);
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_any(ReturnTextVisitor)
 }
 
 fn has_shell_operator(program: &str) -> bool {
@@ -1276,6 +1343,44 @@ fn build_failure_hint(
     (!hints.is_empty()).then(|| crate::secret_hygiene::redact_text(&hints.join(" "), live_secrets).text)
 }
 
+fn is_single_executable_token(s: &str) -> bool {
+    if s.is_empty() || s != s.trim() || matches!(s, "." | "..") || s.starts_with('-') {
+        return false;
+    }
+    s.chars().all(|c| {
+        if c.is_whitespace() || c.is_control() {
+            return false;
+        }
+        #[cfg(not(windows))]
+        if c == '\\' {
+            return false;
+        }
+        !matches!(
+            c,
+            '|' | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '\''
+                | '"'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '~'
+                | '='
+                | '#'
+                | '!'
+        )
+    })
+}
+
 impl Run {
     /// Effective execution directory: `Workspace` by default for normal runs,
     /// `Scratch` by default for `receiving` checks unless explicitly overridden.
@@ -1289,11 +1394,22 @@ impl Run {
         })
     }
 
-    /// Desugar optional `command` sugar cleanly to `("bash", ["-c", cmd])`, or
-    /// return `(self.program, self.arguments)` directly.
+    /// Resolve `(argv0, arguments)` without mutating serialized `Run` fields:
+    /// - When `program` is absent, `command` is a single executable token, and
+    ///   `arguments` is non-empty, resolve directly to `(cmd, arguments)` (no shell).
+    /// - Otherwise, when `command` is set (e.g. standalone shell command with empty
+    ///   `arguments`), desugar cleanly to `("bash", ["-c", cmd])`.
+    /// - Otherwise return `(self.program, self.arguments)` directly.
     pub fn resolved_command(&self) -> (&str, Vec<String>) {
         if let Some(cmd) = &self.command {
-            ("bash", vec!["-c".to_owned(), cmd.clone()])
+            if self.program.trim().is_empty()
+                && !self.arguments.is_empty()
+                && is_single_executable_token(cmd)
+            {
+                (cmd.as_str(), self.arguments.clone())
+            } else {
+                ("bash", vec!["-c".to_owned(), cmd.clone()])
+            }
         } else {
             (self.program.as_str(), self.arguments.clone())
         }
@@ -1308,8 +1424,11 @@ impl Run {
                 ));
             }
             if !self.arguments.is_empty() {
+                if is_single_executable_token(cmd) {
+                    return Ok(());
+                }
                 return Err(failure(
-                    "Do not combine `command` with `arguments`; include arguments directly in the shell `command` string or use `program` + `arguments`",
+                    "Do not combine `command` with `arguments`; use `program` + `arguments` for direct executable invocation, or pass a standalone shell `command` without `arguments`",
                 ));
             }
             if cmd.trim().is_empty() || cmd.contains('\0') {
@@ -1686,7 +1805,7 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
     }
     let selected: BTreeSet<Stream> = run["intent"]
         .get("return_text")
-        .map(BTreeSet::<Stream>::deserialize)
+        .map(deserialize_return_text)
         .transpose()?
         .unwrap_or_default();
     for mode in [Stream::Stdout, Stream::Stderr] {
@@ -2474,4 +2593,198 @@ pub(crate) fn run(
         let r = store::write(db, "command_run", &id, 0, &body, origin.invocation)?;
         Ok(json!({"receipt":r.handle(),"result":body}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_run_return_text(val: Value) -> std::result::Result<BTreeSet<Stream>, serde_json::Error> {
+        let run: Run = serde_json::from_value(json!({
+            "program": "echo",
+            "arguments": ["hi"],
+            "return_text": val,
+        }))?;
+        Ok(run.return_text)
+    }
+
+    #[test]
+    fn return_text_accepts_arrays_booleans_null_and_stream_strings() {
+        let both = BTreeSet::from([Stream::Stdout, Stream::Stderr]);
+        let stdout_only = BTreeSet::from([Stream::Stdout]);
+        let stderr_only = BTreeSet::from([Stream::Stderr]);
+        let empty = BTreeSet::new();
+
+        assert_eq!(parse_run_return_text(json!(["stdout", "stderr"])).unwrap(), both);
+        assert_eq!(parse_run_return_text(json!(["stdout"])).unwrap(), stdout_only);
+        assert_eq!(parse_run_return_text(json!([])).unwrap(), empty);
+        assert_eq!(parse_run_return_text(json!(true)).unwrap(), both);
+        assert_eq!(parse_run_return_text(json!(false)).unwrap(), empty);
+        assert_eq!(parse_run_return_text(Value::Null).unwrap(), empty);
+        assert_eq!(parse_run_return_text(json!("stdout")).unwrap(), stdout_only);
+        assert_eq!(parse_run_return_text(json!("stderr")).unwrap(), stderr_only);
+        assert_eq!(parse_run_return_text(json!("both")).unwrap(), both);
+        assert_eq!(parse_run_return_text(json!("  BOTH  ")).unwrap(), both);
+        assert_eq!(parse_run_return_text(json!(["both"])).unwrap(), both);
+
+        // Omitted return_text defaults to empty.
+        let omitted: Run = serde_json::from_value(json!({
+            "program": "echo",
+            "arguments": ["hi"],
+        }))
+        .unwrap();
+        assert_eq!(omitted.return_text, empty);
+
+        // Also works directly on &Value as used in project_streams.
+        assert_eq!(deserialize_return_text(&json!(true)).unwrap(), both);
+        assert_eq!(deserialize_return_text(&json!("stderr")).unwrap(), stderr_only);
+        assert_eq!(deserialize_return_text(&Value::Null).unwrap(), empty);
+    }
+
+    #[test]
+    fn return_text_rejects_invalid_strings_and_types() {
+        assert!(parse_run_return_text(json!("bogus")).is_err());
+        assert!(parse_run_return_text(json!(42)).is_err());
+        assert!(parse_run_return_text(json!(["bogus"])).is_err());
+        assert!(parse_run_return_text(json!([42])).is_err());
+        assert!(parse_run_return_text(json!({"stdout": true})).is_err());
+        assert!(deserialize_return_text(&json!("bogus")).is_err());
+        assert!(deserialize_return_text(&json!(42)).is_err());
+    }
+
+    #[test]
+    fn single_executable_token_command_with_arguments_normalizes_at_resolution_time() {
+        let git: Run = serde_json::from_value(json!({
+            "command": "git",
+            "arguments": ["status"],
+        }))
+        .unwrap();
+        git.validate_program().unwrap();
+        assert_eq!(git.resolved_command(), ("git", vec!["status".to_owned()]));
+        // Resolution-time only: serialized intent preserves original fields.
+        let intent = serde_json::to_value(&git).unwrap();
+        assert_eq!(intent["command"], json!("git"));
+        assert_eq!(intent["arguments"], json!(["status"]));
+        assert!(intent.get("program").is_none());
+
+        let script: Run = serde_json::from_value(json!({
+            "command": "./scripts/verify.sh",
+            "arguments": ["--fast"],
+        }))
+        .unwrap();
+        script.validate_program().unwrap();
+        assert_eq!(
+            script.resolved_command(),
+            ("./scripts/verify.sh", vec!["--fast".to_owned()])
+        );
+    }
+
+    #[test]
+    fn non_single_token_command_with_arguments_is_rejected() {
+        for (cmd, args) in [
+            ("git log | head", vec!["-n", "5"]),
+            ("-rf", vec!["foo"]),
+            ("..", vec!["foo"]),
+            (".", vec!["foo"]),
+            (" git", vec!["status"]),
+            ("git ", vec!["status"]),
+            ("FOO=1", vec!["bar"]),
+            ("cmd;ls", vec!["foo"]),
+        ] {
+            let run: Run = serde_json::from_value(json!({
+                "command": cmd,
+                "arguments": args,
+            }))
+            .unwrap();
+            let err = run
+                .validate_program()
+                .expect_err(&format!("expected rejection for command={cmd:?}"))
+                .to_string();
+            assert!(
+                err.contains("program") && err.contains("command"),
+                "expected clear program vs command message for {cmd:?}, got: {err}"
+            );
+        }
+
+        // Both program and command remains rejected.
+        let both: Run = serde_json::from_value(json!({
+            "program": "git",
+            "command": "git",
+            "arguments": ["status"],
+        }))
+        .unwrap();
+        assert!(both.validate_program().is_err());
+    }
+
+    #[test]
+    fn standalone_shell_command_with_empty_arguments_preserves_shell_resolution() {
+        let shell_run: Run = serde_json::from_value(json!({
+            "command": "git status",
+            "arguments": [],
+        }))
+        .unwrap();
+        shell_run.validate_program().unwrap();
+        assert_eq!(
+            shell_run.resolved_command(),
+            ("bash", vec!["-c".to_owned(), "git status".to_owned()])
+        );
+    }
+
+    #[test]
+    fn is_single_executable_token_enforces_strict_allowlist_and_metachar_blocklist() {
+        for allowed in [
+            "git",
+            "rg",
+            "python3",
+            "./verify_zero_axioms.sh",
+            "/usr/bin/env",
+            "lake",
+        ] {
+            assert!(
+                is_single_executable_token(allowed),
+                "expected {allowed:?} to be accepted"
+            );
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            " git",
+            "git ",
+            "git status",
+            "git\tstatus",
+            "git\nstatus",
+            "git\0",
+            ".",
+            "..",
+            "-",
+            "-rf",
+            "a|b",
+            "a&b",
+            "a;b",
+            "a<b",
+            "a>b",
+            "$SHELL",
+            "`id`",
+            "(ls)",
+            "{ls}",
+            "'git'",
+            "\"git\"",
+            "*.sh",
+            "a?b",
+            "[a]",
+            "~/bin/tool",
+            "FOO=1",
+            "a#b",
+            "a!b",
+        ] {
+            assert!(
+                !is_single_executable_token(rejected),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        #[cfg(not(windows))]
+        assert!(!is_single_executable_token("foo\\bar"));
+    }
 }

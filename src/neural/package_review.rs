@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Default, Args, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Args, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Subject {
     /// Review an issued delivery and the exact brief under which it was submitted.
@@ -33,6 +33,106 @@ pub struct Subject {
     #[arg(long = "input")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for Subject {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SubjectObject {
+            #[serde(default)]
+            delivery: Option<String>,
+            #[serde(default)]
+            artifacts: Vec<String>,
+            #[serde(default)]
+            inputs: Vec<String>,
+        }
+
+        struct SubjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SubjectVisitor {
+            type Value = Subject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(
+                    "a subject object {\"delivery\":\"delivery:<id>@<rev>\"} or {\"artifacts\":[\"asset:<id>@<rev>\"]}, a shorthand delivery:/asset: handle string, or an array of asset: handles",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let trimmed = value.trim();
+                if trimmed.starts_with("delivery:") {
+                    Ok(Subject {
+                        delivery: Some(trimmed.to_owned()),
+                        artifacts: Vec::new(),
+                        inputs: Vec::new(),
+                    })
+                } else if trimmed.starts_with("asset:") {
+                    Ok(Subject {
+                        delivery: None,
+                        artifacts: vec![trimmed.to_owned()],
+                        inputs: Vec::new(),
+                    })
+                } else if trimmed.starts_with('$') {
+                    Err(E::custom(
+                        "ambiguous alias in string subject; pass {\"delivery\":\"$id\"} or {\"artifacts\":[\"$id\"]}",
+                    ))
+                } else {
+                    Err(E::custom(
+                        "expected {\"delivery\":\"delivery:<id>@<rev>\"} or {\"artifacts\":[\"asset:<id>@<rev>\"]}",
+                    ))
+                }
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut artifacts = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    let trimmed = item.trim();
+                    if trimmed.starts_with("asset:") {
+                        artifacts.push(trimmed.to_owned());
+                    } else if trimmed.starts_with('$') {
+                        return Err(serde::de::Error::custom(
+                            "ambiguous alias in array subject; pass {\"artifacts\":[\"$id\"]}",
+                        ));
+                    } else {
+                        return Err(serde::de::Error::custom(
+                            "expected array of \"asset:<id>@<rev>\" handles or an object {\"delivery\":\"delivery:<id>@<rev>\"} / {\"artifacts\":[\"asset:<id>@<rev>\"]}",
+                        ));
+                    }
+                }
+                Ok(Subject {
+                    delivery: None,
+                    artifacts,
+                    inputs: Vec::new(),
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let obj = SubjectObject::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(Subject {
+                    delivery: obj.delivery,
+                    artifacts: obj.artifacts,
+                    inputs: obj.inputs,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(SubjectVisitor)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, ValueEnum)]
@@ -667,4 +767,96 @@ pub(super) fn check_reliance(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_deserializes_object_forms_and_denies_unknown_fields() {
+        let delivery: Subject =
+            serde_json::from_value(json!({"delivery": "delivery:d-1@1"})).expect("delivery obj");
+        assert_eq!(delivery.delivery.as_deref(), Some("delivery:d-1@1"));
+        assert!(delivery.artifacts.is_empty());
+        assert!(delivery.inputs.is_empty());
+
+        let proposed: Subject = serde_json::from_value(json!({
+            "artifacts": ["asset:a-1@1", "asset:a-2@2"],
+            "inputs": ["asset:spec@1"]
+        }))
+        .expect("artifacts obj");
+        assert!(proposed.delivery.is_none());
+        assert_eq!(proposed.artifacts, vec!["asset:a-1@1", "asset:a-2@2"]);
+        assert_eq!(proposed.inputs, vec!["asset:spec@1"]);
+
+        let unknown = serde_json::from_value::<Subject>(json!({
+            "delivery": "delivery:d-1@1",
+            "extra": true
+        }));
+        assert!(unknown.is_err(), "unknown fields must be rejected");
+    }
+
+    #[test]
+    fn subject_deserializes_string_and_array_shorthands() {
+        let delivery: Subject =
+            serde_json::from_value(json!("  delivery:d-1@1  ")).expect("delivery str");
+        assert_eq!(delivery.delivery.as_deref(), Some("delivery:d-1@1"));
+        assert!(delivery.artifacts.is_empty());
+        assert!(delivery.inputs.is_empty());
+
+        let single_asset: Subject =
+            serde_json::from_value(json!("asset:a-1@3")).expect("asset str");
+        assert!(single_asset.delivery.is_none());
+        assert_eq!(single_asset.artifacts, vec!["asset:a-1@3"]);
+        assert!(single_asset.inputs.is_empty());
+
+        let multi_asset: Subject =
+            serde_json::from_value(json!(["asset:a-1@1", " asset:a-2@2 "])).expect("asset seq");
+        assert!(multi_asset.delivery.is_none());
+        assert_eq!(multi_asset.artifacts, vec!["asset:a-1@1", "asset:a-2@2"]);
+        assert!(multi_asset.inputs.is_empty());
+
+        let review: Review = serde_json::from_value(json!({
+            "subject": "delivery:d-1@1",
+            "criterion": "accuracy",
+            "finding": "looks solid",
+            "verdict": "supported"
+        }))
+        .expect("review with string shorthand subject");
+        assert_eq!(review.subject.delivery.as_deref(), Some("delivery:d-1@1"));
+    }
+
+    #[test]
+    fn subject_rejects_ambiguous_aliases_and_invalid_shorthands() {
+        let alias_err = serde_json::from_value::<Subject>(json!("$d1"))
+            .expect_err("ambiguous alias string must fail");
+        assert!(
+            alias_err
+                .to_string()
+                .contains("ambiguous alias in string subject"),
+            "unexpected error: {alias_err}"
+        );
+
+        let bad_str = serde_json::from_value::<Subject>(json!("work:w-1@1"))
+            .expect_err("non-delivery/asset string must fail");
+        assert!(
+            bad_str.to_string().contains("delivery:<id>@<rev>"),
+            "unexpected error: {bad_str}"
+        );
+
+        let bad_seq = serde_json::from_value::<Subject>(json!(["delivery:d-1@1"]))
+            .expect_err("delivery inside array subject must fail");
+        assert!(
+            bad_seq.to_string().contains("asset:<id>@<rev>"),
+            "unexpected error: {bad_seq}"
+        );
+
+        let alias_seq = serde_json::from_value::<Subject>(json!(["$a1"]))
+            .expect_err("alias inside array subject must fail");
+        assert!(
+            alias_seq.to_string().contains("ambiguous alias"),
+            "unexpected error: {alias_seq}"
+        );
+    }
 }

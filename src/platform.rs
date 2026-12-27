@@ -255,6 +255,91 @@ pub fn kill_process_tree(child: &mut Child) {
     }
 }
 
+pub fn kill_process_group_by_pid(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+            if raw_pid > 1 {
+                // SAFETY: negative pid targets the process group leader; direct pid is a fallback.
+                unsafe {
+                    libc::kill(-raw_pid, libc::SIGKILL);
+                    libc::kill(raw_pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid_str = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_start_ticks(stat: &str) -> Option<i64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse::<i64>().ok()
+}
+
+pub fn process_start_ticks(pid: u32) -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid == 0 {
+            return None;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_start_ticks(&stat)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub fn is_same_process_alive(pid: u32, expected_start_ticks: Option<i64>) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 1 {
+            return false;
+        }
+        let alive = unsafe { libc::kill(raw_pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return false;
+        }
+        if let Some(expected) = expected_start_ticks {
+            if let Some(actual) = process_start_ticks(pid) {
+                return actual == expected;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_start_ticks;
+        false
+    }
+}
+
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -432,5 +517,34 @@ pub fn file_identity_key(meta: &fs::Metadata) -> (u64, u64, u64) {
     #[cfg(not(any(unix, windows)))]
     {
         (0, 0, meta.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_proc_stat_field_22_with_nested_parens() {
+        let sample = "1070354 (my (weird) proc) R 1070353 1070353 1070353 34818 1070353 4194304 101 0 0 0 0 0 0 0 20 0 1 0 95944458 3432448 253";
+        assert_eq!(parse_proc_stat_start_ticks(sample), Some(95_944_458));
+        assert_eq!(parse_proc_stat_start_ticks("broken without paren"), None);
+    }
+
+    #[test]
+    fn liveness_rejects_pid_zero_and_one_and_checks_self() {
+        assert!(!is_same_process_alive(0, None));
+        assert!(!is_same_process_alive(1, None));
+        #[cfg(unix)]
+        {
+            let me = std::process::id();
+            let ticks = process_start_ticks(me);
+            assert!(is_same_process_alive(me, ticks));
+            #[cfg(target_os = "linux")]
+            {
+                let t = ticks.expect("linux /proc/self/stat provides start ticks");
+                assert!(!is_same_process_alive(me, Some(t.wrapping_add(1))));
+            }
+        }
     }
 }

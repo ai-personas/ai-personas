@@ -14,7 +14,7 @@ use ai_personas::neural::{self, store};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -26,6 +26,12 @@ const INITIAL_EVENT_WINDOW: i64 = 300;
 const BACKFILL_EVENT_CHUNK: i64 = 2500;
 const BACKFILL_DECISION_CHUNK: i64 = 1200;
 const MAX_RECENT_INACTIVE_DELEGATED_TASKS: i64 = 24;
+const PERIODIC_ACTIVE_DB_SHRINK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+
+thread_local! {
+    static LAST_DB_SHRINK: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
 
 fn clean_opt_str(raw: Option<String>) -> Option<String> {
     raw.and_then(|s| {
@@ -327,6 +333,60 @@ fn merge_live_workcells(root: &Path, tasks: &mut [DelegatedTaskSummary]) {
     }
 }
 
+fn workcell_stream_path(root: &Path, task_id: &str) -> std::path::PathBuf {
+    root.join(format!(
+        ".stream-wc-{}",
+        ai_personas::store::sha256_bytes(task_id.as_bytes())
+    ))
+}
+
+fn clone_workcell_progress(p: &neural::live::Progress) -> neural::live::Progress {
+    let mut out = neural::live::Progress::default();
+    out.stream_bytes = p.stream_bytes;
+    out.observed_at = p.observed_at;
+    out.reply_draft = p.reply_draft.clone();
+    out.live_preview = p.live_preview.clone();
+    out.live_reasoning = p.live_reasoning.clone();
+    out.live_peer_target = p.live_peer_target.clone();
+    out.live_peer_text = p.live_peer_text.clone();
+    out.live_kind = p.live_kind;
+    out.workcell_model = p.workcell_model.clone();
+    out.workcell_model_name = p.workcell_model_name.clone();
+    out.workcell_execution_surface = p.workcell_execution_surface.clone();
+    out.workcell_execution_transport = p.workcell_execution_transport.clone();
+    out.workcell_failover_reason = p.workcell_failover_reason.clone();
+    out
+}
+
+fn read_workcell_cached<'a>(
+    cache: &'a mut HashMap<
+        String,
+        (
+            Option<std::time::SystemTime>,
+            u64,
+            Option<neural::live::Progress>,
+        ),
+    >,
+    root: &Path,
+    task_id: &str,
+) -> Option<&'a neural::live::Progress> {
+    let path = workcell_stream_path(root, task_id);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        cache.remove(task_id);
+        return None;
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let hit = cache
+        .get(task_id)
+        .is_some_and(|(cm, cl, _)| mtime.is_some() && *cm == mtime && *cl == len);
+    if !hit {
+        let fresh = neural::live::read_workcell(root, task_id);
+        cache.insert(task_id.to_owned(), (mtime, len, fresh));
+    }
+    cache.get(task_id).and_then(|(_, _, p)| p.as_ref())
+}
+
 struct ToolchainInFlightGuard(Arc<AtomicBool>);
 
 impl Drop for ToolchainInFlightGuard {
@@ -361,6 +421,11 @@ impl Monitor {
         self.last_toolchain_scan = None;
         self.last_toolchain = None;
         self.toolchain_dirty = false;
+        self.workcell_stream_cache.clear();
+        self.workcell_byte_progress.clear();
+        self.idle_since = None;
+        self.memory_shrunk_while_idle = false;
+        LAST_DB_SHRINK.with(|cell| cell.set(None));
     }
 
     pub fn refresh(&mut self, root: &Path, after: i64, known: &BTreeSet<String>, active: &[Value]) -> neural::Result<Refresh> {
@@ -376,8 +441,8 @@ impl Monitor {
                 "PRAGMA trusted_schema = OFF;
                  PRAGMA query_only = ON;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -65536;
-                 PRAGMA mmap_size = 2147418112;",
+                 PRAGMA cache_size = -4096;
+                 PRAGMA mmap_size = 0;",
             );
             let format: String = db.query_row(
                 "SELECT value FROM metadata WHERE key='format'",
@@ -741,6 +806,8 @@ impl Monitor {
                 }
             }
         };
+        let runner = neural::live::observe_runner(root, self.connection.as_ref().unwrap());
+        let runner_live = matches!(runner, neural::live::RunnerObservation::Observed { .. });
         if version_changed || dir_changed {
             self.toolchain_dirty = true;
         }
@@ -770,8 +837,8 @@ impl Monitor {
                 None => true,
                 Some(last) => {
                     let elapsed = last.elapsed();
-                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(5))
-                        || elapsed >= std::time::Duration::from_secs(30)
+                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(10))
+                        || (runner_live && elapsed >= std::time::Duration::from_secs(300))
                 }
             };
             if should_spawn
@@ -802,39 +869,45 @@ impl Monitor {
             }
         }
         let calls = snapshot.as_ref().map_or(active, |s| &s.active);
-        let db = self.connection.as_ref().unwrap();
-        let runner = neural::live::observe_runner(root, db);
-        let mut streams: std::collections::BTreeMap<String, neural::live::Progress> = calls.iter()
-            .filter(|c| matches!(c["state"].as_str(), Some("dispatched" | "probe_dispatched")))
-            .filter_map(|c| {
-                let id = c["id"].as_str()?;
-                let mut progress = neural::live::read(root, id)?;
-                if progress.has_live_text() {
-                    let worker_active = c["work"]
-                        .as_str()
-                        .zip(c["actor"].as_str())
-                        .is_some_and(|(work, actor)| {
-                            runner.has_worker(work, actor)
-                                && matches!(store::stopped(db, work, actor), Ok(None))
-                        });
-                    if progress.reply_draft.is_some()
-                        && (c["state"] != "dispatched"
-                            || !matches!(
-                                c["stage"].as_str(),
-                                Some("ordinary" | "context_recovery")
-                            )
-                            || !worker_active)
-                    {
-                        progress.reply_draft = None;
+        let mut streams: std::collections::BTreeMap<String, neural::live::Progress> = if runner_live
+        {
+            let db = self.connection.as_ref().unwrap();
+            calls
+                .iter()
+                .filter(|c| matches!(c["state"].as_str(), Some("dispatched" | "probe_dispatched")))
+                .filter_map(|c| {
+                    let id = c["id"].as_str()?;
+                    let mut progress = neural::live::read(root, id)?;
+                    if progress.has_live_text() {
+                        let worker_active = c["work"]
+                            .as_str()
+                            .zip(c["actor"].as_str())
+                            .is_some_and(|(work, actor)| {
+                                runner.has_worker(work, actor)
+                                    && matches!(store::stopped(db, work, actor), Ok(None))
+                            });
+                        if progress.reply_draft.is_some()
+                            && (c["state"] != "dispatched"
+                                || !matches!(
+                                    c["stage"].as_str(),
+                                    Some("ordinary" | "context_recovery")
+                                )
+                                || !worker_active)
+                        {
+                            progress.reply_draft = None;
+                        }
+                        // Preserve live preview telemetry across all active live stages
+                        // (appraisal, ordinary, probe/assessment, initialization, context_recovery).
+                        if progress.has_live_preview_fields() && !worker_active {
+                            progress.clear_live_preview_fields();
+                        }
                     }
-                    // Preserve live preview telemetry across all active live stages
-                    // (appraisal, ordinary, probe/assessment, initialization, context_recovery).
-                    if progress.has_live_preview_fields() && !worker_active {
-                        progress.clear_live_preview_fields();
-                    }
-                }
-                Some((id.to_owned(), progress))
-            }).collect();
+                    Some((id.to_owned(), progress))
+                })
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         // Surface live delegated workcell streams (ACP session/update chunks & MCP/Gemini
         // browser milestones) alongside direct persona streams so Stage cards & Living Mind
         // Cards update in real time while a workcell is active (strictly scoped by work + actor,
@@ -845,21 +918,89 @@ impl Monitor {
             .map_or(self.last_delegated_tasks.as_slice(), |s| {
                 s.delegated_tasks.as_slice()
             });
+        let now_unix = neural::now();
+        let now_inst = std::time::Instant::now();
+        const STALE_UNOBSERVED_WORKCELL_SECS: i64 = 10;
+        let mut seen_wc_tasks: HashSet<&str> = HashSet::new();
         for task in active_delegated_tasks
             .iter()
             .filter(|t| t.is_active())
             .take(32)
         {
+            seen_wc_tasks.insert(task.task_id.as_str());
+            if !runner_live {
+                if let Some(transport) = task
+                    .execution_transport
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !transport.eq_ignore_ascii_case("chrome_extension") {
+                        continue;
+                    }
+                }
+            }
             let key = format!("workcell:{}:{}", task.work, task.actor);
-            let live_progress = neural::live::read_workcell(root, &task.task_id);
+            let live_progress =
+                read_workcell_cached(&mut self.workcell_stream_cache, root, &task.task_id);
+            let bytes_advanced_recently = if let Some(p) = live_progress {
+                match self.workcell_byte_progress.get_mut(&task.task_id) {
+                    Some((last_bytes, last_advance_at)) => {
+                        if p.stream_bytes > *last_bytes {
+                            *last_bytes = p.stream_bytes;
+                            *last_advance_at = now_inst;
+                            true
+                        } else {
+                            p.stream_bytes > 0
+                                && last_advance_at.elapsed()
+                                    <= std::time::Duration::from_secs(
+                                        STALE_UNOBSERVED_WORKCELL_SECS as u64,
+                                    )
+                        }
+                    }
+                    None => {
+                        let age_secs = if p.observed_at > 0 {
+                            now_unix.saturating_sub(p.observed_at).max(0) as u64
+                        } else {
+                            (STALE_UNOBSERVED_WORKCELL_SECS as u64).saturating_add(1)
+                        };
+                        let seeded_at = now_inst
+                            .checked_sub(std::time::Duration::from_secs(age_secs.min(3600)))
+                            .unwrap_or(now_inst);
+                        self.workcell_byte_progress
+                            .insert(task.task_id.clone(), (p.stream_bytes, seeded_at));
+                        p.stream_bytes > 0
+                            && age_secs <= STALE_UNOBSERVED_WORKCELL_SECS as u64
+                    }
+                }
+            } else {
+                false
+            };
+            if !runner_live {
+                let is_chrome_ext = live_progress
+                    .and_then(|p| p.workcell_execution_transport.as_deref())
+                    .or(task.execution_transport.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("chrome_extension"));
+                if !is_chrome_ext {
+                    continue;
+                }
+                let is_fresh_stream = live_progress.is_some_and(|p| {
+                    p.observed_at > 0
+                        && now_unix.saturating_sub(p.observed_at) <= STALE_UNOBSERVED_WORKCELL_SECS
+                });
+                if !is_fresh_stream || !bytes_advanced_recently {
+                    continue;
+                }
+            }
             let exec_surface: String = live_progress
-                .as_ref()
                 .and_then(|p| p.workcell_execution_surface.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| task.effective_execution_surface())
                 .to_owned();
             let mut progress = live_progress
+                .map(clone_workcell_progress)
                 .unwrap_or_else(|| {
                     let label =
                         ai_personas::protocol::acp::workcell_surface_label(&exec_surface, true);
@@ -926,6 +1067,37 @@ impl Monitor {
             };
             if should_insert {
                 streams.insert(key, progress);
+            }
+        }
+        self.workcell_stream_cache
+            .retain(|tid, _| seen_wc_tasks.contains(tid.as_str()));
+        self.workcell_byte_progress
+            .retain(|tid, _| seen_wc_tasks.contains(tid.as_str()));
+        let idle_shrink = if snapshot.is_none()
+            && self.phase == BackfillPhase::Complete
+            && !runner_live
+            && streams.is_empty()
+        {
+            let idle_since = *self
+                .idle_since
+                .get_or_insert_with(std::time::Instant::now);
+            !self.memory_shrunk_while_idle
+                && idle_since.elapsed() >= std::time::Duration::from_secs(15)
+        } else {
+            self.idle_since = None;
+            self.memory_shrunk_while_idle = false;
+            false
+        };
+        let periodic_active_shrink = LAST_DB_SHRINK
+            .with(std::cell::Cell::get)
+            .is_none_or(|t| t.elapsed() >= PERIODIC_ACTIVE_DB_SHRINK_INTERVAL);
+        if idle_shrink || periodic_active_shrink {
+            if let Some(db) = self.connection.as_ref() {
+                let _ = db.execute_batch("PRAGMA shrink_memory;");
+                if idle_shrink {
+                    self.memory_shrunk_while_idle = true;
+                }
+                LAST_DB_SHRINK.with(|cell| cell.set(Some(std::time::Instant::now())));
             }
         }
         Ok(Refresh { snapshot, streams, runner, toolchain, stage: None, home_index: None })

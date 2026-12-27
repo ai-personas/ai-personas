@@ -76,7 +76,7 @@ struct OverviewDeltasCache {
 struct OverviewScopeCache {
     records_gen: u64,
     timeline_gen: u64,
-    persona_states: Vec<(NowState, bool)>,
+    persona_states: Vec<(NowState, bool, bool)>,
     scope_work: Option<String>,
     open_work_indices: Vec<usize>,
     dissolved_work_indices: Vec<usize>,
@@ -434,6 +434,46 @@ pub(crate) fn show(
     }
 }
 
+/// Cap layout-convergence `request_repaint()` retries to at most 2 consecutive
+/// frames under a single stable `egui::Id` (never per-entity dynamic IDs) so
+/// fractional rounding or clipping can never spin into an infinite repaint loop.
+/// Returns `true` when a convergence repaint was granted on this frame.
+pub(super) fn request_bounded_convergence_repaint(ctx: &egui::Context, id: egui::Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let now_t = ctx.input(|i| i.time);
+    let (prev_frame, prev_t, prev_streak) = ctx
+        .data(|d| d.get_temp::<(u64, f64, u8)>(id))
+        .unwrap_or((0, -1.0, 0));
+    let within_burst = (now_t - prev_t).abs() <= 0.25;
+    let streak = if prev_streak > 0 && within_burst && frame <= prev_frame.saturating_add(1) {
+        prev_streak.saturating_add(1)
+    } else {
+        1
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (frame, now_t, streak)));
+    if streak <= 2 {
+        ctx.request_repaint();
+        true
+    } else {
+        false
+    }
+}
+
+/// Request a bounded convergence repaint when a bottom-pinned `TopBottomPanel`
+/// has not yet settled flush against `avail_before.bottom()`.
+pub(super) fn request_bottom_panel_convergence(
+    ctx: &egui::Context,
+    id: egui::Id,
+    panel_rect: egui::Rect,
+    avail_before: egui::Rect,
+) {
+    if panel_rect.height() <= avail_before.height() + 0.5_f32
+        && (panel_rect.bottom() - avail_before.bottom()).abs() > 1.0_f32
+    {
+        let _ = request_bounded_convergence_repaint(ctx, id);
+    }
+}
+
 /// Strictly bounded vertical scroll body occupying the remaining height below a
 /// drawer's pinned header/tab bar without ever pushing the side panel wider.
 pub(super) fn drawer_scroll_body(
@@ -471,32 +511,32 @@ fn paint_vertical_scroll_fade_mesh(
         (0.74_f32, 204),
         (1.00_f32, 255),
     ];
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices(8);
-    mesh.reserve_triangles(6);
-    for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
-        let y = if fade_to_bottom {
-            rect.top() + h * t
-        } else {
-            rect.bottom() - h * t
-        };
-        let col = if alpha == 0 {
-            Color32::TRANSPARENT
-        } else if alpha == 255 {
-            Color32::from_rgb(r, g, b)
-        } else {
-            Color32::from_rgba_unmultiplied(r, g, b, alpha)
-        };
-        mesh.colored_vertex(pos2(rect.left(), y), col);
-        mesh.colored_vertex(pos2(rect.right(), y), col);
-        if idx > 0 {
-            let prev = ((idx - 1) * 2) as u32;
-            let curr = (idx * 2) as u32;
-            mesh.add_triangle(prev, prev + 1, curr + 1);
-            mesh.add_triangle(prev, curr + 1, curr);
+    design::paint_pooled_mesh(painter, 8, 6, |mesh| {
+        mesh.reserve_vertices(8);
+        mesh.reserve_triangles(6);
+        for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
+            let y = if fade_to_bottom {
+                rect.top() + h * t
+            } else {
+                rect.bottom() - h * t
+            };
+            let col = if alpha == 0 {
+                Color32::TRANSPARENT
+            } else if alpha == 255 {
+                Color32::from_rgb(r, g, b)
+            } else {
+                Color32::from_rgba_unmultiplied(r, g, b, alpha)
+            };
+            mesh.colored_vertex(pos2(rect.left(), y), col);
+            mesh.colored_vertex(pos2(rect.right(), y), col);
+            if idx > 0 {
+                let prev = ((idx - 1) * 2) as u32;
+                let curr = (idx * 2) as u32;
+                mesh.add_triangle(prev, prev + 1, curr + 1);
+                mesh.add_triangle(prev, curr + 1, curr);
+            }
         }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+    });
 }
 
 /// Crisp painted 7.5×4px vector chevron replacing blurry monospace `▾`/`▴` glyphs.
@@ -670,10 +710,14 @@ pub(super) fn drawer_scroll_body_resettable(
                 && overflows_full
                 && real_max_offset > 4.0_f32
                 && offset_y < real_max_offset - 4.0_f32;
-            if (next_top, next_bottom) != (prev_top, prev_bottom) {
+            if (next_top, next_bottom) != (prev_top, prev_bottom)
+                && request_bounded_convergence_repaint(
+                    ui.ctx(),
+                    egui::Id::new("drawer-scroll-hints-conv"),
+                )
+            {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(hints_id, (next_top, next_bottom)));
-                ui.ctx().request_repaint();
             }
 
             let panel_bg = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
@@ -2041,6 +2085,7 @@ pub(super) fn paint_model_chip_raw(ui: &mut Ui, raw_model: &str, tone: Color32) 
     resp
 }
 
+#[allow(dead_code)]
 pub(super) fn paint_model_chip(
     ui: &mut Ui,
     raw_model: &str,
@@ -2055,6 +2100,7 @@ pub(super) fn paint_model_chip(
     resp.on_hover_text(tip)
 }
 
+#[allow(dead_code)]
 pub(super) fn paint_workcell_badge_chip(
     ui: &mut Ui,
     wc: &WorkcellSummary,
@@ -2636,6 +2682,7 @@ fn delivery_card(
     view: &View,
     reference: &str,
     focus: &mut Focus,
+    actions: &mut Actions,
     show_owner: bool,
 ) {
     let model = view.model;
@@ -2678,7 +2725,9 @@ fn delivery_card(
                     status_pill(ui, &count_label(d.checks, "check", "checks"), p.muted, false);
                 }
             }
-            if let Some(primary) = d.artifacts.first() {
+            if let Some(primary) = d.artifacts.get(
+                crate::desktop::neural::stage::model::primary_report_artifact_index(&d.artifacts),
+            ) {
                 let badge = non_empty(primary.badge).unwrap_or("FILE");
                 let badge_col =
                     Color32::from_rgb(primary.color[0], primary.color[1], primary.color[2]);
@@ -2716,8 +2765,16 @@ fn delivery_card(
     } else {
         d.title.clone()
     };
-    if resp.on_hover_text(hover_tip).clicked() {
+    let resp = resp.on_hover_text(hover_tip);
+    if resp.hovered() {
+        actions.push(Action::PrefetchDelivery(d.reference.clone()));
+    }
+    if resp.clicked() {
         *focus = Focus::Delivery(reference.to_owned());
+        actions.push(Action::OpenDeliveryReader {
+            reference: d.reference.clone(),
+            artifact: None,
+        });
     }
     ui.add_space(4.0_f32);
 }
@@ -3407,7 +3464,7 @@ fn event(
         section(ui, "Linked");
         for link in &e.links {
             match link {
-                Node::Delivery(r) => delivery_card(ui, view, r, focus, true),
+                Node::Delivery(r) => delivery_card(ui, view, r, focus, actions, true),
                 Node::Outcome(r) => outcome_row(ui, view, r, focus, true, false),
                 _ => {}
             }
@@ -3521,7 +3578,7 @@ fn request(
 
     // Bottom-pinned Human Action Boundary composer BEFORE `drawer_scroll_body` so the reply
     // editor never jumps or scrolls off-screen when request details change height.
-    let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let avail_before_composer = ui.available_rect_before_wrap();
     let composer_panel =
         egui::TopBottomPanel::bottom(egui::Id::new(("drawer-request-composer", reference)))
             .resizable(false)
@@ -3663,12 +3720,12 @@ fn request(
                     }
                 });
             });
-    let composer_rect = composer_panel.response.rect;
-    if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
-        && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
-    {
-        ui.ctx().request_repaint();
-    }
+    request_bottom_panel_convergence(
+        ui.ctx(),
+        egui::Id::new("drawer-request-composer-conv"),
+        composer_panel.response.rect,
+        avail_before_composer,
+    );
 
     drawer_scroll_body(ui, ("stage-drawer-request", reference), 4, 24, |ui| {
         // Requester sigil & identity + Work chip + State / Holder / Revision pills
@@ -3811,7 +3868,7 @@ fn request(
         if let Some(dref) = n.linked_delivery.as_deref().and_then(non_empty) {
             if model.delivery(dref).is_some() {
                 section(ui, "Linked delivery");
-                delivery_card(ui, view, dref, focus, true);
+                delivery_card(ui, view, dref, focus, actions, true);
             }
         }
     });

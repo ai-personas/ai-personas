@@ -193,7 +193,11 @@ fn compute_markdown_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
     };
     let prev_text = prev_bytes.and_then(decode_text).unwrap_or_default();
 
-    let prev_sections = extract_markdown_sections_indexed(&prev_text);
+    let prev_sections = if prev_text.is_empty() {
+        Vec::new()
+    } else {
+        extract_markdown_sections_indexed(&prev_text)
+    };
     let curr_sections = extract_markdown_sections_indexed(&curr_text);
 
     let prev_map: HashMap<&str, &str> = prev_sections

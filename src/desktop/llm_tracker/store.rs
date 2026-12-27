@@ -373,6 +373,8 @@ pub struct CallRecord {
     pub is_quota_error: bool,
     pub is_daily_free_limit: bool,
     pub is_rate_limit: bool,
+    pub is_local_acp_pacing: bool,
+    pub is_local_acp_velocity_pacing: bool,
     pub is_colab_disconnect: bool,
     pub is_live: bool,
     pub is_abandoned: bool,
@@ -386,9 +388,10 @@ impl CallRecord {
     }
 
     /// True only for dispatched/completed/provider-failed calls that actually executed
-    /// against a provider (excludes live/in-flight rows, abandoned/canceled rows, and Lane C uncertain rows).
+    /// against a provider (excludes live/in-flight rows, abandoned/canceled rows,
+    /// Lane C uncertain rows, and pre-dispatch local ACP pacing backoff rows).
     pub fn counts_for_inference_timing(&self) -> bool {
-        !self.is_live && !self.is_abandoned && !self.is_uncertain
+        !self.is_live && !self.is_abandoned && !self.is_uncertain && !self.is_local_acp_pacing
     }
 
     pub fn effective_output_tok_s(&self) -> Option<f64> {
@@ -406,12 +409,46 @@ pub struct WorkMeta {
     pub open: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegatedTaskTelemetry {
+    pub task_id: String,
+    pub work_id: String,
+    pub actor: String,
+    pub surface: String,
+    pub execution_surface: Option<String>,
+    pub execution_transport: Option<String>,
+    pub status: String,
+    pub effective_model: Option<String>,
+    pub created_unix: u64,
+    pub updated_unix: u64,
+    pub lease_expires_at: u64,
+}
+
+impl DelegatedTaskTelemetry {
+    pub fn effective_surface(&self) -> &str {
+        self.execution_surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.surface.as_str())
+    }
+
+    pub fn is_active_at(&self, now_unix: u64) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "running" | "waiting_consultation"
+        ) && self.lease_expires_at > 0
+            && now_unix <= self.lease_expires_at
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkspaceTelemetry {
     pub dir: PathBuf,
     pub name: String,
     pub works: BTreeMap<String, WorkMeta>,
     pub calls: Vec<Arc<CallRecord>>,
+    pub delegated_tasks: Vec<DelegatedTaskTelemetry>,
     pub openrouter_key_file: Option<PathBuf>,
     pub codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
     pub colab_route: Option<ColabRouteInfo>,
@@ -432,6 +469,9 @@ struct CachedWorkspace {
     last_max_updated: i64,
     in_flight_ids: Vec<String>,
     call_index: HashMap<String, usize>,
+    last_delegated_rowid: i64,
+    last_delegated_updated: i64,
+    delegated_index: HashMap<String, usize>,
 }
 
 enum ScanOutcome {
@@ -450,12 +490,15 @@ pub struct TelemetryCache {
 }
 
 impl TelemetryCache {
-    fn refresh_entry(&mut self, canon: &Path, stamp: FileStamp) {
+    fn refresh_entry(&mut self, canon: &Path, stamp: FileStamp, keep_conn_open: bool) {
         let needs_check = self
             .entries
             .get(canon)
             .is_none_or(|cached| cached.stamp != stamp);
         if !needs_check {
+            if !keep_conn_open {
+                self.conns.remove(canon);
+            }
             return;
         }
         if self.entries.get(canon).is_some_and(|prev| {
@@ -463,20 +506,40 @@ impl TelemetryCache {
         }) {
             self.conns.remove(canon);
         }
-        if !self.conns.contains_key(canon) {
-            let db_path = canon.join("neural.sqlite");
-            let Ok(conn) = open_readonly_db(&db_path) else {
-                return;
-            };
-            let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
-            self.conns.insert(canon.to_path_buf(), conn);
-        }
-        let outcome = {
+        let outcome = if keep_conn_open {
+            if !self.conns.contains_key(canon) {
+                let db_path = canon.join("neural.sqlite");
+                let Ok(conn) = open_readonly_db(&db_path) else {
+                    return;
+                };
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+                self.conns.insert(canon.to_path_buf(), conn);
+            }
             let Some(conn) = self.conns.get(canon) else {
                 return;
             };
             let prev = self.entries.get(canon);
-            scan_workspace_incremental(conn, canon, stamp, prev)
+            let res = scan_workspace_incremental(conn, canon, stamp, prev);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            res
+        } else {
+            // Non-active workspace: reuse and close any cached connection, or open a
+            // transient read-only handle so idle workspaces do not retain SQLite caches.
+            let conn = match self.conns.remove(canon) {
+                Some(existing) => existing,
+                None => {
+                    let db_path = canon.join("neural.sqlite");
+                    let Ok(conn) = open_readonly_db(&db_path) else {
+                        return;
+                    };
+                    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+                    conn
+                }
+            };
+            let prev = self.entries.get(canon);
+            let res = scan_workspace_incremental(&conn, canon, stamp, prev);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            res
         };
         match outcome {
             Ok(ScanOutcome::Unchanged) => {
@@ -510,7 +573,8 @@ impl TelemetryCache {
             self.last_single_versions.remove(&canon);
             return None;
         };
-        self.refresh_entry(&canon, stamp);
+        self.refresh_entry(&canon, stamp, true);
+        self.conns.retain(|k, _| k == &canon);
         let entry = self.entries.get(&canon)?;
         let changed = force_emit
             || self.last_single_versions.get(&canon).copied() != Some(entry.version);
@@ -530,10 +594,11 @@ impl TelemetryCache {
         force_emit: bool,
     ) -> Option<Vec<Arc<WorkspaceTelemetry>>> {
         let mut dirs: Vec<PathBuf> = discover_workspace_dirs();
-        if let Some(extra) = extra_workspace {
-            let canon = fs::canonicalize(extra).unwrap_or_else(|_| extra.to_path_buf());
-            if !dirs.iter().any(|d| d == &canon) && canon.join("neural.sqlite").is_file() {
-                dirs.push(canon);
+        let active_canon = extra_workspace
+            .map(|extra| fs::canonicalize(extra).unwrap_or_else(|_| extra.to_path_buf()));
+        if let Some(canon) = active_canon.as_ref() {
+            if !dirs.iter().any(|d| d == canon) && canon.join("neural.sqlite").is_file() {
+                dirs.push(canon.clone());
             }
         }
         let mut seen = BTreeSet::new();
@@ -545,15 +610,19 @@ impl TelemetryCache {
             let Some(stamp) = workspace_stamp(&canon) else {
                 continue;
             };
-            self.refresh_entry(&canon, stamp);
+            let keep_warm = active_canon.as_deref() == Some(canon.as_path());
+            self.refresh_entry(&canon, stamp, keep_warm);
             if self.entries.contains_key(&canon) {
                 valid_dirs.insert(canon);
             }
         }
 
-        // Prune deleted/removed workspaces from the cache so memory does not grow unboundedly.
+        // Prune deleted/removed workspaces and close idle non-active SQLite handles
+        // so memory does not grow unboundedly across historical workspaces.
         self.entries.retain(|k, _| valid_dirs.contains(k));
-        self.conns.retain(|k, _| valid_dirs.contains(k));
+        self.conns.retain(|k, _| {
+            valid_dirs.contains(k) && active_canon.as_deref() == Some(k.as_path())
+        });
         self.last_single_versions
             .retain(|k, _| valid_dirs.contains(k));
 
@@ -781,6 +850,127 @@ fn default_colab_account_sha256() -> String {
         .clone()
 }
 
+pub(crate) fn stream_progress_has_velocity_pacing(progress: Option<&Value>) -> bool {
+    let Some(progress) = progress else {
+        return false;
+    };
+    let is_vel_tag = |s: &str| {
+        let trimmed = s.trim();
+        trimmed.eq_ignore_ascii_case("local_velocity_cap")
+            || trimmed.eq_ignore_ascii_case("velocity_capped")
+            || trimmed.eq_ignore_ascii_case("velocity_budget_exhausted")
+    };
+    if progress["excluded"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|item| item["reason"].as_str().is_some_and(is_vel_tag))
+    }) {
+        return true;
+    }
+    progress["attempts"].as_array().is_some_and(|arr| {
+        arr.iter().any(|item| {
+            let status = item["status"].as_str().map(str::trim).unwrap_or("");
+            let outcome = item["outcome"].as_str().map(str::trim).unwrap_or("");
+            is_vel_tag(status)
+                || is_vel_tag(outcome)
+                || ((status.eq_ignore_ascii_case("lease_denied")
+                    || outcome.eq_ignore_ascii_case("lease_denied"))
+                    && item["detail"]
+                        .as_str()
+                        .is_some_and(|d| contains_ascii_ci(d, "velocity")))
+        })
+    })
+}
+
+fn extract_acp_agent(rec: &Value, model: &str) -> Option<String> {
+    if let Some(agent) = rec["stream_progress"]["acp_agent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        return Some(agent.to_ascii_lowercase());
+    }
+    let trimmed_model = model.trim();
+    if trimmed_model.len() > 4 && trimmed_model.as_bytes()[..4].eq_ignore_ascii_case(b"acp/") {
+        let rest = &trimmed_model[4..];
+        let agent = rest.split(':').next().unwrap_or(rest).trim();
+        if !agent.is_empty() && !agent.eq_ignore_ascii_case("auto") {
+            return Some(agent.to_ascii_lowercase());
+        }
+    }
+    if let Some(agent) = rec["stream_progress"]["attempts"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().rev().find_map(|item| {
+                let attempt_outcome = item["status"]
+                    .as_str()
+                    .or_else(|| item["outcome"].as_str())
+                    .map(str::trim);
+                if attempt_outcome.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("skipped_degraded_overflow")
+                        || s.eq_ignore_ascii_case("skipped_large_prompt_overflow")
+                        || s.eq_ignore_ascii_case("disabled")
+                }) {
+                    return None;
+                }
+                item["agent"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            })
+        })
+    {
+        return Some(agent.to_ascii_lowercase());
+    }
+    if let Some(arr) = rec["stream_progress"]["excluded"].as_array() {
+        let mut unique_agent: Option<String> = None;
+        let mut multiple = false;
+        for item in arr {
+            let reason = item["reason"].as_str().map(str::trim).unwrap_or("");
+            if reason.eq_ignore_ascii_case("disabled") {
+                continue;
+            }
+            if let Some(agent) = item["agent"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .map(str::to_ascii_lowercase)
+            {
+                match &unique_agent {
+                    None => unique_agent = Some(agent),
+                    Some(prev) if prev == &agent => {}
+                    Some(_) => {
+                        multiple = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !multiple {
+            if let Some(agent) = unique_agent {
+                return Some(agent);
+            }
+        }
+    }
+    rec["stream_progress"]["requested_agent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_ascii_lowercase)
+}
+
+fn acp_agent_provider_label(agent: &str) -> String {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" | "antigravity_acp" => "ACP · Antigravity".to_owned(),
+        "gemini_cli" | "gemini-cli" | "gemini_acp" | "gemini-acp" => "ACP · Gemini CLI".to_owned(),
+        "opencode" | "opencode_acp" | "opencode-acp" => "ACP · OpenCode".to_owned(),
+        "claude" | "claude_code" | "claude_acp" | "claude_subscription" => {
+            "ACP · Claude".to_owned()
+        }
+        "codex" | "codex_acp" | "codex-acp" => "ACP · Codex".to_owned(),
+        other => format!("ACP · {other}"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_invocation_row(
     dir: &Path,
@@ -816,11 +1006,22 @@ fn parse_invocation_row(
         })
         .unwrap_or_else(|| "unknown".to_owned());
 
+    let model = rec["reported_model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| rec["requested_model"].as_str().filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+        .or_else(|| heads.actor_models.get(&actor).cloned())
+        .or_else(|| heads.default_model.clone())
+        .unwrap_or_else(|| "unknown".to_owned());
+
     let lower_tp = transport_profile.to_ascii_lowercase();
-    let provider_label = transport_label(&transport_profile)
+    let base_provider_label = transport_label(&transport_profile)
         .unwrap_or_else(|| {
             if lower_tp.contains("colab") {
                 "Google Colab CLI"
+            } else if lower_tp == "acp_stdio_v1" || lower_tp.starts_with("acp_") {
+                "ACP CLI harness"
             } else if lower_tp.contains("local")
                 || lower_tp.contains("llama")
                 || lower_tp.contains("ollama")
@@ -842,6 +1043,20 @@ fn parse_invocation_row(
             }
         })
         .to_owned();
+
+    let is_acp_call = lower_tp == "acp_stdio_v1"
+        || lower_tp.starts_with("acp_")
+        || base_provider_label.eq_ignore_ascii_case("acp cli harness")
+        || (model.len() > 4 && model.as_bytes()[..4].eq_ignore_ascii_case(b"acp/"));
+    let acp_agent = if is_acp_call {
+        extract_acp_agent(&rec, &model)
+    } else {
+        None
+    };
+    let provider_label = match acp_agent.as_deref() {
+        Some(agent) => acp_agent_provider_label(agent),
+        None => base_provider_label,
+    };
 
     let is_colab_call =
         lower_tp.contains("colab") || provider_label.to_ascii_lowercase().contains("colab");
@@ -883,7 +1098,13 @@ fn parse_invocation_row(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_default();
-    let account_short = if account_sha256.is_empty() {
+    let account_short = if let Some(ref agent) = acp_agent {
+        if account_sha256.is_empty() {
+            agent.clone()
+        } else {
+            account_sha256.chars().take(8).collect::<String>()
+        }
+    } else if account_sha256.is_empty() {
         "default".to_owned()
     } else {
         account_sha256.chars().take(8).collect::<String>()
@@ -917,15 +1138,6 @@ fn parse_invocation_row(
         None
     };
     let colab_runtime = rec.get("colab_runtime").and_then(parse_colab_runtime_meta);
-
-    let model = rec["reported_model"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| rec["requested_model"].as_str().filter(|s| !s.is_empty()))
-        .map(ToOwned::to_owned)
-        .or_else(|| heads.actor_models.get(&actor).cloned())
-        .or_else(|| heads.default_model.clone())
-        .unwrap_or_else(|| "unknown".to_owned());
 
     let effort = rec["reported_effort"]
         .as_str()
@@ -973,6 +1185,7 @@ fn parse_invocation_row(
         .as_str()
         .or_else(|| stream_err["message"].as_str())
         .or_else(|| rec["error"].as_str())
+        .or_else(|| rec["stream_progress"]["error"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -982,8 +1195,22 @@ fn parse_invocation_row(
         .as_deref()
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let stream_diag_rule = rec["stream_diagnostic"]["rule"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
-    let is_daily_free_limit = http_status == Some(429)
+    let stream_progress = rec.get("stream_progress").filter(|v| !v.is_null());
+    let is_local_acp_pacing =
+        ai_personas::provider::acp::is_local_acp_concurrency_pacing_backoff(
+            http_status,
+            stream_progress,
+        );
+    let is_local_acp_velocity_pacing =
+        is_local_acp_pacing && stream_progress_has_velocity_pacing(stream_progress);
+
+    let is_daily_free_limit = !is_local_acp_pacing
+        && http_status == Some(429)
         && (lower_err.contains("free-models-per-day")
             || lower_err.contains("daily limit")
             || lower_err.contains("per-day"));
@@ -995,14 +1222,32 @@ fn parse_invocation_row(
             || lower_err.contains("out of compute")
             || lower_err.contains("cannot connect to gpu backend")
             || lower_err.contains("colab quota"));
-    let is_quota_error = is_daily_free_limit
-        || is_colab_cu_exhausted
-        || http_status == Some(402)
-        || http_diag["error_type"] == "insufficient_quota"
-        || http_diag["error_code"] == "insufficient_quota"
-        || lower_err.contains("insufficient_quota")
-        || lower_err.contains("insufficient credits")
-        || lower_err.contains("quota exceeded");
+    let is_acp_quota_error = !is_local_acp_pacing
+        && is_acp_call
+        && (lower_err.contains("quota")
+            || lower_err.contains("exhausted")
+            || lower_err.contains("free-limit")
+            || lower_err.contains("free usage limit")
+            || lower_err.contains("usage limit")
+            || lower_err.contains("resource_exhausted")
+            || stream_diag_rule.contains("quota"));
+    let is_acp_rate_limit = !is_local_acp_pacing
+        && is_acp_call
+        && (lower_err.contains("429")
+            || lower_err.contains("rate limit")
+            || lower_err.contains("rate_limit")
+            || lower_err.contains("too many requests")
+            || stream_diag_rule.contains("rate_limit"));
+    let is_quota_error = !is_local_acp_pacing
+        && (is_daily_free_limit
+            || is_colab_cu_exhausted
+            || is_acp_quota_error
+            || http_status == Some(402)
+            || http_diag["error_type"] == "insufficient_quota"
+            || http_diag["error_code"] == "insufficient_quota"
+            || lower_err.contains("insufficient_quota")
+            || lower_err.contains("insufficient credits")
+            || lower_err.contains("quota exceeded"));
     let is_colab_disconnect = is_colab_call
         && !is_quota_error
         && http_status != Some(429)
@@ -1019,8 +1264,10 @@ fn parse_invocation_row(
             || lower_err.contains("session expired")
             || lower_err.contains("too many sessions")
             || lower_err.contains("backend unavailable"));
-    let is_rate_limit = !(is_colab_disconnect && http_status != Some(429))
+    let is_rate_limit = !is_local_acp_pacing
+        && !(is_colab_disconnect && http_status != Some(429))
         && (http_status == Some(429)
+            || is_acp_rate_limit
             || http_diag["error_type"] == "rate_limit_error"
             || http_diag["error_code"] == "rate_limit_exceeded"
             || lower_err.contains("rate_limit_exceeded")
@@ -1111,6 +1358,8 @@ fn parse_invocation_row(
         is_quota_error,
         is_daily_free_limit,
         is_rate_limit,
+        is_local_acp_pacing,
+        is_local_acp_velocity_pacing,
         is_colab_disconnect,
         is_live,
         is_abandoned,
@@ -1721,12 +1970,209 @@ fn scan_workspace_invocations_full(
     })
 }
 
+#[derive(Default)]
+struct ScannedDelegatedTasks {
+    tasks: Vec<DelegatedTaskTelemetry>,
+    index: HashMap<String, usize>,
+    last_rowid: i64,
+    last_updated: i64,
+}
+
+fn scan_delegated_tasks_incremental(
+    conn: &Connection,
+    prev: Option<&CachedWorkspace>,
+) -> Result<(bool, ScannedDelegatedTasks), String> {
+    let has_table = conn
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_tasks' LIMIT 1",
+        )
+        .and_then(|mut s| {
+            let mut rows = s.query([])?;
+            Ok(rows.next()?.is_some())
+        })
+        .unwrap_or(false);
+    if !has_table {
+        let changed = prev.is_some_and(|p| !p.telemetry.delegated_tasks.is_empty());
+        return Ok((changed, ScannedDelegatedTasks::default()));
+    }
+
+    let (count, max_rowid, max_updated): (i64, i64, i64) = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated), 0) FROM delegated_tasks",
+            )
+            .map_err(|e| format!("prepare count delegated_tasks: {e}"))?;
+        stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("count delegated_tasks: {e}"))?
+    };
+    let expected = count.max(0) as usize;
+
+    if let Some(prev) = prev {
+        if expected == prev.telemetry.delegated_tasks.len()
+            && max_rowid == prev.last_delegated_rowid
+            && max_updated == prev.last_delegated_updated
+        {
+            return Ok((
+                false,
+                ScannedDelegatedTasks {
+                    tasks: prev.telemetry.delegated_tasks.clone(),
+                    index: prev.delegated_index.clone(),
+                    last_rowid: prev.last_delegated_rowid,
+                    last_updated: prev.last_delegated_updated,
+                },
+            ));
+        }
+    }
+
+    let mut has_model_col = false;
+    let mut has_exec_cols = false;
+    if let Ok(mut stmt) = conn.prepare_cached("PRAGMA table_info(delegated_tasks)") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                if col == "effective_model" {
+                    has_model_col = true;
+                } else if col == "execution_surface" {
+                    has_exec_cols = true;
+                }
+            }
+        }
+    }
+    let model_expr = if has_model_col {
+        "effective_model"
+    } else {
+        "NULL"
+    };
+    let exec_expr = if has_exec_cols {
+        "execution_surface, execution_transport"
+    } else {
+        "NULL, NULL"
+    };
+    let extract_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, i64, DelegatedTaskTelemetry)> {
+        let rowid: i64 = r.get(0)?;
+        let updated: i64 = r.get(8)?;
+        let row = DelegatedTaskTelemetry {
+            task_id: r.get(1)?,
+            work_id: r.get(2)?,
+            actor: r.get(3)?,
+            surface: r.get(4)?,
+            status: r.get(5)?,
+            lease_expires_at: r.get::<_, i64>(6)?.max(0) as u64,
+            created_unix: r.get::<_, i64>(7)?.max(0) as u64,
+            updated_unix: updated.max(0) as u64,
+            effective_model: r
+                .get::<_, Option<String>>(9)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            execution_surface: r
+                .get::<_, Option<String>>(10)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            execution_transport: r
+                .get::<_, Option<String>>(11)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        };
+        Ok((rowid, updated, row))
+    };
+
+    if let Some(prev) = prev {
+        if expected >= prev.telemetry.delegated_tasks.len()
+            && max_rowid >= prev.last_delegated_rowid
+        {
+            let sql = format!(
+                "SELECT rowid, task_id, work, actor, surface, status, lease_expires_at, created, updated, {model_expr}, {exec_expr}
+                 FROM delegated_tasks
+                 WHERE rowid > ?1 OR updated >= ?2
+                 ORDER BY rowid ASC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare incremental delegated_tasks: {e}"))?;
+            let delta = stmt
+                .query_map(
+                    rusqlite::params![prev.last_delegated_rowid, prev.last_delegated_updated],
+                    extract_row,
+                )
+                .map_err(|e| format!("query incremental delegated_tasks: {e}"))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("read incremental delegated_tasks: {e}"))?;
+            let mut tasks = prev.telemetry.delegated_tasks.clone();
+            let mut index = prev.delegated_index.clone();
+            let mut last_rowid = prev.last_delegated_rowid;
+            let mut last_updated = prev.last_delegated_updated;
+            let mut changed = false;
+            for (rowid, updated, row) in delta {
+                last_rowid = last_rowid.max(rowid);
+                last_updated = last_updated.max(updated);
+                if let Some(&idx) = index.get(&row.task_id) {
+                    if tasks.get(idx) != Some(&row) {
+                        tasks[idx] = row;
+                        changed = true;
+                    }
+                } else {
+                    let idx = tasks.len();
+                    index.insert(row.task_id.clone(), idx);
+                    tasks.push(row);
+                    changed = true;
+                }
+            }
+            if tasks.len() == expected {
+                return Ok((
+                    changed,
+                    ScannedDelegatedTasks {
+                        tasks,
+                        index,
+                        last_rowid: last_rowid.max(max_rowid),
+                        last_updated: last_updated.max(max_updated),
+                    },
+                ));
+            }
+        }
+    }
+
+    let sql = format!(
+        "SELECT rowid, task_id, work, actor, surface, status, lease_expires_at, created, updated, {model_expr}, {exec_expr}
+         FROM delegated_tasks
+         ORDER BY rowid ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("prepare delegated_tasks: {e}"))?;
+    let rows = stmt
+        .query_map([], extract_row)
+        .map_err(|e| format!("query delegated_tasks: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("read delegated_tasks: {e}"))?;
+    let mut tasks = Vec::with_capacity(rows.len());
+    let mut index = HashMap::with_capacity(rows.len());
+    let mut last_rowid = 0_i64;
+    let mut last_updated = 0_i64;
+    for (rowid, updated, row) in rows {
+        last_rowid = last_rowid.max(rowid);
+        last_updated = last_updated.max(updated);
+        let idx = tasks.len();
+        index.insert(row.task_id.clone(), idx);
+        tasks.push(row);
+    }
+    let changed = prev.is_none_or(|p| p.telemetry.delegated_tasks != tasks);
+    Ok((
+        changed,
+        ScannedDelegatedTasks {
+            tasks,
+            index,
+            last_rowid: last_rowid.max(max_rowid),
+            last_updated: last_updated.max(max_updated),
+        },
+    ))
+}
+
 fn build_cached_workspace(
     dir: &Path,
     ws_name: String,
     stamp: FileStamp,
     heads: WorkspaceHeads,
     inv: ScannedInvocations,
+    delegated: ScannedDelegatedTasks,
 ) -> CachedWorkspace {
     let colab_account_sha256 = heads.colab_account_sha256.or_else(|| {
         inv.calls.iter().rev().find_map(|c| {
@@ -1740,6 +2186,7 @@ fn build_cached_workspace(
         name: ws_name,
         works: heads.works,
         calls: inv.calls,
+        delegated_tasks: delegated.tasks,
         openrouter_key_file: heads.openrouter_key_file,
         codex_route: heads.codex_route,
         colab_route: heads.colab_route,
@@ -1759,6 +2206,9 @@ fn build_cached_workspace(
         last_max_updated: inv.last_max_updated,
         in_flight_ids: inv.in_flight_ids,
         call_index: inv.call_index,
+        last_delegated_rowid: delegated.last_rowid,
+        last_delegated_updated: delegated.last_updated,
+        delegated_index: delegated.index,
     }
 }
 
@@ -1768,13 +2218,23 @@ fn scan_workspace_in_tx(
     stamp: FileStamp,
     prev: Option<&CachedWorkspace>,
 ) -> Result<ScanOutcome, String> {
-    let ws_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace")
-        .to_owned();
+    let ws_name = {
+        let leaf = dir.file_name().and_then(|s| s.to_str());
+        match leaf {
+            Some(name) if name.eq_ignore_ascii_case("state") => dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name),
+            Some(name) if !name.is_empty() => name,
+            _ => "workspace",
+        }
+        .to_owned()
+    };
 
     let heads = scan_workspace_heads(conn)?;
+    let (delegated_changed, delegated) = scan_delegated_tasks_incremental(conn, prev)?;
 
     // Attempt incremental WAL scan when cached workspace has monotonic mtime/length/rowid
     // and actor account bindings did not change.
@@ -1788,10 +2248,24 @@ fn scan_workspace_in_tx(
                 prev,
                 expected_rows,
             )? {
-                IncrementalScan::Unchanged => return Ok(ScanOutcome::Unchanged),
+                IncrementalScan::Unchanged => {
+                    if !delegated_changed {
+                        return Ok(ScanOutcome::Unchanged);
+                    }
+                    let inv = ScannedInvocations {
+                        calls: prev.telemetry.calls.clone(),
+                        call_index: prev.call_index.clone(),
+                        in_flight_ids: prev.in_flight_ids.clone(),
+                        last_invocation_rowid: prev.last_invocation_rowid,
+                        last_max_updated: prev.last_max_updated,
+                    };
+                    return Ok(ScanOutcome::Updated(build_cached_workspace(
+                        dir, ws_name, stamp, heads, inv, delegated,
+                    )));
+                }
                 IncrementalScan::Updated(inv) => {
                     return Ok(ScanOutcome::Updated(build_cached_workspace(
-                        dir, ws_name, stamp, heads, inv,
+                        dir, ws_name, stamp, heads, inv, delegated,
                     )));
                 }
                 IncrementalScan::FallbackToFull => {}
@@ -1802,7 +2276,7 @@ fn scan_workspace_in_tx(
     // Full scan (first load or fallback after DB compaction/reset/schema or account change).
     let inv = scan_workspace_invocations_full(conn, dir, &ws_name, &heads)?;
     Ok(ScanOutcome::Updated(build_cached_workspace(
-        dir, ws_name, stamp, heads, inv,
+        dir, ws_name, stamp, heads, inv, delegated,
     )))
 }
 
@@ -1843,6 +2317,7 @@ pub struct MetricBucket {
     pub rehearsals: u64,
     pub rejected: u64,
     pub provider_failed: u64,
+    pub local_acp_pacing: u64,
     pub abandoned: u64,
     /// Crash-interrupted Lane C invocations (`state == "uncertain"`): dispatched before crash,
     /// remote provider tokens & cost unknown. Kept strictly separate from `abandoned`.
@@ -1979,7 +2454,13 @@ impl MetricBucket {
                     self.wasted_rejected_tokens.saturating_add(c.total_tokens);
                 self.wasted_rejected_market_usd += breakdown.market_equiv_usd;
             }
-            "provider_failed" | "failed" => self.provider_failed += 1,
+            "provider_failed" | "failed" => {
+                if c.is_local_acp_pacing {
+                    self.local_acp_pacing += 1;
+                } else {
+                    self.provider_failed += 1;
+                }
+            }
             "prepared" | "dispatched" | "responded" | "probe_prepared" | "probe_dispatched" => {
                 self.in_flight += 1;
                 is_in_flight = true;
@@ -2017,7 +2498,7 @@ impl MetricBucket {
         }
         if c.is_colab_disconnect {
             self.colab_disconnects += 1;
-        } else {
+        } else if !c.is_local_acp_pacing {
             if c.is_rate_limit {
                 self.rate_limited_429 += 1;
             }
@@ -2054,7 +2535,12 @@ impl MetricBucket {
         self.cache_write_surcharge_usd += breakdown.cache_write_surcharge_usd;
         // Maintain exact aggregate identity: uncached_equiv_usd - market_equiv_usd == net_cache_savings_usd.
         self.net_cache_savings_usd = self.uncached_equiv_usd - self.market_equiv_usd;
-        if !is_in_flight && !is_abandoned && !is_uncertain && c.elapsed_ms > 0 {
+        if !is_in_flight
+            && !is_abandoned
+            && !is_uncertain
+            && !c.is_local_acp_pacing
+            && c.elapsed_ms > 0
+        {
             self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
             self.latency_samples += 1;
         }
@@ -2209,6 +2695,8 @@ pub struct TaskRow {
     pub last_call_unix: u64,
     pub accounts_used: Vec<String>,
     pub quota_blocked_now: bool,
+    pub delegated_tasks: u64,
+    pub delegated_tasks_active: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2234,6 +2722,7 @@ pub struct WorkspaceRow {
     pub last_call_unix: u64,
     pub accounts_used: Vec<String>,
     pub quota_blocked_now: bool,
+    pub delegated_tasks: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2280,9 +2769,12 @@ pub struct QuotaAlert {
     pub models_count: usize,
     pub work_title: String,
     pub http_status: u16,
+    pub is_openrouter: bool,
     pub is_daily_free_limit: bool,
     pub is_quota_exhausted: bool,
     pub is_colab_disconnect: bool,
+    pub is_circuit_breaker: bool,
+    pub is_cooldown: bool,
     pub active_now: bool,
     pub total_hits: u64,
     pub message: String,
@@ -2297,6 +2789,44 @@ pub struct SubscriptionRoiRow {
     pub monthly_usd: f64,
     pub market_equiv_usd: f64,
     pub value_multiplier: Option<f64>,
+}
+
+/// Summary of an enrolled subscription surface persisted in machine-wide `fabric.sqlite`.
+#[derive(Clone, Debug)]
+pub struct EnrolledSubscriptionSummary {
+    pub surface: ai_personas::fabric::PoolSurfaceKind,
+    pub surface_slug: String,
+    pub vendor: String,
+    pub label: String,
+    pub account_hint: String,
+    pub plan_slug: Option<String>,
+    /// Strictly declared/verified monthly list price from `fabric.sqlite` (`None` when unverified).
+    pub monthly_list_usd: Option<f64>,
+    pub included_units: Option<f64>,
+    pub default_model: Option<String>,
+    pub enabled: bool,
+}
+
+/// Consolidated live Fabric safety, Browser ACP budget, routing strategy, and enrolled
+/// subscription pool snapshot loaded on `fabric.sqlite` stamp or bridge generation change.
+#[derive(Clone, Debug, Default)]
+pub struct FabricSafetySyncSnapshot {
+    pub surfaces: Vec<ai_personas::fabric::SurfaceSafetySnapshot>,
+    pub browser_bridge: Option<ai_personas::neural::mcp_gateway::BrowserBridgeStatus>,
+    pub browser_budget: Option<ai_personas::fabric::BrowserBudgetSnapshot>,
+    pub routing_strategy: Option<String>,
+    pub browser_plan_tier: Option<String>,
+    pub browser_budget_preset: Option<String>,
+    pub enrolled_subscriptions: Vec<EnrolledSubscriptionSummary>,
+}
+
+/// Aggregate multi-plan subscription portfolio summary (sums strictly verified/declared prices).
+#[derive(Clone, Debug, Default)]
+pub struct SubscriptionPortfolioSummary {
+    pub active_subscription_surfaces: usize,
+    pub verified_monthly_usd: f64,
+    pub portfolio_market_equiv_usd: f64,
+    pub portfolio_value_multiplier: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2483,6 +3013,17 @@ pub struct TrackerRollup {
     pub colab_summary: ColabUsageSummary,
     pub local_summary: LocalUsageSummary,
     pub recent_calls: Vec<EnrichedCall>,
+    pub delegated_tasks_total: u64,
+    pub delegated_tasks_active: u64,
+    /// Map of canonical surface slug -> `(total_delegated_tasks, active_delegated_tasks)` in scope.
+    pub delegated_by_surface: BTreeMap<String, (u64, u64)>,
+    pub fabric_surfaces: Vec<ai_personas::fabric::SurfaceSafetySnapshot>,
+    pub fabric_routing_strategy: Option<String>,
+    pub browser_plan_tier: Option<String>,
+    pub browser_budget_preset: Option<String>,
+    pub browser_budget: Option<ai_personas::fabric::BrowserBudgetSnapshot>,
+    pub enrolled_subscriptions: Vec<EnrolledSubscriptionSummary>,
+    pub subscription_portfolio: SubscriptionPortfolioSummary,
 }
 
 fn provider_kind_for_call(c: &CallRecord) -> Option<&'static str> {
@@ -2865,6 +3406,9 @@ struct DimensionAggregates {
     flow_by_persona: FlowGraph,
     quota_alerts: Vec<QuotaAlert>,
     enriched_calls: Vec<EnrichedCall>,
+    delegated_tasks_total: u64,
+    delegated_tasks_active: u64,
+    delegated_by_surface: BTreeMap<String, (u64, u64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3244,6 +3788,9 @@ fn is_quota_failure_recent(
     now: u64,
     colab_live: Option<&ColabLiveSnapshot>,
 ) -> bool {
+    if c.is_local_acp_pacing {
+        return false;
+    }
     let last_ts = c.updated_unix.max(c.created_unix);
     if last_ts == 0 || now == 0 {
         return false;
@@ -3346,9 +3893,11 @@ fn accumulate_account_row(
         acct_entry.row.last_used_unix = c_end;
         acct_entry.row.billing_mode = billing;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
-            acct_entry.row.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
-            acct_entry.row.last_error = c.error_message.clone();
+            if !c.is_local_acp_pacing {
+                acct_entry.row.quota_blocked_now =
+                    (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+                acct_entry.row.last_error = c.error_message.clone();
+            }
         } else if matches!(
             c.state.as_str(),
             "accepted" | "completed" | "probe_complete" | "rejected"
@@ -3386,7 +3935,8 @@ fn accumulate_flow_links(
     let mkey = (c.model.clone(), c.provider_label.clone());
     let tkey = (c.workspace_dir.clone(), c.work_id.clone());
     let pkey = (c.workspace_name.clone(), c.actor.clone());
-    let is_failed = matches!(c.state.as_str(), "provider_failed" | "failed");
+    let is_failed =
+        matches!(c.state.as_str(), "provider_failed" | "failed") && !c.is_local_acp_pacing;
 
     let am = flow_acct_model
         .entry((c.account_key.clone(), mkey.clone()))
@@ -3461,13 +4011,15 @@ fn accumulate_provider_row(
     if c_end >= prow.last_call_unix {
         prow.last_call_unix = c_end;
         prow.billing_mode = billing;
-        if c.http_status.is_some() {
+        if c.http_status.is_some() && !c.is_local_acp_pacing {
             prow.last_status = c.http_status;
         }
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
-            prow.last_error = c.error_message.clone();
-            prow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            if !c.is_local_acp_pacing {
+                prow.last_error = c.error_message.clone();
+                prow.quota_blocked_now =
+                    (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            }
         } else if matches!(
             c.state.as_str(),
             "accepted" | "completed" | "probe_complete" | "rejected"
@@ -3531,6 +4083,8 @@ fn accumulate_task_row(
         last_call_unix: c_end,
         accounts_used: Vec::new(),
         quota_blocked_now: false,
+        delegated_tasks: 0,
+        delegated_tasks_active: 0,
     });
     trow.first_call_unix = trow.first_call_unix.min(c.created_unix);
     trow.metrics
@@ -3538,8 +4092,10 @@ fn accumulate_task_row(
     if c_end >= trow.last_call_unix {
         trow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
-            trow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            if !c.is_local_acp_pacing {
+                trow.quota_blocked_now =
+                    (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            }
         } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             trow.quota_blocked_now = false;
         }
@@ -3611,6 +4167,7 @@ fn accumulate_workspace_row(
             last_call_unix: c_end,
             accounts_used: Vec::new(),
             quota_blocked_now: false,
+            delegated_tasks: 0,
         });
     if wrow.first_call_unix == 0 || c.created_unix < wrow.first_call_unix {
         wrow.first_call_unix = c.created_unix;
@@ -3620,8 +4177,10 @@ fn accumulate_workspace_row(
     if c_end >= wrow.last_call_unix {
         wrow.last_call_unix = c_end;
         if matches!(c.state.as_str(), "provider_failed" | "failed") {
-            wrow.quota_blocked_now =
-                (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            if !c.is_local_acp_pacing {
+                wrow.quota_blocked_now =
+                    (c.is_quota_error || c.is_rate_limit) && !c.is_colab_disconnect && quota_recent;
+            }
         } else if matches!(c.state.as_str(), "accepted" | "completed" | "probe_complete") {
             wrow.quota_blocked_now = false;
         }
@@ -3633,6 +4192,9 @@ fn update_quota_trail<'a>(
     c: &'a CallRecord,
     acct_display: &str,
 ) {
+    if c.is_local_acp_pacing {
+        return;
+    }
     if matches!(c.state.as_str(), "provider_failed" | "failed") {
         let is_dc = c.is_colab_disconnect;
         if is_dc || c.is_quota_error || c.is_rate_limit {
@@ -3825,6 +4387,8 @@ fn build_quota_alerts(
                     )
                 }
             });
+            let is_openrouter = provider_kind_for_call(c) == Some("openrouter")
+                || contains_ascii_ci(&acct_display, "openrouter");
             quota_alerts.push(QuotaAlert {
                 account_display: acct_display,
                 model: c.model.clone(),
@@ -3835,9 +4399,12 @@ fn build_quota_alerts(
                 } else {
                     c.http_status.unwrap_or(429)
                 },
+                is_openrouter,
                 is_daily_free_limit: !is_colab_disconnect && c.is_daily_free_limit,
                 is_quota_exhausted: !is_colab_disconnect && c.is_quota_error,
                 is_colab_disconnect,
+                is_circuit_breaker: false,
+                is_cooldown: false,
                 active_now,
                 total_hits: total_hits.max(consec).max(1),
                 message: msg,
@@ -3894,6 +4461,7 @@ fn aggregate_accounts_and_dimensions(
                 last_call_unix: 0,
                 accounts_used: Vec::new(),
                 quota_blocked_now: false,
+                delegated_tasks: 0,
             });
         }
     }
@@ -3963,6 +4531,105 @@ fn aggregate_accounts_and_dimensions(
             cache_write_surcharge_usd: pc.breakdown.cache_write_surcharge_usd,
             rate_source: resolved.source,
         });
+    }
+
+    let mut delegated_tasks_total = 0_u64;
+    let mut delegated_tasks_active = 0_u64;
+    let mut delegated_by_surface: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let cutoff = ctx.window.cutoff_unix(ctx.now);
+    for ws in ctx.all_workspaces {
+        let ws_matches = match ctx.scope {
+            TrackerScope::Global => true,
+            TrackerScope::Workspace(p) => &ws.dir == p,
+            TrackerScope::Task { workspace, .. } => &ws.dir == workspace,
+        };
+        if !ws_matches {
+            continue;
+        }
+        for dt in &ws.delegated_tasks {
+            let dt_ts = dt.updated_unix.max(dt.created_unix);
+            if dt_ts < cutoff {
+                continue;
+            }
+            if let TrackerScope::Task { work_id, .. } = ctx.scope {
+                if &dt.work_id != work_id {
+                    continue;
+                }
+            }
+            if let Some(day_start) = ctx.filter_day_utc {
+                let ts = if dt.created_unix > 0 {
+                    dt.created_unix
+                } else {
+                    dt.updated_unix
+                };
+                if ts == 0 || ts - (ts % 86_400) != day_start {
+                    continue;
+                }
+            }
+            let is_active = dt.is_active_at(ctx.now);
+            delegated_tasks_total = delegated_tasks_total.saturating_add(1);
+            if is_active {
+                delegated_tasks_active = delegated_tasks_active.saturating_add(1);
+            }
+            let surf_slug = ai_personas::fabric::PoolSurfaceKind::canonical_preference_slug(
+                dt.effective_surface(),
+            );
+            let entry = delegated_by_surface.entry(surf_slug).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            if is_active {
+                entry.1 = entry.1.saturating_add(1);
+            }
+
+            let tkey = (ws.dir.clone(), dt.work_id.clone());
+            let trow = task_map.entry(tkey.clone()).or_insert_with(|| {
+                let meta = ws.works.get(&dt.work_id);
+                TaskRow {
+                    workspace_dir: ws.dir.clone(),
+                    workspace_name: ws.name.clone(),
+                    work_id: dt.work_id.clone(),
+                    work_title: meta
+                        .map(|m| m.title.clone())
+                        .unwrap_or_else(|| dt.work_id.clone()),
+                    open: *work_open_map.get(&tkey).unwrap_or(&true),
+                    metrics: MetricBucket::default(),
+                    first_call_unix: dt.created_unix,
+                    last_call_unix: dt_ts,
+                    accounts_used: Vec::new(),
+                    quota_blocked_now: false,
+                    delegated_tasks: 0,
+                    delegated_tasks_active: 0,
+                }
+            });
+            trow.delegated_tasks = trow.delegated_tasks.saturating_add(1);
+            if is_active {
+                trow.delegated_tasks_active = trow.delegated_tasks_active.saturating_add(1);
+            }
+            if trow.first_call_unix == 0
+                || (dt.created_unix > 0 && dt.created_unix < trow.first_call_unix)
+            {
+                trow.first_call_unix = dt.created_unix;
+            }
+            trow.last_call_unix = trow.last_call_unix.max(dt_ts);
+
+            let wrow = ws_map.entry(ws.dir.clone()).or_insert_with(|| WorkspaceRow {
+                dir: ws.dir.clone(),
+                name: ws.name.clone(),
+                work_count: ws.works.len(),
+                metrics: MetricBucket::default(),
+                first_call_unix: dt.created_unix,
+                last_call_unix: dt_ts,
+                accounts_used: Vec::new(),
+                quota_blocked_now: false,
+                delegated_tasks: 0,
+            });
+            wrow.delegated_tasks = wrow.delegated_tasks.saturating_add(1);
+            if wrow.first_call_unix == 0
+                || (dt.created_unix > 0 && dt.created_unix < wrow.first_call_unix)
+            {
+                wrow.first_call_unix = dt.created_unix;
+            }
+            wrow.last_call_unix = wrow.last_call_unix.max(dt_ts);
+        }
     }
 
     let accounts = finalize_account_rows(account_map, ctx);
@@ -4039,6 +4706,9 @@ fn aggregate_accounts_and_dimensions(
         flow_by_persona,
         quota_alerts,
         enriched_calls,
+        delegated_tasks_total,
+        delegated_tasks_active,
+        delegated_by_surface,
     }
 }
 
@@ -4286,6 +4956,594 @@ fn finalize_rollup_totals(
         colab_summary,
         local_summary,
         recent_calls: dims.enriched_calls,
+        delegated_tasks_total: dims.delegated_tasks_total,
+        delegated_tasks_active: dims.delegated_tasks_active,
+        delegated_by_surface: dims.delegated_by_surface,
+        fabric_surfaces: Vec::new(),
+        fabric_routing_strategy: None,
+        browser_plan_tier: None,
+        browser_budget_preset: None,
+        browser_budget: None,
+        enrolled_subscriptions: Vec::new(),
+        subscription_portfolio: SubscriptionPortfolioSummary::default(),
+    }
+}
+
+pub fn is_subscription_surface(surface: ai_personas::fabric::PoolSurfaceKind) -> bool {
+    use ai_personas::fabric::PoolSurfaceKind;
+    matches!(
+        surface,
+        PoolSurfaceKind::GeminiWebTasks
+            | PoolSurfaceKind::Antigravity
+            | PoolSurfaceKind::GeminiCli
+            | PoolSurfaceKind::OpenCode
+            | PoolSurfaceKind::ClaudeSubscription
+            | PoolSurfaceKind::CodexAcp
+            | PoolSurfaceKind::ChatgptCodexResponses
+            | PoolSurfaceKind::ColabCu
+    )
+}
+
+pub fn fabric_surface_display_name(surface: ai_personas::fabric::PoolSurfaceKind) -> &'static str {
+    use ai_personas::fabric::PoolSurfaceKind;
+    match surface {
+        PoolSurfaceKind::GeminiWebTasks => "Gemini Browser",
+        PoolSurfaceKind::Antigravity => "Antigravity ACP",
+        PoolSurfaceKind::GeminiCli => "Gemini CLI",
+        PoolSurfaceKind::OpenCode => "OpenCode",
+        PoolSurfaceKind::ClaudeSubscription => "Claude ACP",
+        PoolSurfaceKind::CodexAcp => "Codex ACP",
+        PoolSurfaceKind::ChatgptCodexResponses => "ChatGPT OAuth",
+        PoolSurfaceKind::OpenRouterApi => "OpenRouter",
+        PoolSurfaceKind::AnthropicApiKey => "Anthropic API",
+        PoolSurfaceKind::GeminiApiCredits => "Google Gemini API",
+        PoolSurfaceKind::PlatformApi => "OpenAI API",
+        PoolSurfaceKind::ColabCu => "Google Colab",
+        PoolSurfaceKind::LocalLlm => "Local LLM",
+        PoolSurfaceKind::RemoteEndpoint => "Remote GPU",
+    }
+}
+
+pub fn fmt_fabric_remaining(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Attach `fabric.sqlite` safety snapshots, Browser ACP budget, routing strategy, and enrolled
+/// subscriptions to a computed rollup, merging any active circuit breakers or pacing cooldowns
+/// into `rollup.quota_alerts` and computing aggregate verified subscription portfolio value.
+pub fn merge_fabric_safety_into_rollup(
+    rollup: &mut TrackerRollup,
+    sync: &FabricSafetySyncSnapshot,
+    now: u64,
+) {
+    use ai_personas::fabric::{PoolHealthState, PoolSurfaceKind, SurfaceCircuitBreakerState};
+
+    let mut surfaces = sync.surfaces.clone();
+
+    // Fold live Chrome ACP browser bridge circuit breaker into the GeminiWebTasks snapshot
+    // if the bridge currently reports a longer active cooldown than fabric.sqlite.
+    if let Some(br) = sync.browser_bridge.as_ref() {
+        let br_until = br.circuit_breaker_until_unix.max(0) as u64;
+        if br_until > now {
+            let reason = br
+                .circuit_breaker_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Chrome ACP browser bridge cooldown active")
+                .to_owned();
+            if let Some(gem) = surfaces
+                .iter_mut()
+                .find(|s| s.surface == PoolSurfaceKind::GeminiWebTasks)
+            {
+                let cur_until = gem
+                    .circuit_breaker
+                    .as_ref()
+                    .map(|cb| cb.reset_at_unix)
+                    .or(gem.reset_at_unix)
+                    .unwrap_or(0);
+                if br_until > cur_until {
+                    gem.reset_at_unix = Some(br_until);
+                    if gem.circuit_breaker.is_none() {
+                        gem.circuit_breaker = Some(SurfaceCircuitBreakerState {
+                            surface: gem.surface_slug.clone(),
+                            pool_id: None,
+                            tripped_unix: now,
+                            reset_at_unix: br_until,
+                            trip_count: 1,
+                            requires_manual_reset: true,
+                            reason: reason.clone(),
+                            last_signal: "browser_bridge_breaker".to_owned(),
+                        });
+                    }
+                    gem.health = PoolHealthState::CircuitOpen {
+                        tripped_unix: now,
+                        reset_at_unix: br_until,
+                        trip_count: gem
+                            .circuit_breaker
+                            .as_ref()
+                            .map_or(1, |cb| cb.trip_count.max(1)),
+                        requires_manual_reset: true,
+                        reason,
+                    };
+                }
+            }
+        }
+    }
+
+    // Keep GeminiWebTasks snapshot aligned with the authoritative plan-aware BrowserBudgetSnapshot.
+    if let Some(budget) = sync.browser_budget.as_ref() {
+        if let Some(gem) = surfaces
+            .iter_mut()
+            .find(|s| s.surface == PoolSurfaceKind::GeminiWebTasks)
+        {
+            gem.used_last_hour = gem.used_last_hour.max(budget.hourly_used);
+            gem.used_last_day = gem.used_last_day.max(budget.daily_used);
+            if budget.hourly_cap > 0 {
+                gem.envelope.max_requests_per_hour = Some(budget.hourly_cap);
+            }
+            if budget.daily_cap > 0 {
+                gem.envelope.max_requests_per_day = Some(budget.daily_cap);
+            }
+            let spacing_ms = u64::from(budget.min_spacing_secs).saturating_mul(1000);
+            if spacing_ms > 0 {
+                gem.envelope.min_launch_spacing_ms = spacing_ms;
+            }
+            if let Some(br_until) = budget.breaker_until_unix.filter(|&ts| ts > now) {
+                let cur_until = gem
+                    .circuit_breaker
+                    .as_ref()
+                    .map(|cb| cb.reset_at_unix)
+                    .or(gem.reset_at_unix)
+                    .unwrap_or(0);
+                if br_until > cur_until {
+                    let reason = budget
+                        .breaker_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Browser ACP circuit breaker active")
+                        .to_owned();
+                    gem.reset_at_unix = Some(br_until);
+                    if gem.circuit_breaker.is_none() {
+                        gem.circuit_breaker = Some(SurfaceCircuitBreakerState {
+                            surface: gem.surface_slug.clone(),
+                            pool_id: None,
+                            tripped_unix: now,
+                            reset_at_unix: br_until,
+                            trip_count: 1,
+                            requires_manual_reset: true,
+                            reason: reason.clone(),
+                            last_signal: "browser_budget_breaker".to_owned(),
+                        });
+                    }
+                    gem.health = PoolHealthState::CircuitOpen {
+                        tripped_unix: now,
+                        reset_at_unix: br_until,
+                        trip_count: gem
+                            .circuit_breaker
+                            .as_ref()
+                            .map_or(1, |cb| cb.trip_count.max(1)),
+                        requires_manual_reset: true,
+                        reason,
+                    };
+                }
+            }
+        }
+    }
+
+    for snap in &surfaces {
+        let label = fabric_surface_display_name(snap.surface);
+        let active_breaker = snap
+            .circuit_breaker
+            .as_ref()
+            .filter(|cb| cb.requires_manual_reset || cb.reset_at_unix > now);
+
+        let alert_spec: Option<(bool, bool, bool, u16, u64, u64, String)> =
+            if let Some(cb) = active_breaker {
+                let rem = (cb.reset_at_unix > now)
+                    .then(|| fmt_fabric_remaining(cb.reset_at_unix.saturating_sub(now)));
+                let mut msg = if cb.reason.trim().is_empty() {
+                    format!("Circuit breaker tripped ({}×)", cb.trip_count.max(1))
+                } else {
+                    format!(
+                        "Circuit breaker tripped ({}×): {}",
+                        cb.trip_count.max(1),
+                        cb.reason.trim()
+                    )
+                };
+                if let Some(r) = rem {
+                    msg.push_str(&format!(" · {r} left"));
+                }
+                if cb.requires_manual_reset {
+                    msg.push_str(" · manual reset required");
+                }
+                Some((
+                    true,
+                    false,
+                    false,
+                    429,
+                    cb.trip_count.max(1) as u64,
+                    cb.tripped_unix.max(now),
+                    msg,
+                ))
+            } else {
+                match &snap.health {
+                    PoolHealthState::CircuitOpen {
+                        tripped_unix,
+                        reset_at_unix,
+                        trip_count,
+                        requires_manual_reset,
+                        reason,
+                    } if *requires_manual_reset || *reset_at_unix > now => {
+                        let rem = (*reset_at_unix > now)
+                            .then(|| fmt_fabric_remaining(reset_at_unix.saturating_sub(now)));
+                        let mut msg = if reason.trim().is_empty() {
+                            format!("Circuit breaker open ({}×)", (*trip_count).max(1))
+                        } else {
+                            format!("Circuit breaker open: {}", reason.trim())
+                        };
+                        if let Some(r) = rem {
+                            msg.push_str(&format!(" · {r} left"));
+                        }
+                        if *requires_manual_reset {
+                            msg.push_str(" · manual reset required");
+                        }
+                        Some((
+                            true,
+                            false,
+                            false,
+                            429,
+                            (*trip_count).max(1) as u64,
+                            (*tripped_unix).max(now),
+                            msg,
+                        ))
+                    }
+                    PoolHealthState::Cooldown {
+                        reset_at_unix,
+                        reason,
+                    } if *reset_at_unix > now => {
+                        if is_local_pacing_cooldown_reason(reason) {
+                            None
+                        } else {
+                            let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                            let msg = format!("Surface cooldown ({r} remaining): {}", reason.trim());
+                            Some((false, true, false, 429, 1, now, msg))
+                        }
+                    }
+                    PoolHealthState::RateLimited { retry_after_unix }
+                        if *retry_after_unix > now =>
+                    {
+                        let r = fmt_fabric_remaining(retry_after_unix.saturating_sub(now));
+                        let msg = format!("Rate-limited in fabric.sqlite ({r} cooldown remaining)");
+                        Some((false, true, false, 429, 1, now, msg))
+                    }
+                    PoolHealthState::Exhausted { reset_at_unix } if *reset_at_unix > now => {
+                        let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                        let msg = format!("Quota window exhausted ({r} until reset)");
+                        Some((false, false, true, 429, 1, now, msg))
+                    }
+                    _ => None,
+                }
+            };
+
+        if let Some((is_breaker, is_cooldown, is_exhausted, http_status, hits, ts, msg)) =
+            alert_spec
+        {
+            let existing = rollup.quota_alerts.iter_mut().find(|a| {
+                a.active_now
+                    && (a.account_display.eq_ignore_ascii_case(label)
+                        || contains_ascii_ci(&a.account_display, label)
+                        || a.model.eq_ignore_ascii_case(&snap.surface_slug)
+                        || contains_ascii_ci(&a.account_display, &snap.surface_slug)
+                        || alert_inferred_surface(a) == Some(snap.surface))
+            });
+            if let Some(alert) = existing {
+                if snap.surface == PoolSurfaceKind::OpenRouterApi {
+                    alert.is_openrouter = true;
+                }
+                if is_breaker && !alert.is_circuit_breaker {
+                    alert.is_circuit_breaker = true;
+                    alert.is_cooldown = false;
+                    alert.message = msg;
+                } else if is_exhausted && !alert.is_quota_exhausted {
+                    alert.is_quota_exhausted = true;
+                    alert.is_cooldown = false;
+                    alert.message = msg;
+                }
+            } else {
+                rollup.quota_alerts.push(QuotaAlert {
+                    account_display: label.to_owned(),
+                    model: snap.surface_slug.clone(),
+                    models_count: 1,
+                    work_title: if snap.surface == PoolSurfaceKind::GeminiWebTasks {
+                        "Chrome ACP Safety Envelope".to_owned()
+                    } else {
+                        "Fabric Safety Envelope".to_owned()
+                    },
+                    http_status,
+                    is_openrouter: snap.surface == PoolSurfaceKind::OpenRouterApi,
+                    is_daily_free_limit: false,
+                    is_quota_exhausted: is_exhausted,
+                    is_colab_disconnect: false,
+                    is_circuit_breaker: is_breaker,
+                    is_cooldown,
+                    active_now: true,
+                    total_hits: hits,
+                    message: msg,
+                    last_seen_unix: ts,
+                    rate_limit: None,
+                });
+            }
+        }
+    }
+
+    rollup.quota_alerts.sort_by(|a, b| {
+        b.active_now
+            .cmp(&a.active_now)
+            .then_with(|| b.is_circuit_breaker.cmp(&a.is_circuit_breaker))
+            .then_with(|| b.is_quota_exhausted.cmp(&a.is_quota_exhausted))
+            .then_with(|| a.is_cooldown.cmp(&b.is_cooldown))
+            .then_with(|| a.is_colab_disconnect.cmp(&b.is_colab_disconnect))
+            .then_with(|| b.last_seen_unix.cmp(&a.last_seen_unix))
+    });
+    rollup.subscription_portfolio =
+        compute_subscription_portfolio(rollup, &surfaces, &sync.enrolled_subscriptions);
+    rollup.fabric_surfaces = surfaces;
+    rollup.fabric_routing_strategy = sync.routing_strategy.clone();
+    rollup.browser_plan_tier = sync.browser_plan_tier.clone();
+    rollup.browser_budget_preset = sync.browser_budget_preset.clone();
+    rollup.browser_budget = sync.browser_budget.clone();
+    rollup.enrolled_subscriptions = sync.enrolled_subscriptions.clone();
+}
+
+pub(crate) fn is_local_pacing_cooldown_reason(reason: &str) -> bool {
+    let trimmed = reason.trim();
+    trimmed.is_empty()
+        || contains_ascii_ci(trimmed, "pacing")
+        || contains_ascii_ci(trimmed, "velocity")
+}
+
+fn alert_inferred_surface(alert: &QuotaAlert) -> Option<ai_personas::fabric::PoolSurfaceKind> {
+    use ai_personas::fabric::PoolSurfaceKind;
+    let disp = alert.account_display.trim().to_ascii_lowercase();
+    let model = alert.model.trim().to_ascii_lowercase();
+    let has = |needle: &str| disp.contains(needle) || model.contains(needle);
+    if has("antigravity")
+        || disp.contains("agy")
+        || model == "agy"
+        || model.starts_with("acp/agy")
+    {
+        Some(PoolSurfaceKind::Antigravity)
+    } else if has("gemini cli") || has("gemini_cli") || has("gemini-cli") {
+        Some(PoolSurfaceKind::GeminiCli)
+    } else if has("gemini browser")
+        || has("gemini_web")
+        || has("browser_acp")
+        || has("browser acp")
+    {
+        Some(PoolSurfaceKind::GeminiWebTasks)
+    } else if has("opencode") {
+        Some(PoolSurfaceKind::OpenCode)
+    } else if (has("acp") && has("claude"))
+        || has("claude_subscription")
+        || has("claude_acp")
+    {
+        Some(PoolSurfaceKind::ClaudeSubscription)
+    } else if (has("acp") && has("codex")) || has("codex_acp") || has("codex-acp") {
+        Some(PoolSurfaceKind::CodexAcp)
+    } else if has("chatgpt") || has("openai oauth") || has("chatgpt_codex_responses") {
+        Some(PoolSurfaceKind::ChatgptCodexResponses)
+    } else if alert.is_openrouter || has("openrouter") {
+        Some(PoolSurfaceKind::OpenRouterApi)
+    } else if has("colab") {
+        Some(PoolSurfaceKind::ColabCu)
+    } else if has("anthropic") {
+        Some(PoolSurfaceKind::AnthropicApiKey)
+    } else if has("gemini api") || has("gemini_api") {
+        Some(PoolSurfaceKind::GeminiApiCredits)
+    } else if has("openai api") || has("platform_api") {
+        Some(PoolSurfaceKind::PlatformApi)
+    } else if has("local llm") || has("local_llm") {
+        Some(PoolSurfaceKind::LocalLlm)
+    } else if has("remote gpu") || has("remote_endpoint") {
+        Some(PoolSurfaceKind::RemoteEndpoint)
+    } else {
+        None
+    }
+}
+
+fn is_generic_fabric_plan_slug(slug: &str) -> bool {
+    matches!(
+        slug.trim().to_ascii_lowercase().as_str(),
+        "" | "consumer_plan"
+            | "paid_api_zero_retention"
+            | "self_hosted_private"
+            | "unknown"
+            | "auto"
+            | "colab_cli"
+    )
+}
+
+fn infer_account_subscription_surface(
+    acct: &AccountRow,
+) -> Option<ai_personas::fabric::PoolSurfaceKind> {
+    use ai_personas::fabric::PoolSurfaceKind;
+    let low = acct.provider_label.trim().to_ascii_lowercase();
+    if low.contains("antigravity") || low.contains("agy") {
+        Some(PoolSurfaceKind::Antigravity)
+    } else if low.contains("gemini cli")
+        || low.contains("gemini_cli")
+        || low.contains("gemini-cli")
+    {
+        Some(PoolSurfaceKind::GeminiCli)
+    } else if low.contains("gemini browser")
+        || low.contains("gemini_web")
+        || low.contains("browser_acp")
+        || low.contains("browser acp")
+    {
+        Some(PoolSurfaceKind::GeminiWebTasks)
+    } else if low.contains("opencode") {
+        Some(PoolSurfaceKind::OpenCode)
+    } else if low.contains("acp") && low.contains("claude") {
+        Some(PoolSurfaceKind::ClaudeSubscription)
+    } else if low.contains("acp") && low.contains("codex") {
+        Some(PoolSurfaceKind::CodexAcp)
+    } else if low.contains("chatgpt") || low.contains("openai oauth") {
+        Some(PoolSurfaceKind::ChatgptCodexResponses)
+    } else if low.contains("colab") || acct.billing_mode == BillingMode::ColabCompute {
+        Some(PoolSurfaceKind::ColabCu)
+    } else {
+        None
+    }
+}
+
+/// Compute aggregate subscription portfolio value strictly from verified/declared monthly
+/// prices (NEVER fabricating default prices for unpriced plans).
+fn compute_subscription_portfolio(
+    rollup: &TrackerRollup,
+    surfaces: &[ai_personas::fabric::SurfaceSafetySnapshot],
+    enrolled: &[EnrolledSubscriptionSummary],
+) -> SubscriptionPortfolioSummary {
+    use ai_personas::fabric::PoolSurfaceKind;
+
+    let mut active_surfaces: BTreeSet<String> = BTreeSet::new();
+    let mut covered_account_surfaces: BTreeSet<PoolSurfaceKind> = BTreeSet::new();
+    let mut verified_monthly_usd = 0.0_f64;
+    let mut colab_paid_in_portfolio = false;
+    let mut has_paid_google_bundle = false;
+
+    for acct in &rollup.accounts {
+        let is_sub_acct = matches!(
+            acct.billing_mode,
+            BillingMode::SubscriptionOAuth | BillingMode::ColabCompute
+        );
+        if is_sub_acct {
+            let key = infer_account_subscription_surface(acct)
+                .map(|k| k.surface_slug().to_owned())
+                .unwrap_or_else(|| acct.account_key.clone());
+            active_surfaces.insert(key);
+        }
+        if acct.billing_mode == BillingMode::SubscriptionOAuth && acct.verified_month_matches_usage
+        {
+            if let Some(m) = acct.verified_monthly_usd.filter(|v| v.is_finite() && *v > 0.0) {
+                verified_monthly_usd += m;
+                if let Some(kind) = infer_account_subscription_surface(acct) {
+                    covered_account_surfaces.insert(kind);
+                    if kind.vendor_slug() == "google" {
+                        has_paid_google_bundle = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(m) = rollup
+        .colab_summary
+        .plan_monthly_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        verified_monthly_usd += m;
+        covered_account_surfaces.insert(PoolSurfaceKind::ColabCu);
+        active_surfaces.insert(PoolSurfaceKind::ColabCu.surface_slug().to_owned());
+        colab_paid_in_portfolio = true;
+    }
+
+    let mut extra_bundles: BTreeMap<(String, String, String), f64> = BTreeMap::new();
+    for sub in enrolled {
+        if !sub.enabled || !is_subscription_surface(sub.surface) {
+            continue;
+        }
+        active_surfaces.insert(sub.surface_slug.clone());
+        let Some(m) = sub.monthly_list_usd.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        if covered_account_surfaces.contains(&sub.surface) {
+            continue;
+        }
+        if sub.surface == PoolSurfaceKind::CodexAcp
+            && covered_account_surfaces.contains(&PoolSurfaceKind::ChatgptCodexResponses)
+        {
+            continue;
+        }
+        let vendor_key = if sub.vendor.trim().is_empty() {
+            sub.surface.vendor_slug().to_owned()
+        } else {
+            sub.vendor.trim().to_ascii_lowercase()
+        };
+        if vendor_key == "google" {
+            has_paid_google_bundle = true;
+        }
+        if sub.surface == PoolSurfaceKind::ColabCu {
+            colab_paid_in_portfolio = true;
+        }
+        let acct_key = sub.account_hint.trim().to_ascii_lowercase();
+        let plan_key = sub
+            .plan_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !is_generic_fabric_plan_slug(s))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let slot = extra_bundles
+            .entry((vendor_key, acct_key, plan_key))
+            .or_insert(0.0);
+        if m > *slot {
+            *slot = m;
+        }
+    }
+    for m in extra_bundles.values() {
+        verified_monthly_usd += *m;
+    }
+
+    for snap in surfaces {
+        if !snap.explicitly_disabled
+            && is_subscription_surface(snap.surface)
+            && (snap.active_inflight > 0
+                || snap.used_last_hour > 0
+                || snap.used_last_day > 0
+                || snap.headroom.is_some()
+                || snap.remaining_units.is_some())
+        {
+            active_surfaces.insert(snap.surface_slug.clone());
+        }
+    }
+    for (slug, &(total, _)) in &rollup.delegated_by_surface {
+        if total > 0 {
+            if let Some(kind) = PoolSurfaceKind::from_slug(slug) {
+                if is_subscription_surface(kind) {
+                    active_surfaces.insert(kind.surface_slug().to_owned());
+                }
+            }
+        }
+    }
+
+    let mut portfolio_market_equiv_usd = rollup
+        .by_billing
+        .get(&BillingMode::SubscriptionOAuth)
+        .map_or(0.0, |b| b.market_equiv_usd);
+    if colab_paid_in_portfolio || has_paid_google_bundle {
+        portfolio_market_equiv_usd += rollup
+            .by_billing
+            .get(&BillingMode::ColabCompute)
+            .map_or(0.0, |b| b.market_equiv_usd);
+    }
+
+    let portfolio_value_multiplier = (verified_monthly_usd > 0.0
+        && portfolio_market_equiv_usd > 1e-9)
+        .then_some(portfolio_market_equiv_usd / verified_monthly_usd);
+
+    SubscriptionPortfolioSummary {
+        active_subscription_surfaces: active_surfaces.len(),
+        verified_monthly_usd,
+        portfolio_market_equiv_usd,
+        portfolio_value_multiplier,
     }
 }
 
@@ -5330,7 +6588,7 @@ fn aggregate_daily_series(
         acc.market_usd += pc.breakdown.market_equiv_usd;
         if c.is_colab_disconnect {
             acc.colab_dc += 1;
-        } else if c.is_rate_limit || c.is_quota_error {
+        } else if !c.is_local_acp_pacing && (c.is_rate_limit || c.is_quota_error) {
             acc.rl += 1;
         }
         acc.accounts.insert(acct_disp.clone());
@@ -5729,7 +6987,9 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             usd += item.market_equiv_usd;
             if item.raw.is_colab_disconnect {
                 colab_dc += 1;
-            } else if item.raw.is_rate_limit || item.raw.is_quota_error {
+            } else if !item.raw.is_local_acp_pacing
+                && (item.raw.is_rate_limit || item.raw.is_quota_error)
+            {
                 rl += 1;
             }
             accts.insert(item.account_display.clone());
@@ -5889,5 +7149,434 @@ fn build_latency_histogram(calls: &[&CallRecord]) -> LatencyHistogram {
         decode_p50_tok_s,
         decode_p90_tok_s,
         decode_bins,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse_test_call(inv_id: &str, state: &str, ts: i64, receipt: Value) -> CallRecord {
+        let bytes = serde_json::to_vec(&receipt).expect("serialize test receipt");
+        parse_invocation_row(
+            Path::new("/tmp/test-ws"),
+            "test-ws",
+            &WorkspaceHeads::default(),
+            inv_id.to_owned(),
+            "work-1".to_owned(),
+            "ada".to_owned(),
+            state.to_owned(),
+            ts,
+            ts,
+            Some(bytes),
+        )
+    }
+
+    fn rollup_for_calls(calls: Vec<CallRecord>) -> TrackerRollup {
+        let ws = Arc::new(WorkspaceTelemetry {
+            dir: PathBuf::from("/tmp/test-ws"),
+            name: "test-ws".to_owned(),
+            works: BTreeMap::from([(
+                "work-1".to_owned(),
+                WorkMeta {
+                    title: "Test Task".to_owned(),
+                    open: true,
+                },
+            )]),
+            calls: calls.into_iter().map(Arc::new).collect(),
+            delegated_tasks: Vec::new(),
+            openrouter_key_file: None,
+            codex_route: None,
+            colab_route: None,
+            colab_account_sha256: None,
+            is_local_llm_configured: false,
+            is_colab_cli_configured: false,
+        });
+        compute_rollup(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(PathBuf::from("/tmp/test-ws")),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &PricingCatalogCache::default(),
+            &EconomicsConfig::default(),
+            &AccountPlanStore::default(),
+            &[],
+            None,
+        )
+    }
+
+    #[test]
+    fn extract_acp_agent_skips_overflow_and_disabled_attempts() {
+        let rec_status = json!({
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "gemini_cli", "status": "rate_limited" },
+                    { "agent": "opencode", "status": "skipped_degraded_overflow" },
+                    { "agent": "codex", "status": "skipped_large_prompt_overflow" },
+                    { "agent": "claude", "status": "disabled" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_acp_agent(&rec_status, "acp/auto").as_deref(),
+            Some("gemini_cli")
+        );
+
+        let rec_outcome = json!({
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "antigravity", "outcome": "concurrency_full" },
+                    { "agent": "opencode", "outcome": "skipped_degraded_overflow" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_acp_agent(&rec_outcome, "acp/auto").as_deref(),
+            Some("antigravity")
+        );
+    }
+
+    #[test]
+    fn synthetic_acp_concurrency_pacing_429_is_not_rate_limit_or_quota_alert() {
+        let now = now_unix() as i64;
+        let receipt = json!({
+            "audit": {
+                "transport_profile": "acp_stdio_v1",
+                "account_sha256": "acp-acct-hash-1111"
+            },
+            "requested_model": "acp/auto",
+            "http_status": 429,
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "error": "ACP surface `antigravity` concurrency full (2/2)",
+                "attempts": [
+                    {
+                        "agent": "antigravity",
+                        "status": "concurrency_full",
+                        "outcome": "concurrency_full",
+                        "active": 2,
+                        "max": 2
+                    },
+                    {
+                        "agent": "opencode",
+                        "status": "skipped_degraded_overflow",
+                        "outcome": "skipped_degraded_overflow"
+                    }
+                ]
+            }
+        });
+
+        let call = parse_test_call("inv-pacing-1", "provider_failed", now, receipt);
+        assert!(call.is_local_acp_pacing);
+        assert!(!call.is_rate_limit);
+        assert!(!call.is_quota_error);
+        assert!(!call.is_daily_free_limit);
+        assert_eq!(call.provider_label, "ACP · Antigravity");
+
+        let rollup = rollup_for_calls(vec![call]);
+        assert!(rollup.quota_alerts.is_empty());
+        assert_eq!(rollup.total.rate_limited_429, 0);
+        assert_eq!(rollup.total.quota_hits, 0);
+        assert_eq!(rollup.accounts.len(), 1);
+        assert!(!rollup.accounts[0].quota_blocked_now);
+        assert_eq!(rollup.accounts[0].metrics.rate_limited_429, 0);
+        assert_eq!(rollup.accounts[0].metrics.quota_hits, 0);
+        assert_eq!(rollup.providers.len(), 1);
+        assert!(!rollup.providers[0].quota_blocked_now);
+        assert_eq!(rollup.providers[0].metrics.rate_limited_429, 0);
+        assert_eq!(rollup.providers[0].metrics.quota_hits, 0);
+    }
+
+    #[test]
+    fn genuine_acp_429_triggers_non_openrouter_quota_alert() {
+        let now = now_unix() as i64;
+        let cooldown_receipt = json!({
+            "audit": {
+                "transport_profile": "acp_stdio_v1",
+                "account_sha256": "acp-acct-hash-2222"
+            },
+            "requested_model": "acp/auto",
+            "http_status": 429,
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "error": "surface 'gemini_cli' in cooldown until 1800000000: upstream HTTP 429",
+                "attempts": [
+                    {
+                        "agent": "gemini_cli",
+                        "status": "lease_denied",
+                        "outcome": "lease_denied",
+                        "detail": "surface 'gemini_cli' in cooldown until 1800000000: upstream HTTP 429"
+                    },
+                    {
+                        "agent": "opencode",
+                        "status": "skipped_degraded_overflow",
+                        "outcome": "skipped_degraded_overflow"
+                    }
+                ]
+            }
+        });
+        let call = parse_test_call("inv-acp-cooldown", "provider_failed", now, cooldown_receipt);
+        assert!(!call.is_local_acp_pacing);
+        assert!(call.is_rate_limit);
+        assert_eq!(call.provider_label, "ACP · Gemini CLI");
+
+        let rollup = rollup_for_calls(vec![call]);
+        assert_eq!(rollup.quota_alerts.len(), 1);
+        assert!(rollup.quota_alerts[0].active_now);
+        assert!(!rollup.quota_alerts[0].is_openrouter);
+        assert_eq!(rollup.total.rate_limited_429, 1);
+
+        let upstream_receipt = json!({
+            "audit": {
+                "transport_profile": "acp_stdio_v1",
+                "account_sha256": "acp-acct-hash-3333"
+            },
+            "requested_model": "acp/auto",
+            "http_status": 429,
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "error": "upstream HTTP 429 rate limited",
+                "attempts": [
+                    {
+                        "agent": "gemini_cli",
+                        "status": "rate_limited",
+                        "outcome": "rate_limited",
+                        "http_status": 429
+                    }
+                ]
+            }
+        });
+        let upstream_call =
+            parse_test_call("inv-acp-upstream", "provider_failed", now, upstream_receipt);
+        assert!(!upstream_call.is_local_acp_pacing);
+        assert!(upstream_call.is_rate_limit);
+        let upstream_rollup = rollup_for_calls(vec![upstream_call]);
+        assert_eq!(upstream_rollup.quota_alerts.len(), 1);
+        assert!(upstream_rollup.quota_alerts[0].active_now);
+        assert!(!upstream_rollup.quota_alerts[0].is_openrouter);
+    }
+
+    #[test]
+    fn openrouter_429_and_402_alerts_mark_is_openrouter_true() {
+        let now = now_unix() as i64;
+        let or_429 = parse_test_call(
+            "inv-or-429",
+            "provider_failed",
+            now,
+            json!({
+                "audit": {
+                    "transport_profile": "openrouter_chat_v1",
+                    "account_sha256": "or-acct-hash-1111"
+                },
+                "requested_model": "qwen/qwen3-coder:free",
+                "http_status": 429,
+                "http_diagnostic": {
+                    "message": "Rate limit exceeded: free-models-per-day."
+                }
+            }),
+        );
+        let rollup_429 = rollup_for_calls(vec![or_429]);
+        assert_eq!(rollup_429.quota_alerts.len(), 1);
+        assert!(rollup_429.quota_alerts[0].active_now);
+        assert!(rollup_429.quota_alerts[0].is_openrouter);
+        assert!(rollup_429.quota_alerts[0].is_daily_free_limit);
+
+        let or_402 = parse_test_call(
+            "inv-or-402",
+            "provider_failed",
+            now,
+            json!({
+                "audit": {
+                    "transport_profile": "openrouter_chat_v1",
+                    "account_sha256": "or-acct-hash-2222"
+                },
+                "requested_model": "anthropic/claude-sonnet-4",
+                "http_status": 402,
+                "http_diagnostic": {
+                    "message": "Insufficient credits on OpenRouter account."
+                }
+            }),
+        );
+        let rollup_402 = rollup_for_calls(vec![or_402]);
+        assert_eq!(rollup_402.quota_alerts.len(), 1);
+        assert!(rollup_402.quota_alerts[0].active_now);
+        assert!(rollup_402.quota_alerts[0].is_openrouter);
+        assert!(rollup_402.quota_alerts[0].is_quota_exhausted);
+    }
+
+    #[test]
+    fn velocity_cap_pacing_is_excluded_from_provider_failed_quota_alerts_and_latency_hist() {
+        let now = now_unix() as i64;
+        let receipt = json!({
+            "audit": {
+                "transport_profile": "acp_stdio_v1",
+                "account_sha256": "acp-vel-hash-1111"
+            },
+            "requested_model": "acp/auto",
+            "http_status": 429,
+            "elapsed_ms": 1,
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "requested_agent": "auto",
+                "retry_after_seconds": 120,
+                "error": "All installed ACP harnesses are cooling down or at velocity capacity; retrying after 120s.",
+                "excluded": [
+                    { "agent": "opencode", "reason": "disabled" },
+                    { "agent": "antigravity", "reason": "velocity_capped", "retry_after_unix": now + 120 }
+                ]
+            }
+        });
+
+        let call = parse_test_call("inv-vel-pacing", "provider_failed", now, receipt);
+        assert!(call.is_local_acp_pacing);
+        assert!(call.is_local_acp_velocity_pacing);
+        assert!(!call.counts_for_inference_timing());
+        assert!(!call.is_rate_limit);
+        assert!(!call.is_quota_error);
+        assert_eq!(call.provider_label, "ACP · Antigravity");
+
+        let rollup = rollup_for_calls(vec![call]);
+        assert_eq!(rollup.total.calls, 1);
+        assert_eq!(rollup.total.provider_failed, 0);
+        assert_eq!(rollup.total.local_acp_pacing, 1);
+        assert_eq!(rollup.total.rate_limited_429, 0);
+        assert_eq!(rollup.total.quota_hits, 0);
+        assert_eq!(rollup.total.latency_samples, 0);
+        assert_eq!(rollup.total.elapsed_ms_total, 0);
+        assert_eq!(rollup.latency_hist.sample_count, 0);
+        assert!(rollup.quota_alerts.is_empty());
+        assert!(rollup.flow.acct_to_model.iter().all(|l| l.failed_calls == 0));
+        assert!(rollup.flow.model_to_purpose.iter().all(|l| l.failed_calls == 0));
+
+        // Also verify attempts-based lease_denied velocity budget detection vs concurrency-only.
+        let lease_vel = json!({
+            "wire": "acp_stdio",
+            "attempts": [
+                {
+                    "agent": "antigravity",
+                    "status": "lease_denied",
+                    "detail": "surface 'antigravity' velocity budget exhausted (10/10h)"
+                }
+            ]
+        });
+        assert!(stream_progress_has_velocity_pacing(Some(&lease_vel)));
+
+        let concurrency_only = json!({
+            "wire": "acp_stdio",
+            "attempts": [
+                { "agent": "antigravity", "status": "concurrency_full" }
+            ]
+        });
+        assert!(!stream_progress_has_velocity_pacing(Some(&concurrency_only)));
+    }
+
+    #[test]
+    fn merge_fabric_safety_skips_local_pacing_cooldowns_and_dedups_ranks_gemini_cli_exhaustion() {
+        use ai_personas::fabric::{
+            PoolHealthState, PoolSurfaceKind, SurfaceSafetyEnvelope, SurfaceSafetySnapshot,
+        };
+
+        let now = now_unix();
+        // Seed an existing receipt-derived Gemini CLI 429 alert.
+        let receipt = json!({
+            "audit": {
+                "transport_profile": "acp_stdio_v1",
+                "account_sha256": "acp-gem-hash-9999"
+            },
+            "requested_model": "acp/auto",
+            "http_status": 429,
+            "stream_progress": {
+                "wire": "acp_stdio",
+                "error": "upstream HTTP 429 rate limited",
+                "attempts": [
+                    {
+                        "agent": "gemini_cli",
+                        "status": "rate_limited",
+                        "http_status": 429
+                    }
+                ]
+            }
+        });
+        let call = parse_test_call("inv-gem-429", "provider_failed", now as i64 - 60, receipt);
+        let mut rollup = rollup_for_calls(vec![call]);
+        assert_eq!(rollup.quota_alerts.len(), 1);
+        assert!(!rollup.quota_alerts[0].is_quota_exhausted);
+
+        let mk_snap = |surface: PoolSurfaceKind, health: PoolHealthState| SurfaceSafetySnapshot {
+            surface,
+            surface_slug: surface.surface_slug().to_owned(),
+            envelope: SurfaceSafetyEnvelope::default_for(surface),
+            active_inflight: 0,
+            used_last_minute: 0,
+            used_last_hour: 0,
+            used_last_day: 0,
+            last_launch_unix_ms: None,
+            spacing_wait_ms: 0,
+            health,
+            headroom: None,
+            remaining_units: None,
+            total_units: None,
+            reset_at_unix: Some(now + 1800),
+            circuit_breaker: None,
+            explicitly_disabled: false,
+            next_velocity_slot_unix_ms: None,
+            velocity_capped_window: None,
+        };
+
+        let sync = FabricSafetySyncSnapshot {
+            surfaces: vec![
+                // Local pacing cooldown (should be skipped completely).
+                mk_snap(
+                    PoolSurfaceKind::Antigravity,
+                    PoolHealthState::Cooldown {
+                        reset_at_unix: now + 300,
+                        reason: "local velocity cap reached".to_owned(),
+                    },
+                ),
+                // Empty-reason pacing cooldown (should also be skipped).
+                mk_snap(
+                    PoolSurfaceKind::CodexAcp,
+                    PoolHealthState::Cooldown {
+                        reset_at_unix: now + 300,
+                        reason: "   ".to_owned(),
+                    },
+                ),
+                // Genuine upstream cooldown on OpenCode (kept, but ranked below exhaustion).
+                mk_snap(
+                    PoolSurfaceKind::OpenCode,
+                    PoolHealthState::Cooldown {
+                        reset_at_unix: now + 900,
+                        reason: "upstream 429 throttle".to_owned(),
+                    },
+                ),
+                // Genuine Gemini CLI exhaustion (should dedup & upgrade existing receipt alert and rank #1!).
+                mk_snap(
+                    PoolSurfaceKind::GeminiCli,
+                    PoolHealthState::Exhausted {
+                        reset_at_unix: now + 3600,
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+
+        merge_fabric_safety_into_rollup(&mut rollup, &sync, now);
+
+        // Expect exactly 2 alerts: upgraded Gemini CLI exhaustion (#0) + OpenCode cooldown (#1).
+        assert_eq!(rollup.quota_alerts.len(), 2);
+        let first = &rollup.quota_alerts[0];
+        assert!(first.account_display.contains("Gemini CLI"));
+        assert!(first.is_quota_exhausted);
+        assert!(!first.is_cooldown);
+        assert!(first.message.contains("Quota window exhausted"));
+
+        let second = &rollup.quota_alerts[1];
+        assert_eq!(second.account_display, "OpenCode");
+        assert!(second.is_cooldown);
+        assert!(!second.is_quota_exhausted);
     }
 }

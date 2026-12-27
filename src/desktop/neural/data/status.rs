@@ -797,6 +797,12 @@ pub(super) fn load_status_cached(
         sp.delivery_package_reviews = status["delivery_package_reviews"].clone();
         sp.delivery_package_reviews_key = Some((package_review_sig, delivery_sig));
         harvest_status_records(&status, &mut sp.head_records);
+        let mut active_head_keys: HashSet<(String, String, i64, String)> = all_heads
+            .into_iter()
+            .filter(|(kind, id, _, _)| {
+                kind != "human_request" && !(kind == "config" && id != "runtime")
+            })
+            .collect();
         let directory = if let Some(cfg) = store::head(db, "config", "runtime")? {
             let dir = cfg.body["working_directory"]
                 .as_str()
@@ -808,11 +814,13 @@ pub(super) fn load_status_cached(
                 cfg.reference.revision,
                 cfg.reference.digest.clone(),
             );
+            active_head_keys.insert(k.clone());
             sp.head_records.insert(k, cfg);
             dir
         } else {
             PathBuf::new()
         };
+        sp.head_records.retain(|k, _| active_head_keys.contains(k));
         return Ok((status, directory));
     }
 

@@ -15,8 +15,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const INVOCATION_META_CACHE_MAX: usize = 4_096;
-const BLOB_STAT_CACHE_MAX: usize = 4_096;
+const INVOCATION_META_CACHE_MAX: usize = 512;
+const BLOB_STAT_CACHE_MAX: usize = 512;
+const SHRINK_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHRINK_PERIODIC_INTERVAL: Duration = Duration::from_secs(60);
 
 const PHASE1_TARGET_REVISIONS: usize = 150;
 const PHASE1_ASSET_LIMIT: usize = 180;
@@ -81,8 +83,8 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
         "PRAGMA query_only = ON;\n\
          PRAGMA trusted_schema = OFF;\n\
          PRAGMA temp_store = MEMORY;\n\
-         PRAGMA cache_size = -16384;\n\
-         PRAGMA mmap_size = 2147418112;",
+         PRAGMA cache_size = -2048;\n\
+         PRAGMA mmap_size = 0;",
     );
     Ok(conn)
 }
@@ -2536,7 +2538,7 @@ pub enum WorkerCommand {
 /// Persistent single-thread background worker for `LedgerTracker`.
 ///
 /// Owns a single persistent read-only SQLite connection (`PRAGMA query_only=ON`,
-/// `PRAGMA mmap_size=2147418112`), gates nudges on `PRAGMA data_version` (`< 0.01ms`
+/// `PRAGMA cache_size=-2048`, `PRAGMA mmap_size=0`), gates nudges on `PRAGMA data_version` (`< 0.01ms`
 /// when idle & complete), publishes newest `<= 150` revisions in `< 40ms` (Phase 1),
 /// and backfills full history in preemptible `<= 12ms` WAL-safe slices (Phase 2).
 pub struct LedgerWorker {
@@ -2668,6 +2670,8 @@ fn ledger_worker_loop(
     let mut tracker = LedgerTracker::new();
     let mut conn: Option<Connection> = None;
     let mut last_data_version: Option<i64> = None;
+    let mut db_dirty = false;
+    let mut last_shrink = Instant::now();
     let interrupt_guard = LedgerInterruptGuard {
         slot: interrupt_slot,
     };
@@ -2693,10 +2697,36 @@ fn ledger_worker_loop(
                 }
             }
         } else {
-            // Idle (zero CPU polling): block until nudged or shut down.
-            match cmd_rx.recv() {
-                Ok(WorkerCommand::Nudge) => should_check_live = true,
-                Ok(WorkerCommand::Shutdown) | Err(_) => break,
+            if db_dirty && last_shrink.elapsed() >= SHRINK_PERIODIC_INTERVAL {
+                if let Some(db) = conn.as_ref() {
+                    let _ = db.execute_batch("PRAGMA shrink_memory;");
+                }
+                db_dirty = false;
+                last_shrink = Instant::now();
+            }
+            // Idle (zero CPU polling once memory is shrunk): block until nudged or shut down.
+            if db_dirty && conn.is_some() {
+                match cmd_rx.recv_timeout(SHRINK_IDLE_TIMEOUT) {
+                    Ok(WorkerCommand::Nudge) => should_check_live = true,
+                    Ok(WorkerCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !shutdown_flag.load(Ordering::Acquire) {
+                            if let Some(db) = conn.as_ref() {
+                                let _ = db.execute_batch("PRAGMA shrink_memory;");
+                            }
+                            db_dirty = false;
+                            last_shrink = Instant::now();
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(WorkerCommand::Nudge) => should_check_live = true,
+                    Ok(WorkerCommand::Shutdown) | Err(_) => break,
+                }
             }
             // Coalesce burst nudges.
             loop {
@@ -2737,7 +2767,7 @@ fn ledger_worker_loop(
                     if out_tx.send(Err(err.to_string())).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::desktop::design::request_data_repaint(&ctx);
                     if tracker.is_initialized() && !tracker.is_complete() {
                         match cmd_rx.recv() {
                             Ok(WorkerCommand::Nudge) => continue,
@@ -2764,6 +2794,7 @@ fn ledger_worker_loop(
                     conn = None;
                     interrupt_guard.set(None);
                     last_data_version = None;
+                    db_dirty = false;
                     if shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
@@ -2773,7 +2804,7 @@ fn ledger_worker_loop(
                     {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::desktop::design::request_data_repaint(&ctx);
                     continue;
                 }
             };
@@ -2795,6 +2826,7 @@ fn ledger_worker_loop(
                 match outcome {
                     Ok(maybe_ledger) => {
                         last_data_version = Some(dv);
+                        db_dirty = true;
                         if shutdown_flag.load(Ordering::Acquire) {
                             break;
                         }
@@ -2802,7 +2834,7 @@ fn ledger_worker_loop(
                             if out_tx.send(Ok(ledger)).is_err() {
                                 break;
                             }
-                            ctx.request_repaint();
+                            crate::desktop::design::request_data_repaint(&ctx);
                             if !was_initialized {
                                 phase1_just_published = true;
                             }
@@ -2812,13 +2844,14 @@ fn ledger_worker_loop(
                         conn = None;
                         interrupt_guard.set(None);
                         last_data_version = None;
+                        db_dirty = false;
                         if shutdown_flag.load(Ordering::Acquire) {
                             break;
                         }
                         if out_tx.send(Err(err)).is_err() {
                             break;
                         }
-                        ctx.request_repaint();
+                        crate::desktop::design::request_data_repaint(&ctx);
                         continue;
                     }
                 }
@@ -2845,32 +2878,44 @@ fn ledger_worker_loop(
 
             match slice_outcome {
                 Ok(Some(final_ledger)) => {
+                    db_dirty = true;
                     if shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
                     if out_tx.send(Ok(final_ledger)).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::desktop::design::request_data_repaint(&ctx);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    db_dirty = true;
+                }
                 Err(err) => {
                     conn = None;
                     interrupt_guard.set(None);
                     last_data_version = None;
+                    db_dirty = false;
                     if shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
                     if out_tx.send(Err(err)).is_err() {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::desktop::design::request_data_repaint(&ctx);
                     match cmd_rx.recv() {
                         Ok(WorkerCommand::Nudge) => {}
                         Ok(WorkerCommand::Shutdown) | Err(_) => break,
                     }
                 }
             }
+        }
+
+        if db_dirty && last_shrink.elapsed() >= SHRINK_PERIODIC_INTERVAL {
+            if let Some(db) = conn.as_ref() {
+                let _ = db.execute_batch("PRAGMA shrink_memory;");
+            }
+            db_dirty = false;
+            last_shrink = Instant::now();
         }
     }
 }

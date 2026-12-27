@@ -33,10 +33,227 @@ impl std::fmt::Display for ConcurrentOperatorEvent {
 
 impl std::error::Error for ConcurrentOperatorEvent {}
 
+/// Typed adoption error returned when a concurrent conflicting delivery arrived
+/// mid-flight after the snapshot was prepared, allowing the runner to cancel
+/// and re-prepare cleanly without a rejection penalty.
+#[derive(Debug)]
+pub(super) struct ConcurrentDeliveryConflict(pub String);
+
+impl std::fmt::Display for ConcurrentDeliveryConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConcurrentDeliveryConflict {}
+
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T> {
     Ok(serde_json::from_value(value.clone())?)
 }
+
+fn is_lowercase_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// If `raw` is a truncated `object:<hex>` prefix (`12 <= hex.len() < 64`, all
+/// lowercase ASCII hex) and **exactly one** distinct full `object:<64-hex>`
+/// handle in `supplied_references` starts with `raw`, return that canonical
+/// 64-hex handle.
+fn canonicalize_object_prefix<'a>(
+    raw: &str,
+    supplied_references: &'a [String],
+) -> Option<&'a str> {
+    let hex = raw.strip_prefix("object:")?;
+    if !(12..64).contains(&hex.len()) || !is_lowercase_hex(hex) {
+        return None;
+    }
+    let mut matched: Option<&'a str> = None;
+    for cand in supplied_references {
+        let Some(cand_hex) = cand.strip_prefix("object:") else {
+            continue;
+        };
+        if cand_hex.len() == 64 && is_lowercase_hex(cand_hex) && cand_hex.starts_with(hex) {
+            match matched {
+                None => matched = Some(cand.as_str()),
+                Some(prev) if prev == cand.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched
+}
+
+fn closest_supplied_object_hint(raw: &str, supplied_references: &[String]) -> String {
+    let Some(hex) = raw.strip_prefix("object:") else {
+        return String::new();
+    };
+    if hex.len() < 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let hex_lower = hex.to_ascii_lowercase();
+    let mut unique_objects: BTreeSet<&str> = BTreeSet::new();
+    for cand in supplied_references {
+        if let Some(ch) = cand.strip_prefix("object:") {
+            if ch.len() == 64 && is_lowercase_hex(ch) {
+                unique_objects.insert(cand.as_str());
+            }
+        }
+    }
+    if unique_objects.is_empty() || unique_objects.contains(raw) {
+        return String::new();
+    }
+    if hex_lower.len() < 64 {
+        let prefix_matches: Vec<&str> = unique_objects
+            .iter()
+            .copied()
+            .filter(|cand| cand[7..].starts_with(&hex_lower))
+            .collect();
+        if prefix_matches.len() > 1 {
+            let sample: Vec<&str> = prefix_matches.iter().take(3).copied().collect();
+            return format!(
+                " Multiple supplied objects share prefix {raw:?}: {}; copy the exact 64-hex handle verbatim.",
+                sample.join(", ")
+            );
+        }
+    }
+    let mut best: Option<(usize, &str)> = None;
+    let mut tied = false;
+    let hb = hex_lower.as_bytes();
+    for &cand in &unique_objects {
+        let cb = cand[7..].as_bytes();
+        let pref = hb.iter().zip(cb.iter()).take_while(|(a, b)| a == b).count();
+        let suff = hb
+            .iter()
+            .rev()
+            .zip(cb.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let score = pref.saturating_add(suff).min(hb.len().min(cb.len()));
+        if pref < 8 && score < 16 {
+            continue;
+        }
+        match best {
+            None => {
+                best = Some((score, cand));
+                tied = false;
+            }
+            Some((best_score, _)) if score > best_score => {
+                best = Some((score, cand));
+                tied = false;
+            }
+            Some((best_score, _)) if score == best_score => {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, cand)) = best.filter(|_| !tied) {
+        format!(" Closest supplied object handle: {cand:?}.")
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn closest_object_hint(
+    db: &Connection,
+    actor: Option<&str>,
+    raw: &str,
+    supplied_references: &[String],
+) -> String {
+    let Some(hex) = raw.strip_prefix("object:") else {
+        return String::new();
+    };
+    if hex.len() < 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    if super::is_sha256_hex(hex) {
+        let exact_exists = db
+            .prepare_cached("SELECT 1 FROM objects WHERE digest = ?1")
+            .and_then(|mut stmt| stmt.exists([hex]))
+            .unwrap_or(false);
+        if exact_exists {
+            return String::new();
+        }
+    }
+    let supplied_hint = closest_supplied_object_hint(raw, supplied_references);
+    if !supplied_hint.is_empty() {
+        return supplied_hint;
+    }
+    let Some(actor) = actor else {
+        return String::new();
+    };
+    let hex_lower = hex.to_ascii_lowercase();
+    let prefix = &hex_lower[..8];
+    let upper = format!("{prefix}g");
+    let digests: Vec<String> = match db
+        .prepare_cached(
+            "SELECT digest FROM objects WHERE digest >= ?1 AND digest < ?2 AND media != 'application/vnd.ap.snap-field+json' LIMIT 16",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![prefix, upper], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        }) {
+        Ok(rows) => rows,
+        Err(_) => return String::new(),
+    };
+    let hb = hex_lower.as_bytes();
+    let mut best: Option<(usize, String)> = None;
+    let mut tied = false;
+    for d in digests {
+        if !super::is_sha256_hex(&d) {
+            continue;
+        }
+        let cand = format!("object:{d}");
+        if cand == raw {
+            continue;
+        }
+        if context::read_scope::object(db, Some(actor), &d, &cand).is_err() {
+            continue;
+        }
+        let cb = d.as_bytes();
+        let pref = hb.iter().zip(cb.iter()).take_while(|(a, b)| a == b).count();
+        let suff = hb
+            .iter()
+            .rev()
+            .zip(cb.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let score = pref.saturating_add(suff).min(hb.len().min(64));
+        if !(pref >= 8 && ((hb.len() < 24 && pref >= 12) || score >= 20)) {
+            continue;
+        }
+        match &best {
+            None => {
+                best = Some((score, cand));
+                tied = false;
+            }
+            Some((best_score, _)) if score > *best_score => {
+                best = Some((score, cand));
+                tied = false;
+            }
+            Some((best_score, _)) if score == *best_score => {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, cand)) = best.filter(|_| !tied) {
+        format!(" Closest retained object handle: {cand:?}.")
+    } else {
+        String::new()
+    }
+}
+
 pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
+    check_references_with_supplied(db, None, refs, &[])
+}
+
+pub(super) fn check_references_with_supplied(
+    db: &Connection,
+    actor: Option<&str>,
+    refs: &[String],
+    supplied_references: &[String],
+) -> Result<()> {
     for r in refs {
         context::reference_exists(db, r).map_err(|error| {
             let persona_rev_hint = r
@@ -44,9 +261,25 @@ pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
                 .and_then(|rest| rest.rsplit_once('@'))
                 .filter(|(_, rev)| rev.parse::<i64>().is_ok_and(|n| n > 1))
                 .map(|(pid, _)| {
-                    format!(
-                        " Note: \"persona:{pid}@1\" is a character record; for a peer's activity revision use \"participation:<work>/{pid}@<rev>\"."
-                    )
+                    let latest_rev: Option<i64> = db
+                        .query_row(
+                            "SELECT MAX(revision) FROM versions WHERE kind = 'persona' AND id = ?1",
+                            [pid],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    match latest_rev {
+                        Some(max_rev) if max_rev > 1 => format!(
+                            " Note: \"persona:{pid}@{max_rev}\" is the latest character record (revisions 1..={max_rev} exist); for a peer's activity revision use \"participation:<work>/{pid}@<rev>\"."
+                        ),
+                        Some(1) => format!(
+                            " Note: \"persona:{pid}@1\" is the only character record revision; for a peer's activity revision use \"participation:<work>/{pid}@<rev>\"."
+                        ),
+                        _ => format!(
+                            " Note: no character record exists for persona {pid:?}; for a peer's activity revision use \"participation:<work>/{pid}@<rev>\"."
+                        ),
+                    }
                 })
                 .unwrap_or_default();
             let sha_len_hint = r
@@ -59,8 +292,9 @@ pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
                     )
                 })
                 .unwrap_or_default();
+            let closest_obj_hint = closest_object_hint(db, actor, r, supplied_references);
             failure(format!(
-                "Invalid exact reference {r:?}: {error}.{persona_rev_hint}{sha_len_hint} Put ONLY exact retained handles (e.g. \"persona:<id>@1\", \"experience:event-<seq>@1\", \"asset:asset-<12-hex>@<rev>\", or \"object:<sha256>\") or [] — never prose sentences or JSON paths."
+                "Invalid exact reference {r:?}: {error}.{persona_rev_hint}{sha_len_hint}{closest_obj_hint} Put ONLY exact retained handles (e.g. \"persona:<id>@1\", \"experience:event-<seq>@1\", \"asset:asset-<12-hex>@<rev>\", or \"object:<sha256>\") or [] — never prose sentences or JSON paths."
             ))
         })?;
     }
@@ -104,15 +338,29 @@ pub(super) fn check_shared_evidence(db:&Connection, actor:Option<&str>, referenc
     Ok(())
 }
 pub(super) fn check_appraisal(db: &Connection, a: &Appraisal) -> Result<()> {
+    check_appraisal_with_supplied(db, None, a, &[])
+}
+
+fn check_appraisal_with_supplied(
+    db: &Connection,
+    actor: Option<&str>,
+    a: &Appraisal,
+    supplied_references: &[String],
+) -> Result<()> {
     a.validate(&FeatureContract::standard()).map_err(failure)?;
     for f in a.features.values() {
-        check_references(db, &f.evidence)?;
+        check_references_with_supplied(db, actor, &f.evidence, supplied_references)?;
     }
     Ok(())
 }
 
 pub(super) fn check_appraisal_input(db: &Connection, snapshot: &Snapshot, appraisal: &Appraisal) -> Result<()> {
-    check_appraisal(db, appraisal)?;
+    check_appraisal_with_supplied(
+        db,
+        Some(snapshot.actor.as_str()),
+        appraisal,
+        &snapshot.supplied_references,
+    )?;
     let mut known = appraisal.features.values().filter(|feature| feature.value.is_some()).peekable();
     if known.peek().is_none() {
         return Err(failure("Choose baseline when all situational features are unknown"));
@@ -156,6 +404,11 @@ pub(super) fn record_appraisal(db: &Connection, persona: &Persona, part: &mut Pa
 
 pub(super) fn delivery_body(declared: &tools::Deliver, snapshot: &Snapshot) -> Result<Value> {
     let mut body = serde_json::to_value(declared)?;
+    if declared.outcomes.is_empty() {
+        if let Some(map) = body.as_object_mut() {
+            map.remove("outcomes");
+        }
+    }
     body["work"] = json!(snapshot.work);
     body["mandate"] = snapshot.data["work"]["reference"].clone();
     body["owner"] = json!(snapshot.actor);
@@ -237,8 +490,10 @@ fn invented_asset_handle_hint(reference: &str, aliasable_op_ids: &[&str]) -> Opt
 
 fn check_delivery_evidence(
     db: &Connection,
+    actor: Option<&str>,
     refs: &[String],
     aliasable_op_ids: &[&str],
+    supplied_references: &[String],
 ) -> Result<()> {
     for r in refs {
         if looks_like_workspace_path(r) {
@@ -246,7 +501,9 @@ fn check_delivery_evidence(
                 "Invalid exact reference {r}: reference requires kind:id@revision (result.deliver.evidence requires retained handles such as experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256>, or [] when none — never a raw workspace file path). To publish and deliver text in one turn, chain asset.save(id:\"a1\", path:..., text:..., cues:[...]) -> result.deliver(artifacts:[\"$a1\"], ...); for an existing workspace file on disk, use asset.import(host_path:{r:?}, path:...) or register the object:<sha256> returned by workspace.write/workspace.open on the next turn."
             )));
         }
-        if let Err(error) = check_references(db, std::slice::from_ref(r)) {
+        if let Err(error) =
+            check_references_with_supplied(db, actor, std::slice::from_ref(r), supplied_references)
+        {
             if let Some(hint) = object_as_asset_handle_hint(db, r, false) {
                 return Err(failure(format!("{error} {hint}")));
             }
@@ -343,6 +600,7 @@ pub(super) const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
     "agreement",
     "previous",
     "outcome",
+    "outcomes",
     "offer",
     "adapted_from",
     "reply_to",
@@ -635,6 +893,82 @@ fn resolve_operation_with_diagnostics(
     }
     Ok(())
 }
+
+pub(super) const AUTO_READY_ACCEPT_PURPOSE: &str = "Start accepted task work immediately";
+pub(super) const AUTO_READY_INTERNAL_QUERY_PURPOSE: &str =
+    "Inspect returned internal read/query result and continue";
+pub(super) const AUTO_WAIT_CLAIMED_COMPLETE_FALLBACK_REASON: &str =
+    "Awaiting user or peer feedback on claimed_complete delivery";
+
+pub(super) fn is_async_wait_tool(tool: &str) -> bool {
+    tools::is_external(tool)
+        || matches!(
+            tool,
+            "workcell.dispatch" | "human.request" | "human.issue_packet" | "work.request"
+        )
+}
+
+pub(super) fn is_auto_ready_internal_query_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "asset.read"
+            | "persona.read"
+            | "asset.find"
+            | "asset.search"
+            | "asset.list"
+            | "asset.history"
+            | "asset.deliveries"
+            | "asset.zip_members"
+            | "asset.read_zip_text"
+            | "asset.compare_zips"
+            | "asset.feedback_history"
+            | "tools.search"
+            | "tools.describe"
+            | "history.search"
+            | "experience.search"
+            | "experience.images"
+            | "development.search"
+            | "relationship.contacts"
+            | "relationship.history"
+            | "command.history"
+            | "geometry.history"
+            | "persona.revision_uses"
+            | "persona.paths"
+            | "persona.replay_input"
+            | "work.outcomes"
+            | "work.deliveries"
+            | "work.briefs"
+            | "work.agreements"
+            | "work.requests"
+            | "work.sources"
+            | "human.requests"
+            | "result.reviews"
+            | "result.after_issue"
+            | "result.prior_checks"
+            | "workcell.status"
+            | "development.update"
+            | "persona.patch"
+    )
+}
+
+pub(super) fn is_dead_workcell_wait_event(event: &str) -> bool {
+    matches!(
+        event,
+        "delegated_task_completed" | "delegated_consultation"
+    )
+}
+
+pub(super) fn is_claimed_complete_delivery_op(tool: &str, input: &Value) -> bool {
+    tool == "result.deliver"
+        && input["scope"].as_str() == Some("claimed_complete")
+        && input["remaining"].as_array().is_none_or(|arr| {
+            !arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(outcome::is_substantive_remaining_text)
+            })
+        })
+}
+
 pub(super) fn returns_alias(tool: &str) -> bool {
     matches!(
         tool,
@@ -1036,14 +1370,48 @@ pub fn save_asset(
     resource: Option<&tools::Resource>,
     pegboard: Option<&tools::PegboardMeta>,
 ) -> Result<Reference> {
+    save_asset_with_supplied(
+        db,
+        actor,
+        invocation,
+        operation,
+        path,
+        base,
+        blob,
+        cues,
+        qualifications,
+        resource,
+        pegboard,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_asset_with_supplied(
+    db: &Connection,
+    actor: &str,
+    invocation: &str,
+    operation: &str,
+    path: &str,
+    base: Option<&str>,
+    blob: &str,
+    cues: &[String],
+    qualifications: &[String],
+    resource: Option<&tools::Resource>,
+    pegboard: Option<&tools::PegboardMeta>,
+    supplied_references: &[String],
+) -> Result<Reference> {
     check_library_path(path, cues)?;
-    if let Some(description)=resource {
-        if description.kind.trim().is_empty() {return Err(failure("Give the resource a type or omit its classification"));}
-        check_references(db,&description.sources).map_err(|error| {
-            failure(format!(
-                "{error} (asset resource.sources only accepts exact retained handles like experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256> — pass sources: [] or omit resource completely instead of workspace file paths or tool names)"
-            ))
-        })?;
+    if let Some(description) = resource {
+        if description.kind.trim().is_empty() {
+            return Err(failure("Give the resource a type or omit its classification"));
+        }
+        check_references_with_supplied(db, Some(actor), &description.sources, supplied_references)
+            .map_err(|error| {
+                failure(format!(
+                    "{error} (asset resource.sources only accepts exact retained handles like experience:event-<seq>@1, asset:<id>@<rev>, or object:<sha256> — pass sources: [] or omit resource completely instead of workspace file paths or tool names)"
+                ))
+            })?;
     }
     let adapted_from_author = match pegboard {
         Some(meta) => validate_pegboard_meta(db, meta)?,
@@ -2753,6 +3121,15 @@ impl DeliveryVerificationMeta {
     }
 }
 
+fn parse_asset_id_from_handle(handle: &str) -> Option<&str> {
+    let rest = handle.trim().strip_prefix("asset:")?;
+    let (id, rev) = rest.rsplit_once('@')?;
+    if id.is_empty() || rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(id)
+}
+
 fn validate_grounded_delivery(
     db: &Connection,
     snapshot: &Snapshot,
@@ -2764,8 +3141,8 @@ fn validate_grounded_delivery(
     let actor = &snapshot.actor;
     let call = &snapshot.invocation;
 
-    // 1. Shared-record delivery freshness fence (excluding deliveries written
-    //    earlier in this same decision so same-turn multi-delivery succeeds).
+    // 1. Scoped shared-record delivery freshness fence (excluding deliveries
+    //    written earlier in this same decision so same-turn multi-delivery succeeds).
     let current_delivery_head: Option<i64> = db.query_row(
         "SELECT MAX(v.rowid)
          FROM versions v
@@ -2778,25 +3155,111 @@ fn validate_grounded_delivery(
         |r| r.get(0),
     )?;
     if snapshot.work_delivery_head != current_delivery_head {
-        return Err(failure(
-            "A newer delivery was recorded in this activity after your input snapshot was prepared; inspect the latest delivery (work.deliveries / asset.read) before issuing another delivery",
-        ));
+        let mut stmt = db.prepare_cached(
+            "SELECT o.bytes
+             FROM versions v
+             JOIN objects o ON o.digest = v.digest
+             WHERE v.kind = 'delivery'
+               AND v.rowid > ?3
+               AND (v.invocation IS NULL OR v.invocation != ?2)
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+             ORDER BY v.rowid ASC",
+        )?;
+        let newer_bytes: Vec<Vec<u8>> = stmt
+            .query_map(
+                params![work, call, snapshot.work_delivery_head.unwrap_or(0)],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !newer_bytes.is_empty() {
+            let mut has_conflict =
+                matches!(declared.scope, tools::DeliveryScope::ClaimedComplete);
+            let mut newer_asset_ids = BTreeSet::<String>::new();
+            let mut newer_paths = BTreeSet::<String>::new();
+            if !has_conflict {
+                for raw in &newer_bytes {
+                    let Ok(body) = serde_json::from_slice::<Value>(raw) else {
+                        has_conflict = true;
+                        break;
+                    };
+                    if body["owner"].as_str() == Some(actor.as_str())
+                        || body["scope"].as_str() == Some("claimed_complete")
+                    {
+                        has_conflict = true;
+                        break;
+                    }
+                    for art in body["artifacts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        match store::exact(db, art) {
+                            Ok(rec) => {
+                                newer_asset_ids.insert(rec.reference.id);
+                                if let Some(p) = rec.body["path"].as_str() {
+                                    newer_paths.insert(p.to_owned());
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(aid) = parse_asset_id_from_handle(art) {
+                                    newer_asset_ids.insert(aid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_conflict && (!newer_asset_ids.is_empty() || !newer_paths.is_empty()) {
+                for art in &declared.artifacts {
+                    match store::exact(db, art) {
+                        Ok(rec) => {
+                            if newer_asset_ids.contains(&rec.reference.id)
+                                || rec
+                                    .body["path"]
+                                    .as_str()
+                                    .is_some_and(|p| newer_paths.contains(p))
+                            {
+                                has_conflict = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(aid) = parse_asset_id_from_handle(art) {
+                                if newer_asset_ids.contains(aid) {
+                                    has_conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_conflict {
+                return Err(Box::new(ConcurrentDeliveryConflict(
+                    "A newer conflicting delivery was recorded in this activity after your input snapshot was prepared; inspect the latest delivery (work.deliveries / asset.read) before issuing another delivery".into(),
+                )));
+            }
+        }
     }
 
     // 2. Partial deliveries must state what remains; claimed_complete deliveries must not.
-    let is_substantive_remaining = |r: &str| {
-        let lower = r.trim().to_ascii_lowercase();
-        !matches!(lower.as_str(), "" | "none" | "n/a" | "na" | "null" | "nothing" | "-")
-    };
     if matches!(declared.scope, tools::DeliveryScope::Partial)
-        && !declared.remaining.iter().any(|r| is_substantive_remaining(r))
+        && !declared
+            .remaining
+            .iter()
+            .any(|r| outcome::is_substantive_remaining_text(r))
     {
         return Err(failure(
             "A partial delivery (scope: \"partial\") must include at least one nonblank item in remaining describing what is still unfinished",
         ));
     }
     if matches!(declared.scope, tools::DeliveryScope::ClaimedComplete)
-        && declared.remaining.iter().any(|r| is_substantive_remaining(r))
+        && declared
+            .remaining
+            .iter()
+            .any(|r| outcome::is_substantive_remaining_text(r))
     {
         return Err(failure(
             "A claimed_complete delivery (scope: \"claimed_complete\") must have an empty remaining list (use scope: \"partial\" while work remains)",
@@ -3312,6 +3775,77 @@ fn check_voice_echo_and_self_address(
     Ok(())
 }
 
+fn require_active_peer_participation(
+    db: &Connection,
+    snapshot: &Snapshot,
+    work: &str,
+    actor: &str,
+    target: &str,
+    is_root_activity: bool,
+    field_prefix: &str,
+) -> Result<Participation> {
+    let key = format!("{work}/{target}");
+    // Check active participation FIRST so if a persona shares a name with the
+    // host operator, the real participating persona still resolves as a peer.
+    let target_record = match store::head(db, "participation", &key)? {
+        Some(record) => record,
+        None => {
+            let mut active_peers: Vec<String> = store::in_work(db, "participation", work)?
+                .into_iter()
+                .filter_map(|rec| decode::<Participation>(&rec.body).ok())
+                .filter(|p| {
+                    p.persona != actor
+                        && !p.declined
+                        && p.departure.is_none()
+                        && p.closed_by_activity.is_none()
+                })
+                .map(|p| p.persona)
+                .collect();
+            active_peers.sort();
+            active_peers.dedup();
+
+            let is_human_requester = (is_root_activity
+                && (store::head(db, "work", work)?
+                    .and_then(|rec| rec.body["requester"].as_str().map(|r| r == target))
+                    .unwrap_or(false)
+                    || snapshot.data["work"]["record"]["requester"].as_str() == Some(target)))
+                || tray::reply_targets(&snapshot.data).iter().any(|t| {
+                    t["recipient_for_reply"].as_str() == Some("user")
+                        && t["author"].as_str() == Some(target)
+                })
+                || super::experience::reply_targets(db, actor, work)?
+                    .iter()
+                    .any(|t| {
+                        t["recipient_for_reply"].as_str() == Some("user")
+                            && t["author"].as_str() == Some(target)
+                    });
+            if is_human_requester {
+                return Err(failure(format!(
+                    "{field_prefix} cannot target \"{target}\": \"{target}\" is the human requester, not an invited peer persona; use top-level \"reply\" (not peer.message) to respond to the human requester. Active peers: {active_peers:?}"
+                )));
+            }
+            if store::head(db, "persona", target)?.is_some() {
+                return Err(failure(format!(
+                    "{field_prefix} cannot target \"{target}\": \"{target}\" is not an active participant in this activity. Active peers: {active_peers:?}"
+                )));
+            }
+            return Err(failure(format!(
+                "{field_prefix} cannot target \"{target}\": missing participation:{key}. Active peers: {active_peers:?}"
+            )));
+        }
+    };
+    let target_part: Participation = decode(&target_record.body)?;
+    if target_part.declined
+        || target_part.departure.is_some()
+        || target_part.closed_by_activity.is_some()
+    {
+        return Err(failure(format!(
+            "{field_prefix} cannot target {target}: that participation is declined, departed, or closed"
+        )));
+    }
+    Ok(target_part)
+}
+
 fn internal(
     db: &Connection,
     snapshot: &Snapshot,
@@ -3464,7 +3998,19 @@ fn internal(
             if persona.model.is_none() {
                 context::bootstrap_reference(db, actor, &x.reference)?;
             }
-            context::read_for(db, Some(actor), &x.reference, x.start, x.end)
+            context::read_for(db, Some(actor), &x.reference, x.start, x.end).map_err(|error| {
+                let hint = closest_object_hint(
+                    db,
+                    persona.model.is_some().then_some(actor.as_str()),
+                    &x.reference,
+                    &snapshot.supplied_references,
+                );
+                if hint.is_empty() {
+                    error
+                } else {
+                    failure(format!("{error}{hint}"))
+                }
+            })
         }
         "asset.save" => {
             let x: tools::Save = decode(input)?;
@@ -3483,7 +4029,7 @@ fn internal(
                 ));
             }
             let blob = store::put_bytes(db, "text/plain; charset=utf-8", x.text.as_bytes())?;
-            let r = save_asset(
+            let r = save_asset_with_supplied(
                 db,
                 actor,
                 call,
@@ -3495,10 +4041,17 @@ fn internal(
                 &x.qualifications,
                 x.resource.as_ref(),
                 x.pegboard.as_ref(),
+                &snapshot.supplied_references,
             )?;
-            Ok(
-                json!({"reference":r.handle(),"blob":blob,"bytes":x.text.len(),"host_file_written":false}),
-            )
+            let handle = r.handle();
+            Ok(json!({
+                "reference": handle,
+                "blob": blob,
+                "bytes": x.text.len(),
+                "host_file_written": false,
+                "storage": "studio_asset_library",
+                "read_via": format!("asset.read(\"{handle}\")"),
+            }))
         }
         "asset.register" => {
             let x: tools::Register = decode(input)?;
@@ -3513,7 +4066,20 @@ fn internal(
                 Some(capture::previous(db, snapshot, &x.reference)?.ok_or_else(|| failure("Read or select the receipt containing this object before registering its bytes. For an earlier command output, command.history with its exact object reference finds the retained capture; select the matching command_run receipt in next_context.references. You need not rerun the command or recapture the current file."))?)
             };
             let source = context::byte_resource_for(db, Some(actor), &x.reference)?;
-            let asset = save_asset(db,actor,call,&operation.id,&x.path,x.base.as_deref(),&source.digest,&x.cues,&x.qualifications,x.resource.as_ref(),x.pegboard.as_ref())?;
+            let asset = save_asset_with_supplied(
+                db,
+                actor,
+                call,
+                &operation.id,
+                &x.path,
+                x.base.as_deref(),
+                &source.digest,
+                &x.cues,
+                &x.qualifications,
+                x.resource.as_ref(),
+                x.pegboard.as_ref(),
+                &snapshot.supplied_references,
+            )?;
             let mut result = json!({"reference":asset.handle(),"blob":source.digest,"bytes":source.bytes.len(),"registered_from":x.reference});
             if let Some(witness) = previous { result["previous_capture"] = witness; }
             Ok(result)
@@ -3637,7 +4203,12 @@ fn internal(
             }
             let resolved = x.resolve_package_with_report(&contract).map_err(failure)?;
             let mut package = resolved.package;
-            check_references(db, &package.evidence)?;
+            check_references_with_supplied(
+                db,
+                persona.model.is_some().then_some(actor.as_str()),
+                &package.evidence,
+                &snapshot.supplied_references,
+            )?;
             package.validate(&contract).map_err(failure)?;
             package.canonicalize();
             let disconnected_hidden_units: Vec<usize> = (0..package.hidden_units)
@@ -3792,7 +4363,12 @@ fn internal(
                     "persona.patch non_goals entries must be nonblank",
                 ));
             }
-            check_references(db, &x.patch.evidence)?;
+            check_references_with_supplied(
+                db,
+                Some(actor.as_str()),
+                &x.patch.evidence,
+                &snapshot.supplied_references,
+            )?;
             if let Some(question) = &x.development {
                 let dev_record = super::development::owned(db, actor, question)?;
                 if !super::development::observed(snapshot, question)
@@ -3806,7 +4382,12 @@ fn internal(
             }
             let mut contextual_count = 0usize;
             for appraisal in &x.probes {
-                check_appraisal(db, appraisal)?;
+                check_appraisal_with_supplied(
+                    db,
+                    Some(actor.as_str()),
+                    appraisal,
+                    &snapshot.supplied_references,
+                )?;
                 if appraisal.features.values().any(|f| f.value.is_some()) {
                     contextual_count += 1;
                 }
@@ -3952,7 +4533,12 @@ fn internal(
                 ));
             }
             check_voice_echo_and_self_address(db, work, persona, &x.to, &x.text, "peer.message")?;
-            check_references(db, &x.references)?;
+            check_references_with_supplied(
+                db,
+                Some(actor.as_str()),
+                &x.references,
+                &snapshot.supplied_references,
+            )?;
             let requester = origin.as_ref().filter(|o| o.requester == x.to);
             if x.to == *actor && requester.is_none() {
                 return Err(failure("peer.message cannot be addressed to yourself; address another active participant persona ID"));
@@ -3962,18 +4548,72 @@ fn internal(
             }
             let mut target_part_opt: Option<Participation> = None;
             if x.to != "user" && requester.is_none() {
-                let target_record = store::required(db, "participation", &format!("{work}/{}", x.to))?;
-                let target_part: Participation = decode(&target_record.body)?;
-                if target_part.declined
-                    || target_part.departure.is_some()
-                    || target_part.closed_by_activity.is_some()
-                {
-                    return Err(failure(format!(
-                        "peer.message cannot target {}: that participation is declined, departed, or closed",
-                        x.to
-                    )));
-                }
+                let target_part = require_active_peer_participation(
+                    db,
+                    snapshot,
+                    work,
+                    actor,
+                    &x.to,
+                    origin.is_none(),
+                    "peer.message",
+                )?;
                 target_part_opt = Some(target_part);
+            }
+            let mut cc_targets: Vec<(String, Participation)> = Vec::new();
+            if !x.cc.is_empty() {
+                let mut seen_recipients = BTreeSet::<String>::new();
+                seen_recipients.insert(x.to.clone());
+                for cc_raw in &x.cc {
+                    if cc_raw.trim().is_empty() {
+                        return Err(failure(
+                            "peer.message.cc entries must be nonblank active participant persona IDs",
+                        ));
+                    }
+                    if cc_raw == "*" {
+                        return Err(failure(
+                            "peer.message.cc does not support room broadcasts (\"*\"); address specific active participant persona IDs",
+                        ));
+                    }
+                    if cc_raw == "user" {
+                        return Err(failure(
+                            "peer.message.cc cannot target \"user\"; use top-level reply for the user and reserve peer.message strictly for peer persona IDs",
+                        ));
+                    }
+                    if cc_raw == actor {
+                        return Err(failure(
+                            "peer.message.cc cannot be addressed to yourself; address other active participant persona IDs",
+                        ));
+                    }
+                    if !seen_recipients.insert(cc_raw.clone()) {
+                        continue;
+                    }
+                    if seen_recipients.len() > 12 {
+                        return Err(failure(
+                            "peer.message supports at most 12 recipients (to + deduplicated cc)",
+                        ));
+                    }
+                    check_voice_echo_and_self_address(
+                        db,
+                        work,
+                        persona,
+                        cc_raw,
+                        &x.text,
+                        "peer.message",
+                    )?;
+                    for reference in x.references.iter().filter(|r| r.starts_with("relationship:")) {
+                        super::relationships::attachment(db, actor, cc_raw, reference)?;
+                    }
+                    let cc_part = require_active_peer_participation(
+                        db,
+                        snapshot,
+                        work,
+                        actor,
+                        cc_raw,
+                        origin.is_none(),
+                        "peer.message.cc",
+                    )?;
+                    cc_targets.push((cc_raw.clone(), cc_part));
+                }
             }
             if let Some(parent) = &x.reply_to {
                 check_observed_reply(db,snapshot,&x.to,parent)?;
@@ -3983,51 +4623,95 @@ fn internal(
                 db, snapshot, o, event, "request_reply", &serde_json::to_value(&x)?,
             )).transpose()?;
             let mut receipt = json!({"event":event,"returned_to_requester":notice,"delivered_to_inbox":true,"read_or_accepted":false});
-            if let Some(target_part) = &target_part_opt {
-                if let Some(control) = store::stopped(db, work, &x.to)? {
-                    receipt["recipient_stopped"] = json!(true);
-                    receipt["recipient_will_wake"] = json!(false);
+            let wake_status_for = |target: &str, target_part: &Participation| -> Result<(bool, bool, Option<String>)> {
+                if let Some(control) = store::stopped(db, work, target)? {
                     let state = control["state"].as_str().unwrap_or("paused");
-                    receipt["wake_note"] = json!(format!(
-                        "Recipient is currently {state} by control and will not wake until resumed."
+                    return Ok((
+                        true,
+                        false,
+                        Some(format!(
+                            "Recipient is currently {state} by control and will not wake until resumed."
+                        )),
                     ));
-                } else {
-                    match &target_part.continuation {
-                        Continuation::Stop { .. } if target_part.pending_resume.is_none() => {
-                            receipt["recipient_stopped"] = json!(true);
-                            receipt["recipient_will_wake"] = json!(false);
-                            receipt["wake_note"] = json!(
-                                "Recipient explicitly stopped and stays asleep until resumed by operator."
-                            );
-                        }
-                        Continuation::Wait { .. } if target_part.pending_resume.is_none() => {
-                            let cont_val = serde_json::to_value(&target_part.continuation)?;
-                            let will_wake = super::peer_wait::wait_matches_inbox_event(
-                                &cont_val,
-                                &x.to,
-                                "message",
-                                &x.to,
-                                *actor != x.to,
-                            );
-                            receipt["recipient_will_wake"] = json!(will_wake);
-                            if !will_wake {
-                                receipt["wake_note"] = json!(format!(
-                                    "{} is currently waiting on filters that do not wake on peer messages; this note is recorded in their inbox and will be seen when their wait condition, timer, or an explicit resume fires.",
-                                    x.to
-                                ));
-                            }
-                        }
-                        Continuation::Wait { .. }
-                        | Continuation::Ready { .. }
-                        | Continuation::Stop { .. } => {
-                            receipt["recipient_will_wake"] = json!(true);
-                        }
+                }
+                match &target_part.continuation {
+                    Continuation::Stop { .. } if target_part.pending_resume.is_none() => Ok((
+                        true,
+                        false,
+                        Some(
+                            "Recipient explicitly stopped and stays asleep until resumed by operator."
+                                .to_owned(),
+                        ),
+                    )),
+                    Continuation::Wait { .. } if target_part.pending_resume.is_none() => {
+                        let cont_val = serde_json::to_value(&target_part.continuation)?;
+                        let will_wake = super::peer_wait::wait_matches_inbox_event(
+                            &cont_val,
+                            target,
+                            "message",
+                            target,
+                            actor.as_str() != target,
+                        );
+                        let note = (!will_wake).then(|| {
+                            format!(
+                                "{target} is currently waiting on filters that do not wake on peer messages; this note is recorded in their inbox and will be seen when their wait condition, timer, or an explicit resume fires."
+                            )
+                        });
+                        Ok((false, will_wake, note))
                     }
+                    Continuation::Wait { .. }
+                    | Continuation::Ready { .. }
+                    | Continuation::Stop { .. } => Ok((false, true, None)),
+                }
+            };
+            if let Some(target_part) = &target_part_opt {
+                let (stopped, will_wake, wake_note) = wake_status_for(&x.to, target_part)?;
+                if stopped {
+                    receipt["recipient_stopped"] = json!(true);
+                }
+                receipt["recipient_will_wake"] = json!(will_wake);
+                if let Some(note) = wake_note {
+                    receipt["wake_note"] = json!(note);
                 }
             }
             if let Some(cue) = super::peer_timing::before_send(db, work, actor, &x.to,
                 snapshot.observation_through, snapshot.cursor, event)?.and_then(|w| w.cue()) {
                 receipt["from_recipient_after_your_input"] = cue;
+            }
+            if !cc_targets.is_empty() {
+                let mut cc_deliveries = Vec::with_capacity(cc_targets.len());
+                for (cc_id, cc_part) in &cc_targets {
+                    let cc_event = store::event(db, work, actor, cc_id, "message", &x, Some(call))?;
+                    let (stopped, will_wake, wake_note) = wake_status_for(cc_id, cc_part)?;
+                    let mut entry = json!({
+                        "to": cc_id,
+                        "event": cc_event,
+                        "delivered_to_inbox": true,
+                        "read_or_accepted": false,
+                        "recipient_will_wake": will_wake,
+                    });
+                    if stopped {
+                        entry["recipient_stopped"] = json!(true);
+                    }
+                    if let Some(note) = wake_note {
+                        entry["wake_note"] = json!(note);
+                    }
+                    if let Some(cue) = super::peer_timing::before_send(
+                        db,
+                        work,
+                        actor,
+                        cc_id,
+                        snapshot.observation_through,
+                        snapshot.cursor,
+                        cc_event,
+                    )?
+                    .and_then(|w| w.cue())
+                    {
+                        entry["from_recipient_after_your_input"] = cue;
+                    }
+                    cc_deliveries.push(entry);
+                }
+                receipt["cc_deliveries"] = json!(cc_deliveries);
             }
             Ok(receipt)
         }
@@ -4177,11 +4861,49 @@ fn internal(
                 })
                 .map(|o| o.id.as_str())
                 .collect();
-            check_delivery_evidence(db, &x.evidence, &aliasable_evidence_ids)?;
+            check_delivery_evidence(
+                db,
+                Some(actor.as_str()),
+                &x.evidence,
+                &aliasable_evidence_ids,
+                &snapshot.supplied_references,
+            )?;
             x.validate_dispatches()?;
             super::human_requests::files(db, &x.artifacts)?;
-            check_shared_evidence(db, Some(actor), &x.review_inputs)
-                .map_err(|error| failure(format!("result.deliver.review_inputs: {error}")))?;
+            for r in &x.review_inputs {
+                check_shared_evidence(db, Some(actor), std::slice::from_ref(r)).map_err(
+                    |error| {
+                        let hint = if context::reference_exists(db, r).is_err() {
+                            closest_object_hint(
+                                db,
+                                Some(actor.as_str()),
+                                r,
+                                &snapshot.supplied_references,
+                            )
+                        } else {
+                            String::new()
+                        };
+                        failure(format!("result.deliver.review_inputs: {error}{hint}"))
+                    },
+                )?;
+            }
+            if !x.outcomes.is_empty() {
+                for outcome_ref in &x.outcomes {
+                    let rec = store::exact(db, outcome_ref).map_err(|error| {
+                        failure(format!(
+                            "Invalid result.deliver.outcomes reference {outcome_ref:?}: {error}. Supply exact outcome:<id>@<rev> handles in this activity (or same-turn \"$op_id\" aliases from work.outcome)."
+                        ))
+                    })?;
+                    if rec.reference.kind != "outcome"
+                        || rec.reference.handle() != *outcome_ref
+                        || rec.body["work"] != *work
+                    {
+                        return Err(failure(format!(
+                            "result.deliver.outcomes entry {outcome_ref:?} must be an exact outcome:<id>@<rev> handle belonging to this activity"
+                        )));
+                    }
+                }
+            }
             let verification = validate_grounded_delivery(
                 db,
                 snapshot,
@@ -4227,6 +4949,54 @@ fn internal(
             }
             if !verification.failed_checks.is_empty() {
                 receipt["failed_checks"] = json!(verification.failed_checks);
+            }
+            let closing_outcome_ids: BTreeSet<String> = operations
+                .iter()
+                .filter(|op| {
+                    op.tool == "work.outcome"
+                        && matches!(
+                            op.input["state"].as_str(),
+                            Some("claimed_complete" | "withdrawn")
+                        )
+                })
+                .filter_map(|op| op.input["id"].as_str())
+                .filter_map(|raw_id| {
+                    let trimmed = raw_id.trim();
+                    let without_prefix = trimmed.strip_prefix("outcome:").unwrap_or(trimmed);
+                    let bare = match without_prefix.rsplit_once('@') {
+                        Some((head, rev))
+                            if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            head
+                        }
+                        _ => without_prefix,
+                    }
+                    .trim();
+                    (!bare.is_empty()).then(|| bare.to_owned())
+                })
+                .collect();
+            let your_open_outcomes: Vec<Value> = store::in_work(db, "outcome", work)?
+                .into_iter()
+                .filter(|rec| {
+                    rec.body["owner"] == *actor
+                        && super::handoff::unfinished(&rec.body)
+                        && !closing_outcome_ids.contains(&rec.reference.id)
+                })
+                .map(|rec| {
+                    json!({
+                        "reference": rec.reference.handle(),
+                        "id": rec.reference.id,
+                        "expected_revision": rec.reference.revision,
+                        "state": rec.body["state"],
+                        "description": rec.body["description"],
+                    })
+                })
+                .collect();
+            if !your_open_outcomes.is_empty() {
+                receipt["your_open_outcomes"] = json!(your_open_outcomes);
+                receipt["outcome_note"] = json!(
+                    "You still own unfinished outcome(s) in this activity. Close completed outcome(s) with work.outcome(id, expected_revision, state:\"claimed_complete\", remaining:[], artifacts:[...], evidence:[...]) or withdraw superseded ones."
+                );
             }
             Ok(receipt)
         }
@@ -4452,7 +5222,10 @@ fn switch_model(
             expected_model,
             reason,
         } => {
-            if expected_model != &persona.model || reason.trim().is_empty() {
+            let expected_norm = expected_model
+                .as_deref()
+                .map(|m| m.strip_prefix("object:").unwrap_or(m));
+            if expected_norm != persona.model.as_deref() || reason.trim().is_empty() {
                 return Err(failure("Activation needs the exact current model and a reason"));
             }
             let mut observed_candidates: Vec<&str> = snapshot
@@ -4648,7 +5421,12 @@ fn switch_model(
             if persona.model.as_deref() != Some(expected_norm) || reason.trim().is_empty() {
                 return Err(failure("rollback requires exact current model and reason"));
             }
-            check_references(db, evidence)?;
+            check_references_with_supplied(
+                db,
+                Some(snapshot.actor.as_str()),
+                evidence,
+                &snapshot.supplied_references,
+            )?;
             if !evidence
                 .iter()
                 .any(|r| r.starts_with("experience:") && super::development::observed(snapshot, r))
@@ -5374,6 +6152,357 @@ fn check_duplicate_user_reply(
     Ok(())
 }
 
+fn normalize_workspace_open_path(dir: Option<&Path>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = match dir {
+        Some(base) => Path::new(trimmed)
+            .strip_prefix(base)
+            .unwrap_or_else(|_| Path::new(trimmed)),
+        None => Path::new(trimmed),
+    };
+    stripped
+        .to_str()
+        .and_then(|s| super::workspace::normalize_relative_path(s).ok())
+        .unwrap_or_else(|| {
+            let mut s = stripped.to_string_lossy().into_owned();
+            while let Some(rest) = s.strip_prefix("./") {
+                s = rest.to_owned();
+            }
+            s
+        })
+}
+
+fn workspace_open_disk_path_missing(dir: &Path, norm_path: &str) -> bool {
+    let Ok(rel) = super::workspace::normalize_relative_path(norm_path) else {
+        return false;
+    };
+    match std::fs::symlink_metadata(dir.join(&rel)) {
+        Ok(_) => false,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn has_pending_workspace_write(db: &Connection, work: &str, norm_path: &str) -> Result<bool> {
+    if let Some(head) = store::get_workspace_file(db, norm_path)? {
+        if let Some(outbox_id) = head.outbox_id.as_deref() {
+            let active: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state IN ('pending','dispatched'))",
+                [outbox_id],
+                |r| r.get(0),
+            )?;
+            if active {
+                return Ok(true);
+            }
+        }
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT o.bytes FROM outbox x JOIN objects o ON o.digest = x.operation
+         WHERE x.work = ?1 AND x.state IN ('pending', 'dispatched')",
+    )?;
+    let mut rows = stmt.query([work])?;
+    while let Some(row) = rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        if let Ok(op) = serde_json::from_slice::<Operation>(&bytes) {
+            if op.tool == "workspace.write" {
+                if let Some(p) = op.input["path"].as_str() {
+                    if super::workspace::normalize_relative_path(p)
+                        .is_ok_and(|np| np == norm_path)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn extract_cannot_open_quoted_paths(error_text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let needle = "Cannot open \"";
+    let mut rest = error_text;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let mut out = String::new();
+        let mut chars = after.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        if closed && !out.is_empty() {
+            found.push(out);
+        }
+        rest = after;
+    }
+    found
+}
+
+fn new_events_has_failed_workspace_open(
+    data: &Value,
+    dir: Option<&Path>,
+    norm_path: &str,
+    raw_path: &str,
+) -> bool {
+    for ev in tray::new_events(data) {
+        if ev["kind"].as_str() != Some("tool_result")
+            || ev["body"]["tool"].as_str() != Some("workspace.open")
+        {
+            continue;
+        }
+        let res = &ev["supplied_result"];
+        if res.is_null() {
+            continue;
+        }
+        if let Some(missing) = res["missing_paths"].as_array() {
+            if missing.iter().filter_map(Value::as_str).any(|p| {
+                normalize_workspace_open_path(dir, p) == norm_path || p == norm_path || p == raw_path
+            }) {
+                return true;
+            }
+        }
+        if let Some(err) = res["error"].as_str() {
+            let quoted_matches = extract_cannot_open_quoted_paths(err)
+                .into_iter()
+                .any(|p| {
+                    normalize_workspace_open_path(dir, &p) == norm_path
+                        || p == norm_path
+                        || p == raw_path
+                });
+            if quoted_matches {
+                return true;
+            }
+            let mentions_not_found = err.contains("Cannot open")
+                || err.contains("NotFound")
+                || err.contains("No such file")
+                || err.contains("os error 2");
+            if mentions_not_found
+                && (err.contains(&format!("{norm_path:?}"))
+                    || err.contains(&format!("\"./{norm_path}\""))
+                    || err.contains(&format!("{raw_path:?}")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn guard_workspace_open(
+    db: &Connection,
+    snapshot: &Snapshot,
+    op: &Operation,
+    working_dir: Option<&Path>,
+    written_workspace_paths: &HashSet<String>,
+) -> Result<()> {
+    let open_req: super::workspace::open::Open = decode(&op.input)?;
+    if open_req.paths.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = working_dir.filter(|d| d.is_dir()) else {
+        return Ok(());
+    };
+    for source in &open_req.paths {
+        let raw_path = match source {
+            super::workspace::open::Source::File(p) => p.as_str(),
+            super::workspace::open::Source::Range { path, .. } => path.as_str(),
+        };
+        let norm_path = normalize_workspace_open_path(Some(dir), raw_path);
+        if norm_path.is_empty() {
+            continue;
+        }
+        if written_workspace_paths.contains(&norm_path)
+            || has_pending_workspace_write(db, &snapshot.work, &norm_path)?
+        {
+            continue;
+        }
+        if !workspace_open_disk_path_missing(dir, &norm_path) {
+            continue;
+        }
+        if let Some((handle, asset_path, owner)) =
+            super::workspace::open::find_active_studio_asset_by_path(
+                db,
+                &snapshot.work,
+                &norm_path,
+            )?
+        {
+            return Err(failure(format!(
+                "workspace.open({norm_path:?}) rejected: \"{asset_path}\" is not a host disk file — it is a virtual Studio library asset ({handle}, owner: {owner}) created by asset.save. Read it with asset.read({{\"reference\":\"{handle}\"}}) or add \"{handle}\" to next_context.references instead of workspace.open."
+            )));
+        }
+        if new_events_has_failed_workspace_open(&snapshot.data, Some(dir), &norm_path, raw_path) {
+            let diag = super::workspace::open::suggest_missing_path_diagnostics(
+                db,
+                &snapshot.work,
+                dir,
+                std::slice::from_ref(&norm_path),
+            );
+            return Err(failure(format!(
+                "Repeated workspace.open({norm_path:?}) rejected: that path already failed as missing on disk in new_events and still does not exist. {} Do not repeat failed workspace.open calls; call workspace.list({{\"directory\":\".\"}}) first or open an existing disk path.",
+                diag["message"].as_str().unwrap_or("")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_body_satisfies_request(
+    view: &Value,
+    req_start: Option<usize>,
+    req_end: Option<usize>,
+) -> Option<(usize, usize, usize)> {
+    use super::context::read_observations::{ByteView, ReadBody};
+    match ReadBody::from_result(view)? {
+        ReadBody::Record => {
+            if req_start.is_none() && req_end.is_none() {
+                let total = serde_json::to_string(&view["record"])
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                Some((total, 0, total))
+            } else {
+                None
+            }
+        }
+        ReadBody::Bytes {
+            view: ByteView::Text | ByteView::Image,
+            range,
+            total,
+        } => {
+            let s = usize::try_from(range.start).ok()?;
+            let e = usize::try_from(range.end).ok()?;
+            let total = usize::try_from(total).ok()?;
+            let raw_s = req_start.unwrap_or(0);
+            if req_end.is_some_and(|end| raw_s > end) {
+                return None;
+            }
+            let want_s = raw_s.min(total);
+            let want_e = req_end.unwrap_or(total).min(total);
+            if want_s <= want_e && want_s >= s && want_e <= e {
+                Some((total, s, e))
+            } else {
+                None
+            }
+        }
+        ReadBody::Bytes {
+            view: ByteView::NoText,
+            ..
+        } => None,
+    }
+}
+
+fn find_already_supplied_read(
+    data: &Value,
+    seen_in_this_turn: &[(String, String, Option<usize>, Option<usize>, Value)],
+    reference: &str,
+    req_start: Option<usize>,
+    req_end: Option<usize>,
+) -> Option<(String, usize, usize, usize)> {
+    // 1. tray_3_chosen_pages.selected_resources (exact reference match only;
+    //    never collapse asset:<id>@<rev> onto object:<sha256>).
+    for (idx, item) in tray::selected_resources(data).iter().enumerate() {
+        if item["reference"].as_str() != Some(reference) {
+            continue;
+        }
+        if let Some((total, s, e)) = read_body_satisfies_request(item, req_start, req_end) {
+            return Some((
+                format!("tray_3_chosen_pages.selected_resources[{idx}]"),
+                total,
+                s,
+                e,
+            ));
+        }
+    }
+
+    // 2. tray_2_commission.new_events (tool_result from asset.read / persona.read).
+    for (idx, ev) in tray::new_events(data).iter().enumerate() {
+        if ev["kind"].as_str() != Some("tool_result") {
+            continue;
+        }
+        if !matches!(
+            ev["body"]["tool"].as_str(),
+            Some("asset.read" | "persona.read")
+        ) {
+            continue;
+        }
+        let res = &ev["supplied_result"];
+        if res["reference"].as_str() != Some(reference) {
+            continue;
+        }
+        if let Some((total, s, e)) = read_body_satisfies_request(res, req_start, req_end) {
+            return Some((
+                format!("tray_2_commission.new_events[{idx}].supplied_result"),
+                total,
+                s,
+                e,
+            ));
+        }
+    }
+
+    // 3. Top-level work record when requesting the exact work handle without byte range.
+    if req_start.is_none()
+        && req_end.is_none()
+        && data["work"]["reference"].as_str() == Some(reference)
+        && data["work"]["record"].is_object()
+        && data["work"]["body_not_supplied"] != true
+    {
+        let total = serde_json::to_string(&data["work"]["record"])
+            .map(|s| s.len())
+            .unwrap_or(0);
+        return Some(("work.record".to_owned(), total, 0, total));
+    }
+
+    // 4. Earlier read executed in this same decision.
+    for (prev_op_id, prev_ref, prev_start, prev_end, prev_result) in seen_in_this_turn {
+        if prev_ref != reference {
+            continue;
+        }
+        if let Some((total, s, e)) = read_body_satisfies_request(prev_result, req_start, req_end) {
+            return Some((
+                format!("earlier operation {prev_op_id} in this decision"),
+                total,
+                s,
+                e,
+            ));
+        }
+        if *prev_start == req_start && *prev_end == req_end {
+            let total = prev_result["bytes"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            let s = req_start.unwrap_or(0).min(total);
+            let e = req_end.unwrap_or(total).min(total);
+            return Some((
+                format!("earlier operation {prev_op_id} in this decision"),
+                total,
+                s,
+                e,
+            ));
+        }
+    }
+
+    None
+}
+
 /// Read both authorities inside the same transaction that records their effects.
 /// Reopening an already adopted call returns its original choice.
 pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
@@ -5504,6 +6633,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
     })();
 
     // Phase 2 (`BEGIN IMMEDIATE`): re-verify invocation row atomically and commit effects.
+    let workspace_root = store.root.clone();
     let tx_result = store.transaction(|db| {
         let (work_tx, actor_tx, state_tx, source_tx, response_tx, receipt_tx): (
             String,
@@ -5538,7 +6668,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             return Err(failure("invocation record changed before adoption"));
         }
         if state_tx == "accepted" {
-            return Ok(retained);
+            return Ok((retained, None));
         }
         let adopt_now = now();
         let snapshot = &snapshot;
@@ -5615,8 +6745,23 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         }
         if decision.version!=5{return Err(failure("DecisionV5.version must be 5 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
-        check_references(db,&decision.work.evidence)?;
-        match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
+        let mut canonical_work_evidence = decision.work.evidence.clone();
+        for r in &mut canonical_work_evidence {
+            if let Some(full) = canonicalize_object_prefix(r, &snapshot.supplied_references) {
+                *r = full.to_owned();
+            }
+        }
+        check_references_with_supplied(
+            db,
+            persona.model.is_some().then_some(snapshot.actor.as_str()),
+            &canonical_work_evidence,
+            &snapshot.supplied_references,
+        )?;
+        if let Continuation::Ready { purpose } = &decision.continuation {
+            if purpose.trim().is_empty() {
+                return Err(failure("ready needs a purpose"));
+            }
+        }
         let is_social = work_record.body["kind"].as_str() == Some("social");
         let switching = !matches!(decision.next_model, NextModel::Preserve);
         let next_tools_set: BTreeSet<&str> = decision
@@ -5656,7 +6801,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     ));
                 } else {
                     return Err(failure(
-                        "Continuation 'ready' with zero operations, no reply, and unchanged context/tools would spin without progress. Wait with continuation {\"kind\":\"wait\",\"reason\":\"...\",\"wake_at_unix\":null,\"on_events\":[\"user_message\",\"peer_message\"]}, include a concrete work operation (e.g. web.search, workspace/asset craft), or choose an honest 'stop'.",
+                        "Continuation 'ready' with zero operations, no reply, and unchanged context/tools would spin without progress (working_note changes alone do not count as progress). Wait with continuation {\"kind\":\"wait\",\"reason\":\"...\",\"wake_at_unix\":null,\"on_events\":[\"user_message\",\"peer_message\",\"delivery\"]}, include a concrete work operation (e.g. web.search, workspace/asset craft), or choose an honest 'stop'.",
                     ));
                 }
             }
@@ -5683,20 +6828,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 stmt.query_row(params![snapshot.work, snapshot.actor], |r| r.get(0))?
             };
             if !has_pending_outbox {
-                let issues_claimed_complete_delivery = decision.operations.iter().any(|op| {
-                    op.tool == "result.deliver"
-                        && op.input["scope"].as_str() == Some("claimed_complete")
-                        && op.input["remaining"].as_array().is_none_or(|arr| {
-                            !arr.iter().any(|v| {
-                                v.as_str().is_some_and(|s| {
-                                    !matches!(
-                                        s.trim().to_ascii_lowercase().as_str(),
-                                        "" | "none" | "n/a" | "na" | "null" | "nothing" | "-"
-                                    )
-                                })
-                            })
-                        })
-                });
+                let issues_claimed_complete_delivery = decision
+                    .operations
+                    .iter()
+                    .any(|op| is_claimed_complete_delivery_op(&op.tool, &op.input));
                 if issues_claimed_complete_delivery {
                     // Rather than rolling back an entire valid asset.save + claimed_complete delivery,
                     // transition cleanly to waiting on operator/peer feedback after committing.
@@ -5736,57 +6871,35 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             ));
         }
         let mut auto_ready_purpose: Option<String> = None;
+        let mut strip_dead_workcell_wait_events = false;
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
-            let has_async_op = decision.operations.iter().any(|op| {
-                tools::is_external(&op.tool)
-                    || matches!(
-                        op.tool.as_str(),
-                        "workcell.dispatch"
-                            | "human.request"
-                            | "human.issue_packet"
-                            | "work.request"
-                    )
-            });
+            let has_async_op = decision
+                .operations
+                .iter()
+                .any(|op| is_async_wait_tool(&op.tool));
             let has_async_or_workcell_or_reply = decision.reply.is_some() || has_async_op;
+            let has_peer_message = decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "peer.message");
             let delivering_this_turn = decision
                 .operations
                 .iter()
                 .any(|op| op.tool == "result.deliver");
-            let has_internal_read_query = decision.operations.iter().any(|op| {
-                matches!(
-                    op.tool.as_str(),
-                    "asset.read"
-                        | "persona.read"
-                        | "asset.find"
-                        | "asset.search"
-                        | "asset.list"
-                        | "asset.history"
-                        | "asset.deliveries"
-                        | "asset.zip_members"
-                        | "asset.read_zip_text"
-                        | "tools.search"
-                        | "tools.describe"
-                        | "history.search"
-                        | "experience.search"
-                        | "work.outcomes"
-                        | "work.deliveries"
-                        | "work.briefs"
-                        | "work.agreements"
-                        | "work.handoffs"
-                        | "work.human_requests"
-                        | "result.reviews"
-                        | "workcell.status"
-                )
-            });
+            let has_internal_read_query = decision
+                .operations
+                .iter()
+                .any(|op| is_auto_ready_internal_query_tool(&op.tool));
             if !leaving_or_declining
                 && !is_social
                 && accepting_this_turn
                 && !has_async_or_workcell_or_reply
             {
-                auto_ready_purpose = Some("Start accepted task work immediately".to_owned());
+                auto_ready_purpose = Some(AUTO_READY_ACCEPT_PURPOSE.to_owned());
             } else if !leaving_or_declining
                 && has_internal_read_query
-                && !has_async_op
+                && !has_async_or_workcell_or_reply
+                && !has_peer_message
                 && !delivering_this_turn
             {
                 let has_live_pending_outbox: bool = db
@@ -5809,9 +6922,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     .unwrap_or(0)
                     != 0;
                 if !has_live_pending_outbox && !has_live_owned_workcell {
-                    auto_ready_purpose = Some(
-                        "Inspect returned internal read/query result and continue".to_owned(),
-                    );
+                    auto_ready_purpose = Some(AUTO_READY_INTERNAL_QUERY_PURPOSE.to_owned());
                 }
             }
             if auto_ready_purpose.is_none() {
@@ -5840,7 +6951,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 }
                 if on_events
                     .iter()
-                    .any(|e| matches!(e.as_str(), "delegated_task_completed" | "delegated_consultation"))
+                    .any(|e| is_dead_workcell_wait_event(e))
                     && !decision.operations.iter().any(|op| op.tool == "workcell.dispatch")
                     && !delivering_this_turn
                 {
@@ -5861,60 +6972,86 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         .unwrap_or(0)
                         != 0;
                     if !owns_live_workcell {
-                        let completed_task_info: Option<(String, Option<String>)> =
-                            rusqlite::OptionalExtension::optional(db.query_row(
-                                "SELECT task_id, result_digest FROM delegated_tasks
-                                 WHERE work=?1 AND actor=?2 AND status='completed'
-                                 ORDER BY updated DESC LIMIT 1",
-                                params![snapshot.work, snapshot.actor],
-                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-                            ))?;
-                        let actor_delivery_count: i64 = db
-                            .query_row(
-                                "SELECT COUNT(*) FROM events
-                                 WHERE work=?1 AND actor=?2 AND kind='delivery'",
-                                params![snapshot.work, snapshot.actor],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        if let Some((completed_tid, result_digest)) =
-                            completed_task_info.filter(|_| actor_delivery_count == 0)
-                        {
-                            let ref_hint = result_digest
-                                .as_deref()
-                                .map(|d| format!(" (result_reference: `object:{d}`)"))
-                                .unwrap_or_default();
-                            return Err(failure(format!(
-                                "Your delegated workcell `{completed_tid}` ALREADY completed{ref_hint}, and `delegated_task_completed` never wakes peers for other personas' tasks! You have 0 deliveries in this work — publish and deliver your result NOW in 1 turn via `asset.save` + `result.deliver` (citing `object:<result_digest>` in evidence) with continuation:\"wait\" (on_events:[\"user_message\",\"peer_message\"]) or \"stop\"."
-                            )));
+                        let has_other_valid_wake_event = on_events.iter().any(|e| {
+                            !is_dead_workcell_wait_event(e)
+                                && !e.trim().is_empty()
+                                && (e.starts_with('$')
+                                    || e.starts_with("human_request:")
+                                    || store::is_known_wait_event_filter(e))
+                        });
+                        if has_other_valid_wake_event {
+                            strip_dead_workcell_wait_events = true;
+                        } else {
+                            let completed_task_info: Option<(String, Option<String>)> =
+                                rusqlite::OptionalExtension::optional(db.query_row(
+                                    "SELECT task_id, result_digest FROM delegated_tasks
+                                     WHERE work=?1 AND actor=?2 AND status='completed'
+                                     ORDER BY updated DESC LIMIT 1",
+                                    params![snapshot.work, snapshot.actor],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                                ))?;
+                            let actor_delivery_count: i64 = db
+                                .query_row(
+                                    "SELECT COUNT(*) FROM events
+                                     WHERE work=?1 AND actor=?2 AND kind='delivery'",
+                                    params![snapshot.work, snapshot.actor],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            if let Some((completed_tid, result_digest)) =
+                                completed_task_info.filter(|_| actor_delivery_count == 0)
+                            {
+                                let ref_hint = result_digest
+                                    .as_deref()
+                                    .map(|d| format!(" (result_reference: `object:{d}`)"))
+                                    .unwrap_or_default();
+                                return Err(failure(format!(
+                                    "Your delegated workcell `{completed_tid}` ALREADY completed{ref_hint}, and `delegated_task_completed` never wakes peers for other personas' tasks! Publish your findings now via `asset.save` and either close your slice with `work.outcome(..., state:\"claimed_complete\", remaining:[])` + `peer.message` to coordinate with the team, or issue `result.deliver` (citing `object:<result_digest>` in evidence) with continuation:\"wait\" (on_events:[\"user_message\",\"peer_message\"]) or \"stop\"."
+                                )));
+                            }
+                            return Err(failure(
+                                "You currently own zero active delegated workcells (`delegated_task_completed` / `delegated_consultation` only wakes the task owner, and any rejected prior turn rolled back ALL its operations including `workcell.dispatch`). Call `workcell.dispatch` on an idle surface now, continue with continuation:\"ready\", or wait on `peer_message`/`delivery`/`room_update` instead.",
+                            ));
                         }
-                        return Err(failure(
-                            "You currently own zero active delegated workcells (`delegated_task_completed` / `delegated_consultation` only wakes the task owner, and any rejected prior turn rolled back ALL its operations including `workcell.dispatch`). Call `workcell.dispatch` on an idle surface now, continue with continuation:\"ready\", or wait on `peer_message`/`delivery`/`room_update` instead.",
-                        ));
                     }
                 }
+                let effective_on_events: Vec<String> = if strip_dead_workcell_wait_events {
+                    on_events
+                        .iter()
+                        .filter(|e| !is_dead_workcell_wait_event(e))
+                        .cloned()
+                        .collect()
+                } else {
+                    on_events.clone()
+                };
+                let is_noop_wait = decision.operations.is_empty();
+                let is_peer_message_only_wait =
+                    !is_noop_wait && decision.operations.iter().all(|op| op.tool == "peer.message");
                 if !is_social
                     && snapshot.model.is_some()
                     && part.accepted
-                    && decision.operations.is_empty()
                     && decision.reply.is_none()
                     && wake_at_unix.is_none()
                     && on_peer_settled.is_empty()
                     && on_peer_publication.is_empty()
-                    && !on_events.is_empty()
-                    && on_events.iter().all(|e| e == "user_message")
+                    && (is_noop_wait || is_peer_message_only_wait)
                 {
-                    let has_any_progress_or_pending: bool = db
+                    let actor_has_progress_or_pending: bool = db
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched'))
                                  OR EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))
                                  OR EXISTS(
                                      SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
-                                     WHERE h.kind IN ('asset', 'delivery', 'human_request')
+                                     WHERE h.kind IN ('outcome', 'asset', 'delivery', 'human_request')
                                        AND json_valid(CAST(o.bytes AS TEXT))
                                        AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
                                        AND (
+                                         h.kind != 'outcome'
+                                         OR COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.state'), '') NOT IN ('withdrawn', 'abandoned')
+                                       )
+                                       AND (
                                          json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?2
+                                         OR json_extract(CAST(o.bytes AS TEXT), '$.last_content_author') = ?2
                                          OR json_extract(CAST(o.bytes AS TEXT), '$.requester') = ?2
                                        )
                                  )",
@@ -5923,10 +7060,56 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         )
                         .unwrap_or(0)
                         != 0;
-                    if !has_any_progress_or_pending {
-                        return Err(failure(
-                            "Do not silently wait on user_message with reply: null and zero provisional work. Advance provisional work now (continuation: ready, workcell.dispatch, or external tools), or send a concise clarifying reply while continuing.",
-                        ));
+                    if !actor_has_progress_or_pending {
+                        let (
+                            work_outcomes_count,
+                            work_deliveries_count,
+                            work_active_workcells_count,
+                            unclaimed_open_human_requests_count,
+                        ): (i64, i64, i64, i64) = db
+                            .query_row(
+                                "SELECT
+                                     (SELECT COUNT(*) FROM heads h JOIN objects o ON o.digest = h.digest
+                                       WHERE h.kind = 'outcome'
+                                         AND json_valid(CAST(o.bytes AS TEXT))
+                                         AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                                         AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.state'), '') NOT IN ('withdrawn', 'abandoned')),
+                                     (SELECT COUNT(*) FROM heads h JOIN objects o ON o.digest = h.digest
+                                       WHERE h.kind = 'delivery'
+                                         AND json_valid(CAST(o.bytes AS TEXT))
+                                         AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1),
+                                     (SELECT COUNT(*) FROM delegated_tasks
+                                       WHERE work = ?1 AND status IN ('queued', 'running', 'waiting_consultation')),
+                                     (SELECT COUNT(*) FROM heads h JOIN objects o ON o.digest = h.digest
+                                       WHERE h.kind = 'human_request'
+                                         AND json_valid(CAST(o.bytes AS TEXT))
+                                         AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                                         AND json_extract(CAST(o.bytes AS TEXT), '$.state') = 'open'
+                                         AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.claimed_by'), '') = '')",
+                                params![snapshot.work],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .unwrap_or((0, 0, 0, 0));
+                        if is_noop_wait
+                            && ((!effective_on_events.is_empty()
+                                && effective_on_events.iter().all(|e| e == "user_message"))
+                                || work_outcomes_count == 0
+                                || work_deliveries_count == 0
+                                || unclaimed_open_human_requests_count > 0)
+                        {
+                            return Err(failure(
+                                "Do not silently wait with zero operations, reply: null, and zero progress while work remains unclaimed or undelivered. Claim ONE distinct slice now via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"remaining\":[\"...\"]}) and continue with continuation:{\"kind\":\"ready\",\"purpose\":\"...\"} (or dispatch an idle workcell via workcell.dispatch and wait on [\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]); you may include peer.message in the same turn without waiting for permission.",
+                            ));
+                        }
+                        if is_peer_message_only_wait
+                            && work_outcomes_count == 0
+                            && work_deliveries_count == 0
+                            && work_active_workcells_count == 0
+                        {
+                            return Err(failure(
+                                "Do not wait passively after sending only peer.message while the activity has zero claimed outcomes, zero deliveries, and zero active workcells. Claim ONE distinct slice now via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"remaining\":[\"...\"]}) and continue with continuation:{\"kind\":\"ready\",\"purpose\":\"...\"} (or dispatch an idle workcell via workcell.dispatch and wait on [\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]); you can include your peer.message in the same turn without waiting for permission.",
+                            ));
+                        }
                     }
                 }
                 if let Some(t) = *wake_at_unix {
@@ -5942,18 +7125,20 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         )));
                     }
                 }
-                super::peer_wait::validate_with_ops_at(
+                super::peer_wait::validate_with_ops_context(
                     db,
                     snapshot,
                     on_peer_settled,
                     on_peer_publication,
                     *wake_at_unix,
-                    on_events,
+                    &effective_on_events,
                     &decision.operations,
                     adopt_now,
+                    is_social,
+                    decision.reply.is_some(),
                 )?;
-                if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
-                for trigger in on_events {
+                if effective_on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
+                for trigger in &effective_on_events {
                     if let Some(alias) = trigger.strip_prefix('$') {
                         if !decision.operations.iter().any(|op| {
                             matches!(op.tool.as_str(), "human.request" | "human.issue_packet")
@@ -6163,6 +7348,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             ));
         }
         let mut aliases=BTreeMap::new();
+        let mut written_workspace_paths: HashSet<String> = HashSet::new();
+        let mut seen_reads_this_turn: Vec<(String, String, Option<usize>, Option<usize>, Value)> =
+            Vec::new();
         for &orig_ordinal in &execution_order {
             let raw = &decision.operations[orig_ordinal];
             let mut op=raw.clone();
@@ -6178,6 +7366,18 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
             if tools::is_external(&op.tool) {
                 validate_external(db,&persona,&op)?;
+                if snapshot.model.is_some()
+                    && !tray::has_context_recovery(&snapshot.data)
+                    && op.tool == "workspace.open"
+                {
+                    guard_workspace_open(
+                        db,
+                        snapshot,
+                        &op,
+                        working_dir.as_deref(),
+                        &written_workspace_paths,
+                    )?;
+                }
                 let effect_id = id("effect")?;
                 let ws_claim = prepare_workspace_file_claim(
                     db,
@@ -6194,9 +7394,52 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 if let Some(head) = ws_claim {
                     store::upsert_workspace_file(db, &head)?;
                 }
+                if op.tool == "workspace.write" {
+                    if let Some(path) = op.input["path"].as_str() {
+                        let norm = normalize_workspace_open_path(working_dir.as_deref(), path);
+                        if !norm.is_empty() {
+                            written_workspace_paths.insert(norm);
+                        }
+                    }
+                }
             }else{
+                if snapshot.model.is_some()
+                    && !tray::has_context_recovery(&snapshot.data)
+                    && matches!(op.tool.as_str(), "asset.read" | "persona.read")
+                {
+                    let read_req: tools::Read = decode(&op.input)?;
+                    if let Some((location, total, s, e)) = find_already_supplied_read(
+                        &snapshot.data,
+                        &seen_reads_this_turn,
+                        &read_req.reference,
+                        read_req.start,
+                        read_req.end,
+                    ) {
+                        return Err(failure(format!(
+                            "Redundant {}({:?}): exact content ({total} B, range {s}..{e}) is ALREADY supplied in full in this snapshot at {location}. Read it directly from there instead of re-calling {}; to keep it pinned across future turns, add {:?} to next_context.references.",
+                            op.tool, read_req.reference, op.tool, read_req.reference
+                        )));
+                    }
+                }
                 let result=internal(db,snapshot,&mut persona,&mut part,&op,&decision.operations,preloaded_grounded_urls.as_ref())
-                    .map_err(|error|failure(format!("Operation {} ({}): {error}",op.id,op.tool)))?;
+                    .map_err(|error| {
+                        if error.downcast_ref::<ConcurrentDeliveryConflict>().is_some() {
+                            error
+                        } else {
+                            failure(format!("Operation {} ({}): {error}", op.id, op.tool))
+                        }
+                    })?;
+                if matches!(op.tool.as_str(), "asset.read" | "persona.read") {
+                    if let Ok(read_req) = decode::<tools::Read>(&op.input) {
+                        seen_reads_this_turn.push((
+                            op.id.clone(),
+                            read_req.reference,
+                            read_req.start,
+                            read_req.end,
+                            result.clone(),
+                        ));
+                    }
+                }
                 if returns_alias(&op.tool) {if let Some(r)=result["reference"].as_str(){aliases.insert(op.id.clone(),r.to_owned());}}
                 let digest=store::put(db,&result)?;
                 store::event(db,&snapshot.work,&snapshot.actor,&snapshot.actor,"tool_result",&json!({"operation":op.id,"tool":op.tool,"result":format!("object:{digest}"),"context":"complete","bootstrap":snapshot.model.is_none()}),Some(&snapshot.invocation))?;
@@ -6205,6 +7448,17 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         let prior_eval = part.last_evaluation.clone();
         let prior_use = part.appraisal_use.clone();
         part.appraisal_use = super::character::select_appraisal(db, snapshot, &persona, &mut part, decision)?;
+        let prior_epoch_for_vault = persona.epoch;
+        let prior_numerical_digest = if switching && persona.model.is_some() {
+            let contract = FeatureContract::standard();
+            persona
+                .model
+                .as_deref()
+                .and_then(|digest| store::object::<ModelPackage>(db, digest).ok())
+                .and_then(|pkg| pkg.numerical_digest(&contract).ok())
+        } else {
+            None
+        };
         switch_model(
             db,
             snapshot,
@@ -6214,6 +7468,38 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             prior_eval.as_deref(),
             prior_use.as_ref(),
         )?;
+        let vault_export = if switching && persona.epoch >= 1 {
+            persona
+                .model
+                .as_deref()
+                .and_then(|digest| store::object::<ModelPackage>(db, digest).ok())
+                .map(|package| {
+                    let (transition, reason) = match &decision.next_model {
+                        NextModel::Activate { reason, .. } => (
+                            if prior_epoch_for_vault == 0 {
+                                "initial_activation".to_owned()
+                            } else {
+                                "activation".to_owned()
+                            },
+                            Some(reason.clone()),
+                        ),
+                        NextModel::Rollback { reason, .. } => {
+                            ("rollback".to_owned(), Some(reason.clone()))
+                        }
+                        NextModel::Preserve => ("preserve".to_owned(), None),
+                    };
+                    super::vault::VaultAdoptionExport {
+                        persona: persona.clone(),
+                        package,
+                        prior_numerical_digest,
+                        transition,
+                        reason,
+                        workspace_root: workspace_root.clone(),
+                    }
+                })
+        } else {
+            None
+        };
         let initial_activation = snapshot.model.is_none() && persona.model.is_some();
         let prior_context = std::mem::take(&mut part.context);
         if !initial_activation {
@@ -6231,22 +7517,51 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 }
             }
             resolve_with_diagnostics(&mut refs, &context_aliases, &decision.operations, None)?;
+            const NEXT_CONTEXT_REFERENCE_HINT: &str = "next_context.references pins plain \"kind:id@rev\" (or \"object:<sha256>\") strings, or byte ranges {\"reference\":\"...\",\"start\":0,\"end\":4000}; {\"reference\":\"experience:call-...\",\"considered\":\"experience:event-N@1\"} is ONLY for recalling a previously considered snippet on an earlier decision.";
             let mut requested_context: Vec<ContextResource> = decode(&refs)?;
-            for selection in &mut requested_context {
+            for (idx, selection) in requested_context.iter_mut().enumerate() {
+                match selection {
+                    ContextResource::Full(reference)
+                    | ContextResource::Excerpt { reference, .. }
+                    | ContextResource::Considered { reference, .. } => {
+                        if let Some(full) =
+                            canonicalize_object_prefix(reference, &snapshot.supplied_references)
+                        {
+                            *reference = full.to_owned();
+                        }
+                    }
+                }
                 if let ContextResource::Considered { reference, considered } = selection {
                     if snapshot.model.is_none() {
-                        return Err(failure("Recalling a considered experience requires an ordinary decision"));
+                        return Err(failure(format!(
+                            "Invalid next_context.references[{idx}]: Recalling a considered experience requires an ordinary decision. {NEXT_CONTEXT_REFERENCE_HINT}"
+                        )));
                     }
                     if reference == "this_decision" || reference == &format!("experience:{call}@1") {
                         *reference = super::experience::recall::current(
                             snapshot,
                             decision.maintenance.considered_experience(),
                             considered,
-                        )?;
+                        )
+                        .map_err(|err| {
+                            failure(format!(
+                                "Invalid next_context.references[{idx}]: {err}. {NEXT_CONTEXT_REFERENCE_HINT}"
+                            ))
+                        })?;
                         continue;
                     }
                 }
-                context::read_selection(db, &snapshot.actor, selection)?;
+                context::read_selection(db, &snapshot.actor, selection).map_err(|err| {
+                    let hint = closest_object_hint(
+                        db,
+                        persona.model.is_some().then_some(snapshot.actor.as_str()),
+                        selection.reference(),
+                        &snapshot.supplied_references,
+                    );
+                    failure(format!(
+                        "Invalid next_context.references[{idx}]: {err}.{hint} {NEXT_CONTEXT_REFERENCE_HINT}"
+                    ))
+                })?;
             }
             part.context = preserve_context_order(&prior_context, &requested_context);
             pre_next_tools_result?;
@@ -6265,10 +7580,19 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             }
         }
         part.cursor=snapshot.cursor;part.turn=part.turn.checked_add(1).ok_or_else(||failure("turn overflow"))?;
-        part.continuation = if auto_wait_after_claimed_complete {
+        let has_open_owned_outcome = if auto_wait_after_claimed_complete {
+            store::in_work(db, "outcome", &snapshot.work)?
+                .into_iter()
+                .any(|rec| {
+                    rec.body["owner"] == snapshot.actor && super::handoff::unfinished(&rec.body)
+                })
+        } else {
+            false
+        };
+        part.continuation = if auto_wait_after_claimed_complete && !has_open_owned_outcome {
             let reason = match &decision.continuation {
                 Continuation::Ready { purpose } if !purpose.trim().is_empty() => purpose.clone(),
-                _ => "Awaiting user or peer feedback on claimed_complete delivery".to_owned(),
+                _ => AUTO_WAIT_CLAIMED_COMPLETE_FALLBACK_REASON.to_owned(),
             };
             Continuation::Wait {
                 reason,
@@ -6280,9 +7604,30 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         } else if let Some(purpose) = auto_ready_purpose {
             Continuation::Ready { purpose }
         } else {
-            decision.continuation.clone()
+            let mut cont = decision.continuation.clone();
+            match &mut cont {
+                Continuation::Wait {
+                    reason, on_events, ..
+                } => {
+                    if reason.trim().is_empty() {
+                        *reason = decision.work.reason.clone();
+                    }
+                    if strip_dead_workcell_wait_events {
+                        on_events.retain(|e| !is_dead_workcell_wait_event(e));
+                    }
+                }
+                Continuation::Stop { reason } => {
+                    if reason.trim().is_empty() {
+                        *reason = decision.work.reason.clone();
+                    }
+                }
+                Continuation::Ready { .. } => {}
+            }
+            cont
         };
-        part.last_judgment=Some(decision.work.clone());
+        let mut judgment = decision.work.clone();
+        judgment.evidence = canonical_work_evidence;
+        part.last_judgment = Some(judgment);
         part.peer_request_cursors = match &mut part.continuation {
             Continuation::Wait { on_events, .. } => super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?,
             _ => BTreeMap::new(),
@@ -6345,11 +7690,14 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 "first_event_exclusive":first_event_exclusive,"last_event":last_event,"response":format!("object:{response}")}),Some(call))?;
         }
         db.execute("UPDATE invocations SET state='accepted',updated=?2 WHERE id=?1",params![snapshot.invocation,adopt_now])?;
-        Ok(retained)
+        Ok((retained, vault_export))
     });
     match tx_result {
-        Ok(retained) => {
+        Ok((retained, vault_export)) => {
             super::workcell::flush_staged_workcell_effects(store, call);
+            if let Some(export) = vault_export {
+                let _ = super::vault::save_adopted_persona(&export);
+            }
             Ok(retained)
         }
         Err(err) => {
@@ -6528,4 +7876,1610 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
         _ => return Err(failure("unknown external tool")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_direct_settings() -> crate::provider::DirectSettings {
+        crate::provider::DirectSettings {
+            mode: crate::provider::AccessMode::PlatformApiKey,
+            model: "gpt-5.4".to_owned(),
+            effort: "medium".to_owned(),
+            max_output_tokens: None,
+            endpoint_url: None,
+            custom_headers: BTreeMap::new(),
+            acp_agent: None,
+            credentials: crate::provider::CredentialReference::ApiKey {
+                key_env: crate::provider::SecretReference {
+                    env: "OPENAI_API_KEY".to_owned(),
+                },
+                account_env: crate::provider::SecretReference {
+                    env: "OPENAI_ACCOUNT".to_owned(),
+                },
+            },
+            evidence: crate::provider::CapabilityEvidence {
+                mode: crate::provider::AccessMode::PlatformApiKey,
+                model: "gpt-5.4".to_owned(),
+                efforts: BTreeSet::new(),
+                account_env: crate::provider::AccountBindingReference::Environment(
+                    crate::provider::SecretReference {
+                        env: "OPENAI_ACCOUNT".to_owned(),
+                    },
+                ),
+                account_sha256: "0".repeat(64),
+                transport_profile: "platform_responses_v9".to_owned(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        }
+    }
+
+    fn test_persona(id: &str, label: &str) -> Persona {
+        Persona {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            seed: "Methodical collaborator".to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some("object:model-active".to_owned()),
+            epoch: 1,
+            lifecycle: "active".to_owned(),
+            provider: test_direct_settings(),
+        }
+    }
+
+    fn test_participation(persona: &str, continuation: Continuation) -> Participation {
+        Participation {
+            persona: persona.to_owned(),
+            work: "w1".to_owned(),
+            accepted: true,
+            declined: false,
+            departure: None,
+            closed_by_activity: None,
+            continuation,
+            peer_request_cursors: BTreeMap::new(),
+            peer_publication_bases: BTreeMap::new(),
+            pending_resume: None,
+            cursor: 0,
+            turn: 1,
+            context: Vec::new(),
+            tools: Vec::new(),
+            last_judgment: None,
+            last_evaluation: None,
+            appraisal_use: None,
+        }
+    }
+
+    fn setup_adopt_store(
+        dir: &Path,
+        is_social: bool,
+        extra: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Store {
+        store::Store::create(dir, |tx| {
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({"working_directory": dir.to_string_lossy()}),
+                None,
+            )?;
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({
+                    "id": "w1",
+                    "phase": "open",
+                    "kind": if is_social { "social" } else { "task" }
+                }),
+                None,
+            )?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                0,
+                &test_participation(
+                    "alice",
+                    Continuation::Ready {
+                        purpose: "work".to_owned(),
+                    },
+                ),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w1/bob",
+                0,
+                &test_participation(
+                    "bob",
+                    Continuation::Ready {
+                        purpose: "peer work".to_owned(),
+                    },
+                ),
+                None,
+            )?;
+            extra(tx)?;
+            Ok(())
+        })
+        .expect("create adopt test store")
+    }
+
+    fn stage_decision_with_references(
+        store: &mut Store,
+        dir: &Path,
+        call: &str,
+        data_extra: Value,
+        operations: Value,
+        references: Value,
+        continuation: Value,
+        reply: Option<&str>,
+    ) {
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE invocations SET state='rejected'
+                     WHERE actor='alice' AND state IN ('prepared','dispatched','responded')",
+                    [],
+                )?;
+                let persona_rec = store::required(tx, "persona", "alice")?;
+                let part_rec = store::required(tx, "participation", "w1/alice")?;
+                let work_rec = store::required(tx, "work", "w1")?;
+                let control_versions = store::control_versions(tx, "w1", "alice")?;
+
+                let mut data = json!({
+                    "now_unix": 1_000,
+                    "control_versions": control_versions,
+                    "host_working_directory": dir.to_string_lossy(),
+                    "work": {
+                        "reference": work_rec.reference.handle(),
+                        "record": work_rec.body,
+                    },
+                    "tray_2_commission": {
+                        "new_events": [],
+                        "peers": [],
+                    },
+                    "tray_3_chosen_pages": {
+                        "selected_resources": [],
+                    },
+                    "tray_4_receipt": {},
+                });
+                if let (Some(base_obj), Some(extra_obj)) =
+                    (data.as_object_mut(), data_extra.as_object())
+                {
+                    for (k, v) in extra_obj {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+                let snapshot = Snapshot {
+                    contract_object: "object:contract".to_owned(),
+                    invocation: call.to_owned(),
+                    persona_revision: persona_rec.reference.revision,
+                    participation_revision: part_rec.reference.revision,
+                    work: "w1".to_owned(),
+                    actor: "alice".to_owned(),
+                    epoch: 1,
+                    model: Some("object:model-active".to_owned()),
+                    cursor: 0,
+                    observation_through: 0,
+                    work_delivery_head: None,
+                    data,
+                    data_order: Vec::new(),
+                    nested_data_order: BTreeMap::new(),
+                    supplied_references: Vec::new(),
+                    tool_names: Vec::new(),
+                    image_blobs: Vec::new(),
+                };
+                let decision_json = json!({
+                    "version": 5,
+                    "invocation": call,
+                    "work": {
+                        "status": "ongoing",
+                        "reason": "Working on activity",
+                        "evidence": [],
+                        "remaining": ["finish slice"],
+                    },
+                    "operations": operations,
+                    "maintenance": {"kind": "no_change"},
+                    "next_model": {"kind": "preserve"},
+                    "next_context": {
+                        "appraisal": {"kind": "keep"},
+                        "references": references,
+                        "tools": [],
+                        "working_note": "test note",
+                    },
+                    "continuation": continuation,
+                    "reply": reply,
+                    "reply_to": null,
+                });
+                let snap_digest = store::put(tx, &snapshot)?;
+                let resp_digest = store::put(tx, &decision_json)?;
+                let receipt_digest = store::put(tx, &json!({}))?;
+                tx.execute(
+                    "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                     VALUES(?1,'w1','alice','responded',?2,?3,?4,1000,1000)",
+                    params![call, snap_digest, resp_digest, receipt_digest],
+                )?;
+                store::write(
+                    tx,
+                    "provider_completion",
+                    call,
+                    0,
+                    &json!({
+                        "actor": "alice",
+                        "work": "w1",
+                        "invocation": call,
+                        "response": format!("object:{resp_digest}"),
+                        "snapshot": format!("object:{snap_digest}"),
+                        "receipt": format!("object:{receipt_digest}"),
+                        "disposition": "responded",
+                    }),
+                    Some(call),
+                )?;
+                Ok(())
+            })
+            .expect("stage decision");
+    }
+
+    fn stage_decision(
+        store: &mut Store,
+        dir: &Path,
+        call: &str,
+        data_extra: Value,
+        operations: Value,
+        continuation: Value,
+        reply: Option<&str>,
+    ) {
+        stage_decision_with_references(
+            store,
+            dir,
+            call,
+            data_extra,
+            operations,
+            json!([]),
+            continuation,
+            reply,
+        );
+    }
+
+    #[test]
+    fn asset_save_returns_studio_library_storage_and_read_via_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-save-1",
+            json!({}),
+            json!([{
+                "id": "a1",
+                "tool": "asset.save",
+                "input": {
+                    "path": "notes/findings.md",
+                    "base": null,
+                    "text": "Verified observation",
+                    "cues": ["findings"]
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        adopt(&mut store, "call-save-1").expect("asset.save should adopt");
+
+        let result_digest: String = store
+            .db
+            .query_row(
+                "SELECT digest FROM events WHERE work='w1' AND kind='tool_result' AND invocation='call-save-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("tool_result event");
+        let event_body: Value = store::object(&store.db, &result_digest).expect("event body");
+        let result_ref = event_body["result"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("object:"))
+            .expect("result object ref");
+        let tool_res: Value = store::object(&store.db, result_ref).expect("tool_result payload");
+        let handle = tool_res["reference"].as_str().expect("asset handle");
+        assert!(handle.starts_with("asset:"));
+        assert_eq!(tool_res["host_file_written"], json!(false));
+        assert_eq!(tool_res["storage"], json!("studio_asset_library"));
+        assert_eq!(tool_res["read_via"], json!(format!("asset.read(\"{handle}\")")));
+        assert_eq!(tool_res["bytes"], json!("Verified observation".len()));
+        assert!(tool_res["blob"].is_string());
+    }
+
+    #[test]
+    fn workspace_open_rejects_active_virtual_studio_asset_and_allows_same_turn_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            let blob = store::put_bytes(tx, "text/plain; charset=utf-8", b"virtual index")?;
+            store::write(
+                tx,
+                "asset",
+                "asset-449a2f3c7bbf",
+                0,
+                &json!({
+                    "work": "w1",
+                    "path": "cache/github_field_lean_index.md",
+                    "owner": "repro_auditor",
+                    "last_content_author": "repro_auditor",
+                    "blob": blob,
+                    "cues": ["index"],
+                    "qualifications": [],
+                    "retired": false,
+                    "deleted": false
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-open-asset-1",
+            json!({}),
+            json!([{
+                "id": "o1",
+                "tool": "workspace.open",
+                "input": {"paths": ["./cache/github_field_lean_index.md"]}
+            }]),
+            json!({"kind": "ready", "purpose": "inspect"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-open-asset-1")
+            .expect_err("workspace.open on virtual Studio asset must be rejected")
+            .to_string();
+        assert!(err.contains("asset:asset-449a2f3c7bbf@1"), "got: {err}");
+        assert!(err.contains("repro_auditor"), "got: {err}");
+        assert!(err.contains("asset.read"), "got: {err}");
+
+        // Same-turn workspace.write("x") + workspace.open(["x"]) must never be blocked.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-write-then-open",
+            json!({}),
+            json!([
+                {
+                    "id": "w1",
+                    "tool": "workspace.write",
+                    "input": {
+                        "path": "notes/fresh.md",
+                        "text": "hello disk",
+                        "overwrite": false,
+                        "expected_sha256": null
+                    }
+                },
+                {
+                    "id": "o1",
+                    "tool": "workspace.open",
+                    "input": {"paths": ["notes/fresh.md"]}
+                }
+            ]),
+            json!({"kind": "ready", "purpose": "read newly written file"}),
+            None,
+        );
+        adopt(&mut store, "call-write-then-open")
+            .expect("same-turn workspace.write + workspace.open must be allowed");
+    }
+
+    #[test]
+    fn workspace_open_rejects_repeated_not_found_from_new_events_with_disk_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("reports")).expect("mkdir reports");
+        std::fs::write(dir.path().join("reports/existing.md"), "real disk file")
+            .expect("write existing file");
+
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+        let failed_events = json!({
+            "tray_2_commission": {
+                "new_events": [{
+                    "kind": "tool_result",
+                    "body": {"tool": "workspace.open", "operation": "o0"},
+                    "supplied_result": {
+                        "error": "Cannot open \"reports/missing.md\": No such file or directory (os error 2); previous selection retained",
+                        "success": false,
+                        "missing_paths": ["reports/missing.md"]
+                    }
+                }],
+                "peers": []
+            }
+        });
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-repeat-not-found",
+            failed_events,
+            json!([{
+                "id": "o1",
+                "tool": "workspace.open",
+                "input": {"paths": [{"path": "./reports/missing.md", "start": 0, "end": 50}]}
+            }]),
+            json!({"kind": "ready", "purpose": "retry missing path"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-repeat-not-found")
+            .expect_err("repeated missing workspace.open must be rejected")
+            .to_string();
+        assert!(err.contains("Repeated workspace.open"), "got: {err}");
+        assert!(err.contains("workspace.list"), "got: {err}");
+        assert!(
+            err.contains("reports/existing.md") || err.contains("existing.md"),
+            "expected disk hint in error, got: {err}"
+        );
+
+        // Close-all `paths: []` is always allowed even after a prior NotFound failure.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-close-all",
+            json!({}),
+            json!([{
+                "id": "o2",
+                "tool": "workspace.open",
+                "input": {"paths": []}
+            }]),
+            json!({"kind": "ready", "purpose": "close open files"}),
+            None,
+        );
+        adopt(&mut store, "call-close-all").expect("workspace.open(paths: []) must succeed");
+    }
+
+    #[test]
+    fn redundant_asset_read_rejected_when_supplied_but_allows_expanded_range_and_omitted_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut blob_digest = String::new();
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            let blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"0123456789abcdefghij",
+            )?;
+            blob_digest = blob.clone();
+            store::write(
+                tx,
+                "asset",
+                "asset-aabbccddeeff",
+                0,
+                &json!({
+                    "work": "w1",
+                    "path": "cache/notes.md",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "blob": blob,
+                    "cues": ["notes"],
+                    "qualifications": [],
+                    "retired": false,
+                    "deleted": false
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+
+        let asset_ref = "asset:asset-aabbccddeeff@1";
+        let full_asset_view =
+            context::read_for(&store.db, Some("alice"), asset_ref, None, None).expect("full read");
+        let partial_asset_view =
+            context::read_for(&store.db, Some("alice"), asset_ref, Some(0), Some(5))
+                .expect("partial read");
+        let raw_object_ref = format!("object:{blob_digest}");
+        let raw_object_view =
+            context::read_for(&store.db, Some("alice"), &raw_object_ref, None, None)
+                .expect("raw object read");
+
+        // 1. Full body already in selected_resources -> rejected.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-dup-selected",
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [full_asset_view.clone()]
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref}
+            }]),
+            json!({"kind": "ready", "purpose": "re-read"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-dup-selected")
+            .expect_err("redundant asset.read from selected_resources must be rejected")
+            .to_string();
+        assert!(err.contains("Redundant asset.read"), "got: {err}");
+        assert!(
+            err.contains("tray_3_chosen_pages.selected_resources[0]"),
+            "got: {err}"
+        );
+
+        // 2. Full body already in new_events -> rejected.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-dup-events",
+            json!({
+                "tray_2_commission": {
+                    "new_events": [{
+                        "kind": "tool_result",
+                        "body": {"tool": "asset.read", "operation": "r0"},
+                        "supplied_result": full_asset_view
+                    }],
+                    "peers": []
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref, "start": 2, "end": 10}
+            }]),
+            json!({"kind": "ready", "purpose": "re-read subrange"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-dup-events")
+            .expect_err("redundant asset.read subrange from new_events must be rejected")
+            .to_string();
+        assert!(err.contains("Redundant asset.read"), "got: {err}");
+        assert!(
+            err.contains("tray_2_commission.new_events[0].supplied_result"),
+            "got: {err}"
+        );
+
+        // 3. Partial slice supplied (0..5 of 20 B) -> expanding to full range is ALLOWED.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-expand-range",
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [partial_asset_view]
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref, "start": 0, "end": 20}
+            }]),
+            json!({"kind": "ready", "purpose": "expand partial slice"}),
+            None,
+        );
+        adopt(&mut store, "call-expand-range").expect("expanding partial slice must be allowed");
+
+        // 4. body_not_supplied: true stub -> reading full body is ALLOWED.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-omitted-body",
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [{
+                        "reference": asset_ref,
+                        "bytes": 20,
+                        "body_not_supplied": true
+                    }]
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref}
+            }]),
+            json!({"kind": "ready", "purpose": "read omitted body"}),
+            None,
+        );
+        adopt(&mut store, "call-omitted-body")
+            .expect("asset.read on body_not_supplied stub must be allowed");
+
+        // 5. Raw object:<sha256> supplied must NEVER block reading asset:<id>@<rev>.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-asset-vs-object",
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [raw_object_view]
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref}
+            }]),
+            json!({"kind": "ready", "purpose": "read asset metadata and warnings"}),
+            None,
+        );
+        adopt(&mut store, "call-asset-vs-object")
+            .expect("object:<sha256> must not collapse onto asset:<id>@<rev>");
+    }
+
+    #[test]
+    fn zero_progress_noop_wait_rejected_even_with_peer_message_and_allowed_after_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-noop-wait",
+            json!({}),
+            json!([]),
+            json!({
+                "kind": "wait",
+                "reason": "waiting on user or peer",
+                "wake_at_unix": null,
+                "on_events": ["user_message", "peer_message"]
+            }),
+            None,
+        );
+        let err = adopt(&mut store, "call-noop-wait")
+            .expect_err("zero-progress noop wait must be rejected")
+            .to_string();
+        assert!(err.contains("work.outcome"), "got: {err}");
+        assert!(err.contains("continuation:{\"kind\":\"ready\""), "got: {err}");
+
+        // Once Alice owns a non-abandoned outcome (and Bob is ready), waiting on peer/user events is allowed.
+        store
+            .transaction(|tx| {
+                store::write(
+                    tx,
+                    "outcome",
+                    "outcome-111111111111",
+                    0,
+                    &json!({
+                        "work": "w1",
+                        "owner": "alice",
+                        "description": "Audit slice",
+                        "state": "open",
+                        "artifacts": [],
+                        "evidence": [],
+                        "remaining": ["complete check"]
+                    }),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("insert alice outcome");
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-wait-with-outcome",
+            json!({}),
+            json!([]),
+            json!({
+                "kind": "wait",
+                "reason": "staying reachable for peer",
+                "wake_at_unix": null,
+                "on_events": ["user_message", "peer_message"]
+            }),
+            None,
+        );
+        adopt(&mut store, "call-wait-with-outcome")
+            .expect("wait after owning an active outcome should succeed");
+    }
+
+    #[test]
+    fn zero_progress_peer_message_only_wait_rejected_when_work_has_zero_outcomes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-peer-msg-wait",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "bob",
+                    "text": "Should I start on slice A?",
+                    "references": []
+                }
+            }]),
+            json!({
+                "kind": "wait",
+                "reason": "waiting for bob's reply",
+                "wake_at_unix": null,
+                "on_events": ["user_message", "peer_message"]
+            }),
+            None,
+        );
+        let err = adopt(&mut store, "call-peer-msg-wait")
+            .expect_err("passive peer.message-only wait with zero work outcomes must be rejected")
+            .to_string();
+        assert!(err.contains("work.outcome"), "got: {err}");
+        assert!(err.contains("peer.message"), "got: {err}");
+
+        // Once the activity has an outcome (e.g. claimed by bob), sending peer.message + wait is not blocked by Guard B.
+        store
+            .transaction(|tx| {
+                store::write(
+                    tx,
+                    "outcome",
+                    "outcome-222222222222",
+                    0,
+                    &json!({
+                        "work": "w1",
+                        "owner": "bob",
+                        "description": "Primary build slice",
+                        "state": "open",
+                        "artifacts": [],
+                        "evidence": [],
+                        "remaining": ["build"]
+                    }),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("insert bob outcome");
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-peer-msg-wait-after-outcome",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "bob",
+                    "text": "Coordinating on your build slice.",
+                    "references": []
+                }
+            }]),
+            json!({
+                "kind": "wait",
+                "reason": "awaiting bob coordination",
+                "wake_at_unix": null,
+                "on_events": ["user_message", "peer_message"]
+            }),
+            None,
+        );
+        adopt(&mut store, "call-peer-msg-wait-after-outcome")
+            .expect("peer.message + wait when work already has an active outcome should succeed");
+    }
+
+    #[test]
+    fn peer_message_recipient_diagnostics_distinguish_human_requester_and_allow_participating_persona()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                1,
+                &json!({
+                    "id": "w1",
+                    "phase": "open",
+                    "kind": "task",
+                    "requester": "dev"
+                }),
+                None,
+            )?;
+            // Carol exists in the workspace but is not participating in w1.
+            store::write(tx, "persona", "carol", 0, &test_persona("carol", "Carol"), None)?;
+            Ok(())
+        });
+
+        // 1. Targeting human requester "dev" (not participating) -> human requester + active peers hint.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-pm-human-requester",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "dev",
+                    "text": "Status update for requester",
+                    "references": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-pm-human-requester")
+            .expect_err("peer.message targeting human requester must fail")
+            .to_string();
+        assert!(err.contains("\"dev\" is the human requester"), "got: {err}");
+        assert!(err.contains("use top-level \"reply\""), "got: {err}");
+        assert!(err.contains("Active peers: [\"bob\"]"), "got: {err}");
+
+        // 2. Targeting non-participating workspace persona "carol" -> non-participant + active peers hint.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-pm-non-participant",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "carol",
+                    "text": "Checking in with carol",
+                    "references": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-pm-non-participant")
+            .expect_err("peer.message targeting non-participating persona must fail")
+            .to_string();
+        assert!(
+            err.contains("\"carol\" is not an active participant in this activity"),
+            "got: {err}"
+        );
+        assert!(err.contains("Active peers: [\"bob\"]"), "got: {err}");
+
+        // 3. Targeting an unknown handle lists active peers for 1-turn recovery.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-pm-unknown",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "ghost",
+                    "text": "Checking in with ghost",
+                    "references": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-pm-unknown")
+            .expect_err("peer.message targeting unknown id must fail")
+            .to_string();
+        assert!(err.contains("Active peers: [\"bob\"]"), "got: {err}");
+
+        // 4. Targeting a reply_targets user author (even distinct from work.requester) triggers human requester hint.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-pm-reply-target-user",
+            json!({
+                "tray_2_commission": {
+                    "new_events": [],
+                    "peers": [],
+                    "reply_targets": [{
+                        "experience": "experience:event-1@1",
+                        "author": "operator_sam",
+                        "recipient_for_reply": "user",
+                        "kind": "user_message"
+                    }]
+                }
+            }),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "operator_sam",
+                    "text": "Update for sam",
+                    "references": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-pm-reply-target-user")
+            .expect_err("peer.message targeting reply_targets user author must fail")
+            .to_string();
+        assert!(
+            err.contains("\"operator_sam\" is the human requester"),
+            "got: {err}"
+        );
+        assert!(err.contains("use top-level \"reply\""), "got: {err}");
+        assert!(err.contains("Active peers: [\"bob\"]"), "got: {err}");
+
+        // 5. CRITICAL: If a real participating persona happens to share the name "dev", participation wins!
+        store
+            .transaction(|tx| {
+                store::write(tx, "persona", "dev", 0, &test_persona("dev", "Dev Persona"), None)?;
+                store::write(
+                    tx,
+                    "participation",
+                    "w1/dev",
+                    0,
+                    &test_participation(
+                        "dev",
+                        Continuation::Ready {
+                            purpose: "peer work".to_owned(),
+                        },
+                    ),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("add participating persona named dev");
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-pm-dev-persona-allowed",
+            json!({}),
+            json!([{
+                "id": "m1",
+                "tool": "peer.message",
+                "input": {
+                    "to": "dev",
+                    "text": "Coordinating with peer dev",
+                    "references": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "continue"}),
+            None,
+        );
+        adopt(&mut store, "call-pm-dev-persona-allowed")
+            .expect("peer.message must succeed when a participating persona shares the operator name");
+    }
+
+    #[test]
+    fn next_context_references_accepts_wrapped_object_and_wraps_bad_considered_with_index_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut blob_digest = String::new();
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            let blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"retained context payload",
+            )?;
+            blob_digest = blob.clone();
+            store::write(
+                tx,
+                "asset",
+                "asset-112233445566",
+                0,
+                &json!({
+                    "work": "w1",
+                    "path": "notes/context.md",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "blob": blob,
+                    "cues": ["context"],
+                    "qualifications": [],
+                    "retired": false,
+                    "deleted": false
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+
+        let obj_ref = format!("object:{blob_digest}");
+
+        // 1. Lossless {"reference": "object:..."} adopts cleanly and persists canonically as Full.
+        stage_decision_with_references(
+            &mut store,
+            dir.path(),
+            "call-ctx-wrapped-ok",
+            json!({}),
+            json!([]),
+            json!([{"reference": obj_ref.clone()}]),
+            json!({"kind": "ready", "purpose": "keep context"}),
+            None,
+        );
+        adopt(&mut store, "call-ctx-wrapped-ok")
+            .expect("wrapped {reference} entry in next_context.references must adopt");
+        let part_rec = store::required(&store.db, "participation", "w1/alice").expect("part");
+        let part: Participation = decode(&part_rec.body).expect("decode part");
+        assert_eq!(part.context.len(), 1);
+        assert!(matches!(&part.context[0], ContextResource::Full(r) if r == &obj_ref));
+
+        // 2. Misusing "considered" on a non-decision reference at index 1 wraps with index + hint + original error.
+        stage_decision_with_references(
+            &mut store,
+            dir.path(),
+            "call-ctx-bad-considered",
+            json!({}),
+            json!([]),
+            json!([
+                obj_ref.clone(),
+                {"reference": obj_ref, "considered": "I reviewed this note"}
+            ]),
+            json!({"kind": "ready", "purpose": "keep context"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-ctx-bad-considered")
+            .expect_err("invalid considered reference must fail")
+            .to_string();
+        assert!(err.contains("next_context.references[1]"), "got: {err}");
+        assert!(
+            err.contains("Use an exact experience reference"),
+            "original recall error substring must be preserved, got: {err}"
+        );
+        assert!(err.contains("kind:id@rev"), "got: {err}");
+        assert!(err.contains("\"considered\""), "got: {err}");
+        assert!(err.contains("experience:call-"), "got: {err}");
+    }
+
+    fn stage_decision_with_supplied(
+        store: &mut Store,
+        dir: &Path,
+        call: &str,
+        supplied_references: Vec<String>,
+        work_evidence: Value,
+        operations: Value,
+        references: Value,
+    ) {
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE invocations SET state='rejected'
+                     WHERE actor='alice' AND state IN ('prepared','dispatched','responded')",
+                    [],
+                )?;
+                let persona_rec = store::required(tx, "persona", "alice")?;
+                let part_rec = store::required(tx, "participation", "w1/alice")?;
+                let work_rec = store::required(tx, "work", "w1")?;
+                let control_versions = store::control_versions(tx, "w1", "alice")?;
+                let data = json!({
+                    "now_unix": 1_000,
+                    "control_versions": control_versions,
+                    "host_working_directory": dir.to_string_lossy(),
+                    "work": {
+                        "reference": work_rec.reference.handle(),
+                        "record": work_rec.body,
+                    },
+                    "tray_2_commission": {
+                        "new_events": [],
+                        "peers": [],
+                    },
+                    "tray_3_chosen_pages": {
+                        "selected_resources": [],
+                    },
+                    "tray_4_receipt": {},
+                });
+                let snapshot = Snapshot {
+                    contract_object: "object:contract".to_owned(),
+                    invocation: call.to_owned(),
+                    persona_revision: persona_rec.reference.revision,
+                    participation_revision: part_rec.reference.revision,
+                    work: "w1".to_owned(),
+                    actor: "alice".to_owned(),
+                    epoch: 1,
+                    model: Some("object:model-active".to_owned()),
+                    cursor: 0,
+                    observation_through: 0,
+                    work_delivery_head: None,
+                    data,
+                    data_order: Vec::new(),
+                    nested_data_order: BTreeMap::new(),
+                    supplied_references,
+                    tool_names: Vec::new(),
+                    image_blobs: Vec::new(),
+                };
+                let decision_json = json!({
+                    "version": 5,
+                    "invocation": call,
+                    "work": {
+                        "status": "ongoing",
+                        "reason": "Working on activity",
+                        "evidence": work_evidence,
+                        "remaining": ["finish slice"],
+                    },
+                    "operations": operations,
+                    "maintenance": {"kind": "no_change"},
+                    "next_model": {"kind": "preserve"},
+                    "next_context": {
+                        "appraisal": {"kind": "keep"},
+                        "references": references,
+                        "tools": [],
+                        "working_note": "test note",
+                    },
+                    "continuation": {"kind": "ready", "purpose": "continue"},
+                    "reply": null,
+                    "reply_to": null,
+                });
+                let snap_digest = store::put(tx, &snapshot)?;
+                let resp_digest = store::put(tx, &decision_json)?;
+                let receipt_digest = store::put(tx, &json!({}))?;
+                tx.execute(
+                    "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                     VALUES(?1,'w1','alice','responded',?2,?3,?4,1000,1000)",
+                    params![call, snap_digest, resp_digest, receipt_digest],
+                )?;
+                store::write(
+                    tx,
+                    "provider_completion",
+                    call,
+                    0,
+                    &json!({
+                        "actor": "alice",
+                        "work": "w1",
+                        "invocation": call,
+                        "response": format!("object:{resp_digest}"),
+                        "snapshot": format!("object:{snap_digest}"),
+                        "receipt": format!("object:{receipt_digest}"),
+                        "disposition": "responded",
+                    }),
+                    Some(call),
+                )?;
+                Ok(())
+            })
+            .expect("stage decision with supplied references");
+    }
+
+    #[test]
+    fn closest_object_hint_guides_truncated_and_dropped_digests_without_leaking_private_objects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut supplied_digest = String::new();
+        let mut retained_digest = String::new();
+        let mut bob_private_dev_digest = String::new();
+        let mut bob_private_model_digest = String::new();
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            supplied_digest =
+                store::put_bytes(tx, "text/plain; charset=utf-8", b"supplied payload alpha")?;
+            retained_digest =
+                store::put_bytes(tx, "text/plain; charset=utf-8", b"retained payload beta")?;
+            // Bob's private development record and raw ModelPackage blob (strictly off-limits to Alice).
+            let bob_dev = store::write(
+                tx,
+                "development",
+                "dev-bob-private",
+                0,
+                &json!({
+                    "owner": "bob",
+                    "work": "w1",
+                    "question": "Bob's private reflection",
+                }),
+                None,
+            )?;
+            bob_private_dev_digest = bob_dev.digest;
+            bob_private_model_digest = store::put(
+                tx,
+                &json!({
+                    "persona": "bob",
+                    "contract": "standard-v1",
+                    "parameters": [],
+                    "hidden_units": 0,
+                }),
+            )?;
+            Ok(())
+        });
+
+        let supplied_ref = format!("object:{supplied_digest}");
+        let retained_ref = format!("object:{retained_digest}");
+        // 63-char dropped-middle-character digest of supplied object (not a pure prefix, so canonicalize_object_prefix won't rewrite it).
+        let supplied_dropped = format!(
+            "object:{}{}",
+            &supplied_digest[..30],
+            &supplied_digest[31..]
+        );
+        assert_eq!(supplied_dropped.len(), "object:".len() + 63);
+        // 62-char truncated prefix of a retained object NOT in supplied_references.
+        let retained_trunc62 = format!("object:{}", &retained_digest[..62]);
+        assert_eq!(retained_trunc62.len(), "object:".len() + 62);
+        // 63-char dropped-char digest of a retained object NOT in supplied_references.
+        let retained_dropped63 = format!(
+            "object:{}{}",
+            &retained_digest[..28],
+            &retained_digest[29..]
+        );
+        // 62-char truncated prefixes of Bob's private vault objects.
+        let bob_dev_trunc62 = format!("object:{}", &bob_private_dev_digest[..62]);
+        let bob_model_trunc62 = format!("object:{}", &bob_private_model_digest[..62]);
+
+        // 1. work.evidence: supplied dropped-char & retained truncated/dropped-char emit closest handle.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-hint-wev-supplied",
+            vec![supplied_ref.clone()],
+            json!([supplied_dropped.clone()]),
+            json!([]),
+            json!([]),
+        );
+        let err = adopt(&mut store, "call-hint-wev-supplied")
+            .expect_err("dropped-char supplied digest in work.evidence must fail")
+            .to_string();
+        assert!(
+            err.contains(&format!("Closest supplied object handle: {supplied_ref:?}.")),
+            "got: {err}"
+        );
+
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-hint-wev-retained",
+            vec![],
+            json!([retained_trunc62.clone()]),
+            json!([]),
+            json!([]),
+        );
+        let err = adopt(&mut store, "call-hint-wev-retained")
+            .expect_err("truncated retained digest in work.evidence must fail")
+            .to_string();
+        assert!(
+            err.contains(&format!("Closest retained object handle: {retained_ref:?}.")),
+            "got: {err}"
+        );
+
+        // 2. work.outcome: retained dropped-char digest emits closest retained handle.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-hint-outcome-retained",
+            vec![],
+            json!([]),
+            json!([{
+                "id": "o1",
+                "tool": "work.outcome",
+                "input": {
+                    "description": "Progress slice",
+                    "state": "partial",
+                    "evidence": [retained_dropped63.clone()],
+                    "remaining": ["finish"]
+                }
+            }]),
+            json!([]),
+        );
+        let err = adopt(&mut store, "call-hint-outcome-retained")
+            .expect_err("dropped-char retained digest in work.outcome must fail")
+            .to_string();
+        assert!(
+            err.contains(&format!("Closest retained object handle: {retained_ref:?}.")),
+            "got: {err}"
+        );
+
+        // 3. asset.read: retained 62-char prefix emits closest retained handle.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-hint-read-retained",
+            vec![],
+            json!([]),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": retained_trunc62.clone()}
+            }]),
+            json!([]),
+        );
+        let err = adopt(&mut store, "call-hint-read-retained")
+            .expect_err("truncated retained digest in asset.read must fail")
+            .to_string();
+        assert!(
+            err.contains(&format!("Closest retained object handle: {retained_ref:?}.")),
+            "got: {err}"
+        );
+
+        // 4. next_context.references: retained 62-char prefix emits closest retained handle.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-hint-ctx-retained",
+            vec![],
+            json!([]),
+            json!([]),
+            json!([retained_trunc62.clone()]),
+        );
+        let err = adopt(&mut store, "call-hint-ctx-retained")
+            .expect_err("truncated retained digest in next_context.references must fail")
+            .to_string();
+        assert!(err.contains("next_context.references[0]"), "got: {err}");
+        assert!(
+            err.contains(&format!("Closest retained object handle: {retained_ref:?}.")),
+            "got: {err}"
+        );
+
+        // 5. Cross-actor private vault objects (development record & ModelPackage) MUST NEVER be hinted to Alice.
+        for (call, bad_ref, secret_digest) in [
+            ("call-hint-deny-bob-dev", &bob_dev_trunc62, &bob_private_dev_digest),
+            ("call-hint-deny-bob-model", &bob_model_trunc62, &bob_private_model_digest),
+        ] {
+            stage_decision_with_supplied(
+                &mut store,
+                dir.path(),
+                call,
+                vec![],
+                json!([bad_ref]),
+                json!([]),
+                json!([]),
+            );
+            let err = adopt(&mut store, call)
+                .expect_err("truncated private digest must fail")
+                .to_string();
+            assert!(
+                !err.contains(secret_digest) && !err.contains("Closest retained object handle"),
+                "must NOT leak Bob's private object to Alice for {call}, got: {err}"
+            );
+
+            // Direct helper check: denied to Alice, allowed to Bob (the owner).
+            assert_eq!(
+                closest_object_hint(&store.db, Some("alice"), bad_ref, &[]),
+                "",
+                "Alice must not receive hint for Bob's private object"
+            );
+            let bob_hint = closest_object_hint(&store.db, Some("bob"), bad_ref, &[]);
+            assert!(
+                bob_hint.contains(secret_digest),
+                "Bob should receive hint for his own private object, got: {bob_hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_64_hex_digest_errors_never_emit_self_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut digest = String::new();
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            digest = store::put_bytes(tx, "text/plain; charset=utf-8", b"short utf-8 payload")?;
+            Ok(())
+        });
+        let obj_ref = format!("object:{digest}");
+
+        // Direct checks: valid existing 64-hex digest produces empty hint for both supplied and DB lookups.
+        assert_eq!(
+            closest_supplied_object_hint(&obj_ref, std::slice::from_ref(&obj_ref)),
+            ""
+        );
+        assert_eq!(
+            closest_object_hint(&store.db, Some("alice"), &obj_ref, std::slice::from_ref(&obj_ref)),
+            ""
+        );
+        assert_eq!(closest_object_hint(&store.db, Some("alice"), &obj_ref, &[]), "");
+
+        // 1. asset.read inverted byte-range error on a valid supplied 64-hex object must NEVER emit a self-hint.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-no-self-hint-read",
+            vec![obj_ref.clone()],
+            json!([]),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": obj_ref.clone(), "start": 1000, "end": 500}
+            }]),
+            json!([]),
+        );
+        let read_err = adopt(&mut store, "call-no-self-hint-read")
+            .expect_err("inverted range on valid object must fail")
+            .to_string();
+        assert!(
+            !read_err.contains("Closest supplied object handle")
+                && !read_err.contains("Closest retained object handle"),
+            "valid 64-hex digest range error must not emit a self-hint, got: {read_err}"
+        );
+
+        // 2. next_context.references inverted byte-range error on a valid supplied 64-hex object must NEVER emit a self-hint.
+        stage_decision_with_supplied(
+            &mut store,
+            dir.path(),
+            "call-no-self-hint-ctx",
+            vec![obj_ref.clone()],
+            json!([]),
+            json!([]),
+            json!([{"reference": obj_ref, "start": 1000, "end": 500}]),
+        );
+        let ctx_err = adopt(&mut store, "call-no-self-hint-ctx")
+            .expect_err("inverted range in next_context.references must fail")
+            .to_string();
+        assert!(ctx_err.contains("next_context.references[0]"), "got: {ctx_err}");
+        assert!(
+            !ctx_err.contains("Closest supplied object handle")
+                && !ctx_err.contains("Closest retained object handle"),
+            "valid 64-hex digest range error in next_context.references must not emit a self-hint, got: {ctx_err}"
+        );
+    }
+
+    #[test]
+    fn read_body_satisfies_request_allows_utf8_retry_after_no_text_and_clamps_past_eof() {
+        let no_text_view = json!({
+            "reference": "object:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "range": [0, 100],
+            "bytes": 100,
+            "binary": true
+        });
+        assert!(
+            read_body_satisfies_request(&no_text_view, Some(0), Some(98)).is_none(),
+            "ByteView::NoText must NOT reject UTF-8 boundary subrange retries"
+        );
+        assert!(
+            read_body_satisfies_request(&no_text_view, None, None).is_none(),
+            "ByteView::NoText must NOT satisfy full-range requests"
+        );
+
+        let text_view = json!({
+            "reference": "object:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "range": [0, 10],
+            "bytes": 10,
+            "text": "0123456789"
+        });
+        assert!(
+            read_body_satisfies_request(&text_view, Some(20), Some(15)).is_none(),
+            "inverted past-EOF range must fall through to read_resource inverted-range error"
+        );
+        assert_eq!(
+            read_body_satisfies_request(&text_view, Some(15), Some(20)),
+            Some((10, 0, 10)),
+            "valid past-EOF range on already-supplied full text should clamp to EOF"
+        );
+
+        // End-to-end adopt: a mid-codepoint slice returning binary:true (ByteView::NoText)
+        // in selected_resources must NOT block retrying a UTF-8 aligned subrange.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            // "abcd" (4 bytes) + "é" (2 bytes, 0xC3 0xA9) + "z" (1 byte) = 7 bytes.
+            let blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                "abcdéz".as_bytes(),
+            )?;
+            store::write(
+                tx,
+                "asset",
+                "asset-utf812345678",
+                0,
+                &json!({
+                    "work": "w1",
+                    "path": "notes/utf8.txt",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "blob": blob,
+                    "cues": ["utf8"],
+                    "qualifications": [],
+                    "retired": false,
+                    "deleted": false
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+        let asset_ref = "asset:asset-utf812345678@1";
+        // Range 0..5 splits the 2-byte UTF-8 sequence for 'é', returning binary: true.
+        let split_view =
+            context::read_for(&store.db, Some("alice"), asset_ref, Some(0), Some(5))
+                .expect("split read");
+        assert_eq!(split_view["binary"], json!(true));
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-utf8-subrange-retry",
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [split_view]
+                }
+            }),
+            json!([{
+                "id": "r1",
+                "tool": "asset.read",
+                "input": {"reference": asset_ref, "start": 0, "end": 4}
+            }]),
+            json!({"kind": "ready", "purpose": "retry aligned utf-8 subrange"}),
+            None,
+        );
+        adopt(&mut store, "call-utf8-subrange-retry")
+            .expect("UTF-8 aligned subrange retry after binary:true must be allowed");
+    }
+
+    #[test]
+    fn passive_wait_with_empty_on_events_allowed_once_work_has_outcome_and_delivery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            // Bob owns both an active outcome and a delivery; Alice owns nothing yet.
+            store::write(
+                tx,
+                "outcome",
+                "outcome-bob-111111",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "bob",
+                    "description": "Primary deliverable slice",
+                    "state": "claimed_complete",
+                    "artifacts": [],
+                    "evidence": [],
+                    "remaining": []
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "delivery",
+                "delivery-bob-111111",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "bob",
+                    "title": "Initial delivery",
+                    "artifacts": []
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+
+        // Unfiltered wait (`on_events: []`) must NOT be vacuously rejected as user_message-only
+        // when work_outcomes_count > 0 && work_deliveries_count > 0.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-passive-empty-events-ok",
+            json!({}),
+            json!([]),
+            json!({
+                "kind": "wait",
+                "reason": "awaiting any arrival after team delivery",
+                "wake_at_unix": null,
+                "on_events": []
+            }),
+            None,
+        );
+        adopt(&mut store, "call-passive-empty-events-ok")
+            .expect("unfiltered on_events:[] passive wait must be allowed once outcome and delivery exist");
+
+        // Explicit `on_events: ["user_message"]` with zero operations & reply:null is still rejected.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-passive-user-only-rejected",
+            json!({}),
+            json!([]),
+            json!({
+                "kind": "wait",
+                "reason": "only waiting on user",
+                "wake_at_unix": null,
+                "on_events": ["user_message"]
+            }),
+            None,
+        );
+        adopt(&mut store, "call-passive-user-only-rejected")
+            .expect_err("explicit user_message-only passive wait must remain rejected");
+    }
+
+    #[test]
+    fn closest_object_hint_skips_snap_field_and_short_circuits_existing_64_hex_before_supplied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let supplied_similar = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0";
+        let snap_field_digest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let store = setup_adopt_store(dir.path(), false, |tx| {
+            tx.execute(
+                "INSERT INTO objects(digest, media, bytes) VALUES(?1, 'text/plain; charset=utf-8', ?2)",
+                params![existing_digest, b"existing payload".as_slice()],
+            )?;
+            tx.execute(
+                "INSERT INTO objects(digest, media, bytes) VALUES(?1, 'application/vnd.ap.snap-field+json', ?2)",
+                params![snap_field_digest, br#"{"secret":"internal"}"#.as_slice()],
+            )?;
+            Ok(())
+        });
+
+        let existing_ref = format!("object:{existing_digest}");
+        let supplied_similar_ref = format!("object:{supplied_similar}");
+        assert_eq!(
+            closest_object_hint(
+                &store.db,
+                Some("alice"),
+                &existing_ref,
+                std::slice::from_ref(&supplied_similar_ref),
+            ),
+            "",
+            "existing 64-hex DB digest must short-circuit before closest_supplied_object_hint"
+        );
+
+        let snap_trunc = format!("object:{}", &snap_field_digest[..60]);
+        assert_eq!(
+            closest_object_hint(&store.db, Some("alice"), &snap_trunc, &[]),
+            "",
+            "snap-field+json internal objects must never be hinted"
+        );
+    }
 }

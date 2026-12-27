@@ -13,8 +13,8 @@ use std::time::SystemTime;
 
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
-const ARTIFACT_CACHE_MAX_ENTRIES: usize = 32;
-const ARTIFACT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const ARTIFACT_CACHE_MAX_ENTRIES: usize = 16;
+const ARTIFACT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ArtifactCacheKey {

@@ -25,6 +25,8 @@ fn standard_contract() -> &'static FeatureContract {
 }
 
 const TIMELINE_COALESCE_CHUNK_MAX: usize = 256;
+const TIMELINE_MAX_ENTRIES: usize = 2_000;
+const TIMELINE_FULL_TEXT_MAX_CHARS: usize = 2_048;
 
 /// Persistent chunked timeline storing `Arc<Entry>` oldest-first in immutable
 /// chunk buffers (`VecDeque<Arc<Vec<Arc<Entry>>>>`). Prepending backfill chunks
@@ -114,39 +116,103 @@ impl Timeline {
         }
     }
 
-    fn prepend_and_append(&mut self, prepended: Vec<Arc<Entry>>, appended: Vec<Arc<Entry>>) {
-        if !prepended.is_empty() {
-            let coalesce_front = self.chunks.front().is_some_and(|front| {
-                front.len().saturating_add(prepended.len()) <= TIMELINE_COALESCE_CHUNK_MAX
-            });
-            if coalesce_front {
-                if let Some(front) = self.chunks.front_mut() {
-                    let mut merged = Vec::with_capacity(prepended.len() + front.len());
-                    merged.extend(prepended);
-                    merged.extend(front.iter().map(Arc::clone));
-                    *front = Arc::new(merged);
-                }
-            } else {
-                self.chunks.push_front(Arc::new(prepended));
-            }
+    fn push_chunked_front(&mut self, mut entries: Vec<Arc<Entry>>) {
+        if entries.is_empty() {
+            return;
         }
-        if !appended.is_empty() {
+        while entries.len() > TIMELINE_COALESCE_CHUNK_MAX {
+            let split_at = entries.len() - TIMELINE_COALESCE_CHUNK_MAX;
+            let tail = entries.split_off(split_at);
+            self.chunks.push_front(Arc::new(tail));
+        }
+        let coalesce_front = self.chunks.front().is_some_and(|front| {
+            front.len().saturating_add(entries.len()) <= TIMELINE_COALESCE_CHUNK_MAX
+        });
+        if coalesce_front {
+            if let Some(front) = self.chunks.front_mut() {
+                let mut merged = Vec::with_capacity(entries.len() + front.len());
+                merged.extend(entries);
+                merged.extend(front.iter().map(Arc::clone));
+                *front = Arc::new(merged);
+            }
+        } else {
+            self.chunks.push_front(Arc::new(entries));
+        }
+    }
+
+    fn push_chunked_back(&mut self, mut entries: Vec<Arc<Entry>>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut iter = entries.drain(..);
+        while iter.len() > 0 {
+            let take = iter.len().min(TIMELINE_COALESCE_CHUNK_MAX);
+            let chunk: Vec<Arc<Entry>> = iter.by_ref().take(take).collect();
             let coalesce_back = self.chunks.back().is_some_and(|back| {
-                back.len().saturating_add(appended.len()) <= TIMELINE_COALESCE_CHUNK_MAX
+                back.len().saturating_add(chunk.len()) <= TIMELINE_COALESCE_CHUNK_MAX
             });
             if coalesce_back {
                 if let Some(back) = self.chunks.back_mut() {
                     if let Some(back_mut) = Arc::get_mut(back) {
-                        back_mut.extend(appended);
+                        back_mut.extend(chunk);
                     } else {
-                        let mut merged = Vec::with_capacity(back.len() + appended.len());
+                        let mut merged = Vec::with_capacity(back.len() + chunk.len());
                         merged.extend(back.iter().map(Arc::clone));
-                        merged.extend(appended);
+                        merged.extend(chunk);
                         *back = Arc::new(merged);
                     }
                 }
             } else {
-                self.chunks.push_back(Arc::new(appended));
+                self.chunks.push_back(Arc::new(chunk));
+            }
+        }
+    }
+
+    fn prepend_and_append(
+        &mut self,
+        mut prepended: Vec<Arc<Entry>>,
+        mut appended: Vec<Arc<Entry>>,
+    ) {
+        if appended.len() >= TIMELINE_MAX_ENTRIES {
+            self.chunks.clear();
+            let drop_count = appended.len() - TIMELINE_MAX_ENTRIES;
+            if drop_count > 0 {
+                appended.drain(..drop_count);
+            }
+            self.push_chunked_back(appended);
+            self.rebuild_offsets();
+            return;
+        }
+        let existing_plus_appended = self.len().saturating_add(appended.len());
+        if !prepended.is_empty() && existing_plus_appended < TIMELINE_MAX_ENTRIES {
+            let room = TIMELINE_MAX_ENTRIES - existing_plus_appended;
+            if prepended.len() > room {
+                let drop_count = prepended.len() - room;
+                prepended.drain(..drop_count);
+            }
+            self.push_chunked_front(prepended);
+        }
+        if !appended.is_empty() {
+            self.push_chunked_back(appended);
+        }
+        let mut total: usize = self.chunks.iter().map(|c| c.len()).sum();
+        while total > TIMELINE_MAX_ENTRIES {
+            let excess = total - TIMELINE_MAX_ENTRIES;
+            let Some(front_len) = self.chunks.front().map(|c| c.len()) else {
+                break;
+            };
+            if front_len <= excess {
+                self.chunks.pop_front();
+                total -= front_len;
+            } else {
+                if let Some(front) = self.chunks.front_mut() {
+                    if let Some(front_mut) = Arc::get_mut(front) {
+                        front_mut.drain(..excess);
+                    } else {
+                        *front = Arc::new(front[excess..].to_vec());
+                    }
+                }
+                total -= excess;
             }
         }
         self.rebuild_offsets();
@@ -687,6 +753,121 @@ pub(crate) struct DeliveryArtifact {
     pub size: Option<u64>,
     pub media: String,
     pub revision: Option<u64>,
+    pub blob: Option<String>,
+}
+
+/// Deterministic report-first ranking for a delivery's artifacts so 1-click
+/// readers land on the primary human-readable report rather than logs or
+/// auxiliary files.
+pub(crate) fn primary_report_artifact_index(artifacts: &[DeliveryArtifact]) -> usize {
+    if artifacts.len() <= 1 {
+        return 0;
+    }
+
+    const MASTER_REPORT_KEYWORDS: [&str; 5] = [
+        "shortlist",
+        "consolidated",
+        "executive",
+        "brief",
+        "verdict",
+    ];
+    const REPORT_KEYWORDS: [&str; 13] = [
+        "shortlist",
+        "consolidated",
+        "executive",
+        "brief",
+        "verdict",
+        "report",
+        "summary",
+        "synthesis",
+        "readme",
+        "final",
+        "delivery",
+        "findings",
+        "analysis",
+    ];
+
+    artifacts
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, art)| {
+            let raw_name = if !art.name.trim().is_empty() {
+                art.name.trim()
+            } else {
+                art.path
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(art.reference.as_str())
+            };
+            let lower_name = raw_name.to_ascii_lowercase();
+            let ext = lower_name
+                .rsplit_once('.')
+                .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+                .map(|(_, ext)| ext)
+                .unwrap_or("");
+            let media = art
+                .media
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+
+            let tier: u8 = match ext {
+                "log" | "tmp" | "bak" => 9,
+                "md" | "markdown" | "mdx" | "mdown" | "mkd" | "mkdn" => 0,
+                "html" | "htm" | "pdf" | "docx" | "odt" | "epub" | "ipynb" => 1,
+                "xlsx" | "xls" | "ods" | "csv" | "tsv" | "svg" | "png" | "jpg" | "jpeg"
+                | "webp" | "mermaid" | "mmd" | "dot" => 2,
+                "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "lean" | "json" | "toml" | "yaml"
+                | "yml" | "sql" | "txt" | "sh" => 3,
+                "zip" | "tar" | "gz" => 4,
+                _ => {
+                    if media == "text/markdown" || media == "text/x-markdown" {
+                        0
+                    } else if matches!(media.as_str(), "text/html" | "application/pdf") {
+                        1
+                    } else if matches!(
+                        media.as_str(),
+                        "text/csv" | "text/tab-separated-values" | "image/svg+xml"
+                    ) || media.starts_with("image/")
+                    {
+                        2
+                    } else if media == "application/json" || media.starts_with("text/") {
+                        3
+                    } else {
+                        4
+                    }
+                }
+            };
+
+            let is_empty = art.size == Some(0);
+            let keyword_rank: u8 = if tier <= 1 {
+                if MASTER_REPORT_KEYWORDS
+                    .iter()
+                    .any(|kw| lower_name.contains(kw))
+                {
+                    0
+                } else if REPORT_KEYWORDS.iter().any(|kw| lower_name.contains(kw)) {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                2
+            };
+            let bytes = art.size.unwrap_or(0);
+
+            (
+                tier,
+                is_empty,
+                keyword_rank,
+                std::cmp::Reverse(bytes),
+                idx,
+            )
+        })
+        .map_or(0, |(idx, _)| idx)
 }
 
 /// One receiving verification run recorded against a delivery edition.
@@ -905,6 +1086,7 @@ pub(crate) struct Pulse {
     pub quiet: usize,
     pub retired: usize,
     pub paused: usize,
+    pub control_holds: usize,
     pub runner: bool,
     pub finishing: bool,
 }
@@ -953,7 +1135,7 @@ pub(crate) struct StageModel {
     /// All currently active delegated workcells across the workspace.
     pub active_workcells: Vec<WorkcellSummary>,
     persona_idx: BTreeMap<String, usize>,
-    persona_work_idx: BTreeMap<String, BTreeMap<String, usize>>,
+    persona_work_idx: BTreeMap<String, Arc<BTreeMap<String, usize>>>,
     work_idx: Arc<BTreeMap<String, usize>>,
     outcome_idx: Arc<BTreeMap<String, usize>>,
     delivery_idx: Arc<BTreeMap<String, usize>>,
@@ -1032,24 +1214,31 @@ impl StageModel {
             }
             pulse.live += usize::from(p.live);
         }
+        let scoped_ids: BTreeSet<&str> = scoped.iter().map(|p| p.id.as_str()).collect();
+        pulse.control_holds = self
+            .needs
+            .iter()
+            .filter(|n| {
+                n.kind == NeedKind::Paused
+                    && (n.reference == "global"
+                        || n.reference == "admission"
+                        || n.work.as_deref() == Some(wid)
+                        || n.persona
+                            .as_deref()
+                            .is_some_and(|pid| scoped_ids.contains(pid)))
+            })
+            .count();
+        let active_scope_hold = self.work(wid).is_some_and(WorkNode::is_open)
+            && self.needs.iter().any(|n| {
+                n.kind == NeedKind::Paused
+                    && (n.reference == "global"
+                        || n.reference == "admission"
+                        || n.work.as_deref() == Some(wid))
+            });
         pulse.paused = if paused_personas > 0 {
             paused_personas
-        } else if self.work(wid).is_some_and(WorkNode::is_open) {
-            let scoped_ids: BTreeSet<&str> = scoped.iter().map(|p| p.id.as_str()).collect();
-            self.needs
-                .iter()
-                .filter(|n| {
-                    n.kind == NeedKind::Paused
-                        && (n.reference == "global"
-                            || n.reference == "admission"
-                            || n.work.as_deref() == Some(wid)
-                            || n.persona
-                                .as_deref()
-                                .is_some_and(|pid| scoped_ids.contains(pid)))
-                })
-                .count()
         } else {
-            0
+            usize::from(active_scope_hold)
         };
         pulse
     }
@@ -2281,10 +2470,10 @@ fn clean_live_voice_channel(
 
 fn resolve_delivery_artifact(
     href: &str,
-    asset_meta: &BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>)>,
+    asset_meta: &BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>, Option<&str>)>,
 ) -> DeliveryArtifact {
-    let (resolved_path, size, media, revision) = match asset_meta.get(href).copied() {
-        Some((p, sz, m, rev)) => (
+    let (resolved_path, size, media, revision, blob) = match asset_meta.get(href).copied() {
+        Some((p, sz, m, rev, b)) => (
             (!p.is_empty()).then_some(p),
             sz,
             m,
@@ -2292,6 +2481,7 @@ fn resolve_delivery_artifact(
                 href.rsplit_once('@')
                     .and_then(|(_, r)| r.parse::<u64>().ok())
             }),
+            b.filter(|s| !s.is_empty()).map(str::to_owned),
         ),
         None => (
             None,
@@ -2299,6 +2489,9 @@ fn resolve_delivery_artifact(
             "",
             href.rsplit_once('@')
                 .and_then(|(_, r)| r.parse::<u64>().ok()),
+            href.strip_prefix("object:")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         ),
     };
     let path = resolved_path.unwrap_or(href);
@@ -2316,6 +2509,7 @@ fn resolve_delivery_artifact(
         size,
         media: media.to_owned(),
         revision,
+        blob,
     }
 }
 
@@ -3065,7 +3259,7 @@ fn full_text(event: &Value, package_reviews: &BTreeMap<String, PackageReviewReco
             | "request_delivery"
             | "package_review"
     ) {
-        4000
+        TIMELINE_FULL_TEXT_MAX_CHARS
     } else {
         1800
     };
@@ -3403,7 +3597,7 @@ impl RunnerKey {
 struct StreamKeyEntry {
     id: String,
     stream_bytes: u64,
-    observed_at: i64,
+    is_fresh: bool,
     reply_draft: Option<(String, bool)>,
     live_preview: Option<String>,
     live_reasoning: Option<String>,
@@ -3417,37 +3611,48 @@ struct StreamKeyEntry {
     workcell_failover_reason: Option<String>,
 }
 
-fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
-    cached.len() == live.len()
-        && cached.iter().zip(live.iter()).all(|(c, (lk, lv))| {
-            c.id == *lk
-                && c.stream_bytes == lv.stream_bytes
-                && c.observed_at == lv.observed_at
-                && match (&c.reply_draft, &lv.reply_draft) {
-                    (None, None) => true,
-                    (Some((ct, ctr)), Some(ld)) => ct == &ld.text && *ctr == ld.truncated,
-                    _ => false,
-                }
-                && c.live_preview == lv.live_preview
-                && c.live_reasoning == lv.live_reasoning
-                && c.live_peer_target == lv.live_peer_target
-                && c.live_peer_text == lv.live_peer_text
-                && c.live_kind == lv.live_kind
-                && c.workcell_model == lv.workcell_model
-                && c.workcell_model_name == lv.workcell_model_name
-                && c.workcell_execution_surface == lv.workcell_execution_surface
-                && c.workcell_execution_transport == lv.workcell_execution_transport
-                && c.workcell_failover_reason == lv.workcell_failover_reason
-        })
+fn stream_entry_matches(c: &StreamKeyEntry, lv: &Progress, now_unix: i64) -> bool {
+    c.stream_bytes == lv.stream_bytes
+        && c.is_fresh == stream_is_fresh(lv, now_unix)
+        && match (&c.reply_draft, &lv.reply_draft) {
+            (None, None) => true,
+            (Some((ct, ctr)), Some(ld)) => ct == &ld.text && *ctr == ld.truncated,
+            _ => false,
+        }
+        && c.live_preview == lv.live_preview
+        && c.live_reasoning == lv.live_reasoning
+        && c.live_peer_target == lv.live_peer_target
+        && c.live_peer_text == lv.live_peer_text
+        && c.live_kind == lv.live_kind
+        && c.workcell_model == lv.workcell_model
+        && c.workcell_model_name == lv.workcell_model_name
+        && c.workcell_execution_surface == lv.workcell_execution_surface
+        && c.workcell_execution_transport == lv.workcell_execution_transport
+        && c.workcell_failover_reason == lv.workcell_failover_reason
 }
 
-fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> {
+fn streams_match(
+    cached: &[StreamKeyEntry],
+    live: &BTreeMap<String, Progress>,
+    now_unix: i64,
+) -> bool {
+    cached.len() == live.len()
+        && cached
+            .iter()
+            .zip(live.iter())
+            .all(|(c, (lk, lv))| c.id == *lk && stream_entry_matches(c, lv, now_unix))
+}
+
+fn capture_streams(
+    streams: &BTreeMap<String, Progress>,
+    now_unix: i64,
+) -> Vec<StreamKeyEntry> {
     streams
         .iter()
         .map(|(id, p)| StreamKeyEntry {
             id: id.clone(),
             stream_bytes: p.stream_bytes,
-            observed_at: p.observed_at,
+            is_fresh: stream_is_fresh(p, now_unix),
             reply_draft: p
                 .reply_draft
                 .as_ref()
@@ -3595,9 +3800,33 @@ fn overlay_workcell_stream(wc: &mut WorkcellSummary, progress: &Progress) {
     }
 }
 
+const STALE_STREAM_LIVENESS_SECS: i64 = 30;
+
+fn stream_is_fresh(progress: &Progress, now_unix: i64) -> bool {
+    progress.observed_at > 0
+        && now_unix.saturating_sub(progress.observed_at) <= STALE_STREAM_LIVENESS_SECS
+}
+
+fn stream_quick_summary(
+    streams: &BTreeMap<String, Progress>,
+    now_unix: i64,
+) -> (usize, usize, u64) {
+    let mut fresh_count = 0usize;
+    let mut total_bytes = 0u64;
+    for p in streams.values() {
+        if stream_is_fresh(p, now_unix) {
+            fresh_count += 1;
+        }
+        total_bytes = total_bytes.saturating_add(p.stream_bytes);
+    }
+    (streams.len(), fresh_count, total_bytes)
+}
+
 fn collect_active_workcells(
     tasks: &[data::DelegatedTaskSummary],
     streams: &BTreeMap<String, Progress>,
+    runner_alive: bool,
+    now_unix: i64,
 ) -> Vec<WorkcellSummary> {
     let mut out: Vec<WorkcellSummary> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
@@ -3605,28 +3834,29 @@ fn collect_active_workcells(
     for task in tasks.iter().filter(|t| t.is_active()) {
         let mut wc = workcell_summary_from_task(task);
         let stream_key = format!("workcell:{}:{}", task.work, task.actor);
-        if let Some(progress) = streams.get(&stream_key) {
+        let matched_stream = if let Some(progress) = streams.get(&stream_key) {
             let tag_matches = progress
                 .invocation_tag()
                 .and_then(parse_workcell_tag)
                 .is_none_or(|(tid, _, _)| tid == task.task_id);
-            if tag_matches {
-                overlay_workcell_stream(&mut wc, progress);
-            }
+            tag_matches.then_some(progress)
         } else {
-            for (k, progress) in streams {
+            streams.iter().find_map(|(k, progress)| {
                 if !k.starts_with("workcell:") {
-                    continue;
+                    return None;
                 }
-                if progress
+                progress
                     .invocation_tag()
                     .and_then(parse_workcell_tag)
                     .is_some_and(|(tid, _, _)| tid == task.task_id)
-                {
-                    overlay_workcell_stream(&mut wc, progress);
-                    break;
-                }
-            }
+                    .then_some(progress)
+            })
+        };
+        if !runner_alive && !matched_stream.is_some_and(|p| stream_is_fresh(p, now_unix)) {
+            continue;
+        }
+        if let Some(progress) = matched_stream {
+            overlay_workcell_stream(&mut wc, progress);
         }
         seen_ids.insert(wc.task_id.clone());
         out.push(wc);
@@ -3636,6 +3866,9 @@ fn collect_active_workcells(
         let Some(rest) = k.strip_prefix("workcell:") else {
             continue;
         };
+        if !runner_alive && !stream_is_fresh(progress, now_unix) {
+            continue;
+        }
         let Some((work, actor)) = rest.rsplit_once(':') else {
             continue;
         };
@@ -3770,6 +4003,8 @@ pub(crate) struct Builder {
     records_generation: u64,
     hydration: HydrationState,
     seed_cursor: Option<i64>,
+    oldest_ingested_seq: Option<i64>,
+    newest_ingested_seq: Option<i64>,
     timeline: Arc<Timeline>,
     authored: BTreeMap<String, AuthoredAcc>,
     authored_by_work: BTreeMap<(String, String), AuthoredAcc>,
@@ -3840,6 +4075,7 @@ pub(crate) struct Builder {
     needs: SharedVec<Need>,
     unreviewed_partial_count: usize,
     paused_count: usize,
+    workspace_hold_active: bool,
     open_works: BTreeSet<String>,
     work_idx: Arc<BTreeMap<String, usize>>,
     outcome_idx: Arc<BTreeMap<String, usize>>,
@@ -3852,8 +4088,13 @@ pub(crate) struct Builder {
     work_last_seq: BTreeMap<String, Option<i64>>,
     open_works_by_persona: BTreeMap<String, Vec<String>>,
     asset_names: BTreeMap<String, String>,
-    // Cached output & runner/stream inputs for O(1) decision-only backfill ticks.
+    // Record-derived persona/work projection caches rebuilt during `ingest_records`.
+    persona_base_fingerprint: u64,
+    persona_base_cache: BTreeMap<String, PersonaBaseCache>,
+    work_participants_base: BTreeMap<String, BTreeSet<String>>,
+    // Cached output & runner/stream inputs for O(1) no-op and backfill ticks.
     last_runner: Option<RunnerKey>,
+    last_stream_summary: (usize, usize, u64),
     last_streams: Vec<StreamKeyEntry>,
     last_model: Option<Arc<StageModel>>,
 }
@@ -3867,13 +4108,17 @@ impl Builder {
         runner: &RunnerObservation,
         streams: &BTreeMap<String, Progress>,
     ) -> Arc<StageModel> {
+        let now_unix = ai_personas::neural::now();
+        let stream_summary = stream_quick_summary(streams, now_unix);
         let runner_unchanged = self
             .last_runner
             .as_ref()
             .is_some_and(|prev| prev.matches(runner));
-        let streams_unchanged = streams_match(&self.last_streams, streams);
+        let streams_unchanged = stream_summary == self.last_stream_summary
+            && streams_match(&self.last_streams, streams, now_unix);
+        let runner_alive = matches!(runner, RunnerObservation::Observed { .. });
 
-        if let Some(snap) = snapshot {
+        let prev_model = if let Some(snap) = snapshot {
             let event_hydration_unchanged = self.hydration.events_complete
                 == snap.hydration.events_complete
                 && self.hydration.loaded_events == snap.hydration.loaded_events
@@ -3888,8 +4133,14 @@ impl Builder {
                 && streams_unchanged
             {
                 if let Some(cached) = self.last_model.as_ref() {
-                    self.hydration = snap.hydration.clone();
-                    return Arc::clone(cached);
+                    let stale_expiry_needed = !runner_alive
+                        && (cached.pulse.live > 0 || !cached.active_workcells.is_empty())
+                        && (streams.is_empty()
+                            || streams.values().any(|p| !stream_is_fresh(p, now_unix)));
+                    if !stale_expiry_needed {
+                        self.hydration = snap.hydration.clone();
+                        return Arc::clone(cached);
+                    }
                 }
             }
             // Drop cached model before mutating `self.timeline` so `Arc::get_mut`
@@ -3917,38 +4168,64 @@ impl Builder {
                 self.ingest_records(snap);
                 self.records_generation = self.records_generation.wrapping_add(1);
             }
+            None
         } else {
-            self.last_model = None;
-        }
-        let active_workcells = collect_active_workcells(&self.delegated_tasks, streams);
-        if self.works.iter().any(|w| {
-            active_workcells.iter().any(|live_wc| {
-                live_wc.work == w.id
-                    && match w
-                        .delegated_tasks
-                        .iter()
-                        .find(|dt| dt.task_id == live_wc.task_id)
-                    {
-                        Some(dt) => {
-                            dt.model_id != live_wc.model_id
-                                || dt.model_name != live_wc.model_name
-                                || dt.surface_label != live_wc.surface_label
-                                || dt.execution_surface != live_wc.execution_surface
-                                || dt.execution_transport != live_wc.execution_transport
-                                || dt.failover_reason != live_wc.failover_reason
-                        }
-                        None => true,
+            if runner_unchanged && streams_unchanged {
+                if let Some(cached) = self.last_model.as_ref() {
+                    let stale_expiry_needed = !runner_alive
+                        && (cached.pulse.live > 0 || !cached.active_workcells.is_empty())
+                        && (streams.is_empty()
+                            || streams.values().any(|p| !stream_is_fresh(p, now_unix)));
+                    if !stale_expiry_needed {
+                        return Arc::clone(cached);
                     }
-            })
-        }) {
+                }
+            }
+            self.last_model.take()
+        };
+        let active_workcells =
+            collect_active_workcells(&self.delegated_tasks, streams, runner_alive, now_unix);
+        let active_ids: BTreeSet<&str> = active_workcells
+            .iter()
+            .map(|wc| wc.task_id.as_str())
+            .collect();
+        let works_need_workcell_sync = self.works.iter().any(|w| {
+            w.delegated_tasks
+                .iter()
+                .any(|dt| dt.is_active != active_ids.contains(dt.task_id.as_str()))
+                || active_workcells.iter().any(|live_wc| {
+                    live_wc.work == w.id
+                        && match w
+                            .delegated_tasks
+                            .iter()
+                            .find(|dt| dt.task_id == live_wc.task_id)
+                        {
+                            Some(dt) => {
+                                !dt.is_active
+                                    || dt.model_id != live_wc.model_id
+                                    || dt.model_name != live_wc.model_name
+                                    || dt.surface_label != live_wc.surface_label
+                                    || dt.execution_surface != live_wc.execution_surface
+                                    || dt.execution_transport != live_wc.execution_transport
+                                    || dt.failover_reason != live_wc.failover_reason
+                            }
+                            None => true,
+                        }
+                })
+        });
+        if works_need_workcell_sync {
             let mut updated_works: Vec<WorkNode> = self.works.iter().cloned().collect();
             for w in &mut updated_works {
+                for dt in &mut w.delegated_tasks {
+                    dt.is_active = active_ids.contains(dt.task_id.as_str());
+                }
                 for live_wc in active_workcells.iter().filter(|a| a.work == w.id) {
                     if let Some(dt) = w
                         .delegated_tasks
                         .iter_mut()
                         .find(|dt| dt.task_id == live_wc.task_id)
                     {
+                        dt.is_active = true;
                         dt.model_id = live_wc.model_id.clone();
                         dt.model_name = live_wc.model_name.clone();
                         dt.surface_label = live_wc.surface_label.clone();
@@ -3969,10 +4246,15 @@ impl Builder {
             }
             self.works = SharedVec::from_vec(updated_works);
         }
-        let (personas, personas_by_work, persona_work_idx) =
-            self.personas_all(runner, streams, &active_workcells);
+        let (personas, personas_by_work, persona_work_idx) = self.personas_all(
+            runner,
+            streams,
+            &active_workcells,
+            prev_model.as_deref(),
+            now_unix,
+        );
         let mut pulse = Pulse {
-            runner: matches!(runner, RunnerObservation::Observed { .. }),
+            runner: runner_alive,
             finishing: matches!(
                 runner,
                 RunnerObservation::Observed {
@@ -3980,6 +4262,7 @@ impl Builder {
                     ..
                 }
             ),
+            control_holds: self.paused_count,
             ..Default::default()
         };
         let mut paused_personas = 0usize;
@@ -4000,18 +4283,23 @@ impl Builder {
         pulse.paused = if paused_personas > 0 {
             paused_personas
         } else {
-            self.paused_count
+            usize::from(self.workspace_hold_active)
         };
         let mut persona_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (i, p) in personas.iter().enumerate() {
             persona_idx.entry(p.id.clone()).or_insert(i);
         }
         let workspace_route_label = derive_workspace_route_label(&personas);
-        let has_rejection_loop = personas.iter().any(|p| p.consecutive_rejections >= 2);
+        let has_rejection_loop = personas.iter().any(|p| {
+            p.consecutive_rejections >= 2
+                && !matches!(p.state, NowState::Paused | NowState::Canceled)
+        });
         let (needs, need_idx) = if has_rejection_loop {
             let mut merged: Vec<Need> = self.needs.iter().cloned().collect();
             for p in &personas {
-                if p.consecutive_rejections >= 2 {
+                if p.consecutive_rejections >= 2
+                    && !matches!(p.state, NowState::Paused | NowState::Canceled)
+                {
                     merged.push(Need {
                         kind: NeedKind::RejectionLoop {
                             seq: p.last_rejection_seq,
@@ -4080,17 +4368,42 @@ impl Builder {
             self.last_runner = Some(RunnerKey::from_observation(runner));
         }
         if !streams_unchanged {
-            self.last_streams = capture_streams(streams);
+            self.last_stream_summary = stream_summary;
+            self.last_streams = capture_streams(streams, now_unix);
         }
         self.last_model = Some(Arc::clone(&model));
         model
     }
 
     fn record_delivery_check(&mut self, delivery_ref: &str, check: DeliveryCheck) {
+        const MAX_CHECKS_PER_DELIVERY: usize = 32;
         let list = self.checks.entry(delivery_ref.to_owned()).or_default();
+        if list.len() >= MAX_CHECKS_PER_DELIVERY
+            && list.first().is_some_and(|oldest| check.seq <= oldest.seq)
+        {
+            return;
+        }
         match list.binary_search_by_key(&check.seq, |c| c.seq) {
             Ok(_) => {}
-            Err(pos) => list.insert(pos, check),
+            Err(pos) => {
+                list.insert(pos, check);
+                if list.len() > MAX_CHECKS_PER_DELIVERY {
+                    let excess = list.len() - MAX_CHECKS_PER_DELIVERY;
+                    list.drain(..excess);
+                }
+            }
+        }
+    }
+
+    fn prune_broadcast_user_talk_applied(&mut self) {
+        const MAX_BROADCAST_USER_TALK_APPLIED: usize = 256;
+        if self.broadcast_user_talk_applied.len() <= MAX_BROADCAST_USER_TALK_APPLIED {
+            return;
+        }
+        if let Some(oldest_seq) = self.timeline.first().map(|e| e.seq) {
+            self.broadcast_user_talk_applied = self
+                .broadcast_user_talk_applied
+                .split_off(&(oldest_seq, String::new()));
         }
     }
 
@@ -4431,7 +4744,7 @@ impl Builder {
             let hydrated_full = if !rec.finding.is_empty() {
                 Some(clip_paragraphs(
                     &format_package_review_full_text(&rec.verdict, &rec.criterion, &rec.finding),
-                    4000,
+                    TIMELINE_FULL_TEXT_MAX_CHARS,
                 ))
             } else {
                 None
@@ -5426,12 +5739,16 @@ impl Builder {
             return 0;
         }
 
-        let first_loaded = self.timeline.first().map_or(i64::MAX, |e| e.seq);
+        let first_loaded = self
+            .oldest_ingested_seq
+            .unwrap_or_else(|| self.timeline.first().map_or(i64::MAX, |e| e.seq));
         let older_raw = collect_sorted_events(&snapshot.older_events, |q| q < first_loaded);
-        let last_loaded = self.timeline.last().map_or_else(
-            || older_raw.last().map_or(i64::MIN, |(q, _)| *q),
-            |e| e.seq,
-        );
+        let last_loaded = self.newest_ingested_seq.unwrap_or_else(|| {
+            self.timeline.last().map_or_else(
+                || older_raw.last().map_or(i64::MIN, |(q, _)| *q),
+                |e| e.seq,
+            )
+        });
         let newer_raw = collect_sorted_events(&snapshot.events, |q| q > last_loaded);
 
         if older_raw.is_empty() && newer_raw.is_empty() {
@@ -5451,6 +5768,19 @@ impl Builder {
         let count = prepended.len() + appended.len();
         if count == 0 {
             return 0;
+        }
+
+        if let Some(first) = prepended.first().or_else(|| appended.first()) {
+            self.oldest_ingested_seq = Some(
+                self.oldest_ingested_seq
+                    .map_or(first.seq, |cur| cur.min(first.seq)),
+            );
+        }
+        if let Some(last) = appended.last().or_else(|| prepended.last()) {
+            self.newest_ingested_seq = Some(
+                self.newest_ingested_seq
+                    .map_or(last.seq, |cur| cur.max(last.seq)),
+            );
         }
 
         if dirty.dialogue {
@@ -5480,6 +5810,7 @@ impl Builder {
         }
 
         Arc::make_mut(&mut self.timeline).prepend_and_append(prepended, appended);
+        self.prune_broadcast_user_talk_applied();
         count
     }
 
@@ -5667,47 +5998,52 @@ impl Builder {
 
         // Asset lookup for delivery/request artifact resolution & handle sanitization.
         let mut asset_names: BTreeMap<String, String> = BTreeMap::new();
-        let asset_meta: BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>)> = snap
-            .assets
-            .iter()
-            .filter_map(|a| {
-                let r = s(a, "reference");
-                if r.is_empty() {
-                    return None;
-                }
-                let path = s(&a["body"], "path");
-                if !path.is_empty() {
-                    let fname = path
-                        .rsplit('/')
-                        .next()
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or(path);
-                    asset_names.insert(r.to_owned(), fname.to_owned());
-                    if let Some(bare) = r.strip_prefix("asset:") {
-                        asset_names.insert(bare.to_owned(), fname.to_owned());
-                        if let Some((base, _)) = bare.rsplit_once('@') {
+        let asset_meta: BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>, Option<&str>)> =
+            snap.assets
+                .iter()
+                .filter_map(|a| {
+                    let r = s(a, "reference");
+                    if r.is_empty() {
+                        return None;
+                    }
+                    let path = s(&a["body"], "path");
+                    if !path.is_empty() {
+                        let fname = path
+                            .rsplit('/')
+                            .next()
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(path);
+                        asset_names.insert(r.to_owned(), fname.to_owned());
+                        if let Some(bare) = r.strip_prefix("asset:") {
+                            asset_names.insert(bare.to_owned(), fname.to_owned());
+                            if let Some((base, _)) = bare.rsplit_once('@') {
+                                asset_names
+                                    .entry(base.to_owned())
+                                    .or_insert_with(|| fname.to_owned());
+                            }
+                        }
+                        if let Some((base, _)) = r.rsplit_once('@') {
                             asset_names
                                 .entry(base.to_owned())
                                 .or_insert_with(|| fname.to_owned());
                         }
                     }
-                    if let Some((base, _)) = r.rsplit_once('@') {
-                        asset_names
-                            .entry(base.to_owned())
-                            .or_insert_with(|| fname.to_owned());
-                    }
-                }
-                Some((
-                    r,
-                    (
-                        path,
-                        a["size"].as_u64(),
-                        s(a, "media"),
-                        a["revision"].as_u64(),
-                    ),
-                ))
-            })
-            .collect();
+                    let blob = a["body"]["blob"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty());
+                    Some((
+                        r,
+                        (
+                            path,
+                            a["size"].as_u64(),
+                            s(a, "media"),
+                            a["revision"].as_u64(),
+                            blob,
+                        ),
+                    ))
+                })
+                .collect();
         self.asset_names = asset_names;
 
         // Deliveries.
@@ -6485,6 +6821,7 @@ impl Builder {
                     snippet.as_deref(),
                 );
             }
+            self.prune_broadcast_user_talk_applied();
         }
 
         // Edges & bidirectional persona peer links.
@@ -6538,6 +6875,10 @@ impl Builder {
             .filter(|n| n.kind == NeedKind::Review && !n.urgent)
             .count();
         self.paused_count = needs.iter().filter(|n| n.kind == NeedKind::Paused).count();
+        self.workspace_hold_active = self
+            .controls
+            .iter()
+            .any(|c| matches!(s(c, "scope"), "global" | "admission"));
         self.open_works = works
             .iter()
             .filter(|w| w.is_open())
@@ -6557,6 +6898,7 @@ impl Builder {
         self.rebuild_peers();
         self.work_last_seq = work_last_seq;
         self.open_works_by_persona = open_works_by_persona;
+        self.rebuild_persona_base_and_participants();
         if !self.recent_broadcast_user_messages_by_work_acc.is_empty() {
             self.rebuild_recent_by_persona();
         }
@@ -6565,60 +6907,74 @@ impl Builder {
         }
     }
 
-    fn personas_all(
-        &self,
-        runner: &RunnerObservation,
-        streams: &BTreeMap<String, Progress>,
-        active_workcells: &[WorkcellSummary],
-    ) -> (
-        Vec<PersonaNow>,
-        BTreeMap<String, Vec<PersonaNow>>,
-        BTreeMap<String, BTreeMap<String, usize>>,
-    ) {
-        let cohort_colors =
-            theme::cohort_persona_colors(self.people.iter().map(|row| row.id.as_str()));
-        let base_cache: BTreeMap<&str, PersonaBaseCache> = self
-            .people
-            .iter()
-            .map(|row| {
-                let baseline = self.baselines.get(&row.id);
-                let radar_base = baseline.map(radar_points).unwrap_or_default();
-                let sigil_base = baseline.and_then(|ev| eval_sigil_axes(ev, &radar_base));
-                let color = cohort_colors
-                    .get(&row.id)
-                    .copied()
-                    .unwrap_or_else(|| theme::persona_color(&row.id));
-                (
-                    row.id.as_str(),
-                    PersonaBaseCache {
-                        radar_base,
-                        sigil_base,
-                        color,
-                    },
-                )
-            })
-            .collect();
+    fn compute_persona_base_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.people.len().hash(&mut h);
+        for row in &self.people {
+            row.id.hash(&mut h);
+            match self.baselines.get(&row.id) {
+                None => 0u8.hash(&mut h),
+                Some(ev) => {
+                    1u8.hash(&mut h);
+                    ev.model.hash(&mut h);
+                    ev.contract.hash(&mut h);
+                    ev.outputs.len().hash(&mut h);
+                    for (axis_id, output) in &ev.outputs {
+                        axis_id.hash(&mut h);
+                        output.value.to_bits().hash(&mut h);
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
 
-        let personas: Vec<PersonaNow> = self
-            .people
-            .iter()
-            .filter_map(|row| {
-                let base = base_cache.get(row.id.as_str())?;
-                Some(self.build_persona_now(row, base, None, runner, streams, active_workcells))
-            })
-            .collect();
+    fn rebuild_persona_base_and_participants(&mut self) {
+        if self.people.is_empty() {
+            self.persona_base_cache.clear();
+            self.persona_base_fingerprint = 0;
+        } else {
+            let fp = self.compute_persona_base_fingerprint();
+            if fp != self.persona_base_fingerprint || self.persona_base_cache.is_empty() {
+                let cohort_colors =
+                    theme::cohort_persona_colors(self.people.iter().map(|row| row.id.as_str()));
+                self.persona_base_cache = self
+                    .people
+                    .iter()
+                    .map(|row| {
+                        let baseline = self.baselines.get(&row.id);
+                        let radar_base = baseline.map(radar_points).unwrap_or_default();
+                        let sigil_base = baseline.and_then(|ev| eval_sigil_axes(ev, &radar_base));
+                        let color = cohort_colors
+                            .get(&row.id)
+                            .copied()
+                            .unwrap_or_else(|| theme::persona_color(&row.id));
+                        (
+                            row.id.clone(),
+                            PersonaBaseCache {
+                                radar_base,
+                                sigil_base,
+                                color,
+                            },
+                        )
+                    })
+                    .collect();
+                self.persona_base_fingerprint = fp;
+            }
+        }
 
-        let mut work_participants: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut work_participants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for w in &self.works {
-            let entry = work_participants.entry(w.id.as_str()).or_default();
+            let entry = work_participants.entry(w.id.clone()).or_default();
             for m in &w.members {
-                entry.insert(m.as_str());
+                entry.insert(m.clone());
             }
             for m in &w.invited_members {
-                entry.insert(m.as_str());
+                entry.insert(m.clone());
             }
             for (m, _) in &w.declined_members {
-                entry.insert(m.as_str());
+                entry.insert(m.clone());
             }
         }
         for (pid, parts) in &self.parts_by_persona {
@@ -6626,71 +6982,56 @@ impl Builder {
                 let wid = s(p, "work");
                 if !wid.is_empty() && self.work_idx.contains_key(wid) {
                     work_participants
-                        .entry(wid)
+                        .entry(wid.to_owned())
                         .or_default()
-                        .insert(pid.as_str());
+                        .insert(pid.clone());
                 }
             }
         }
         for d in &self.deliveries {
             if !d.work.is_empty() && !d.owner.is_empty() && self.work_idx.contains_key(&d.work) {
                 work_participants
-                    .entry(d.work.as_str())
+                    .entry(d.work.clone())
                     .or_default()
-                    .insert(d.owner.as_str());
+                    .insert(d.owner.clone());
             }
         }
         for o in &self.outcomes {
             if !o.work.is_empty() && !o.owner.is_empty() && self.work_idx.contains_key(&o.work) {
                 work_participants
-                    .entry(o.work.as_str())
+                    .entry(o.work.clone())
                     .or_default()
-                    .insert(o.owner.as_str());
+                    .insert(o.owner.clone());
             }
         }
         for c in &self.active {
             let wid = s(c, "work");
             let actor = s(c, "actor");
             if !wid.is_empty() && !actor.is_empty() && self.work_idx.contains_key(wid) {
-                work_participants.entry(wid).or_default().insert(actor);
+                work_participants
+                    .entry(wid.to_owned())
+                    .or_default()
+                    .insert(actor.to_owned());
             }
         }
         for c in &self.uncertain_calls {
             let wid = s(c, "work");
             let actor = s(c, "actor");
             if !wid.is_empty() && !actor.is_empty() && self.work_idx.contains_key(wid) {
-                work_participants.entry(wid).or_default().insert(actor);
+                work_participants
+                    .entry(wid.to_owned())
+                    .or_default()
+                    .insert(actor.to_owned());
             }
         }
         for e in &self.effects {
             let wid = s(e, "work");
             let actor = s(e, "actor");
             if !wid.is_empty() && !actor.is_empty() && self.work_idx.contains_key(wid) {
-                work_participants.entry(wid).or_default().insert(actor);
-            }
-        }
-        if let RunnerObservation::Observed { workers, .. } = runner {
-            for (actor, wid) in workers {
-                if !wid.is_empty()
-                    && !actor.is_empty()
-                    && self.work_idx.contains_key(wid.as_str())
-                {
-                    work_participants
-                        .entry(wid.as_str())
-                        .or_default()
-                        .insert(actor.as_str());
-                }
-            }
-        }
-        for wc in active_workcells {
-            if !wc.work.is_empty()
-                && !wc.actor.is_empty()
-                && self.work_idx.contains_key(wc.work.as_str())
-            {
                 work_participants
-                    .entry(wc.work.as_str())
+                    .entry(wid.to_owned())
                     .or_default()
-                    .insert(wc.actor.as_str());
+                    .insert(actor.to_owned());
             }
         }
         for task in &self.delegated_tasks {
@@ -6699,22 +7040,308 @@ impl Builder {
                 && self.work_idx.contains_key(task.work.as_str())
             {
                 work_participants
-                    .entry(task.work.as_str())
+                    .entry(task.work.clone())
                     .or_default()
-                    .insert(task.actor.as_str());
+                    .insert(task.actor.clone());
+            }
+        }
+        self.work_participants_base = work_participants;
+    }
+
+    fn compute_dirty_personas<'a>(
+        &'a self,
+        prev: &'a StageModel,
+        runner: &'a RunnerObservation,
+        streams: &'a BTreeMap<String, Progress>,
+        active_workcells: &'a [WorkcellSummary],
+        now_unix: i64,
+    ) -> Option<BTreeSet<&'a str>> {
+        let prev_runner = self.last_runner.as_ref()?;
+        let runner_alive = matches!(runner, RunnerObservation::Observed { .. });
+        if prev_runner.observed != runner_alive {
+            return None;
+        }
+        let mut dirty: BTreeSet<&'a str> = BTreeSet::new();
+        for pid in prev_runner.workers.keys() {
+            dirty.insert(pid.as_str());
+        }
+        if let RunnerObservation::Observed { workers, .. } = runner {
+            for pid in workers.keys() {
+                dirty.insert(pid.as_str());
+            }
+        }
+        for wc in &prev.active_workcells {
+            if !wc.actor.is_empty() {
+                dirty.insert(wc.actor.as_str());
+            }
+        }
+        for wc in active_workcells {
+            if !wc.actor.is_empty() {
+                dirty.insert(wc.actor.as_str());
+            }
+        }
+        for pid in self.recovery.keys() {
+            dirty.insert(pid.as_str());
+        }
+        if !runner_alive {
+            for p in &prev.personas {
+                if p.live || p.state.is_live() {
+                    dirty.insert(p.id.as_str());
+                }
+            }
+        }
+
+        let mut changed_stream_keys: Vec<&'a str> = Vec::new();
+        let mut prev_idx = 0usize;
+        let prev_streams = &self.last_streams;
+        for (lk, lv) in streams {
+            while prev_idx < prev_streams.len() && prev_streams[prev_idx].id.as_str() < lk.as_str()
+            {
+                changed_stream_keys.push(prev_streams[prev_idx].id.as_str());
+                prev_idx += 1;
+            }
+            if prev_idx < prev_streams.len() && prev_streams[prev_idx].id.as_str() == lk.as_str() {
+                if !stream_entry_matches(&prev_streams[prev_idx], lv, now_unix) {
+                    changed_stream_keys.push(lk.as_str());
+                }
+                prev_idx += 1;
+            } else {
+                changed_stream_keys.push(lk.as_str());
+            }
+        }
+        while prev_idx < prev_streams.len() {
+            changed_stream_keys.push(prev_streams[prev_idx].id.as_str());
+            prev_idx += 1;
+        }
+
+        if !changed_stream_keys.is_empty() {
+            let mut non_workcell_keys: BTreeSet<&'a str> = BTreeSet::new();
+            for key in changed_stream_keys {
+                if let Some(rest) = key.strip_prefix("workcell:") {
+                    if let Some((_, actor)) = rest.rsplit_once(':') {
+                        if !actor.is_empty() {
+                            dirty.insert(actor);
+                        }
+                    }
+                } else {
+                    non_workcell_keys.insert(key);
+                }
+            }
+            if !non_workcell_keys.is_empty() {
+                for c in &self.active {
+                    let cid = s(c, "id");
+                    if !cid.is_empty() && non_workcell_keys.contains(cid) {
+                        let actor = s(c, "actor");
+                        if !actor.is_empty() {
+                            dirty.insert(actor);
+                        }
+                    }
+                }
+                for e in &self.effects {
+                    let eid = s(e, "id");
+                    let job = e["job"].as_str().unwrap_or("");
+                    if (!eid.is_empty() && non_workcell_keys.contains(eid))
+                        || (!job.is_empty() && non_workcell_keys.contains(job))
+                    {
+                        let actor = s(e, "actor");
+                        if !actor.is_empty() {
+                            dirty.insert(actor);
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(dirty)
+    }
+
+    fn personas_all(
+        &self,
+        runner: &RunnerObservation,
+        streams: &BTreeMap<String, Progress>,
+        active_workcells: &[WorkcellSummary],
+        prev_model: Option<&StageModel>,
+        now_unix: i64,
+    ) -> (
+        Vec<PersonaNow>,
+        BTreeMap<String, Vec<PersonaNow>>,
+        BTreeMap<String, Arc<BTreeMap<String, usize>>>,
+    ) {
+        let dirty_personas = prev_model.and_then(|prev| {
+            self.compute_dirty_personas(prev, runner, streams, active_workcells, now_unix)
+        });
+        let personas: Vec<PersonaNow> = self
+            .people
+            .iter()
+            .filter_map(|row| {
+                if let (Some(prev), Some(dirty)) = (prev_model, dirty_personas.as_ref()) {
+                    if !dirty.contains(row.id.as_str()) {
+                        if let Some(cached) = prev
+                            .persona_idx
+                            .get(row.id.as_str())
+                            .and_then(|&idx| prev.personas.get(idx))
+                        {
+                            return Some(cached.clone());
+                        }
+                    }
+                }
+                let base = self.persona_base_cache.get(row.id.as_str())?;
+                Some(self.build_persona_now(
+                    row,
+                    base,
+                    None,
+                    runner,
+                    streams,
+                    active_workcells,
+                    now_unix,
+                ))
+            })
+            .collect();
+
+        let mut dynamic_extra: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut live_work_ids: BTreeSet<&str> = BTreeSet::new();
+        if let RunnerObservation::Observed { workers, .. } = runner {
+            for (actor, wid) in workers {
+                if !wid.is_empty()
+                    && !actor.is_empty()
+                    && self.work_idx.contains_key(wid.as_str())
+                {
+                    live_work_ids.insert(wid.as_str());
+                    let already_in_base = self
+                        .work_participants_base
+                        .get(wid.as_str())
+                        .is_some_and(|set| set.contains(actor.as_str()));
+                    if !already_in_base {
+                        dynamic_extra
+                            .entry(wid.as_str())
+                            .or_default()
+                            .insert(actor.as_str());
+                    }
+                }
+            }
+        }
+        for wc in active_workcells {
+            if !wc.work.is_empty()
+                && !wc.actor.is_empty()
+                && self.work_idx.contains_key(wc.work.as_str())
+            {
+                live_work_ids.insert(wc.work.as_str());
+                let already_in_base = self
+                    .work_participants_base
+                    .get(wc.work.as_str())
+                    .is_some_and(|set| set.contains(wc.actor.as_str()));
+                if !already_in_base {
+                    dynamic_extra
+                        .entry(wc.work.as_str())
+                        .or_default()
+                        .insert(wc.actor.as_str());
+                }
+            }
+        }
+        for key in streams.keys() {
+            if let Some(rest) = key.strip_prefix("workcell:") {
+                if let Some((wid, _)) = rest.rsplit_once(':') {
+                    if !wid.is_empty() && self.work_idx.contains_key(wid) {
+                        live_work_ids.insert(wid);
+                    }
+                }
             }
         }
 
         let mut personas_by_work: BTreeMap<String, Vec<PersonaNow>> = BTreeMap::new();
-        let mut persona_work_idx: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-        for (wid, participant_ids) in work_participants {
-            let mut list: Vec<PersonaNow> = Vec::with_capacity(participant_ids.len());
+        let mut persona_work_idx: BTreeMap<String, Arc<BTreeMap<String, usize>>> =
+            BTreeMap::new();
+        for (wid, base_participants) in &self.work_participants_base {
+            let extra = dynamic_extra.get(wid.as_str());
+            if let Some(prev) = prev_model {
+                if let (Some(cached_list), Some(cached_idx)) = (
+                    prev.personas_by_work.get(wid.as_str()),
+                    prev.persona_work_idx.get(wid.as_str()),
+                ) {
+                    let can_reuse_clean_work = dirty_personas.as_ref().is_some_and(|dirty| {
+                        extra.is_none()
+                            && !base_participants
+                                .iter()
+                                .any(|pid| dirty.contains(pid.as_str()))
+                            && !cached_list.iter().any(|p| dirty.contains(p.id.as_str()))
+                    });
+                    let can_reuse_quiet_closed = extra.is_none()
+                        && !self.open_works.contains(wid.as_str())
+                        && !live_work_ids.contains(wid.as_str())
+                        && !cached_list.iter().any(|p| p.live || p.state.is_live());
+                    if can_reuse_clean_work || can_reuse_quiet_closed {
+                        personas_by_work.insert(wid.clone(), cached_list.clone());
+                        persona_work_idx.insert(wid.clone(), Arc::clone(cached_idx));
+                        continue;
+                    }
+                }
+            }
+            let cap = base_participants.len() + extra.map_or(0, BTreeSet::len);
+            let mut list: Vec<PersonaNow> = Vec::with_capacity(cap);
             let mut idx_map: BTreeMap<String, usize> = BTreeMap::new();
+            let prev_work_cached = prev_model.and_then(|prev| {
+                Some((
+                    prev.personas_by_work.get(wid.as_str())?,
+                    prev.persona_work_idx.get(wid.as_str())?,
+                ))
+            });
             for row in &self.people {
-                if !participant_ids.contains(row.id.as_str()) {
+                let in_work = base_participants.contains(row.id.as_str())
+                    || extra.is_some_and(|set| set.contains(row.id.as_str()));
+                if !in_work {
                     continue;
                 }
-                let Some(base) = base_cache.get(row.id.as_str()) else {
+                let cached_persona = if let (Some((prev_list, prev_idx)), Some(dirty)) =
+                    (prev_work_cached, dirty_personas.as_ref())
+                {
+                    if !dirty.contains(row.id.as_str()) {
+                        prev_idx
+                            .get(row.id.as_str())
+                            .and_then(|&i| prev_list.get(i))
+                            .cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let persona_now = match cached_persona {
+                    Some(cached) => cached,
+                    None => {
+                        let Some(base) = self.persona_base_cache.get(row.id.as_str()) else {
+                            continue;
+                        };
+                        self.build_persona_now(
+                            row,
+                            base,
+                            Some(wid.as_str()),
+                            runner,
+                            streams,
+                            active_workcells,
+                            now_unix,
+                        )
+                    }
+                };
+                let idx = list.len();
+                list.push(persona_now);
+                idx_map.insert(row.id.clone(), idx);
+            }
+            if !list.is_empty() {
+                personas_by_work.insert(wid.clone(), list);
+                persona_work_idx.insert(wid.clone(), Arc::new(idx_map));
+            }
+        }
+        for (wid, extra) in dynamic_extra {
+            if self.work_participants_base.contains_key(wid) {
+                continue;
+            }
+            let mut list: Vec<PersonaNow> = Vec::with_capacity(extra.len());
+            let mut idx_map: BTreeMap<String, usize> = BTreeMap::new();
+            for row in &self.people {
+                if !extra.contains(row.id.as_str()) {
+                    continue;
+                }
+                let Some(base) = self.persona_base_cache.get(row.id.as_str()) else {
                     continue;
                 };
                 let idx = list.len();
@@ -6725,18 +7352,20 @@ impl Builder {
                     runner,
                     streams,
                     active_workcells,
+                    now_unix,
                 ));
                 idx_map.insert(row.id.clone(), idx);
             }
             if !list.is_empty() {
                 personas_by_work.insert(wid.to_owned(), list);
-                persona_work_idx.insert(wid.to_owned(), idx_map);
+                persona_work_idx.insert(wid.to_owned(), Arc::new(idx_map));
             }
         }
 
         (personas, personas_by_work, persona_work_idx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_persona_now(
         &self,
         row: &PersonRow,
@@ -6745,6 +7374,7 @@ impl Builder {
         runner: &RunnerObservation,
         streams: &BTreeMap<String, Progress>,
         active_workcells: &[WorkcellSummary],
+        now_unix: i64,
     ) -> PersonaNow {
         let PersonRow {
             id,
@@ -6808,6 +7438,24 @@ impl Builder {
             .uncertain_calls
             .iter()
             .find(|c| c["actor"] == id.as_str() && work_matches(s(c, "work")));
+        let effect_has_fresh_stream = |e: &Value, ew: &str| -> bool {
+            let eid = s(e, "id");
+            if !eid.is_empty() && streams.get(eid).is_some_and(|p| stream_is_fresh(p, now_unix)) {
+                return true;
+            }
+            if let Some(job_id) = e["job"].as_str().filter(|j| !j.is_empty()) {
+                if streams
+                    .get(job_id)
+                    .is_some_and(|p| stream_is_fresh(p, now_unix))
+                {
+                    return true;
+                }
+            }
+            let wc_key = format!("workcell:{ew}:{id}");
+            streams
+                .get(&wc_key)
+                .is_some_and(|p| stream_is_fresh(p, now_unix))
+        };
         let effect = self
             .effects
             .iter()
@@ -6819,7 +7467,9 @@ impl Builder {
                     && (s(e, "state") == "uncertain"
                         || has_worker(ew, id)
                         || runner_alive
-                        || (e["job"].is_string() && s(e, "state") == "dispatched"))
+                        || (e["job"].is_string()
+                            && s(e, "state") == "dispatched"
+                            && effect_has_fresh_stream(e, ew)))
             })
             .min_by_key(|e| {
                 let on_worker = has_worker(s(e, "work"), id);
@@ -7054,9 +7704,10 @@ impl Builder {
                     let suffix = format!(":{id}");
                     streams
                         .iter()
-                        .filter(|(k, _)| {
+                        .filter(|(k, p)| {
                             k.starts_with("workcell:")
                                 && k.ends_with(&suffix)
+                                && (runner_alive || stream_is_fresh(p, now_unix))
                                 && k.strip_prefix("workcell:")
                                     .and_then(|rest| rest.strip_suffix(&suffix))
                                     .is_some_and(&work_matches)
@@ -7065,7 +7716,8 @@ impl Builder {
                         .map(|(_, p)| p)
                 }
             })
-            .flatten();
+            .flatten()
+            .filter(|wp| runner_alive || stream_is_fresh(wp, now_unix));
         let workcell_meta: Option<(String, String, Option<i64>)> = workcell_progress
             .and_then(|wp| wp.invocation_tag())
             .and_then(parse_workcell_tag);
@@ -7765,7 +8417,7 @@ impl Builder {
             let secs = r["not_before_unix"]
                 .as_i64()
                 .unwrap_or(0)
-                .saturating_sub(ai_personas::neural::now());
+                .saturating_sub(now_unix);
             let is_local = provider_route == "Local LLM";
             let is_colab =
                 matches!(provider_route.as_str(), "Google Colab CLI" | "Google Colab");
@@ -8080,5 +8732,578 @@ impl Builder {
             sigil,
             color,
         }
+    }
+}
+
+#[cfg(test)]
+impl PersonaNow {
+    pub(crate) fn test_fixture(id: &str, state: NowState) -> Self {
+        Self {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            epoch: 1,
+            model: String::new(),
+            provider_route: String::new(),
+            active_call_model: None,
+            active_workcell: None,
+            recent_workcell: None,
+            state,
+            doing: String::new(),
+            work: None,
+            waiting_on: None,
+            pause_reason: None,
+            paused_at: None,
+            consecutive_rejections: 0,
+            last_rejection_seq: None,
+            last_rejection_reason: None,
+            next_step: None,
+            remaining: Vec::new(),
+            draft: None,
+            live_draft: None,
+            live_reasoning: None,
+            live_reply: None,
+            live_peer_text: None,
+            live_peer_target: None,
+            live_kind: None,
+            draft_truncated: false,
+            call_id: None,
+            call_stage: String::new(),
+            stream_bytes: 0,
+            stream_observed_at: None,
+            call_started_at: None,
+            tool: None,
+            tool_target: None,
+            tool_queued: false,
+            active_phase_detail: None,
+            recent_tools: Vec::new(),
+            active_outcome_id: None,
+            live: state.is_live(),
+            turn: 0,
+            works: Vec::new(),
+            outcomes: Vec::new(),
+            deliveries: Vec::new(),
+            peers: Vec::new(),
+            stance: None,
+            top_drives: Vec::new(),
+            vad: None,
+            radar_live: Vec::new(),
+            radar_base: Vec::new(),
+            eval_basis: "Pending".to_owned(),
+            last_created: None,
+            last_line: None,
+            sigil: design::PersonaSigilSpec::seeded(id),
+            color: theme::persona_color(id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_personas::neural::live::{ReplyDraft, RunScope, RunnerSession};
+    use serde_json::json;
+
+    fn make_artifact(
+        name: &str,
+        size: Option<u64>,
+        media: &str,
+        blob: Option<&str>,
+    ) -> DeliveryArtifact {
+        DeliveryArtifact {
+            reference: format!("asset:{name}@1"),
+            name: name.to_owned(),
+            path: format!("deliverables/{name}"),
+            badge: "FILE",
+            color: [120, 120, 120],
+            size,
+            media: media.to_owned(),
+            revision: Some(1),
+            blob: blob.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn primary_report_artifact_index_prefers_markdown_report_and_preserves_blob() {
+        assert_eq!(primary_report_artifact_index(&[]), 0);
+
+        let single = [make_artifact("raw.json", Some(128), "application/json", Some("sha256:raw"))];
+        assert_eq!(primary_report_artifact_index(&single), 0);
+
+        let artifacts = vec![
+            make_artifact("trace.log", Some(8192), "text/plain", Some("sha256:log")),
+            make_artifact(
+                "raw_metrics.json",
+                Some(4096),
+                "application/json",
+                Some("sha256:json"),
+            ),
+            make_artifact(
+                "empty_report.md",
+                Some(0),
+                "text/markdown",
+                Some("sha256:empty"),
+            ),
+            make_artifact("notes.md", Some(1024), "text/markdown", Some("sha256:notes")),
+            make_artifact(
+                "final_report.md",
+                Some(512),
+                "text/markdown",
+                Some("sha256:report-blob"),
+            ),
+        ];
+        let idx = primary_report_artifact_index(&artifacts);
+        assert_eq!(idx, 4);
+        assert_eq!(artifacts[idx].name, "final_report.md");
+        assert_eq!(artifacts[idx].blob.as_deref(), Some("sha256:report-blob"));
+
+        // `resolve_delivery_artifact` preserves non-empty blobs from asset metadata,
+        // normalizes empty blobs to `None`, and extracts direct `object:` blob refs.
+        let mut asset_meta = BTreeMap::new();
+        asset_meta.insert(
+            "asset:report@2",
+            (
+                "reports/final_report.md",
+                Some(512),
+                "text/markdown",
+                Some(2),
+                Some("sha256:report-blob"),
+            ),
+        );
+        asset_meta.insert(
+            "asset:aux@1",
+            ("raw/data.json", Some(2048), "application/json", Some(1), Some("")),
+        );
+
+        let resolved_report = resolve_delivery_artifact("asset:report@2", &asset_meta);
+        assert_eq!(resolved_report.name, "final_report.md");
+        assert_eq!(resolved_report.blob.as_deref(), Some("sha256:report-blob"));
+        assert_eq!(resolved_report.revision, Some(2));
+
+        let resolved_aux = resolve_delivery_artifact("asset:aux@1", &asset_meta);
+        assert_eq!(resolved_aux.name, "data.json");
+        assert_eq!(resolved_aux.blob, None);
+
+        let resolved_object = resolve_delivery_artifact("object:sha256:direct-obj", &asset_meta);
+        assert_eq!(resolved_object.blob.as_deref(), Some("sha256:direct-obj"));
+
+        let resolved_list = vec![resolved_aux, resolved_report];
+        let best = primary_report_artifact_index(&resolved_list);
+        assert_eq!(best, 1);
+        assert_eq!(
+            resolved_list[best].blob.as_deref(),
+            Some("sha256:report-blob")
+        );
+    }
+
+    fn make_progress(observed_at: i64, stream_bytes: u64) -> Progress {
+        let mut p = Progress::default();
+        p.observed_at = observed_at;
+        p.stream_bytes = stream_bytes;
+        p
+    }
+
+    #[test]
+    fn stale_workcell_liveness_gating_excludes_completed_and_stale_streams() {
+        let now_unix = 2_000_000_000i64;
+        assert!(!stream_is_fresh(&make_progress(0, 0), now_unix));
+        assert!(stream_is_fresh(
+            &make_progress(now_unix - STALE_STREAM_LIVENESS_SECS, 0),
+            now_unix,
+        ));
+        assert!(!stream_is_fresh(
+            &make_progress(now_unix - STALE_STREAM_LIVENESS_SECS - 1, 0),
+            now_unix,
+        ));
+
+        let completed_task = data::DelegatedTaskSummary {
+            task_id: "wc-completed".to_owned(),
+            work: "w1".to_owned(),
+            actor: "ada".to_owned(),
+            surface: "codex".to_owned(),
+            status: "completed".to_owned(),
+            lease_expires_at: 0,
+            updated: now_unix,
+            ..Default::default()
+        };
+        let expired_lease_task = data::DelegatedTaskSummary {
+            task_id: "wc-expired".to_owned(),
+            work: "w1".to_owned(),
+            actor: "solis".to_owned(),
+            surface: "codex".to_owned(),
+            status: "running".to_owned(),
+            lease_expires_at: 1,
+            updated: 1,
+            ..Default::default()
+        };
+        let stale_running_task = data::DelegatedTaskSummary {
+            task_id: "wc-stale".to_owned(),
+            work: "w1".to_owned(),
+            actor: "vale".to_owned(),
+            surface: "codex".to_owned(),
+            status: "running".to_owned(),
+            lease_expires_at: 0,
+            updated: now_unix - 120,
+            ..Default::default()
+        };
+        let fresh_running_task = data::DelegatedTaskSummary {
+            task_id: "wc-fresh".to_owned(),
+            work: "w1".to_owned(),
+            actor: "tavi".to_owned(),
+            surface: "codex".to_owned(),
+            status: "running".to_owned(),
+            lease_expires_at: 0,
+            updated: now_unix - 10,
+            ..Default::default()
+        };
+
+        let mut streams = BTreeMap::new();
+        streams.insert(
+            "workcell:w1:vale".to_owned(),
+            Progress::workcell_placeholder(
+                "wc-stale",
+                "codex",
+                now_unix - 120,
+                "Old stalled output".to_owned(),
+            ),
+        );
+        streams.insert(
+            "workcell:w1:tavi".to_owned(),
+            Progress::workcell_placeholder(
+                "wc-fresh",
+                "codex",
+                now_unix - 5,
+                "Streaming fresh output".to_owned(),
+            )
+            .with_workcell_model(Some("gpt-5.4".to_owned()), Some("GPT-5.4".to_owned())),
+        );
+        streams.insert(
+            "workcell:w1:ghost".to_owned(),
+            Progress::workcell_placeholder(
+                "wc-ghost",
+                "codex",
+                now_unix - 90,
+                "Orphan stale stream".to_owned(),
+            ),
+        );
+        streams.insert(
+            "workcell:w1:nova".to_owned(),
+            Progress::workcell_placeholder(
+                "wc-nova",
+                "codex",
+                now_unix - 4,
+                "Orphan fresh stream".to_owned(),
+            ),
+        );
+
+        let tasks = vec![
+            completed_task,
+            expired_lease_task,
+            stale_running_task,
+            fresh_running_task,
+        ];
+
+        // When no runner session is observed, completed, expired-lease, and stale-stream
+        // workcells must NOT report as active; only fresh-stream workcells qualify.
+        let active_no_runner = collect_active_workcells(&tasks, &streams, false, now_unix);
+        let active_ids: Vec<&str> = active_no_runner
+            .iter()
+            .map(|w| w.task_id.as_str())
+            .collect();
+        assert_eq!(active_ids.len(), 2);
+        assert!(active_ids.contains(&"wc-fresh"));
+        assert!(active_ids.contains(&"wc-nova"));
+        assert!(!active_ids.contains(&"wc-completed"));
+        assert!(!active_ids.contains(&"wc-expired"));
+        assert!(!active_ids.contains(&"wc-stale"));
+        assert!(!active_ids.contains(&"wc-ghost"));
+
+        let fresh_wc = active_no_runner
+            .iter()
+            .find(|w| w.task_id == "wc-fresh")
+            .expect("fresh task should be present");
+        assert_eq!(fresh_wc.model_id.as_deref(), Some("gpt-5.4"));
+        assert_eq!(fresh_wc.model_name.as_deref(), Some("GPT-5.4"));
+
+        // Even with a live runner, completed and expired-lease tasks are still excluded.
+        let active_with_runner = collect_active_workcells(&tasks, &streams, true, now_unix);
+        assert!(active_with_runner.iter().all(|w| w.task_id != "wc-completed"));
+        assert!(active_with_runner.iter().all(|w| w.task_id != "wc-expired"));
+    }
+
+    #[test]
+    fn stream_signature_and_builder_noop_cache_and_stale_expiry() {
+        let mut streams = BTreeMap::new();
+        let now = ai_personas::neural::now().max(1_700_000_000);
+        assert_eq!(stream_quick_summary(&streams, now), (0, 0, 0));
+
+        let mut prog = Progress::workcell_placeholder(
+            "wc-1",
+            "codex",
+            now.saturating_sub(2),
+            "Investigating cache".to_owned(),
+        );
+        prog.stream_bytes = 256;
+        prog.reply_draft = Some(ReplyDraft {
+            text: "Draft A".to_owned(),
+            truncated: false,
+        });
+        streams.insert("workcell:w1:ada".to_owned(), prog);
+
+        assert_eq!(stream_quick_summary(&streams, now), (1, 1, 256));
+        let captured = capture_streams(&streams, now);
+        assert!(streams_match(&captured, &streams, now));
+
+        // Heartbeat-only observed_at bump within the freshness window does NOT invalidate cache.
+        streams.get_mut("workcell:w1:ada").unwrap().observed_at = now;
+        assert_eq!(stream_quick_summary(&streams, now), (1, 1, 256));
+        assert!(streams_match(&captured, &streams, now));
+
+        // Mutating stream_bytes, reply_draft, or live_preview invalidates the signature.
+        streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 512;
+        assert!(!streams_match(&captured, &streams, now));
+        streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 256;
+        assert!(streams_match(&captured, &streams, now));
+
+        streams.get_mut("workcell:w1:ada").unwrap().reply_draft = Some(ReplyDraft {
+            text: "Draft B".to_owned(),
+            truncated: true,
+        });
+        assert!(!streams_match(&captured, &streams, now));
+        streams.get_mut("workcell:w1:ada").unwrap().reply_draft = Some(ReplyDraft {
+            text: "Draft A".to_owned(),
+            truncated: false,
+        });
+        assert!(streams_match(&captured, &streams, now));
+
+        // RunnerKey equality detects observed worker & finishing transitions.
+        let obs_none = RunnerObservation::Unobserved;
+        let obs_live = RunnerObservation::Observed {
+            session: RunnerSession {
+                id: "sess-1".to_owned(),
+                scope: RunScope::Workspace,
+                watch: false,
+                started_at: now,
+                process_id: 42,
+            },
+            workers: BTreeMap::from([("ada".to_owned(), "w1".to_owned())]),
+            finish_requested_by: None,
+        };
+        let key_none = RunnerKey::from_observation(&obs_none);
+        assert!(key_none.matches(&obs_none));
+        assert!(!key_none.matches(&obs_live));
+        assert!(RunnerKey::from_observation(&obs_live).matches(&obs_live));
+
+        // Builder O(1) no-op cache short-circuits unchanged ticks and empty backfill ticks.
+        let snap = data::Snapshot {
+            status: json!({
+                "personas": [
+                    { "body": { "id": "ada", "label": "Ada", "epoch": 1 } }
+                ],
+                "work": [
+                    { "body": { "id": "w1", "phase": "open", "kind": "task", "original_need": "Verify cache" } }
+                ],
+                "participation": [
+                    { "body": { "persona": "ada", "work": "w1", "accepted": true, "turn": 1 } }
+                ]
+            }),
+            ..Default::default()
+        };
+
+        let mut builder = Builder::default();
+        let m1 = builder.build(Some(&snap), &obs_none, &streams);
+        assert_eq!(m1.pulse.live, 1);
+        assert_eq!(m1.active_workcells.len(), 1);
+
+        let m2 = builder.build(None, &obs_none, &streams);
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Heartbeat-only observed_at touch within the fresh window keeps cached StageModel.
+        streams.get_mut("workcell:w1:ada").unwrap().observed_at = now.saturating_sub(1);
+        let m_hb = builder.build(None, &obs_none, &streams);
+        assert!(Arc::ptr_eq(&m1, &m_hb));
+
+        let noop_backfill = data::Snapshot {
+            is_backfill_only: true,
+            hydration: snap.hydration.clone(),
+            ..Default::default()
+        };
+        let m3 = builder.build(Some(&noop_backfill), &obs_none, &streams);
+        assert!(Arc::ptr_eq(&m1, &m3));
+
+        // Stream byte delta invalidates the cached StageModel.
+        streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 512;
+        let m4 = builder.build(None, &obs_none, &streams);
+        assert!(!Arc::ptr_eq(&m1, &m4));
+        assert_eq!(m4.pulse.live, 1);
+
+        // Once wall time ages a stream past `STALE_STREAM_LIVENESS_SECS` without any
+        // runner alive, `stale_expiry_needed` bypasses the no-op cache and clears liveness.
+        let stale_ts = now.saturating_sub(STALE_STREAM_LIVENESS_SECS + 30);
+        streams.get_mut("workcell:w1:ada").unwrap().observed_at = stale_ts;
+        builder.last_stream_summary = stream_quick_summary(&streams, now);
+        builder.last_streams = capture_streams(&streams, now);
+        let m5 = builder.build(None, &obs_none, &streams);
+        assert!(!Arc::ptr_eq(&m4, &m5));
+        assert_eq!(m5.pulse.live, 0);
+        assert!(m5.active_workcells.is_empty());
+        assert!(!m5.persona("ada").expect("ada present").state.is_live());
+    }
+
+    #[test]
+    fn persona_base_cache_rebuilds_and_invalidates_across_snapshots() {
+        let snap1 = data::Snapshot {
+            status: json!({
+                "personas": [
+                    { "body": { "id": "ada", "label": "Ada", "epoch": 1 } },
+                    { "body": { "id": "solis", "label": "Solis", "epoch": 2 } }
+                ]
+            }),
+            ..Default::default()
+        };
+        let empty_streams = BTreeMap::new();
+        let mut builder = Builder::default();
+
+        let m1 = builder.build(Some(&snap1), &RunnerObservation::Unobserved, &empty_streams);
+        assert_eq!(m1.records_generation, 1);
+        assert_eq!(builder.persona_base_cache.len(), 2);
+        assert!(builder.persona_base_cache.contains_key("ada"));
+        assert!(builder.persona_base_cache.contains_key("solis"));
+        assert_eq!(
+            m1.persona("ada").expect("ada present").color,
+            builder.persona_base_cache["ada"].color
+        );
+        assert_eq!(
+            m1.persona("solis").expect("solis present").color,
+            builder.persona_base_cache["solis"].color
+        );
+
+        // Stream-only tick reuses `persona_base_cache` without bumping `records_generation`.
+        let mut streams2 = BTreeMap::new();
+        streams2.insert(
+            "call-1".to_owned(),
+            make_progress(ai_personas::neural::now().max(1_700_000_000), 64),
+        );
+        let m2 = builder.build(None, &RunnerObservation::Unobserved, &streams2);
+        assert_eq!(m2.records_generation, 1);
+        assert_eq!(builder.persona_base_cache.len(), 2);
+
+        // A fresh snapshot dropping `"ada"` and adding `"vale"` invalidates old cache entries
+        // and populates the new cohort color.
+        let snap2 = data::Snapshot {
+            status: json!({
+                "personas": [
+                    { "body": { "id": "solis", "label": "Solis", "epoch": 2 } },
+                    { "body": { "id": "vale", "label": "Vale", "epoch": 1 } }
+                ]
+            }),
+            ..Default::default()
+        };
+        let m3 = builder.build(Some(&snap2), &RunnerObservation::Unobserved, &streams2);
+        assert_eq!(m3.records_generation, 2);
+        assert_eq!(builder.persona_base_cache.len(), 2);
+        assert!(!builder.persona_base_cache.contains_key("ada"));
+        assert!(builder.persona_base_cache.contains_key("solis"));
+        assert!(builder.persona_base_cache.contains_key("vale"));
+        assert!(m3.persona("ada").is_none());
+        assert_eq!(
+            m3.persona("vale").expect("vale present").color,
+            builder.persona_base_cache["vale"].color
+        );
+    }
+
+    #[test]
+    fn primary_report_artifact_index_prefers_master_shortlist_over_larger_analysis_sub_audit() {
+        let mut sub_audit_analysis = make_artifact(
+            "sub_audit_analysis.md",
+            Some(64_000),
+            "text/markdown",
+            Some("sha256:sub-audit"),
+        );
+        sub_audit_analysis.path = "reports/sub_audit_analysis.md".to_owned();
+
+        let mut sub_audit_final = make_artifact(
+            "sub_audit_final.md",
+            Some(48_000),
+            "text/markdown",
+            Some("sha256:sub-final"),
+        );
+        sub_audit_final.path = "reports/sub_audit_final.md".to_owned();
+
+        let mut master_shortlist = make_artifact(
+            "unpublished_accomplishments_shortlist.md",
+            Some(12_000),
+            "text/markdown",
+            Some("sha256:shortlist"),
+        );
+        master_shortlist.path = "reports/unpublished_accomplishments_shortlist.md".to_owned();
+
+        let artifacts = vec![sub_audit_analysis, sub_audit_final, master_shortlist];
+        let idx = primary_report_artifact_index(&artifacts);
+        assert_eq!(idx, 2);
+        assert_eq!(
+            artifacts[idx].path,
+            "reports/unpublished_accomplishments_shortlist.md"
+        );
+    }
+
+    #[test]
+    fn builder_bounds_delivery_checks_and_broadcast_user_talk_applied() {
+        let mut builder = Builder::default();
+        for seq in 1..=50_i64 {
+            builder.record_delivery_check(
+                "delivery:d1@1",
+                DeliveryCheck {
+                    seq,
+                    passed: true,
+                    purpose: format!("check {seq}"),
+                    program: "cargo test".to_owned(),
+                },
+            );
+        }
+        let checks = builder.checks.get("delivery:d1@1").expect("checks present");
+        assert_eq!(checks.len(), 32);
+        assert_eq!(checks.first().unwrap().seq, 19);
+        assert_eq!(checks.last().unwrap().seq, 50);
+
+        // Older backfill check below the retained window is ignored.
+        builder.record_delivery_check(
+            "delivery:d1@1",
+            DeliveryCheck {
+                seq: 5,
+                passed: false,
+                purpose: "old".to_owned(),
+                program: "test".to_owned(),
+            },
+        );
+        let checks = builder.checks.get("delivery:d1@1").expect("checks present");
+        assert_eq!(checks.len(), 32);
+        assert_eq!(checks.first().unwrap().seq, 19);
+
+        // Seed timeline starting at seq 200 and verify stale broadcast entries (> 256) are pruned.
+        let snap = data::Snapshot {
+            events: vec![json!({
+                "event": 200,
+                "created": 1_700_000_200,
+                "kind": "message",
+                "work": "w1",
+                "actor": "ada",
+                "target": "solis",
+                "body": { "text": "hello" }
+            })],
+            ..Default::default()
+        };
+        let _ = builder.build(Some(&snap), &RunnerObservation::Unobserved, &BTreeMap::new());
+        assert_eq!(builder.timeline.first().map(|e| e.seq), Some(200));
+        for seq in 1..=300_i64 {
+            builder
+                .broadcast_user_talk_applied
+                .insert((seq, "ada".to_owned()));
+        }
+        builder.prune_broadcast_user_talk_applied();
+        assert_eq!(builder.broadcast_user_talk_applied.len(), 101);
+        assert!(builder
+            .broadcast_user_talk_applied
+            .iter()
+            .all(|(seq, _)| *seq >= 200));
     }
 }

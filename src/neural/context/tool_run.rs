@@ -93,6 +93,22 @@ pub(super) fn observe(
                     item[field] = json!(val);
                 }
             }
+            if let Some(ok) = e["supplied_result"]["success"].as_bool() {
+                item["success"] = json!(ok);
+            }
+            if let Some(err) = e["supplied_result"]["error"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let (preview, _) = super::single_line_preview(err, 120);
+                item["error"] = json!(preview);
+            } else if !e["supplied_result"]["error"].is_null() {
+                let raw = e["supplied_result"]["error"].to_string();
+                let (preview, _) = super::single_line_preview(&raw, 120);
+                if !preview.is_empty() {
+                    item["error"] = json!(preview);
+                }
+            }
             Some(item)
         })
         .collect::<Vec<_>>();

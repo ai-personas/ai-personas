@@ -24,6 +24,7 @@ pub(super) struct CharacterHistory {
 }
 
 const CHARACTER_HISTORY_CACHE_MAX: usize = 32;
+const CHARACTER_HISTORY_MAX_RETRIES: u8 = 3;
 
 #[derive(Clone)]
 struct CharacterHistorySlot {
@@ -31,6 +32,7 @@ struct CharacterHistorySlot {
     pending: Arc<OnceLock<Option<Arc<CharacterHistory>>>>,
     last: Option<Arc<CharacterHistory>>,
     retry_after: Option<Instant>,
+    retry_count: u8,
 }
 
 #[derive(Clone, Default)]
@@ -665,6 +667,7 @@ impl App {
                         ),
                         last: None,
                         retry_after: None,
+                        retry_count: 0,
                     },
                 ));
                 cache.entries.len() - 1
@@ -680,9 +683,12 @@ impl App {
                         holder.last = Some(Arc::clone(loaded));
                     }
                     holder.retry_after = None;
+                    holder.retry_count = 0;
                 }
                 Some(None) => {
-                    if holder.retry_after.is_none() {
+                    if holder.retry_count >= CHARACTER_HISTORY_MAX_RETRIES {
+                        holder.retry_after = None;
+                    } else if holder.retry_after.is_none() {
                         holder.retry_after = Some(now + Duration::from_secs(2));
                     }
                 }
@@ -695,15 +701,26 @@ impl App {
                     .zip(recent_refs.iter())
                     .all(|(k, (inv, _))| k == inv);
             let retry_due = matches!(holder.pending.get(), Some(None))
+                && holder.retry_count < CHARACTER_HISTORY_MAX_RETRIES
                 && holder.retry_after.is_some_and(|at| now >= at);
-            if !keys_match || retry_due {
+            if !keys_match {
                 let (keys, refs) = owned_refs();
                 holder.keys = keys;
                 holder.retry_after = None;
+                holder.retry_count = 0;
                 holder.pending =
                     spawn_character_history_load(self.root.clone(), refs, ctx.clone());
-            } else if let Some(at) = holder.retry_after {
-                repaint_after = Some(at.saturating_duration_since(now));
+            } else if retry_due {
+                let (keys, refs) = owned_refs();
+                holder.keys = keys;
+                holder.retry_after = None;
+                holder.retry_count = holder.retry_count.saturating_add(1);
+                holder.pending =
+                    spawn_character_history_load(self.root.clone(), refs, ctx.clone());
+            } else if holder.retry_count < CHARACTER_HISTORY_MAX_RETRIES {
+                if let Some(at) = holder.retry_after {
+                    repaint_after = Some(at.saturating_duration_since(now));
+                }
             }
             holder.last.clone()
         });

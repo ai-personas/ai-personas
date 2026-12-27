@@ -5,7 +5,7 @@
 //! proof of actual model capability.
 //! After renewal, regenerate settings with `personas-provider` and apply them
 //! explicitly via `ai-personas neural connect-provider-config --provider-config <FILE>`,
-//! or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab`
+//! or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-anthropic`/`connect-gemini`/`connect-remote`/`connect-local-llm`/`connect-colab`/`connect-acp`
 //! or `ai-personas neural configure` when saved expiry, model, or account
 //! bindings differ. The runtime independently checks its saved pins.
 
@@ -36,14 +36,14 @@ const DISCOVERY: &str = "https://auth.openai.com/.well-known/openid-configuratio
 const TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
-const CONFIGURATION_NOTICE: &str = "Refresh does not update saved runtime configuration. Re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab` or `ai-personas neural configure` when saved expiry, model, or account bindings differ.";
+const CONFIGURATION_NOTICE: &str = "Refresh does not update saved runtime configuration. Re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-anthropic`/`connect-gemini`/`connect-remote`/`connect-local-llm`/`connect-colab`/`connect-acp` or `ai-personas neural configure` when saved expiry, model, or account bindings differ.";
 
 #[derive(Parser)]
 #[command(
     name = "personas-auth",
     version,
     about = "Explicit host-side Personas SIWC sign-in, refresh, and status",
-    after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Refresh does not modify saved workspace configuration; re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-local-llm`/`connect-colab` or `ai-personas neural configure` when saved expiry, model, or account bindings differ."
+    after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Refresh does not modify saved workspace configuration; re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-anthropic`/`connect-gemini`/`connect-remote`/`connect-local-llm`/`connect-colab`/`connect-acp` or `ai-personas neural configure` when saved expiry, model, or account bindings differ."
 )]
 struct Cli {
     /// Selected credential file; relative paths and existing aliases are accepted.

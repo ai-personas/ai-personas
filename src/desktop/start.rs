@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -431,6 +431,7 @@ enum ProviderRoute {
     Remote,
     LocalLlm,
     ColabCli,
+    Acp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,8 +522,14 @@ pub struct App {
     local_llm: super::local_llm_ui::LocalLlmPanel,
     pending_create_after_local_llm: bool,
     colab: super::colab_ui::ColabPanel,
+    acp_agent: String,
+    acp_model: String,
+    acp_brain_agents: Option<Vec<ai_personas::protocol::acp::AcpAgentDescriptor>>,
     fabric: super::fabric::StudioFabricState,
     enable_gemini_workcell: bool,
+    elastic_pools: bool,
+    reuse_persona_vault: bool,
+    vault_entries: BTreeMap<String, ai_personas::neural::vault::VaultSummary>,
     personas: Vec<PersonaDraft>,
     initial_invitees: BTreeSet<String>,
     invitees_unassigned: bool,
@@ -860,11 +867,16 @@ fn recent_directory() -> PathBuf {
 #[serde(default)]
 struct DesktopPrefs {
     dark: bool,
+    #[serde(default)]
+    reuse_persona_vault: bool,
 }
 
 impl Default for DesktopPrefs {
     fn default() -> Self {
-        Self { dark: true }
+        Self {
+            dark: true,
+            reuse_persona_vault: false,
+        }
     }
 }
 
@@ -879,7 +891,7 @@ fn load_desktop_prefs() -> DesktopPrefs {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-pub(crate) fn save_theme_preference(dark: bool) {
+fn save_desktop_prefs(prefs: &DesktopPrefs) {
     let path = desktop_prefs_path();
     let Some(parent) = path.parent() else {
         return;
@@ -887,8 +899,7 @@ pub(crate) fn save_theme_preference(dark: bool) {
     if ai_personas::platform::create_private_dir_all(parent).is_err() {
         return;
     }
-    let prefs = DesktopPrefs { dark };
-    let Ok(bytes) = serde_json::to_vec_pretty(&prefs) else {
+    let Ok(bytes) = serde_json::to_vec_pretty(prefs) else {
         return;
     };
     if let Ok(mut file) = tempfile::Builder::new()
@@ -900,6 +911,18 @@ pub(crate) fn save_theme_preference(dark: bool) {
             let _ = file.persist(&path);
         }
     }
+}
+
+pub(crate) fn save_theme_preference(dark: bool) {
+    let mut prefs = load_desktop_prefs();
+    prefs.dark = dark;
+    save_desktop_prefs(&prefs);
+}
+
+fn save_reuse_vault_preference(reuse_persona_vault: bool) {
+    let mut prefs = load_desktop_prefs();
+    prefs.reuse_persona_vault = reuse_persona_vault;
+    save_desktop_prefs(&prefs);
 }
 
 fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
@@ -1079,6 +1102,7 @@ fn route_tag_from_mode(mode: &str) -> Option<&'static str> {
         "remote_endpoint" => Some("Remote"),
         "platform_api_key" => Some("OpenAI"),
         "open_code_api_key" => Some("OpenCode"),
+        "acp" => Some("ACP Harness"),
         other if !other.is_empty() => Some("API"),
         _ => None,
     }
@@ -1987,7 +2011,10 @@ impl App {
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
-        let library_dark = load_desktop_prefs().dark;
+        let prefs = load_desktop_prefs();
+        let library_dark = prefs.dark;
+        let reuse_persona_vault = prefs.reuse_persona_vault;
+        let vault_entries = ai_personas::neural::vault::list_summaries();
         theme::apply(ctx, library_dark, 1.0_f32);
         // Terminal SIGINT/SIGTERM routes through the same graceful pause-and-close
         // path as clicking the window close button (single current-thread runtime, 0Hz idle overhead).
@@ -2137,6 +2164,9 @@ impl App {
             local_llm,
             pending_create_after_local_llm: false,
             colab,
+            acp_agent: "auto".into(),
+            acp_model: String::new(),
+            acp_brain_agents: None,
             fabric: {
                 let mut f = super::fabric::StudioFabricState::default();
                 if explicit_new_state {
@@ -2145,6 +2175,9 @@ impl App {
                 f
             },
             enable_gemini_workcell: initial_gemini_workcell_enabled(),
+            elastic_pools: false,
+            reuse_persona_vault,
+            vault_entries,
             personas: initial_personas,
             initial_invitees,
             invitees_unassigned: false,
@@ -2191,7 +2224,10 @@ impl App {
         self.provider_route = detect_initial_provider_route(&self.colab, &self.local_llm);
         self.local_llm_needs_probe = true;
         self.colab_needs_probe = true;
+        self.acp_brain_agents = None;
         self.enable_gemini_workcell = initial_gemini_workcell_enabled();
+        self.elastic_pools = false;
+        self.vault_entries = ai_personas::neural::vault::list_summaries();
         self.fabric.refresh_async();
         self.opening_kind = OpeningKind::Task;
         self.invitees_customized = false;
@@ -2470,6 +2506,7 @@ impl App {
         let route_is_remote = self.provider_route == ProviderRoute::Remote;
         let route_is_local_llm = self.provider_route == ProviderRoute::LocalLlm;
         let route_is_colab = self.provider_route == ProviderRoute::ColabCli;
+        let route_is_acp = self.provider_route == ProviderRoute::Acp;
         self.sync_initial_invitees();
         let persona_ids = persona_slug_ids(&self.personas);
         let selected_invitees: Vec<String> = persona_ids
@@ -2480,7 +2517,7 @@ impl App {
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
             let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
             let pm = p.model.trim();
-            if !route_is_local_llm && !route_is_colab && !pm.is_empty() {
+            if !route_is_local_llm && !route_is_colab && !route_is_acp && !pm.is_empty() {
                 obj["model"] = json!(pm);
             }
             obj
@@ -2577,19 +2614,29 @@ impl App {
         let colab_hf_file = route_is_colab
             .then(|| self.colab.hf_file().map(str::to_owned))
             .flatten();
+        let acp_agent_selected = route_is_acp
+            .then(|| self.acp_agent.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        let acp_model_selected = route_is_acp
+            .then(|| self.acp_model.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
         let effective_model = if route_is_local_llm {
             self.local_llm.selected_model_id.trim().to_owned()
         } else if route_is_colab {
             self.colab.selected_model_id().to_owned()
+        } else if route_is_acp {
+            acp_model_selected.unwrap_or_default()
         } else {
             model
         };
-        let effective_effort = if route_is_local_llm || route_is_colab {
+        let effective_effort = if route_is_local_llm || route_is_colab || route_is_acp {
             "default".to_owned()
         } else {
             effort
         };
         let enable_gemini_workcell = self.enable_gemini_workcell;
+        let reuse_vault = self.reuse_persona_vault;
+        let elastic_pools = self.elastic_pools;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2676,7 +2723,8 @@ impl App {
                     && gemini_key_file.is_none()
                     && remote_endpoint.is_none()
                     && !route_is_local_llm
-                    && !route_is_colab;
+                    && !route_is_colab
+                    && !route_is_acp;
                 let choose_model = provider.is_none();
                 let command = cli::Command::Init {
                     seeds: file.path().into(),
@@ -2707,11 +2755,18 @@ impl App {
                     colab_auto_setup: false,
                     colab_no_auto_stop,
                     colab_strict_accelerator,
+                    acp: route_is_acp,
+                    acp_agent: acp_agent_selected,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),
-                    model: choose_model.then_some(effective_model),
+                    model: (choose_model && !(route_is_acp && effective_model.is_empty()))
+                        .then_some(effective_model),
                     effort: choose_model.then_some(effective_effort),
+                    reuse_vault,
+                    elastic_pools,
+                    routing_strategy: None,
+                    browser_budget_preset: None,
                 };
                 let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
                 runtime
@@ -3181,6 +3236,37 @@ impl App {
                     && !action_needed
                     && !self.colab.is_stopping()
                     && !self.colab.is_cancelling()
+            }
+            ProviderRoute::Acp => {
+                let model_trimmed = self.acp_model.trim();
+                let model_ok = model_trimmed.is_empty()
+                    || !model_trimmed
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace());
+                if !model_ok {
+                    missing.push("valid ACP model ID (no spaces)".into());
+                }
+                let agent_ok = match self.acp_brain_agents.as_deref() {
+                    Some([]) => {
+                        missing.push(
+                            "an installed stdio ACP CLI harness (e.g. opencode, antigravity, gemini_cli)"
+                                .into(),
+                        );
+                        false
+                    }
+                    Some(agents) => {
+                        let ag = self.acp_agent.trim();
+                        let valid = ag.is_empty()
+                            || ag.eq_ignore_ascii_case("auto")
+                            || agents.iter().any(|a| a.id.eq_ignore_ascii_case(ag));
+                        if !valid {
+                            missing.push("an installed ACP harness selection".into());
+                        }
+                        valid
+                    }
+                    None => true,
+                };
+                agent_ok && model_ok
             }
             ProviderRoute::Codex => {
                 if self.codex.executable.trim().is_empty() {
@@ -3652,6 +3738,22 @@ impl App {
                                                     format!("Google Colab ({accel})")
                                                 } else {
                                                     format!("Google Colab ({accel}): {m}")
+                                                }
+                                            }
+                                            ProviderRoute::Acp => {
+                                                let ag = self.acp_agent.trim();
+                                                let m = self.acp_model.trim();
+                                                let ag_lbl = if ag.is_empty()
+                                                    || ag.eq_ignore_ascii_case("auto")
+                                                {
+                                                    "auto"
+                                                } else {
+                                                    ag
+                                                };
+                                                if m.is_empty() || m.eq_ignore_ascii_case("auto") {
+                                                    format!("ACP Harness ({ag_lbl})")
+                                                } else {
+                                                    format!("ACP Harness ({ag_lbl}): {m}")
                                                 }
                                             }
                                             ProviderRoute::Config => {
@@ -4238,6 +4340,8 @@ impl App {
         let col_gap = 6.0_f32;
         let tile_w = ((avail_w - col_gap) * 0.5_f32).floor().max(1.0_f32);
         let expanded_persona = self.expanded_persona;
+        let reuse_persona_vault = self.reuse_persona_vault;
+        let vault_entries = &self.vault_entries;
         let personas = &mut self.personas;
 
         ui.scope(|ui| {
@@ -4251,6 +4355,8 @@ impl App {
                         idx,
                         &mut personas[idx],
                         &persona_ids[idx],
+                        vault_entries.get(persona_ids[idx].as_str()),
+                        reuse_persona_vault,
                         is_expanded,
                         can_remove,
                         provider_route,
@@ -4269,7 +4375,7 @@ impl App {
                     let shows_model = |draft: &PersonaDraft| {
                         !matches!(
                             provider_route,
-                            ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+                            ProviderRoute::LocalLlm | ProviderRoute::ColabCli | ProviderRoute::Acp
                         ) && !draft.model.trim().is_empty()
                     };
                     let row_has_model = shows_model(&personas[idx])
@@ -4281,6 +4387,8 @@ impl App {
                             idx,
                             &personas[idx],
                             &persona_ids[idx],
+                            vault_entries.get(persona_ids[idx].as_str()),
+                            reuse_persona_vault,
                             tile_w,
                             row_has_model,
                             can_remove,
@@ -4296,6 +4404,8 @@ impl App {
                                 r,
                                 &personas[r],
                                 &persona_ids[r],
+                                vault_entries.get(persona_ids[r].as_str()),
+                                reuse_persona_vault,
                                 tile_w,
                                 row_has_model,
                                 can_remove,
@@ -4410,6 +4520,53 @@ impl App {
             });
             ui.add_space(1.0_f32);
         }
+        // Studio Persona Vault reuse toggle (zero per-frame disk I/O — uses cached `vault_entries`)
+        let final_ids = persona_slug_ids(&self.personas);
+        let vault_matched_entries: Vec<&ai_personas::neural::vault::VaultSummary> = final_ids
+            .iter()
+            .filter_map(|id| self.vault_entries.get(id.as_str()))
+            .collect();
+        let vault_matched = vault_matched_entries.len();
+        let vault_total = final_ids.len();
+        ui.add_space(2.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 3.0_f32);
+            let cb = ui
+                .checkbox(
+                    &mut self.reuse_persona_vault,
+                    RichText::new("Reuse evolved personas from Studio Vault")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.text),
+                )
+                .on_hover_text(
+                    "When checked, matching personas initialize from their saved cross-workspace Studio Vault compass model (preserving evolved character epochs) instead of birthing fresh at E1.",
+                );
+            if cb.changed() {
+                save_reuse_vault_preference(self.reuse_persona_vault);
+            }
+            if vault_matched > 0 {
+                let tone = if self.reuse_persona_vault {
+                    p.teal
+                } else {
+                    p.muted
+                };
+                let tip = vault_matched_entries
+                    .iter()
+                    .map(|v| format!("{} · E{}", v.label, v.epoch))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                design::pill_tag(
+                    ui,
+                    &format!("{vault_matched}/{vault_total} ready"),
+                    tone,
+                    true,
+                    self.reuse_persona_vault,
+                )
+                .on_hover_text(format!("Matched evolved personas in Studio Vault:\n{tip}"));
+            }
+        });
+        ui.add_space(2.0_f32);
+
         // Curtain of Birth provenance strip
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -4420,7 +4577,7 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Seeds birth private 18→12 compasses (M0) behind a locked curtain — before briefs or peers — then retire.",
+                        "Seeds birth private 18→12 compasses (E1) behind a locked curtain — before briefs or peers — then retire.",
                     )
                     .size(11.5_f32)
                     .color(p.muted_subtle()),
@@ -4484,6 +4641,7 @@ impl App {
                 (ProviderRoute::Remote, "Custom / Remote", None),
                 (ProviderRoute::LocalLlm, "Local LLM", None),
                 (ProviderRoute::ColabCli, "Google Colab", None),
+                (ProviderRoute::Acp, "ACP Harness", None),
                 (ProviderRoute::Config, "Config file", None),
             ],
             Some(theme::ACCENT),
@@ -4547,6 +4705,10 @@ impl App {
                     {
                         self.model.clear();
                     }
+                }
+                ProviderRoute::Acp => {
+                    self.acp_brain_agents =
+                        Some(ai_personas::provider::acp::list_installed_acp_brain_agents());
                 }
                 ProviderRoute::Config | ProviderRoute::LocalLlm | ProviderRoute::ColabCli => {}
             }
@@ -5040,6 +5202,102 @@ impl App {
                     0.56_f32,
                 );
             }
+            ProviderRoute::Acp => {
+                let agents = self
+                    .acp_brain_agents
+                    .get_or_insert_with(
+                        ai_personas::provider::acp::list_installed_acp_brain_agents,
+                    )
+                    .clone();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Run persona character forming and active turns directly over an installed stdio ACP CLI harness (opencode, antigravity, gemini_cli, claude, codex) in strict toolless JSON mode — no separate API key required.",
+                        )
+                        .size(12.5_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0_f32);
+                ui.horizontal(|ui| {
+                    ui.label(design::semibold("ACP Harness", theme::BUTTON_TEXT).color(p.text));
+                    design::action_at_right(ui, |ui| {
+                        if theme::ghost_btn(ui, "Rescan")
+                            .on_hover_text("Re-scan PATH for installed stdio ACP CLI agents")
+                            .clicked()
+                        {
+                            self.acp_brain_agents = Some(
+                                ai_personas::provider::acp::list_installed_acp_brain_agents(),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(4.0_f32);
+                if agents.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No installed stdio ACP CLI harness found in PATH (supported: opencode, antigravity, gemini_cli, claude-agent-acp, codex-acp).",
+                            )
+                            .size(12.0_f32)
+                            .color(p.ink(theme::CORAL)),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    let auto_target = agents
+                        .first()
+                        .map(|a| a.display_name.as_str())
+                        .unwrap_or("first installed");
+                    let is_auto = self.acp_agent.trim().is_empty()
+                        || self.acp_agent.trim().eq_ignore_ascii_case("auto");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        if ui
+                            .selectable_label(is_auto, format!("Auto ({auto_target})"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Automatically selects the highest-priority installed StdioAcp harness ({auto_target}) with multi-harness fallback."
+                            ))
+                            .clicked()
+                        {
+                            self.acp_agent = "auto".into();
+                        }
+                        for agent in &agents {
+                            let active = !is_auto
+                                && self.acp_agent.trim().eq_ignore_ascii_case(&agent.id);
+                            let tip = match agent.resolved_path.as_ref() {
+                                Some(path) => format!(
+                                    "{} ({}) · {}",
+                                    agent.display_name,
+                                    agent.id,
+                                    path.display()
+                                ),
+                                None => format!("{} ({})", agent.display_name, agent.id),
+                            };
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    format!("{} ({})", agent.display_name, agent.id),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.acp_agent = agent.id.clone();
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0_f32);
+                field_with_hint(
+                    ui,
+                    "Model override (optional)",
+                    &mut self.acp_model,
+                    "auto (use harness default model)",
+                );
+            }
             ProviderRoute::Config => {
                 path_field(
                     ui,
@@ -5528,6 +5786,15 @@ impl App {
                     {
                         gemini_changed = true;
                     }
+                    ui.checkbox(
+                        &mut self.elastic_pools,
+                        RichText::new("Elastic multi-pool routing (opt-in)")
+                            .size(theme::SMALL_TEXT)
+                            .color(p.text),
+                    )
+                    .on_hover_text(
+                        "When enabled, personas may route across multiple healthy enrolled provider pools in fabric.sqlite instead of staying pinned to one primary connection.",
+                    );
                 });
                 if gemini_changed {
                     self.sync_gemini_workcell_to_fabric();
@@ -6182,6 +6449,8 @@ fn render_collapsed_persona_tile(
     idx: usize,
     persona: &PersonaDraft,
     slug_id: &str,
+    vault_entry: Option<&ai_personas::neural::vault::VaultSummary>,
+    reuse_persona_vault: bool,
     tile_w: f32,
     row_has_model: bool,
     can_remove: bool,
@@ -6206,7 +6475,7 @@ fn render_collapsed_persona_tile(
     };
     let model_override = (!matches!(
         provider_route,
-        ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+        ProviderRoute::LocalLlm | ProviderRoute::ColabCli | ProviderRoute::Acp
     ) && !persona.model.trim().is_empty())
     .then_some(persona.model.trim());
 
@@ -6245,7 +6514,7 @@ fn render_collapsed_persona_tile(
                             if mark_resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(
-                                    "Unborn E0 seed silhouette — literal 18→12 M0 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
+                                    "Unborn E0 seed silhouette — literal 18→12 E1 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
                                 )
                                 .clicked()
                             {
@@ -6340,6 +6609,25 @@ fn render_collapsed_persona_tile(
                                         );
                                     if edit_resp.clicked() {
                                         *toggle_expand = Some(idx);
+                                    }
+
+                                    if let Some(v) = vault_entry {
+                                        let v_tone = if reuse_persona_vault {
+                                            p.teal
+                                        } else {
+                                            p.muted
+                                        };
+                                        design::pill_tag(
+                                            ui,
+                                            &format!("VAULT E{}", v.epoch),
+                                            v_tone,
+                                            true,
+                                            false,
+                                        )
+                                        .on_hover_text(format!(
+                                            "Saved in Studio Vault ({} · Epoch {}). Enable \"Reuse evolved personas from Studio Vault\" to carry this compass forward.",
+                                            v.label, v.epoch
+                                        ));
                                     }
 
                                     ui.add_space(4.0_f32);
@@ -6516,6 +6804,8 @@ fn render_full_persona_card(
     i: usize,
     persona: &mut PersonaDraft,
     slug_id: &str,
+    vault_entry: Option<&ai_personas::neural::vault::VaultSummary>,
+    reuse_persona_vault: bool,
     is_expanded: bool,
     can_remove: bool,
     provider_route: ProviderRoute,
@@ -6566,7 +6856,7 @@ fn render_full_persona_card(
                     if mark_resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(
-                            "Unborn E0 seed silhouette — literal 18→12 M0 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
+                            "Unborn E0 seed silhouette — literal 18→12 E1 compass is forged behind the Curtain of Birth before seeing any brief, then this seed retires to archive. Click to edit seed.",
                         )
                         .clicked()
                     {
@@ -6606,6 +6896,24 @@ fn render_full_persona_card(
                                     .clicked()
                                 {
                                     *toggle_expand = Some(i);
+                                }
+                                if let Some(v) = vault_entry {
+                                    let v_tone = if reuse_persona_vault {
+                                        p.teal
+                                    } else {
+                                        p.muted
+                                    };
+                                    design::pill_tag(
+                                        ui,
+                                        &format!("VAULT E{}", v.epoch),
+                                        v_tone,
+                                        true,
+                                        false,
+                                    )
+                                    .on_hover_text(format!(
+                                        "Saved in Studio Vault ({} · Epoch {}). Enable \"Reuse evolved personas from Studio Vault\" to carry this compass forward.",
+                                        v.label, v.epoch
+                                    ));
                                 }
                                 let left_w = ui.available_width().max(1.0_f32);
                                 ui.allocate_ui_with_layout(
@@ -6736,7 +7044,7 @@ fn render_full_persona_card(
                             }
                             if !matches!(
                                 provider_route,
-                                ProviderRoute::LocalLlm | ProviderRoute::ColabCli
+                                ProviderRoute::LocalLlm | ProviderRoute::ColabCli | ProviderRoute::Acp
                             ) && !persona.model.trim().is_empty()
                             {
                                 ui.add_space(2.0_f32);
@@ -6885,9 +7193,11 @@ fn render_full_persona_card(
                             )
                             .wrap(),
                         );
-                    } else if provider_route != ProviderRoute::LocalLlm
-                        && (provider_route == ProviderRoute::OpenRouter
-                            || !persona.model.trim().is_empty())
+                    } else if !matches!(
+                        provider_route,
+                        ProviderRoute::LocalLlm | ProviderRoute::Acp
+                    ) && (provider_route == ProviderRoute::OpenRouter
+                        || !persona.model.trim().is_empty())
                     {
                         ui.add_space(6.0_f32);
                         ui.horizontal_wrapped(|ui| {

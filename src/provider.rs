@@ -18,6 +18,7 @@ mod input_history;
 mod chat_completions;
 mod messages;
 mod web_search;
+pub mod acp;
 pub mod capability_probe;
 pub mod gemini;
 pub use http_error::Diagnostic as HttpErrorDiagnostic;
@@ -73,6 +74,7 @@ const OPENROUTER_HEADERS: &[(&str, &str)] = &[
     ("http-referer", "https://github.com/ai-personas"),
     ("x-title", "AI Personas"),
 ];
+const ACP_HEADERS: &[(&str, &str)] = &[];
 
 /// Immutable wire contract. Change its versioned ID whenever any field changes.
 /// Credential values are excluded; their header placement is explicit.
@@ -108,9 +110,11 @@ pub enum AccessMode {
     GeminiApiKey,
     #[serde(rename = "remote_endpoint")]
     RemoteEndpoint,
+    #[serde(rename = "acp")]
+    Acp,
 }
 impl AccessMode {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ChatgptOAuth,
         Self::SiwcOAuth,
         Self::PlatformApiKey,
@@ -121,6 +125,7 @@ impl AccessMode {
         Self::ColabCli,
         Self::GeminiApiKey,
         Self::RemoteEndpoint,
+        Self::Acp,
     ];
     pub fn is_api_key(self) -> bool {
         matches!(
@@ -147,6 +152,7 @@ impl AccessMode {
             Self::ColabCli => "colab_cli",
             Self::GeminiApiKey => "gemini",
             Self::RemoteEndpoint => "remote_endpoint",
+            Self::Acp => "acp",
             _ => "openai",
         }
     }
@@ -183,6 +189,7 @@ impl AccessMode {
             Self::ColabCli => ("colab_cli_chat_v1", "http://127.0.0.1:18081/v1/chat/completions", PUBLIC_HEADERS, None),
             Self::GeminiApiKey => ("gemini_generate_content_v1", "https://generativelanguage.googleapis.com/v1beta/models", PUBLIC_HEADERS, None),
             Self::RemoteEndpoint => ("remote_openai_chat_v1", "https://127.0.0.1/v1/chat/completions", PUBLIC_HEADERS, None),
+            Self::Acp => ("acp_stdio_v1", "acp://stdio", ACP_HEADERS, None),
         };
         WireProfile {
             id,
@@ -190,10 +197,10 @@ impl AccessMode {
             url,
             headers,
             authorization_header: match self { Self::AnthropicApiKey => "x-api-key", Self::GeminiApiKey => "x-goog-api-key", _ => "authorization" },
-            authorization_scheme: if matches!(self, Self::AnthropicApiKey | Self::GeminiApiKey) { "" } else { "Bearer" },
+            authorization_scheme: if matches!(self, Self::AnthropicApiKey | Self::GeminiApiKey | Self::Acp) { "" } else { "Bearer" },
             account_header,
             input_role: "user",
-            reusable_prefix_role: if is_chat_completions_mode(self) { "system" } else { "developer" },
+            reusable_prefix_role: if is_chat_completions_mode(self) || self == Self::Acp { "system" } else { "developer" },
             instructions: INSTRUCTIONS,
         }
     }
@@ -203,6 +210,8 @@ const DEFAULT_CHAT_COMPLETIONS_MAX_OUTPUT_TOKENS: u64 = 8192;
 const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 8192;
 pub const REMOTE_ENDPOINT_KEYLESS_ENV: &str = "PERSONAS_REMOTE_ENDPOINT_KEYLESS";
 const REMOTE_ENDPOINT_KEYLESS_SENTINEL: &str = "personas-remote-endpoint-keyless";
+pub const ACP_LOCAL_BINDING_ENV: &str = "PERSONAS_ACP_BINDING";
+const ACP_LOCAL_SENTINEL: &str = "personas-acp-stdio";
 pub(crate) const CHAT_COMPLETIONS_TEMPERATURE: f64 = 0.5;
 pub(crate) const CHAT_COMPLETIONS_PRESENCE_PENALTY: f64 = 0.4;
 
@@ -325,6 +334,10 @@ pub struct DirectSettings {
     pub endpoint_url: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_headers: std::collections::BTreeMap<String, String>,
+    /// Optional preferred ACP agent identifier (`"auto"`, `"opencode"`, `"antigravity"`,
+    /// `"gemini_cli"`, `"claude"`, `"codex"`, or custom id) when `mode == AccessMode::Acp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
     pub credentials: CredentialReference,
     pub evidence: CapabilityEvidence,
 }
@@ -342,6 +355,8 @@ impl<'de> Deserialize<'de> for DirectSettings {
             endpoint_url: Option<String>,
             #[serde(default)]
             custom_headers: std::collections::BTreeMap<String, String>,
+            #[serde(default)]
+            acp_agent: Option<String>,
             credentials: CredentialReference,
             evidence: CapabilityEvidence,
         }
@@ -358,6 +373,7 @@ impl<'de> Deserialize<'de> for DirectSettings {
             max_output_tokens: document.max_output_tokens,
             endpoint_url: document.endpoint_url,
             custom_headers: document.custom_headers,
+            acp_agent: document.acp_agent,
             credentials: document.credentials,
             evidence: document.evidence,
         })
@@ -391,7 +407,7 @@ impl DirectSettings {
     fn validate_inner(&self) -> Result<(), Failure> {
         if !identifier(&self.model)
             || !identifier(&self.effort)
-            || (self.effort == "default" && !self.mode.is_api_key())
+            || (self.effort == "default" && !self.mode.is_api_key() && self.mode != AccessMode::Acp)
         {
             return Err(Failure::Configuration);
         }
@@ -399,6 +415,14 @@ impl DirectSettings {
             || (self.max_output_tokens.is_some() && !self.mode.is_api_key())
             || (self.mode == AccessMode::AnthropicApiKey && self.max_output_tokens.is_none()) {
             return Err(Failure::Configuration);
+        }
+        if self.mode != AccessMode::Acp && self.acp_agent.is_some() {
+            return Err(Failure::Configuration);
+        }
+        if let Some(agent) = &self.acp_agent {
+            if !identifier(agent) {
+                return Err(Failure::Configuration);
+            }
         }
         match self.mode {
             AccessMode::RemoteEndpoint => {
@@ -430,7 +454,10 @@ impl DirectSettings {
                     validate_loopback_http_override(url)?;
                 }
             }
-            AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth | AccessMode::OpenCodeApiKey => {
+            AccessMode::ChatgptOAuth
+            | AccessMode::SiwcOAuth
+            | AccessMode::OpenCodeApiKey
+            | AccessMode::Acp => {
                 if self.endpoint_url.is_some() {
                     return Err(Failure::Configuration);
                 }
@@ -525,6 +552,25 @@ impl DirectSettings {
                 {
                     return Err(Failure::Configuration);
                 }
+                let any_acp_binding = key_env.env == ACP_LOCAL_BINDING_ENV
+                    || account_env.env == ACP_LOCAL_BINDING_ENV
+                    || self
+                        .evidence
+                        .account_env
+                        .environment()
+                        .is_some_and(|r| r.env == ACP_LOCAL_BINDING_ENV);
+                if (self.mode == AccessMode::Acp || any_acp_binding)
+                    && (self.mode != AccessMode::Acp
+                        || key_env.env != ACP_LOCAL_BINDING_ENV
+                        || account_env.env != ACP_LOCAL_BINDING_ENV
+                        || self
+                            .evidence
+                            .account_env
+                            .environment()
+                            .is_none_or(|r| r.env != ACP_LOCAL_BINDING_ENV))
+                {
+                    return Err(Failure::Configuration);
+                }
                 None
             }
             CredentialReference::EphemeralAuthOnly {
@@ -570,6 +616,7 @@ impl DirectSettings {
             max_output_tokens: None,
             endpoint_url: Some(base),
             custom_headers: Default::default(),
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
                     env: "PERSONAS_LOCAL_LLM_API_KEY".into(),
@@ -612,6 +659,7 @@ impl DirectSettings {
             max_output_tokens: None,
             endpoint_url: Some(normalized),
             custom_headers: Default::default(),
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: SecretReference {
                     env: "PERSONAS_COLAB_CLI_API_KEY".into(),
@@ -656,6 +704,7 @@ impl DirectSettings {
             max_output_tokens: Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
             endpoint_url: None,
             custom_headers: Default::default(),
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: key_ref.clone(),
                 account_env: key_ref.clone(),
@@ -698,6 +747,7 @@ impl DirectSettings {
             max_output_tokens: None,
             endpoint_url: None,
             custom_headers: Default::default(),
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: key_ref.clone(),
                 account_env: key_ref.clone(),
@@ -771,6 +821,7 @@ impl DirectSettings {
             max_output_tokens: None,
             endpoint_url: Some(base),
             custom_headers,
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: key_ref.clone(),
                 account_env: key_ref.clone(),
@@ -788,6 +839,58 @@ impl DirectSettings {
         };
         settings.validate()?;
         Ok(settings)
+    }
+
+    /// Construct validated settings for a first-class ACP persona brain driver
+    /// (`AccessMode::Acp`). `agent` may be `"auto"`, `"opencode"`, `"antigravity"`,
+    /// `"gemini_cli"`, `"claude"`, `"codex"`, or a custom installed `StdioAcp` agent id.
+    /// `model` may be `"auto"` or a harness-supported model identifier.
+    pub fn acp(agent: impl Into<String>, model: impl Into<String>) -> Self {
+        let raw_agent = agent.into();
+        let clean_agent = {
+            let trimmed = raw_agent.trim();
+            if trimmed.is_empty() || !identifier(trimmed) {
+                "auto".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let raw_model = model.into();
+        let clean_model = {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() || !identifier(trimmed) {
+                "auto".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let binding = acp_binding(&clean_agent);
+        let account_ref = SecretReference {
+            env: ACP_LOCAL_BINDING_ENV.into(),
+        };
+        Self {
+            mode: AccessMode::Acp,
+            model: clean_model.clone(),
+            effort: "default".into(),
+            max_output_tokens: None,
+            endpoint_url: None,
+            custom_headers: Default::default(),
+            acp_agent: Some(clean_agent),
+            credentials: CredentialReference::ApiKey {
+                key_env: account_ref.clone(),
+                account_env: account_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::Acp,
+                model: clean_model,
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(account_ref),
+                account_sha256: digest(binding.as_bytes()),
+                transport_profile: AccessMode::Acp.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        }
     }
 
     pub(crate) fn is_keyless_remote_endpoint(&self) -> bool {
@@ -843,6 +946,14 @@ impl DirectSettings {
             return DirectProvider::new(
                 self.clone(),
                 Arc::new(RemoteEndpointKeylessCredentialSource::new(base)),
+                transport,
+                Arc::new(SystemClock),
+            );
+        }
+        if self.mode == AccessMode::Acp {
+            return DirectProvider::new(
+                self.clone(),
+                Arc::new(AcpCredentialSource::new(self.acp_agent.as_deref())),
                 transport,
                 Arc::new(SystemClock),
             );
@@ -1115,6 +1226,56 @@ impl CredentialSource for RemoteEndpointKeylessCredentialSource {
                 Ok(CredentialBundle {
                     credential: Credential::ApiKey {
                         key: Secret::new(REMOTE_ENDPOINT_KEYLESS_SENTINEL.to_owned()),
+                        account: Secret::new(binding.clone()),
+                    },
+                    evidence_account: Secret::new(binding),
+                })
+            }
+            _ => Err(Failure::Configuration),
+        }
+    }
+}
+
+pub fn acp_binding(agent: &str) -> String {
+    let norm = agent.trim();
+    let key = if norm.is_empty() { "auto" } else { norm };
+    format!("acp-stdio:{}", digest(key.as_bytes()))
+}
+
+/// Local credential source for `AccessMode::Acp` (stdio ACP subprocess harnesses
+/// do not read host API key files through `DirectProvider`).
+pub struct AcpCredentialSource {
+    agent: String,
+}
+impl AcpCredentialSource {
+    pub fn new(agent: Option<&str>) -> Self {
+        let norm = agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        Self {
+            agent: norm.to_owned(),
+        }
+    }
+}
+impl CredentialSource for AcpCredentialSource {
+    fn load(
+        &self,
+        reference: &CredentialReference,
+        evidence_account: &SecretReference,
+    ) -> Result<CredentialBundle, Failure> {
+        match reference {
+            CredentialReference::ApiKey {
+                key_env,
+                account_env,
+            } if key_env.env == ACP_LOCAL_BINDING_ENV
+                && account_env.env == ACP_LOCAL_BINDING_ENV
+                && evidence_account.env == ACP_LOCAL_BINDING_ENV =>
+            {
+                let binding = acp_binding(&self.agent);
+                Ok(CredentialBundle {
+                    credential: Credential::ApiKey {
+                        key: Secret::new(ACP_LOCAL_SENTINEL.to_owned()),
                         account: Secret::new(binding.clone()),
                     },
                     evidence_account: Secret::new(binding),
@@ -1590,26 +1751,52 @@ pub enum ReportedTerminalStatus {
 
 /// Safe, bounded rate-limit and quota headers observed on the HTTP response.
 /// Never carries credentials or response body content.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitDiagnostic {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_date_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_clock_skew_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_requests: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_requests: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_requests: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_tokens: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_tokens: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_input_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_input_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_input_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_output_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_output_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_output_tokens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent_primary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent_secondary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_primary_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_secondary_secs: Option<u64>,
 }
 
 impl RateLimitDiagnostic {
@@ -1617,12 +1804,25 @@ impl RateLimitDiagnostic {
         self.retry_after.is_none()
             && self.retry_after_ms.is_none()
             && self.retry_after_seconds.is_none()
+            && self.server_date.is_none()
+            && self.server_date_unix.is_none()
+            && self.server_clock_skew_secs.is_none()
             && self.limit_requests.is_none()
             && self.remaining_requests.is_none()
             && self.reset_requests.is_none()
             && self.limit_tokens.is_none()
             && self.remaining_tokens.is_none()
             && self.reset_tokens.is_none()
+            && self.limit_input_tokens.is_none()
+            && self.remaining_input_tokens.is_none()
+            && self.reset_input_tokens.is_none()
+            && self.limit_output_tokens.is_none()
+            && self.remaining_output_tokens.is_none()
+            && self.reset_output_tokens.is_none()
+            && self.used_percent_primary.is_none()
+            && self.used_percent_secondary.is_none()
+            && self.reset_primary_secs.is_none()
+            && self.reset_secondary_secs.is_none()
     }
 }
 
@@ -1720,7 +1920,35 @@ fn parse_retry_after_ms_seconds(raw: &str) -> Option<u64> {
     Some((ms / 1000.0).ceil().min(u64::MAX as f64) as u64)
 }
 
-fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+fn parse_bounded_percent_header(
+    headers: &reqwest::header::HeaderMap,
+    names: &[&str],
+) -> Option<f64> {
+    let raw = bounded_header(headers, names)?;
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    let pct = trimmed.parse::<f64>().ok()?;
+    (pct.is_finite() && (0.0..=1000.0).contains(&pct)).then_some(pct)
+}
+
+fn parse_bounded_u64_header(
+    headers: &reqwest::header::HeaderMap,
+    names: &[&str],
+    max: u64,
+) -> Option<u64> {
+    let raw = bounded_header(headers, names)?;
+    let trimmed = raw.trim();
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return (v <= max).then_some(v);
+    }
+    let f = trimmed.parse::<f64>().ok()?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    let rounded = f.ceil().min(u64::MAX as f64) as u64;
+    (rounded <= max).then_some(rounded)
+}
+
+fn parse_retry_after_seconds(raw: &str, server_date_unix: Option<u64>) -> Option<u64> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
         return Some(secs);
@@ -1731,17 +1959,38 @@ fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
         }
     }
     let target = parse_imf_fixdate_unix(trimmed)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())?;
-    Some(target.saturating_sub(now).max(0) as u64)
+    let reference_now = server_date_unix
+        .and_then(|ts| i64::try_from(ts).ok())
+        .or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+        })?;
+    Some(target.saturating_sub(reference_now).max(0) as u64)
 }
 
-fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<RateLimitDiagnostic> {
+fn extract_rate_limit_headers_at(
+    headers: &reqwest::header::HeaderMap,
+    local_now_unix: Option<u64>,
+) -> Option<RateLimitDiagnostic> {
+    const MAX_RESET_AFTER_SECS: u64 = 365 * 86_400;
+
+    let server_date = bounded_header(headers, &["date"]);
+    let server_date_unix = server_date
+        .as_deref()
+        .and_then(parse_imf_fixdate_unix)
+        .and_then(|ts| u64::try_from(ts).ok());
+    let server_clock_skew_secs = match (local_now_unix, server_date_unix) {
+        (Some(local), Some(server)) => Some((local as i64).saturating_sub(server as i64)),
+        _ => None,
+    };
+
     let retry_after = bounded_header(headers, &["retry-after"]);
     let retry_after_ms = bounded_header(headers, &["retry-after-ms"]);
-    let from_secs = retry_after.as_deref().and_then(parse_retry_after_seconds);
+    let from_secs = retry_after
+        .as_deref()
+        .and_then(|raw| parse_retry_after_seconds(raw, server_date_unix.or(local_now_unix)));
     let from_ms = retry_after_ms
         .as_deref()
         .and_then(parse_retry_after_ms_seconds);
@@ -1755,6 +2004,9 @@ fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Ra
         retry_after,
         retry_after_ms,
         retry_after_seconds,
+        server_date,
+        server_date_unix,
+        server_clock_skew_secs,
         limit_requests: bounded_header(
             headers,
             &[
@@ -1794,8 +2046,46 @@ fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Ra
             headers,
             &["x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"],
         ),
+        limit_input_tokens: bounded_header(headers, &["anthropic-ratelimit-input-tokens-limit"]),
+        remaining_input_tokens: bounded_header(
+            headers,
+            &["anthropic-ratelimit-input-tokens-remaining"],
+        ),
+        reset_input_tokens: bounded_header(headers, &["anthropic-ratelimit-input-tokens-reset"]),
+        limit_output_tokens: bounded_header(headers, &["anthropic-ratelimit-output-tokens-limit"]),
+        remaining_output_tokens: bounded_header(
+            headers,
+            &["anthropic-ratelimit-output-tokens-remaining"],
+        ),
+        reset_output_tokens: bounded_header(headers, &["anthropic-ratelimit-output-tokens-reset"]),
+        used_percent_primary: parse_bounded_percent_header(
+            headers,
+            &["x-codex-primary-used-percent"],
+        ),
+        used_percent_secondary: parse_bounded_percent_header(
+            headers,
+            &["x-codex-secondary-used-percent"],
+        ),
+        reset_primary_secs: parse_bounded_u64_header(
+            headers,
+            &["x-codex-primary-reset-after-seconds"],
+            MAX_RESET_AFTER_SECS,
+        ),
+        reset_secondary_secs: parse_bounded_u64_header(
+            headers,
+            &["x-codex-secondary-reset-after-seconds"],
+            MAX_RESET_AFTER_SECS,
+        ),
     };
     (!diag.is_empty()).then_some(diag)
+}
+
+fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<RateLimitDiagnostic> {
+    let local_now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    extract_rate_limit_headers_at(headers, local_now_unix)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1860,6 +2150,9 @@ pub struct AttemptReceipt {
     /// Optional Google Colab runtime metadata captured at dispatch/completion time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colab_runtime: Option<Value>,
+    /// Optional llama-server KV cache slot index (`id_slot`) observed in SSE chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_id_slot: Option<i64>,
 }
 impl AttemptReceipt {
     fn new(audit: RequestAudit) -> Self {
@@ -1893,6 +2186,7 @@ impl AttemptReceipt {
             remote_stop_confirmed: false,
             remote_effects_and_charges_may_remain: false,
             colab_runtime: None,
+            observed_id_slot: None,
         }
     }
 }
@@ -1946,7 +2240,8 @@ impl ProviderOutput {
                 .as_deref()
                 .is_some_and(|effort| {
                     !effort_matches_requested(
-                        AccessMode::is_api_key_profile(&audit.transport_profile),
+                        AccessMode::is_api_key_profile(&audit.transport_profile)
+                            || audit.transport_profile == AccessMode::Acp.profile(),
                         intent.effort.as_str(),
                         effort,
                     )
@@ -2005,6 +2300,9 @@ pub struct ProviderRequest {
     /// (`LocalLlm`/`ColabCli`); doubled automatically when thinking effort is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens_cap: Option<u64>,
+    /// Optional llama-server KV cache slot affinity (`id_slot`) hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_slot_id: Option<i32>,
 }
 
 /// A complete application JSON object, without an encoded JSON-string carrier.
@@ -2048,8 +2346,8 @@ pub trait PreparedCall: Send {
     }
 }
 
-const LIVE_PREVIEW_MAX_CHARS: usize = 280;
-const LIVE_DETAIL_MAX_CHARS: usize = 600;
+const LIVE_PREVIEW_MAX_CHARS: usize = 480;
+const LIVE_DETAIL_MAX_CHARS: usize = 2400;
 const LIVE_TARGET_MAX_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2730,6 +3028,17 @@ impl ReqwestTransport {
                 }
                 (&self.client, profile.url.to_owned())
             }
+            AccessMode::Acp => return Err(Failure::Configuration),
+        };
+        let codex_session_id = if request.mode == AccessMode::ChatgptOAuth
+            && !options
+                .custom_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("session_id"))
+        {
+            extract_body_prompt_cache_key(&request.body)
+        } else {
+            None
         };
         let mut builder = active_client.request(method, target_url);
         for &(name, value) in profile.headers {
@@ -2749,6 +3058,10 @@ impl ReqwestTransport {
             {
                 header_value.set_sensitive(true);
             }
+            built.headers_mut().insert(header_name, header_value);
+        }
+        if let Some(session_id) = codex_session_id {
+            let (header_name, header_value) = validate_custom_header("session_id", &session_id)?;
             built.headers_mut().insert(header_name, header_value);
         }
         if let Some(auth_value) = authorization {
@@ -2916,6 +3229,7 @@ impl HttpBody for ReqwestBody {
 
 pub struct DirectProvider {
     inner: Arc<Inner>,
+    working_directory: Option<std::path::PathBuf>,
 }
 struct Inner {
     settings: DirectSettings,
@@ -2941,7 +3255,13 @@ impl DirectProvider {
                 clock,
                 configuration_sha256,
             }),
+            working_directory: None,
         })
+    }
+
+    pub fn with_working_directory(mut self, dir: std::path::PathBuf) -> Self {
+        self.working_directory = Some(dir);
+        self
     }
 }
 impl Inner {
@@ -3004,64 +3324,392 @@ impl Inner {
     }
 }
 
+const MAX_RESPONSES_USER_BOUNDARIES: usize = 5;
+/// Reserve 1 slot for OpenRouter's top-level `body["cache_control"]` so explicit
+/// block breakpoints (`input[0]`, `input[1]`, and `tray_3_chosen_pages` end) plus
+/// the top-level hint strictly stay `<= 4` total breakpoints.
+const MAX_OPENROUTER_BLOCK_BREAKPOINTS: usize = 3;
+
+fn extract_body_prompt_cache_key(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 128 && identifier(k))
+        .map(str::to_owned)
+}
+
+fn find_top_level_key_offset(prompt: &str, prefix_offset: usize, key: &str) -> Option<usize> {
+    let tail = prompt.get(prefix_offset..)?;
+    let start_pat = format!("\"{key}\":");
+    if tail.starts_with(&start_pat) {
+        return Some(prefix_offset);
+    }
+    let comma_pat = format!(",\"{key}\":");
+    let brace_pat = format!("{{\"{key}\":");
+    [comma_pat.as_str(), brace_pat.as_str()]
+        .into_iter()
+        .filter_map(|needle| tail.find(needle).map(|pos| prefix_offset + pos + 1))
+        .min()
+}
+
+fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let first = *bytes.get(i)?;
+    match first {
+        b'{' | b'[' => {
+            let mut depth: usize = 0;
+            let mut in_string = false;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+        b'"' => {
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let val_start = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            (i > val_start).then_some(i)
+        }
+    }
+}
+
+fn find_identity_key_end(
+    prompt: &str,
+    prefix_offset: usize,
+    boundaries: &[usize],
+) -> Option<usize> {
+    let key = "\"identity\":";
+    let key_pos = boundaries
+        .iter()
+        .copied()
+        .find(|&b| prompt.get(b..).is_some_and(|s| s.starts_with(key)))
+        .or_else(|| find_top_level_key_offset(prompt, prefix_offset, "identity"))?;
+    let end = scan_json_value_end(prompt.as_bytes(), key_pos + key.len())?;
+    (end > prefix_offset && end <= prompt.len() && prompt.is_char_boundary(end)).then_some(end)
+}
+
+fn find_tray_3_end_boundary(
+    prompt: &str,
+    prefix_offset: usize,
+    boundaries: &[usize],
+) -> Option<usize> {
+    if boundaries.is_empty() {
+        return None;
+    }
+    if let Some(&b) = boundaries.iter().find(|&&b| {
+        prompt
+            .get(b..)
+            .is_some_and(|s| s.starts_with("\"shared_commission\":"))
+    }) {
+        return Some(b);
+    }
+    if let Some(sc_pos) = find_top_level_key_offset(prompt, prefix_offset, "shared_commission")
+        .or_else(|| find_top_level_key_offset(prompt, prefix_offset, "tray_2_commission"))
+    {
+        return boundaries.iter().copied().filter(|&b| b <= sc_pos).max();
+    }
+    None
+}
+
+fn select_responses_user_boundaries(
+    prompt: &str,
+    prefix_offset: usize,
+    stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
+) -> (Vec<usize>, Option<usize>) {
+    let mut all = normalized_user_boundaries(
+        prompt,
+        prefix_offset,
+        stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
+    );
+    if let Some(stable) = stable_user_prefix_bytes {
+        if stable > prefix_offset
+            && stable < prompt.len()
+            && prompt.is_char_boundary(stable)
+            && !all.contains(&stable)
+        {
+            all.push(stable);
+            all.sort_unstable();
+            all.dedup();
+        }
+    }
+    let tray_3_end = find_tray_3_end_boundary(prompt, prefix_offset, &all);
+    if all.len() <= MAX_RESPONSES_USER_BOUNDARIES {
+        return (all, tray_3_end);
+    }
+    let mut selected = BTreeSet::new();
+    // 1. Cross-persona work-static header (`host_working_directory + work + core_tool_cards`).
+    selected.insert(all[0]);
+    // 2. End of `identity + tray_1_compass` (right before `tray_3_chosen_pages`, or after `identity`).
+    let tray_1_end = all
+        .iter()
+        .copied()
+        .find(|&b| {
+            prompt
+                .get(b..)
+                .is_some_and(|s| s.starts_with("\"tray_3_chosen_pages\":"))
+        })
+        .or_else(|| {
+            all.iter().copied().find(|&b| {
+                prompt
+                    .get(b..)
+                    .is_some_and(|s| s.starts_with("\"tray_1_compass\":"))
+            })
+        })
+        .or_else(|| all.get(1).copied());
+    if let Some(b) = tray_1_end {
+        selected.insert(b);
+    }
+    // 3. End of `tray_3_chosen_pages` right before `shared_commission`.
+    if let Some(b) = tray_3_end {
+        selected.insert(b);
+    }
+    // 4. `stable_user_prefix_bytes` (or final checkpoint) if distinct.
+    if let Some(stable) = stable_user_prefix_bytes.filter(|b| all.contains(b)) {
+        selected.insert(stable);
+    } else if let Some(&last) = all.last() {
+        selected.insert(last);
+    }
+    // 5. Fill remaining slots up to MAX_RESPONSES_USER_BOUNDARIES, preferring
+    // checkpoints inside `tray_3` before `shared_commission`.
+    while selected.len() < MAX_RESPONSES_USER_BOUNDARIES {
+        let points: Vec<usize> = std::iter::once(prefix_offset)
+            .chain(selected.iter().copied())
+            .chain(std::iter::once(prompt.len()))
+            .collect();
+        let mut best_pick: Option<(bool, usize, usize, usize)> = None;
+        for win in points.windows(2) {
+            let (lo, hi) = (win[0], win[1]);
+            let span = hi.saturating_sub(lo);
+            let mid = lo + span / 2;
+            for &cand in &all {
+                if cand <= lo || cand >= hi || selected.contains(&cand) {
+                    continue;
+                }
+                let pre_sc = tray_3_end.is_some_and(|t3| cand <= t3);
+                let dist = cand.abs_diff(mid);
+                let score = (pre_sc, span, usize::MAX - dist, cand);
+                if best_pick.is_none_or(|b| score > b) {
+                    best_pick = Some(score);
+                }
+            }
+        }
+        match best_pick {
+            Some((_, _, _, cand)) => {
+                selected.insert(cand);
+            }
+            None => break,
+        }
+    }
+    let out: Vec<usize> = selected.into_iter().collect();
+    let effective_tray_3_end = tray_3_end.filter(|b| out.contains(b));
+    (out, effective_tray_3_end)
+}
+
+fn responses_item_single_text(item: &Value) -> Option<&str> {
+    if let Some(s) = item.get("content").and_then(Value::as_str) {
+        return Some(s);
+    }
+    let arr = item.get("content").and_then(Value::as_array)?;
+    if arr.len() != 1 {
+        return None;
+    }
+    arr[0].get("text").and_then(Value::as_str)
+}
+
+fn count_responses_cache_breakpoints(items: &[Value]) -> usize {
+    let mut count = 0usize;
+    for item in items {
+        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+            for part in parts {
+                if part.get("cache_control").is_some() {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 /// One serializer shared by dispatch and exact response-only recovery checks.
+#[allow(clippy::too_many_arguments)]
 fn current_input(
     profile: &WireProfile,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
     include_openrouter_cache_control: bool,
+    images: &[ImageInput],
+) -> Result<Vec<Value>, Failure> {
+    current_input_with_options(
+        profile,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
+        include_openrouter_cache_control,
+        true,
+        0,
+        images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn current_input_with_options(
+    profile: &WireProfile,
+    prompt: &str,
+    reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
+    include_openrouter_cache_control: bool,
+    emit_reusable_prefix_item: bool,
+    existing_cache_breakpoints: usize,
     images: &[ImageInput],
 ) -> Result<Vec<Value>, Failure> {
     let is_openrouter = profile.id == AccessMode::OpenRouterApiKey.profile();
     let openrouter_block_cache = is_openrouter && include_openrouter_cache_control;
+    let mut breakpoints = existing_cache_breakpoints;
     let mut input = Vec::new();
     let (prefix_offset, changing_text) = if let Some(boundary) = reusable_prefix_bytes {
         if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
             return Err(Failure::Configuration);
         }
         let (prefix, changing) = prompt.split_at(boundary);
-        let part = if openrouter_block_cache {
-            json!({"type":"input_text","text":prefix,"cache_control":{"type":"ephemeral"}})
-        } else {
-            json!({"type":"input_text","text":prefix})
-        };
-        input.push(json!({"role":profile.reusable_prefix_role,"content":[part]}));
+        if emit_reusable_prefix_item {
+            let part = if openrouter_block_cache && breakpoints < MAX_OPENROUTER_BLOCK_BREAKPOINTS {
+                breakpoints += 1;
+                json!({"type":"input_text","text":prefix,"cache_control":{"type":"ephemeral"}})
+            } else {
+                json!({"type":"input_text","text":prefix})
+            };
+            input.push(json!({"role":profile.reusable_prefix_role,"content":[part]}));
+        }
         (boundary, changing)
     } else {
         (0, prompt)
     };
-    let mut content = Vec::with_capacity(2 + images.len());
-    let mut split_applied = false;
-    if is_openrouter {
-        if let Some(split) = stable_user_prefix_bytes {
-            if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
-                let rel = split - prefix_offset;
-                let (stable_part, volatile_part) = changing_text.split_at(rel);
-                if !stable_part.is_empty() && !volatile_part.is_empty() {
-                    let stable_block = if openrouter_block_cache {
-                        json!({
-                            "type":"input_text",
-                            "text":stable_part,
-                            "cache_control":{"type":"ephemeral"},
-                        })
-                    } else {
-                        json!({"type":"input_text","text":stable_part})
-                    };
-                    content.push(stable_block);
-                    content.push(json!({"type":"input_text","text":volatile_part}));
-                    split_applied = true;
+
+    let (boundaries, tray_3_end) = select_responses_user_boundaries(
+        prompt,
+        prefix_offset,
+        stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
+    );
+    let mut chunks: Vec<(&str, usize)> = Vec::with_capacity(boundaries.len() + 1);
+    if boundaries.is_empty() {
+        chunks.push((changing_text, prompt.len()));
+    } else {
+        let mut cursor = prefix_offset;
+        for &b in &boundaries {
+            let chunk = &prompt[cursor..b];
+            if !chunk.is_empty() {
+                chunks.push((chunk, b));
+            }
+            cursor = b;
+        }
+        let tail = &prompt[cursor..];
+        if !tail.is_empty() {
+            chunks.push((tail, prompt.len()));
+        }
+        if chunks.is_empty() {
+            chunks.push((changing_text, prompt.len()));
+        }
+    }
+
+    let prefix_chunk_count = chunks.len().saturating_sub(1);
+    let mut openrouter_cached_chunks = BTreeSet::new();
+    if openrouter_block_cache && prefix_chunk_count > 0 {
+        let remaining = MAX_OPENROUTER_BLOCK_BREAKPOINTS.saturating_sub(breakpoints);
+        if remaining > 0 {
+            openrouter_cached_chunks.insert(0);
+        }
+        if openrouter_cached_chunks.len() < remaining {
+            if let Some(t3_offset) = tray_3_end {
+                if let Some(t3_idx) = chunks[..prefix_chunk_count]
+                    .iter()
+                    .position(|&(_, end)| end == t3_offset)
+                {
+                    openrouter_cached_chunks.insert(t3_idx);
                 }
             }
         }
+        if openrouter_cached_chunks.len() < remaining {
+            openrouter_cached_chunks.insert(prefix_chunk_count - 1);
+        }
     }
-    if !split_applied {
-        content.push(json!({"type":"input_text","text":changing_text}));
+
+    let last_idx = chunks.len() - 1;
+    for (idx, (chunk_text, _)) in chunks.into_iter().enumerate() {
+        let mut content = Vec::with_capacity(if idx == last_idx {
+            1 + images.len()
+        } else {
+            1
+        });
+        let part = if openrouter_cached_chunks.contains(&idx)
+            && breakpoints < MAX_OPENROUTER_BLOCK_BREAKPOINTS
+        {
+            breakpoints += 1;
+            json!({"type":"input_text","text":chunk_text,"cache_control":{"type":"ephemeral"}})
+        } else {
+            json!({"type":"input_text","text":chunk_text})
+        };
+        content.push(part);
+        if idx == last_idx {
+            content.extend(images.iter().map(|image| json!({
+                "type":"input_image","image_url":image.image_url,"detail":image.detail,
+            })));
+        }
+        input.push(json!({"role":profile.input_role,"content":content}));
     }
-    content.extend(images.iter().map(|image| json!({
-        "type":"input_image","image_url":image.image_url,"detail":image.detail,
-    })));
-    input.push(json!({"role":profile.input_role,"content":content}));
     Ok(input)
 }
 
@@ -3079,27 +3727,42 @@ fn derive_prompt_cache_key(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
 ) -> Option<String> {
     if !supports_prompt_cache_key(profile) {
         return None;
     }
-    // Hash ONLY the cross-persona immutable developer prefix (`reusable_prefix_bytes`)
-    // so concurrent personas share one cache shard and Tier-2 mutations never
-    // invalidate routing affinity. Fall back to `stable_user_prefix_bytes` only
-    // when no reusable developer prefix boundary is present.
-    let boundary = reusable_prefix_bytes
-        .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
-        .or_else(|| {
-            stable_user_prefix_bytes
-                .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
-        })?;
+    if reusable_prefix_bytes.is_none()
+        && stable_user_prefix_bytes.is_none()
+        && user_checkpoint_boundaries.is_empty()
+    {
+        return None;
+    }
+    let valid_reusable = reusable_prefix_bytes
+        .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n));
+    let valid_stable = stable_user_prefix_bytes
+        .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n));
+    let prefix_offset = valid_reusable.unwrap_or(0);
+    let boundaries = normalized_user_boundaries(
+        prompt,
+        prefix_offset,
+        valid_stable,
+        user_checkpoint_boundaries,
+    );
+    // Scope the cache routing key per persona (extending past `"identity":`) so
+    // concurrent sibling personas do not overflow OpenAI's ~15 RPM per-key cache
+    // router while giving each persona sticky KV affinity for `tray_1` + `tray_3`.
+    let key_end = find_identity_key_end(prompt, prefix_offset, &boundaries)
+        .or_else(|| boundaries.get(1).copied())
+        .or(valid_reusable)
+        .or(valid_stable)?;
     let mut hasher = Sha256::new();
     hasher.update(b"ai-personas-prompt-cache-key-v1\0");
     hasher.update(profile.id.as_bytes());
     hasher.update(b"\0");
     hasher.update(model.as_bytes());
     hasher.update(b"\0");
-    hasher.update(&prompt.as_bytes()[..boundary]);
+    hasher.update(&prompt.as_bytes()[..key_end]);
     let hex_digest = hex::encode(hasher.finalize());
     Some(format!("ai-personas-v1-{}", &hex_digest[..32]))
 }
@@ -3341,14 +4004,95 @@ fn response_only_body_with_chat_extensions(
         json!({"type":"json_schema","name":"persona_decision","strict":true,"schema":schema})
     };
     let mut input = input_history.map(|history| history.items(model, profile)).transpose()?.unwrap_or_default();
-    input.extend(current_input(
-        profile,
-        prompt,
-        reusable_prefix_bytes,
-        stable_user_prefix_bytes,
-        include_openrouter_cache_control,
-        images,
-    )?);
+    if input.is_empty() {
+        input.extend(current_input(
+            profile,
+            prompt,
+            reusable_prefix_bytes,
+            stable_user_prefix_bytes,
+            user_checkpoint_boundaries,
+            include_openrouter_cache_control,
+            images,
+        )?);
+    } else {
+        let existing_breakpoints = count_responses_cache_breakpoints(&input);
+        let existing_dev = input.iter().find(|item| {
+            item.get("role").and_then(Value::as_str) == Some(profile.reusable_prefix_role)
+        });
+        let has_existing_dev = existing_dev.is_some();
+        let existing_dev_matches = match (reusable_prefix_bytes, existing_dev) {
+            (Some(boundary), Some(dev))
+                if boundary > 0 && boundary < prompt.len() && prompt.is_char_boundary(boundary) =>
+            {
+                responses_item_single_text(dev) == Some(&prompt[..boundary])
+            }
+            _ => false,
+        };
+        match (reusable_prefix_bytes, has_existing_dev) {
+            (Some(boundary), true) => {
+                if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
+                    return Err(Failure::Configuration);
+                }
+                if existing_dev_matches {
+                    input.extend(current_input_with_options(
+                        profile,
+                        prompt,
+                        Some(boundary),
+                        stable_user_prefix_bytes,
+                        user_checkpoint_boundaries,
+                        include_openrouter_cache_control,
+                        false,
+                        existing_breakpoints,
+                        images,
+                    )?);
+                } else {
+                    input.extend(current_input_with_options(
+                        profile,
+                        prompt,
+                        None,
+                        stable_user_prefix_bytes,
+                        user_checkpoint_boundaries,
+                        include_openrouter_cache_control,
+                        false,
+                        existing_breakpoints,
+                        images,
+                    )?);
+                }
+            }
+            (Some(boundary), false) => {
+                let mut current = current_input_with_options(
+                    profile,
+                    prompt,
+                    Some(boundary),
+                    stable_user_prefix_bytes,
+                    user_checkpoint_boundaries,
+                    include_openrouter_cache_control,
+                    true,
+                    existing_breakpoints,
+                    images,
+                )?;
+                if current.len() < 2 {
+                    return Err(Failure::Configuration);
+                }
+                let dev_item = current.remove(0);
+                input.insert(0, dev_item);
+                input.extend(current);
+            }
+            (None, _) => {
+                input.extend(current_input_with_options(
+                    profile,
+                    prompt,
+                    None,
+                    stable_user_prefix_bytes,
+                    user_checkpoint_boundaries,
+                    include_openrouter_cache_control,
+                    false,
+                    existing_breakpoints,
+                    images,
+                )?);
+            }
+        }
+    }
     let offer_web_search = web_search::enabled(profile.id);
     let instructions = if offer_web_search {
         RESEARCH_INSTRUCTIONS
@@ -3694,6 +4438,15 @@ impl ModelProvider for DirectProvider {
         }
     }
     fn prepare(&self, request: ProviderRequest) -> Result<Box<dyn PreparedCall>, ProviderError> {
+        if self.inner.settings.mode == AccessMode::Acp {
+            return acp::prepare_acp_call(
+                &self.inner.settings,
+                &self.inner.configuration_sha256,
+                request,
+                self.working_directory.clone(),
+                self.inner.clock.clone(),
+            );
+        }
         let prepare = || -> Result<DirectCall, Failure> {
             let settings = &self.inner.settings;
             if request.prompt.trim().is_empty() || !identifier(&request.invocation_id)
@@ -3720,6 +4473,7 @@ impl ModelProvider for DirectProvider {
                 &request.prompt,
                 request.reusable_prefix_bytes,
                 effective_stable_user_prefix_bytes,
+                &request.user_checkpoint_boundaries,
             );
             let include_llama_cpp_extensions = match settings.mode {
                 AccessMode::LocalLlm => crate::local_llm::runtime::is_llama_cpp_endpoint(
@@ -3787,11 +4541,9 @@ impl ModelProvider for DirectProvider {
                 settings.max_output_tokens
             };
             let server_reasoning_budget = live_local.as_ref().and_then(|s| s.reasoning_budget);
-            // Omit explicit `id_slot` on `llama-server` requests so the server's
-            // Longest Common Prefix similarity matcher (`--slot-prompt-similarity 0.15`)
-            // routes each request to the slot with the longest matching prefix rather
-            // than pinning colliding personas/works to a hashed slot.
-            let preferred_slot_id: Option<i32> = None;
+            // Forward explicit caller `preferred_slot_id` when provided, or omit (`None`)
+            // so `llama-server` routes via Longest Common Prefix similarity matching.
+            let preferred_slot_id = request.preferred_slot_id;
             let body_value = response_only_body_with_chat_extensions(
                 &profile,
                 &settings.model,
@@ -4064,9 +4816,25 @@ impl DirectCall {
                             .then_some(account),
                         endpoint_override: settings.endpoint_url.clone(),
                     };
+                    let mut custom_headers = settings.custom_headers.clone();
+                    if settings.mode == AccessMode::ChatgptOAuth {
+                        if let Some(cache_key) = audit
+                            .prompt_cache_key
+                            .as_deref()
+                            .filter(|k| !k.is_empty())
+                        {
+                            if !custom_headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("session_id"))
+                            {
+                                custom_headers
+                                    .insert("session_id".to_owned(), cache_key.to_owned());
+                            }
+                        }
+                    }
                     let request_options = HttpRequestOptions {
                         model: Some(settings.model.clone()),
-                        custom_headers: settings.custom_headers.clone(),
+                        custom_headers,
                         omit_authorization: is_keyless_remote,
                     };
                     if intake_guard.is_none() {
@@ -4172,13 +4940,21 @@ impl DirectCall {
                     receipt.intake_prelaunch_checked_at_unix.is_some();
             }
             if let Some((capture, complete)) = http_error_capture {
-                receipt.http_diagnostic = Some(capture.diagnostic(complete, is_colab));
+                receipt.http_diagnostic = Some(capture.diagnostic_with_status(
+                    complete,
+                    is_colab,
+                    receipt.http_status,
+                ));
             }
             collector.receipt(&mut receipt, result.is_err());
             if let Some(event) = collector.error_event() {
                 let mut capture = http_error::Capture::new(error_secrets, audit.input_history.is_some());
                 let _ = capture.push(event);
-                receipt.stream_error_diagnostic = Some(capture.diagnostic(true, is_colab));
+                receipt.stream_error_diagnostic = Some(capture.diagnostic_with_status(
+                    true,
+                    is_colab,
+                    receipt.http_status,
+                ));
             }
             receipt.network_diagnostic = diagnostics.snapshot();
             receipt.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -4212,7 +4988,11 @@ impl DirectCall {
                 .reported_effort
                 .as_deref()
                 .is_some_and(|effort| {
-                    !effort_matches_requested(settings.mode.is_api_key(), &settings.effort, effort)
+                    !effort_matches_requested(
+                        settings.mode.is_api_key() || settings.mode == AccessMode::Acp,
+                        &settings.effort,
+                        effort,
+                    )
                 })
             {
                 return Err(attempt_error(Failure::ReportedEffortMismatch, receipt));
@@ -4284,7 +5064,8 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
                     | AccessMode::GeminiApiKey
                     | AccessMode::LocalLlm
                     | AccessMode::ColabCli
-                    | AccessMode::RemoteEndpoint,
+                    | AccessMode::RemoteEndpoint
+                    | AccessMode::Acp,
                 None
             )
     )
@@ -4418,6 +5199,14 @@ pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reporte
                 && (norm_requested == norm_reported
                     || is_date_pinned_snapshot(&norm_requested, &norm_reported))
         }
+        AccessMode::Acp => {
+            if let Some(rest) = reported.strip_prefix("acp/") {
+                if let Some((agent_id, served_model)) = rest.split_once(':') {
+                    return !agent_id.is_empty() && !served_model.is_empty();
+                }
+            }
+            requested.eq_ignore_ascii_case("auto")
+        }
     }
 }
 fn normalize_local_or_colab_model_id(raw: &str) -> String {
@@ -4472,7 +5261,7 @@ pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile:
         messages::retained_decision_matches(items, expected)
     } else if profile == AccessMode::GeminiApiKey.profile() {
         gemini::retained_decision_matches(items, expected)
-    } else if is_chat_completions_profile(profile) {
+    } else if is_chat_completions_profile(profile) || profile == AccessMode::Acp.profile() {
         chat_completions::retained_decision_matches(items, expected)
     } else {
         sse::retained_decision_matches(items, expected, profile)
@@ -4570,12 +5359,20 @@ mod tests {
     struct EnvGuard {
         key: &'static str,
         prev: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
     impl EnvGuard {
         fn set(key: &'static str, val: &str) -> Self {
+            let lock = crate::fabric::test_env_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev = std::env::var(key).ok();
             std::env::set_var(key, val);
-            Self { key, prev }
+            Self {
+                key,
+                prev,
+                _lock: lock,
+            }
         }
     }
     impl Drop for EnvGuard {
@@ -4676,6 +5473,7 @@ mod tests {
             output_schema: schema,
             invocation_id: invocation_id.to_owned(),
             max_output_tokens_cap: None,
+            preferred_slot_id: None,
         }
     }
 
@@ -4698,6 +5496,7 @@ mod tests {
                 .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
             endpoint_url,
             custom_headers: BTreeMap::new(),
+            acp_agent: None,
             credentials: CredentialReference::ApiKey {
                 key_env: key_ref.clone(),
                 account_env: key_ref.clone(),
@@ -5724,36 +6523,40 @@ mod tests {
         assert_eq!(rem_rt.custom_headers.get("X-Org").map(String::as_str), Some("studio"));
 
         // EnvironmentCredentialSource trims values and rejects whitespace-only values.
-        let _trim_env = EnvGuard::set("TEST_BYOK_TRIM_VAL", "  sk-trimmed-99\r\n");
-        let key_ref = SecretReference {
-            env: "TEST_BYOK_TRIM_VAL".to_owned(),
-        };
-        let bundle = EnvironmentCredentialSource
-            .load(
-                &CredentialReference::ApiKey {
-                    key_env: key_ref.clone(),
-                    account_env: key_ref.clone(),
-                },
-                &key_ref,
-            )
-            .unwrap();
-        assert_eq!(bundle.evidence_account.expose(), "sk-trimmed-99");
-        let _ws_env = EnvGuard::set("TEST_BYOK_WS_ONLY", "  \t\n ");
-        let ws_ref = SecretReference {
-            env: "TEST_BYOK_WS_ONLY".to_owned(),
-        };
-        assert_eq!(
-            EnvironmentCredentialSource
+        {
+            let _trim_env = EnvGuard::set("TEST_BYOK_TRIM_VAL", "  sk-trimmed-99\r\n");
+            let key_ref = SecretReference {
+                env: "TEST_BYOK_TRIM_VAL".to_owned(),
+            };
+            let bundle = EnvironmentCredentialSource
                 .load(
                     &CredentialReference::ApiKey {
-                        key_env: ws_ref.clone(),
-                        account_env: ws_ref.clone(),
+                        key_env: key_ref.clone(),
+                        account_env: key_ref.clone(),
                     },
-                    &ws_ref,
+                    &key_ref,
                 )
-                .unwrap_err(),
-            Failure::CredentialMissing
-        );
+                .unwrap();
+            assert_eq!(bundle.evidence_account.expose(), "sk-trimmed-99");
+        }
+        {
+            let _ws_env = EnvGuard::set("TEST_BYOK_WS_ONLY", "  \t\n ");
+            let ws_ref = SecretReference {
+                env: "TEST_BYOK_WS_ONLY".to_owned(),
+            };
+            assert_eq!(
+                EnvironmentCredentialSource
+                    .load(
+                        &CredentialReference::ApiKey {
+                            key_env: ws_ref.clone(),
+                            account_env: ws_ref.clone(),
+                        },
+                        &ws_ref,
+                    )
+                    .unwrap_err(),
+                Failure::CredentialMissing
+            );
+        }
 
         // RemoteEndpoint model_matches_requested accepts date-pinned snapshots and rejects others.
         assert!(model_matches_requested(
@@ -5874,5 +6677,345 @@ mod tests {
         let meta = history.metadata().unwrap();
         assert_eq!(meta["image_parts"], 1);
         assert_eq!(meta["reasoning_items"], 1);
+    }
+
+    #[test]
+    fn responses_multi_message_prefix_caching_per_persona_key_history_and_codex_session_id() {
+        let contract = "HOST_CONTRACT_AND_SCHEMA_V1";
+        let work_static = "\n{\"host_working_directory\":\"/repo\",\"work\":{\"id\":\"w1\"},\"core_tool_cards\":[{\"name\":\"workspace.open\"}],";
+        let alice_id_t1 = "\"identity\":{\"id\":\"alice\",\"role\":\"engineer\"},\"tray_1_compass\":{\"goal\":\"v1\"},";
+        let bob_id_t1 = "\"identity\":{\"id\":\"bob\",\"role\":\"reviewer\"},\"tray_1_compass\":{\"goal\":\"v1\"},";
+        let tray_3_a = "\"tray_3_chosen_pages\":{\"selected_resources\":[{\"id\":\"doc1\"},";
+        let tray_3_b = "{\"id\":\"doc2\"}],\"available_tools\":[]},";
+        let shared_comm = "\"shared_commission\":{\"controls\":{},\"outcomes\":[]},";
+        let tray_2_stable = "\"tray_2_commission\":{\"persona_control\":{},";
+        let volatile_tail = "\"participation\":{\"turn\":1},\"invocation\":\"inv-1\",\"now_unix\":1766670000}}";
+
+        let alice_prompt = format!(
+            "{contract}{work_static}{alice_id_t1}{tray_3_a}{tray_3_b}{shared_comm}{tray_2_stable}{volatile_tail}"
+        );
+        let b_contract = contract.len();
+        let b_work = b_contract + work_static.len();
+        let b_tray1 = b_work + alice_id_t1.len();
+        let b_tray3_mid = b_tray1 + tray_3_a.len();
+        let b_tray3_end = b_tray3_mid + tray_3_b.len();
+        let b_sc = b_tray3_end + shared_comm.len();
+        let b_stable = b_sc + tray_2_stable.len();
+        let checkpoints = [b_work, b_tray1, b_tray3_mid, b_tray3_end, b_sc, b_stable];
+
+        // 1. Platform Responses API splits into clean developer + <= 6 user messages
+        //    covering work-static, identity+tray_1, tray_3 end, stable end, and volatile tail.
+        let platform_profile = AccessMode::PlatformApiKey.wire_profile();
+        let alice_key = derive_prompt_cache_key(
+            &platform_profile,
+            "gpt-5",
+            &alice_prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+        )
+        .unwrap();
+        let body = response_only_body_with_chat_extensions(
+            &platform_profile,
+            "gpt-5",
+            "medium",
+            &alice_prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+            Some(&alice_key),
+            true,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &json_object_schema(),
+            None,
+        )
+        .unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], contract);
+        let user_msgs = &input[1..];
+        assert!(user_msgs.len() <= MAX_RESPONSES_USER_BOUNDARIES + 1);
+        assert!(user_msgs.iter().all(|m| m["role"] == "user"));
+        assert_eq!(user_msgs[0]["content"][0]["text"], work_static);
+        let concatenated: String = input
+            .iter()
+            .map(|m| m["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(concatenated, alice_prompt);
+        assert!(
+            user_msgs
+                .iter()
+                .any(|m| m["content"][0]["text"].as_str().unwrap().starts_with("\"shared_commission\":"))
+        );
+        assert_eq!(
+            user_msgs.last().unwrap()["content"][0]["text"].as_str().unwrap(),
+            volatile_tail
+        );
+
+        // 2. Per-persona `prompt_cache_key`: Alice != Bob, and Alice turn 1 == Alice turn 2
+        //    even when tray_1/tray_3/shared_commission/volatile tail evolve.
+        let bob_prompt = format!(
+            "{contract}{work_static}{bob_id_t1}{tray_3_a}{tray_3_b}{shared_comm}{tray_2_stable}{volatile_tail}"
+        );
+        let bob_b_tray1 = b_work + bob_id_t1.len();
+        let bob_key = derive_prompt_cache_key(
+            &platform_profile,
+            "gpt-5",
+            &bob_prompt,
+            Some(b_contract),
+            None,
+            &[b_work, bob_b_tray1],
+        )
+        .unwrap();
+        assert_ne!(alice_key, bob_key);
+
+        let alice_turn2 = format!(
+            "{contract}{work_static}\"identity\":{{\"id\":\"alice\",\"role\":\"engineer\"}},\"tray_1_compass\":{{\"goal\":\"v2\"}},\"tray_3_chosen_pages\":{{\"selected_resources\":[{{\"id\":\"doc9\"}}]}},\"shared_commission\":{{\"outcomes\":[{{\"id\":\"o2\"}}]}},\"tray_2_commission\":{{\"participation\":{{\"turn\":2}}}}}}"
+        );
+        let alice_key_t2 = derive_prompt_cache_key(
+            &platform_profile,
+            "gpt-5",
+            &alice_turn2,
+            Some(b_contract),
+            None,
+            &[b_work],
+        )
+        .unwrap();
+        assert_eq!(alice_key, alice_key_t2);
+
+        // 3. OpenRouter places cache_control on input[0], input[1] (core_tool_cards),
+        //    and tray_3_chosen_pages end, staying <= 4 breakpoints total (including top-level).
+        let or_profile = AccessMode::OpenRouterApiKey.wire_profile();
+        let or_body = response_only_body_with_chat_extensions(
+            &or_profile,
+            "anthropic/claude-sonnet-4-5",
+            "medium",
+            &alice_prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+            Some(&alice_key),
+            true,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &json_object_schema(),
+            None,
+        )
+        .unwrap();
+        let or_input = or_body["input"].as_array().unwrap();
+        assert!(or_input[0]["content"][0].get("cache_control").is_some());
+        assert!(or_input[1]["content"][0].get("cache_control").is_some());
+        let sc_msg_idx = or_input
+            .iter()
+            .position(|m| {
+                m["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("\"shared_commission\":"))
+            })
+            .unwrap();
+        assert!(or_input[sc_msg_idx - 1]["content"][0].get("cache_control").is_some());
+        let block_bps = count_responses_cache_breakpoints(or_input);
+        let top_bp = usize::from(or_body.get("cache_control").is_some());
+        assert!(block_bps + top_bp <= 4);
+
+        // 4. Existing input_history with developer prefix must NOT append a duplicate developer item.
+        let history: InputHistory = serde_json::from_value(json!({
+            "format": "selected-responses-input-history-v1",
+            "model": "gpt-5",
+            "transport_profile": AccessMode::PlatformApiKey.profile(),
+            "turns": ["inv-prev-1"],
+            "items": [
+                {"role": "developer", "content": [{"type": "input_text", "text": contract}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "prior turn"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "{\"ok\":true}"}]}
+            ]
+        }))
+        .unwrap();
+        let hist_body = response_only_body_with_chat_extensions(
+            &platform_profile,
+            "gpt-5",
+            "medium",
+            &alice_prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+            Some(&alice_key),
+            true,
+            false,
+            false,
+            None,
+            &[],
+            Some(&history),
+            &json_object_schema(),
+            None,
+        )
+        .unwrap();
+        let hist_input = hist_body["input"].as_array().unwrap();
+        let dev_count = hist_input.iter().filter(|m| m["role"] == "developer").count();
+        assert_eq!(dev_count, 1);
+        assert_eq!(hist_input[0]["role"], "developer");
+
+        // 5. ChatgptOAuth sends `session_id` HTTP header equal to derived `prompt_cache_key`.
+        let chatgpt_profile = AccessMode::ChatgptOAuth.wire_profile();
+        let codex_key = derive_prompt_cache_key(
+            &chatgpt_profile,
+            "gpt-5.3-codex",
+            &alice_prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+        )
+        .unwrap();
+        let codex_body = encoded(
+            &response_only_body_with_chat_extensions(
+                &chatgpt_profile,
+                "gpt-5.3-codex",
+                "medium",
+                &alice_prompt,
+                Some(b_contract),
+                Some(b_stable),
+                &checkpoints,
+                Some(&codex_key),
+                false,
+                false,
+                false,
+                None,
+                &[],
+                None,
+                &json_object_schema(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let transport = ReqwestTransport::new().unwrap();
+        let built = transport
+            .build_request(HttpRequest {
+                mode: AccessMode::ChatgptOAuth,
+                body: codex_body,
+                bearer: Secret::new("oauth-token-test".into()),
+                account_header: Some(Secret::new("acct-test-123".into())),
+                endpoint_override: None,
+            })
+            .unwrap();
+        assert_eq!(
+            built
+                .headers()
+                .get("session_id")
+                .and_then(|v| v.to_str().ok()),
+            Some(codex_key.as_str())
+        );
+
+        let platform_built = transport
+            .build_request(HttpRequest {
+                mode: AccessMode::PlatformApiKey,
+                body: encoded(&body).unwrap(),
+                bearer: Secret::new("sk-platform-test".into()),
+                account_header: None,
+                endpoint_override: None,
+            })
+            .unwrap();
+        assert!(platform_built.headers().get("session_id").is_none());
+    }
+
+    #[test]
+    fn extract_rate_limit_headers_captures_clock_skew_anthropic_io_and_codex_percent() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        // Server clock: Wed, 21 Oct 2015 07:28:00 GMT == 1_445_412_480
+        headers.insert(
+            HeaderName::from_static("date"),
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        // Retry-After is +75s from server Date (07:29:15 GMT).
+        headers.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:29:15 GMT"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-input-tokens-limit"),
+            HeaderValue::from_static("40000"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-input-tokens-remaining"),
+            HeaderValue::from_static("12000"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-input-tokens-reset"),
+            HeaderValue::from_static("2015-10-21T07:29:00Z"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-output-tokens-limit"),
+            HeaderValue::from_static("8000"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-output-tokens-remaining"),
+            HeaderValue::from_static("3500"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-ratelimit-output-tokens-reset"),
+            HeaderValue::from_static("2015-10-21T07:29:30Z"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-primary-used-percent"),
+            HeaderValue::from_static("42.5"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-secondary-used-percent"),
+            HeaderValue::from_static("18"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-primary-reset-after-seconds"),
+            HeaderValue::from_static("1800"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-secondary-reset-after-seconds"),
+            HeaderValue::from_static("86400"),
+        );
+
+        // Simulate local clock 300s ahead of server clock (skew = +300).
+        let server_unix = 1_445_412_480u64;
+        let local_unix = server_unix + 300;
+        let diag = extract_rate_limit_headers_at(&headers, Some(local_unix))
+            .expect("headers should produce RateLimitDiagnostic");
+
+        assert_eq!(
+            diag.server_date.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(diag.server_date_unix, Some(server_unix));
+        assert_eq!(diag.server_clock_skew_secs, Some(300));
+        // Clock-skew corrected Retry-After must be 75s, NOT 0s!
+        assert_eq!(diag.retry_after_seconds, Some(75));
+
+        assert_eq!(diag.limit_input_tokens.as_deref(), Some("40000"));
+        assert_eq!(diag.remaining_input_tokens.as_deref(), Some("12000"));
+        assert_eq!(
+            diag.reset_input_tokens.as_deref(),
+            Some("2015-10-21T07:29:00Z")
+        );
+        assert_eq!(diag.limit_output_tokens.as_deref(), Some("8000"));
+        assert_eq!(diag.remaining_output_tokens.as_deref(), Some("3500"));
+        assert_eq!(
+            diag.reset_output_tokens.as_deref(),
+            Some("2015-10-21T07:29:30Z")
+        );
+        assert_eq!(diag.used_percent_primary, Some(42.5));
+        assert_eq!(diag.used_percent_secondary, Some(18.0));
+        assert_eq!(diag.reset_primary_secs, Some(1800));
+        assert_eq!(diag.reset_secondary_secs, Some(86400));
+
+        // Round-trip serialization preserves all fields cleanly.
+        let serialized = serde_json::to_value(&diag).unwrap();
+        let roundtrip: RateLimitDiagnostic = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip, diag);
     }
 }

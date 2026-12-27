@@ -859,6 +859,7 @@ fn native_settings(model: &str, effort: &str, access: Access) -> Result<p::Direc
         max_output_tokens: None,
         endpoint_url: None,
         custom_headers: Default::default(),
+        acp_agent: None,
         mode: p::AccessMode::SiwcOAuth,
         model: model.into(),
         effort: effort.into(),

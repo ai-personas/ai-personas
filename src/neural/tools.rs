@@ -68,6 +68,7 @@ pub struct Describe {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Read {
+    /// Exact retained Studio handle (`asset:<id>@<rev>` from `active_asset_paths` or `object:<sha256>`); NOT a host disk path (use `workspace.open` for `host_working_directory` files). Skip re-reading if already supplied in full in `tray_3_chosen_pages`/`new_events` (pin via `next_context.references`).
     pub reference: String,
     /// Exact UTF-8 byte range; omitted endpoints read the full retained text.
     #[serde(default)]
@@ -94,7 +95,7 @@ pub struct PegboardMeta {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
-    /// Your chosen relative library path, including the folder structure appropriate to this work.
+    /// Your chosen relative virtual Studio library path (NOT written to host disk; read via `asset.read`, not `workspace.open`), including the folder structure appropriate to this work.
     pub path: String,
     /// Literal UTF-8 text to store (never pass "$a1" or workspace.write; use asset.register/asset.import next turn).
     pub text: String,
@@ -271,8 +272,11 @@ pub struct InspectProgram {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
-    /// Exact peer persona ID from tray_2_commission.peers (NEVER "*" or "user" — use top-level reply for the user).
+    /// REQUIRED primary recipient: exact active invited peer persona ID from tray_2_commission.peers (NEVER omit, NEVER "*", and NEVER the human requester/operator — use top-level `reply` for the human requester).
     pub to: String,
+    /// Optional additional active invited peer persona IDs in this work to copy alongside required `to` (does NOT replace `to`; NEVER "*" or the human requester/operator).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
     pub text: String,
     /// Optional exact handles; omit for text alone (linking your relationship note shares that edition, not history).
     #[serde(default)]
@@ -367,6 +371,9 @@ pub struct Deliver {
     pub evidence: Vec<String>,
     /// Unfinished items left after this edition ([] for "claimed_complete"; >= 1 nonblank item for "partial").
     pub remaining: Vec<String>,
+    /// Optional explicit exact outcome:<id>@<rev> handles (or same-turn "$o1" aliases) fulfilled or advanced by this delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -517,17 +524,17 @@ pub struct AssetMetadata {
 pub const NAMES: &[(&str,&str)] = &[
     ("command.install","Install a portable sandboxed WASI/WASM runtime for command.run (CPython 3.12 WASI, ngspice WASM, or a retained WASI Preview 1 command). For host or workspace CLI tools and packages, use command.local with directory:\"workspace\"."),
     ("command.run","Execute a portable command installed via command.install (such as a WASI module or portable Python). Mount exact assets or byte objects under relative filenames, pass literal arguments, and name outputs to capture. stdout, stderr and files are returned as exact byte references; read the streams for diagnostics or register a finished output for delivery. For host or shared-workspace programs and tool installation, use command.local."),
-    ("command.local","Run foreground host/workspace command (program+arguments or shell; workspace default, scratch when receiving)."),
+    ("command.local","Run foreground host/workspace command: use `program` + `arguments` (direct exec, preferred) or standalone shell `command` (no `arguments`; workspace default, scratch when receiving)."),
     ("command.history","Page through current portable installations and retained local or portable runs across activities. Filter by exact reference to see which receipt fields named it or recorded the same content address. Filter hits reflect staged or captured references rather than process I/O. Only an exact command_run lookup includes full arguments and receipt details."),
     ("workspace.bundle","Freeze your selected project-relative paths (files or named directory trees) into one reviewable ZIP. Optionally exclude exact paths/subtrees. Returns an immutable ZIP object and a separate manifest with member paths, sizes and SHA-256 hashes. Stages nothing on the host, publishes no asset and issues no delivery. Use the returned reference in asset.register or in a scratch command.local file map to check the exact archive."),
     ("workspace.list","List names, sizes, and types in a workspace directory directly (optional recursive/include_hidden, no shell)."),
     ("workspace.write","Atomically write a UTF-8 workspace file (#! -> 0o755; pass expected_sha256 to revise existing, null for new)."),
     ("workspace.edit","Replace exact text in a UTF-8 workspace file (unique by default, or replace_all; pass expected_sha256 guard)."),
     ("workspace.find","Search UTF-8 workspace files by literal or regex directly (no shell), returning paths, lines, and excerpts."),
-    ("web.fetch","Fetch HTTP(S) bytes (APIs, JSON, PDFs, static pages) with inline excerpt; use web.browse for JS-rendered pages."),
+    ("web.fetch","Fetch HTTP(S) bytes (APIs, JSON, PDFs, static pages) with inline excerpt (omit/null expect for JSON or text); use web.browse for JS-rendered pages."),
     ("web.search","Search live web with concise 4-7 word queries (quotes, site:, max_results 1..=30) and retain results."),
-    ("web.browse","Open an HTTP(S) page in headless Chromium (optional actions/screenshot), retaining text, links, and PNG objects."),
-    ("workspace.open","Open frozen workspace files or {path,start,end} UTF-8 ranges in context (replaces open set; paths:[] closes)."),
+    ("web.browse","Open an HTTP(S) page in headless Chromium (optional actions/screenshot), retaining text, links, and PNG objects; reuses work-scoped captures (prefer workspace.* when host_workspace_repo shows the URL is already checked out locally)."),
+    ("workspace.open","Open host disk files in host_working_directory ONLY (or {path,start,end} UTF-8 ranges; replaces open set; paths:[] closes) — NOT virtual Studio active_asset_paths (use asset.read for those); call workspace.list before guessing disk paths."),
     ("tools.search","Search studio tool catalog only, NOT live web (use web.search for internet); literal or regex, no execution."),
     ("tools.describe","Read exact input schemas for named tools."),
     ("persona.initialize","Author your initial network as explicit sparse numerical parameters. Unspecified coordinates are zero; no training or random initialization."),
@@ -556,10 +563,10 @@ pub const NAMES: &[(&str,&str)] = &[
     ("asset.read_zip_text","Read one exact UTF-8 text member of a registered ZIP, or explicitly select an uncompressed byte range. Returns its original path, member digest and observed range. Does not extract files, register a new asset or run a receiving check."),
     ("asset.compare_zips","Compare the uncompressed file bytes in two exact registered ZIPs, including candidates. Returns enclosing folder names, counts and a selectable page of member fingerprints (metadata only; does not return file contents or delivery status). Choose enclosing folders to align paths, or locate a specific member’s bytes at every matching path in the other ZIP."),
     ("asset.find","Search one retained UTF-8 asset/object by literal or regex, returning ranges (excerpts=true for lines)."),
-    ("asset.read","Read exact retained asset/object text or record (optional UTF-8 start/end byte range; no re-run)."),
+    ("asset.read","Read retained Studio asset (active_asset_paths) or object:<sha256> text/record (optional UTF-8 start/end byte range; no re-run); skip if already supplied in full in tray_3_chosen_pages/new_events (pin via next_context.references)."),
     ("asset.feedback","Publish warning, note, or resolution with evidence on an exact asset revision (optional reply_to feedback)."),
     ("asset.feedback_history","Read published field reports and replies on one exact asset revision, with authors, activities, evidence and full text. Newest first; use offset and page_size."),
-    ("asset.save","Save text asset (omit/null base for new, asset:id@rev to revise; returns \"$a1\" alias for same-turn result.deliver)."),
+    ("asset.save","Save text to virtual Studio library (NOT written to host disk; read via asset.read, not workspace.open; omit/null base for new, asset:id@rev to revise; returns \"$a1\" alias for same-turn result.deliver)."),
     ("asset.register","Register retained object:<sha256> into shared library (returns \"$a1\" alias; use asset.import for disk files)."),
     ("geometry.install","Install the pinned public OpenSCAD compiler, openscad-wasm 0.0.4, into this workspace for CAD rendering with geometry.render. Reuses an existing installation. Optionally supply matching retained compiler bytes for offline installation."),
     ("geometry.render","Compile a retained OpenSCAD CAD project to a binary STL mesh using the installed workspace compiler. Supply the exact source, companion files and optional parameter overrides. Returns the mesh object, measured bounds, triangle count, diagnostics and dependencies."),
@@ -574,7 +581,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("document.render_pdf","View a page of an exact retained PDF document or attachment. Choose a one-based page to receive its PNG pixels and the total page count."),
     ("compute.inspect","Read the declared imports, exports and function signatures of an exact WebAssembly asset without running it. Execution produces a separate result receipt."),
     ("compute.run","Execute an exact retained compiled WebAssembly (.wasm) or WebAssembly text (.wat) asset with the compute.wasm.v1 ABI. Supply UTF-8 input. The module returns text using its exported memory and run(i32,i32) -> i64. High 32 bits give the output offset and low 32 bits its length."),
-    ("peer.message","Send a direct message to one peer persona ID (NEVER \"*\" or \"user\" — use top-level reply for user)."),
+    ("peer.message","Send a direct message to an active invited peer persona ID (`to` is required; optional extra peers go in `cc`; NEVER \"*\" or the human requester/operator — use top-level `reply` for the human requester)."),
     ("peer.invite","Invite a studio persona by exact lowercase ID (pending peers initialize; active peers get a proposal)."),
     ("peer.respond","Accept or decline your own invitation (commitment required on tasks; optional on social rooms or declines)."),
     ("work.commitment","Revise your own accepted contribution as the work develops, retaining the earlier commitment and explaining unfinished obligations. Does not change the original need, assign peers or resume anyone."),
@@ -582,7 +589,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("work.propose_agreement","Propose a scoped, versioned arrangement under the current brief, or revise an exact latest edition you read via base (revising creates a new edition requiring fresh endorsements). Proposing does not auto-endorse the author; chain a same-turn work.agreement_position with agreement:\"$a1\" (matching your propose op id) to endorse immediately, and each participant chooses their own position on the new edition."),
     ("work.agreement_position","Endorse, dissent or withdraw your own position on an exact edition whose full terms reached this decision (or on a same-turn work.propose_agreement via agreement:\"$a1\"). Give your reason. Positions are edition-specific—a revised edition proposed via base requires fresh endorsements—and prior responses stay recorded."),
     ("work.leave","Formally leave this activity and stop (releases unfinished outcomes; ordinary continuation=stop keeps seat)."),
-    ("work.assume","Accept an exact currently unowned unfinished outcome in this activity. Only a participating volunteer can do this for themself."),
+    ("work.assume","Accept an exact currently unowned unfinished outcome or take over a follow_through_gap outcome whose owner stopped in this activity. Only a participating volunteer can do this for themself."),
     ("work.handoff","Offer an exact unfinished outcome to another participant, withdraw your offer or answer an offer addressed to you. Responsibility transfers only on the recipient's accepted response."),
     ("work.outcome","Create (omit id/expected_revision) or update (pass both) your outcome, artifacts & remaining (returns \"$a1\" alias)."),
     ("work.outcomes","Search and page through all outcomes in this activity (including completed historical outcomes omitted from the compact snapshot). Returns exact outcome references and status metadata."),
@@ -601,7 +608,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("human.issue_packet","Give the recipient of your existing open or taken human request a finished or revised delivery. Replace its files together with edition-specific instructions; the human's original action, claim and reports are preserved."),
     ("human.requests","Look up outside steps already requested by any persona in this activity. Lists current request editions, titles, requesters, status and human holders; set include_closed to see reported outcomes and withdrawals as well. status_unavailable_count, when present, counts other known requests whose status cannot be read; it is activity-wide, not part of the page. Select an exact revision for instructions, attachments or its latest report. Listing does not send a reminder or change anyone's wait."),
     ("human.withdraw","Withdraw your own open request for human action by its exact current revision. A request already taken by a human must be discussed with that person."),
-    ("workcell.dispatch","Delegate a slice to an enrolled workcell (gemini_web_tasks, gemini_web_chat, gemini_web_notebook, gemini_web_agent, antigravity, gemini_cli, opencode, claude, codex) with mode ('task'|'chat'|'notebook'|'agent'|'planning') and optional model."),
+    ("workcell.dispatch","Delegate a slice to an enrolled workcell (`auto` to pick the healthiest idle surface via portfolio spread, or explicit: gemini_web_tasks, gemini_web_chat, gemini_web_notebook, gemini_web_agent, antigravity, gemini_cli, opencode, claude, codex, or configured custom ACP agent) with mode ('task'|'chat'|'notebook'|'agent'|'planning') and optional model."),
     ("workcell.answer_consultation","Answer a pending mid-task consultation listed in tray_2_commission.delegated_workcells.pending_consultations in your own persona voice."),
     ("workcell.cancel","Cancel an active delegated specialist workcell task with a recorded reason."),
     ("workcell.status","Inspect active/completed delegated workcell tasks and mid-task consultations in this activity."),
@@ -742,17 +749,169 @@ fn describe_uncached(name: &str) -> Result<Value> {
     Ok(tool)
 }
 
+const RESULT_REVIEW_SUBJECT_HINT: &str = " (Expected subject JSON object, e.g. {\"delivery\":\"delivery:<id>@<rev>\"} or {\"artifacts\":[\"asset:<id>@<rev>\"]}; bare handle strings are also accepted.)";
+const PEGBOARD_SHAPE_HINT: &str = " (pegboard must be omitted/null or an object {\"purpose\": \"...\", ...}, NOT a boolean.)";
+const PEER_MESSAGE_TO_HINT: &str = " (peer.message requires \"to\": \"<active_peer_id>\" (additional recipients go in \"cc\": [...]); to reply to the human requester, use top-level \"reply\" instead of peer.message.)";
+const QUALIFICATIONS_ARRAY_HINT: &str = " (qualifications must be a JSON array of strings, e.g. [\"...\"] or [], NOT a bare string.)";
+const WEB_FETCH_EXPECT_HINT: &str = " (web.fetch expect only accepts \"pdf\", \"html\", \"zip\", \"png\", \"jpeg\", \"gif\", or \"webp\" — omit \"expect\" or set it to null for JSON, plain text, or API responses.)";
+
 pub fn validate(name: &str, value: &Value) -> Result<()> {
     validate_input(name, value).map_err(|error| {
         // The typed decoder remains authoritative. On a shape error only,
         // explain it using the same field names the persona can discover.
         if error.is::<serde_json::Error>() {
+            let subject_hint_needed = |text: &str| {
+                if !matches!(name, "result.review" | "result.reviews") {
+                    return false;
+                }
+                if text.contains("subject") {
+                    return true;
+                }
+                let path_mentions_subject = |e: serde_path_to_error::Error<serde_json::Error>| {
+                    e.path().to_string().contains("subject")
+                        || e.inner().to_string().contains("subject")
+                };
+                match name {
+                    "result.review" => serde_path_to_error::deserialize::<
+                        _,
+                        super::package_review::Review,
+                    >(value.clone())
+                    .err()
+                    .is_some_and(path_mentions_subject),
+                    "result.reviews" => serde_path_to_error::deserialize::<
+                        _,
+                        super::package_review::Lookup,
+                    >(value.clone())
+                    .err()
+                    .is_some_and(path_mentions_subject),
+                    _ => false,
+                }
+            };
+            let pegboard_hint_needed = |text: &str| {
+                if !matches!(
+                    name,
+                    "asset.save" | "asset.register" | "asset.import" | "asset.organize"
+                ) {
+                    return false;
+                }
+                if text.contains("input.pegboard") || text.contains("PegboardMeta") {
+                    return true;
+                }
+                let path_mentions_pegboard =
+                    |e: serde_path_to_error::Error<serde_json::Error>| {
+                        let path = e.path().to_string();
+                        path == "pegboard"
+                            || path.starts_with("pegboard.")
+                            || e.inner().to_string().contains("PegboardMeta")
+                    };
+                match name {
+                    "asset.save" => serde_path_to_error::deserialize::<_, Save>(value.clone())
+                        .err()
+                        .is_some_and(path_mentions_pegboard),
+                    "asset.register" => {
+                        serde_path_to_error::deserialize::<_, Register>(value.clone())
+                            .err()
+                            .is_some_and(path_mentions_pegboard)
+                    }
+                    "asset.import" => serde_path_to_error::deserialize::<_, Import>(value.clone())
+                        .err()
+                        .is_some_and(path_mentions_pegboard),
+                    "asset.organize" => {
+                        serde_path_to_error::deserialize::<_, AssetMetadata>(value.clone())
+                            .err()
+                            .is_some_and(path_mentions_pegboard)
+                    }
+                    _ => false,
+                }
+            };
+            let peer_message_to_hint_needed = |text: &str| {
+                if name != "peer.message" {
+                    return false;
+                }
+                text.contains("input.to is required")
+                    || text.contains("missing field `to`")
+                    || value
+                        .as_object()
+                        .is_some_and(|obj| obj.get("to").is_none_or(Value::is_null))
+            };
+            let qualifications_hint_needed = |text: &str| {
+                if !matches!(name, "asset.save" | "asset.register" | "asset.import") {
+                    return false;
+                }
+                let non_array_non_null = value
+                    .as_object()
+                    .and_then(|obj| obj.get("qualifications"))
+                    .is_some_and(|v| !v.is_array() && !v.is_null());
+                if !non_array_non_null {
+                    return false;
+                }
+                if text.contains("input.qualifications") {
+                    return true;
+                }
+                let path_is_qualifications =
+                    |e: serde_path_to_error::Error<serde_json::Error>| {
+                        e.path().to_string() == "qualifications"
+                    };
+                match name {
+                    "asset.save" => serde_path_to_error::deserialize::<_, Save>(value.clone())
+                        .err()
+                        .is_some_and(path_is_qualifications),
+                    "asset.register" => {
+                        serde_path_to_error::deserialize::<_, Register>(value.clone())
+                            .err()
+                            .is_some_and(path_is_qualifications)
+                    }
+                    "asset.import" => serde_path_to_error::deserialize::<_, Import>(value.clone())
+                        .err()
+                        .is_some_and(path_is_qualifications),
+                    _ => false,
+                }
+            };
+            let web_fetch_expect_hint_needed = |text: &str| {
+                if name != "web.fetch" {
+                    return false;
+                }
+                if text.contains("input.expect") {
+                    return true;
+                }
+                serde_path_to_error::deserialize::<_, super::web::Fetch>(value.clone())
+                    .err()
+                    .is_some_and(|e| {
+                        let path = e.path().to_string();
+                        path == "expect" || path.starts_with("expect.")
+                    })
+            };
+            let append_hints = |msg: &mut String| {
+                if subject_hint_needed(msg.as_str()) {
+                    msg.push_str(RESULT_REVIEW_SUBJECT_HINT);
+                }
+                if pegboard_hint_needed(msg.as_str()) {
+                    msg.push_str(PEGBOARD_SHAPE_HINT);
+                }
+                if peer_message_to_hint_needed(msg.as_str()) {
+                    msg.push_str(PEER_MESSAGE_TO_HINT);
+                }
+                if qualifications_hint_needed(msg.as_str()) {
+                    msg.push_str(QUALIFICATIONS_ARRAY_HINT);
+                }
+                if web_fetch_expect_hint_needed(msg.as_str()) {
+                    msg.push_str(WEB_FETCH_EXPECT_HINT);
+                }
+            };
             if let Ok(tool) = describe(name) {
                 let schema = &tool["inputs"];
                 let issues = crate::schema_diagnostics::issues(schema, schema, value, "input");
                 if !issues.is_empty() {
-                    return failure(issues.join("; "));
+                    let mut msg = issues.join("; ");
+                    append_hints(&mut msg);
+                    return failure(msg);
                 }
+            }
+            let mut err_msg = error.to_string();
+            let base_len = err_msg.len();
+            append_hints(&mut err_msg);
+            if err_msg.len() > base_len {
+                return failure(err_msg);
             }
         }
         error
@@ -885,9 +1044,9 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         }
         "peer.message" => {
             let msg: Message = serde_json::from_value(value.clone())?;
-            if msg.to.trim() == "*" {
+            if msg.to.trim() == "*" || msg.cc.iter().any(|r| r.trim() == "*") {
                 return Err(failure(
-                    "Broadcast addressing (\"*\") is not supported; address a specific peer persona ID (use top-level reply for the user)",
+                    "Broadcast addressing (\"*\") is not supported; address specific peer persona IDs in to/cc (use top-level reply for the user)",
                 ));
             }
             Ok(())
@@ -937,4 +1096,257 @@ pub fn matches(search: &Search, text: &str) -> Result<bool> {
     } else {
         text.to_lowercase().contains(&search.query.to_lowercase())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_asset_save_and_register_pegboard_boolean_returns_shape_hint() {
+        let save_err = validate(
+            "asset.save",
+            &json!({
+                "path": "scripts/check.py",
+                "text": "print('ok')\n",
+                "pegboard": true,
+            }),
+        )
+        .expect_err("pegboard: true on asset.save must be rejected")
+        .to_string();
+        assert!(
+            save_err.contains("pegboard")
+                && save_err.contains(r#"{"purpose": "...", ...}"#)
+                && save_err.contains("NOT a boolean"),
+            "expected pegboard shape hint on asset.save, got: {save_err}"
+        );
+
+        let register_err = validate(
+            "asset.register",
+            &json!({
+                "reference": "object:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "path": "scripts/check.py",
+                "pegboard": true,
+            }),
+        )
+        .expect_err("pegboard: true on asset.register must be rejected")
+        .to_string();
+        assert!(
+            register_err.contains("pegboard")
+                && register_err.contains(r#"{"purpose": "...", ...}"#)
+                && register_err.contains("NOT a boolean"),
+            "expected pegboard shape hint on asset.register, got: {register_err}"
+        );
+
+        // Unrelated shape errors on asset.save must not emit the pegboard hint.
+        let unrelated_err = validate(
+            "asset.save",
+            &json!({
+                "path": "scripts/check.py",
+                "text": "print('ok')\n",
+                "unexpected_key": 1,
+            }),
+        )
+        .expect_err("unknown field on asset.save must be rejected")
+        .to_string();
+        assert!(
+            !unrelated_err.contains("NOT a boolean"),
+            "did not expect pegboard shape hint on unrelated error: {unrelated_err}"
+        );
+    }
+
+    #[test]
+    fn validate_peer_message_missing_to_with_cc_returns_actionable_hint() {
+        let err = validate(
+            "peer.message",
+            &json!({
+                "cc": ["veritas"],
+                "text": "Please review my draft.",
+            }),
+        )
+        .expect_err("peer.message without required `to` must be rejected")
+        .to_string();
+        assert!(
+            err.contains(
+                r#"peer.message requires "to": "<active_peer_id>" (additional recipients go in "cc": [...]); to reply to the human requester, use top-level "reply" instead of peer.message."#
+            ),
+            "expected peer.message `to` hint, got: {err}"
+        );
+
+        validate(
+            "peer.message",
+            &json!({
+                "to": "veritas",
+                "cc": ["sage"],
+                "text": "Please review my draft.",
+            }),
+        )
+        .unwrap();
+
+        let other_err = validate(
+            "peer.message",
+            &json!({
+                "to": "veritas",
+                "text": 123,
+            }),
+        )
+        .expect_err("non-string text on peer.message must be rejected")
+        .to_string();
+        assert!(
+            !other_err.contains(r#"peer.message requires "to""#),
+            "did not expect missing-`to` hint on unrelated peer.message error: {other_err}"
+        );
+    }
+
+    #[test]
+    fn validate_asset_qualifications_non_array_returns_array_hint() {
+        let save_err = validate(
+            "asset.save",
+            &json!({
+                "path": "notes/analysis.md",
+                "text": "findings\n",
+                "qualifications": "verified against local run",
+            }),
+        )
+        .expect_err("string qualifications on asset.save must be rejected")
+        .to_string();
+        assert!(
+            save_err.contains("qualifications")
+                && save_err.contains("JSON array of strings")
+                && save_err.contains("NOT a bare string"),
+            "expected qualifications array hint on asset.save, got: {save_err}"
+        );
+
+        let register_err = validate(
+            "asset.register",
+            &json!({
+                "reference": "object:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "path": "notes/analysis.md",
+                "qualifications": "preliminary",
+            }),
+        )
+        .expect_err("string qualifications on asset.register must be rejected")
+        .to_string();
+        assert!(
+            register_err.contains("JSON array of strings"),
+            "expected qualifications array hint on asset.register, got: {register_err}"
+        );
+
+        let import_err = validate(
+            "asset.import",
+            &json!({
+                "host_path": "notes/analysis.md",
+                "path": "notes/analysis.md",
+                "qualifications": "preliminary",
+            }),
+        )
+        .expect_err("string qualifications on asset.import must be rejected")
+        .to_string();
+        assert!(
+            import_err.contains("JSON array of strings"),
+            "expected qualifications array hint on asset.import, got: {import_err}"
+        );
+
+        // Valid array qualifications succeed.
+        validate(
+            "asset.save",
+            &json!({
+                "path": "notes/analysis.md",
+                "text": "findings\n",
+                "qualifications": ["verified against local run"],
+            }),
+        )
+        .unwrap();
+
+        // Unrelated errors and null qualifications must not emit the bare-string array hint.
+        let unrelated_err = validate(
+            "asset.save",
+            &json!({
+                "path": "notes/analysis.md",
+                "text": "findings\n",
+                "qualifications": ["ok"],
+                "unexpected_key": 1,
+            }),
+        )
+        .expect_err("unknown field on asset.save must be rejected")
+        .to_string();
+        assert!(
+            !unrelated_err.contains("NOT a bare string"),
+            "did not expect qualifications hint on unrelated error: {unrelated_err}"
+        );
+
+        let null_err = validate(
+            "asset.save",
+            &json!({
+                "path": "notes/analysis.md",
+                "text": "findings\n",
+                "qualifications": null,
+            }),
+        )
+        .expect_err("null qualifications on asset.save must be rejected")
+        .to_string();
+        assert!(
+            !null_err.contains("NOT a bare string"),
+            "did not expect non-array/non-null qualifications hint for null: {null_err}"
+        );
+    }
+
+    #[test]
+    fn validate_web_fetch_invalid_expect_returns_actionable_hint() {
+        let json_expect_err = validate(
+            "web.fetch",
+            &json!({
+                "url": "https://example.com/api/data.json",
+                "expect": "json",
+            }),
+        )
+        .expect_err("expect: \"json\" on web.fetch must be rejected")
+        .to_string();
+        assert!(
+            json_expect_err.contains("web.fetch expect only accepts")
+                && json_expect_err.contains("omit \"expect\" or set it to null for JSON"),
+            "expected web.fetch expect hint, got: {json_expect_err}"
+        );
+
+        // Valid shapes: omitted expect, null expect, and supported binary/HTML signature.
+        validate(
+            "web.fetch",
+            &json!({
+                "url": "https://example.com/api/data.json",
+            }),
+        )
+        .unwrap();
+        validate(
+            "web.fetch",
+            &json!({
+                "url": "https://example.com/api/data.json",
+                "expect": null,
+            }),
+        )
+        .unwrap();
+        validate(
+            "web.fetch",
+            &json!({
+                "url": "https://example.com/report.pdf",
+                "expect": "pdf",
+            }),
+        )
+        .unwrap();
+
+        // Unrelated shape error on web.fetch must not emit the expect hint.
+        let unrelated_err = validate(
+            "web.fetch",
+            &json!({
+                "url": "https://example.com/report.pdf",
+                "expect": "pdf",
+                "unexpected_key": 1,
+            }),
+        )
+        .expect_err("unknown field on web.fetch must be rejected")
+        .to_string();
+        assert!(
+            !unrelated_err.contains("web.fetch expect only accepts"),
+            "did not expect web.fetch expect hint on unrelated error: {unrelated_err}"
+        );
+    }
 }

@@ -19,6 +19,7 @@ ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`
 from __future__ import annotations
 
 import argparse
+import errno
 import html
 import json
 import os
@@ -36,14 +37,25 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 BRIDGE_HEADER = ("X-AI-Personas-Bridge", "gemini-acp-v1")
+BRIDGE_VERSION = "0.2.5"
+GATEWAY_PORT_POOL = tuple(range(18090, 18100))
+ISOLATED_SESSION_BOUNDARY = (
+    "[NEW ISOLATED WORKCELL SESSION — IGNORE ALL PRIOR CONVERSATION TURNS ABOVE]"
+)
 MAX_ACP_TURNS = 8
 TURN_SETTLE_SECS = 2.4
 TURN_TIMEOUT_SECS = 180.0
+DEFAULT_RELAY_TIMEOUT_SECS = 1200.0
 CONSULT_POLL_TIMEOUT_SECS = 180.0
 CONSULT_KEEPALIVE_SECS = 15.0
 CDP_HEARTBEAT_INTERVAL_SECS = 10.0
-UNUSUAL_TRAFFIC_COOLDOWN_SECS = 900
+UNUSUAL_TRAFFIC_COOLDOWN_SECS = 21600
 UNUSUAL_TRAFFIC_URL_RE = re.compile(r"/sorry\b|recaptcha|challenge/recaptcha", re.IGNORECASE)
+_SORRY_CAPTCHA_OR_SIGNIN_URL_RE = re.compile(
+    r"/sorry\b|recaptcha|challenge/recaptcha|g\.co/verifyaccount|"
+    r"accounts\.google\.com(?:/|\b)",
+    re.IGNORECASE,
+)
 UNUSUAL_TRAFFIC_HUD_MESSAGE = (
     "PAUSED: Google unusual traffic / verification detected — automated browser dispatch halted"
 )
@@ -268,30 +280,232 @@ def _origin_from_url(url: Optional[str]) -> Optional[str]:
     return None
 
 
+def _normalize_workspace_path(path: Optional[str]) -> Optional[str]:
+    if not path or not isinstance(path, str):
+        return None
+    raw = path.strip()
+    if not raw:
+        return None
+    try:
+        norm = os.path.normcase(os.path.realpath(raw))
+    except Exception:
+        norm = os.path.normcase(os.path.abspath(raw))
+    return norm.rstrip("/\\") or norm
+
+
+def _probe_gateway_healthz(origin: str, timeout: float = 0.8) -> Optional[Dict[str, Any]]:
+    url = f"{origin.rstrip('/')}/healthz"
+    resp = http_json(url, method="GET", timeout=timeout)
+    if isinstance(resp, dict) and resp.get("ok") is True:
+        return resp
+    return None
+
+
+def _workspace_matches(candidate_ws: Optional[str], targets: List[str]) -> bool:
+    norm_cand = _normalize_workspace_path(candidate_ws)
+    if not norm_cand:
+        return False
+    for tgt in targets:
+        norm_tgt = _normalize_workspace_path(tgt)
+        if norm_tgt and norm_cand == norm_tgt:
+            return True
+    return False
+
+
+def _scan_gateway_port_pool(
+    target_workspaces: List[str],
+    skip_origin: Optional[str] = None,
+) -> Optional[str]:
+    norm_targets = [w for w in (_normalize_workspace_path(t) for t in target_workspaces) if w]
+    if not norm_targets:
+        return None
+    skip_norm = skip_origin.rstrip("/") if skip_origin else None
+    for port in GATEWAY_PORT_POOL:
+        origin = f"http://127.0.0.1:{port}"
+        if skip_norm and origin == skip_norm:
+            continue
+        hz = _probe_gateway_healthz(origin, timeout=0.4)
+        if not hz:
+            continue
+        if _workspace_matches(hz.get("workspace_root"), norm_targets):
+            return origin
+    return None
+
+
 def _read_gateway_base_from_cwd(cwd: Optional[str]) -> Optional[str]:
     start_dir = os.path.abspath(cwd or os.getcwd())
     cur = start_dir
+    ancestor_dirs: List[str] = []
+    fallback_origin: Optional[str] = None
+    fallback_workspaces: List[str] = []
+
     for _ in range(4):
+        ancestor_dirs.append(cur)
         meta_path = os.path.join(cur, ".agents", "mcp_gateway.json")
         if os.path.isfile(meta_path):
             try:
                 with open(meta_path, "r", encoding="utf-8") as fh:
                     meta = json.load(fh)
                 if isinstance(meta, dict):
+                    meta_origin: Optional[str] = None
                     for key in ("mcp_url", "workcell_companion_url", "oauth_authorize_url"):
                         origin = _origin_from_url(meta.get(key))
                         if origin:
-                            return origin
-                    port = meta.get("port")
-                    if isinstance(port, int) and 1 <= port <= 65535:
-                        return f"http://127.0.0.1:{port}"
+                            meta_origin = origin
+                            break
+                    if not meta_origin:
+                        port = meta.get("port")
+                        if isinstance(port, int) and 1 <= port <= 65535:
+                            meta_origin = f"http://127.0.0.1:{port}"
+
+                    target_ws: List[str] = []
+                    if isinstance(meta.get("workspace_root"), str) and meta["workspace_root"].strip():
+                        target_ws.append(meta["workspace_root"].strip())
+                    target_ws.append(cur)
+                    if start_dir not in target_ws:
+                        target_ws.append(start_dir)
+
+                    if meta_origin:
+                        hz = _probe_gateway_healthz(meta_origin, timeout=0.8)
+                        if hz is not None:
+                            hz_ws = hz.get("workspace_root")
+                            if not hz_ws or _workspace_matches(hz_ws, target_ws):
+                                return meta_origin
+                            # Live gateway on saved port belongs to a different workspace: scan pool for ours first
+                            scanned = _scan_gateway_port_pool(target_ws, skip_origin=meta_origin)
+                            if scanned:
+                                return scanned
+                            return meta_origin
+                        # Saved port is dead: scan 18090..=18099 matching workspace_root before falling back
+                        scanned = _scan_gateway_port_pool(target_ws, skip_origin=meta_origin)
+                        if scanned:
+                            return scanned
+                        if fallback_origin is None:
+                            fallback_origin = meta_origin
+                            fallback_workspaces = target_ws
             except Exception:
                 pass
         parent = os.path.dirname(cur)
         if parent == cur:
             break
         cur = parent
+
+    # If no mcp_gateway.json was found at all, still check live gateways matching cwd/ancestors
+    if fallback_origin is None:
+        scanned = _scan_gateway_port_pool(ancestor_dirs)
+        if scanned:
+            return scanned
+    elif fallback_workspaces:
+        return fallback_origin
+    return fallback_origin
+
+
+class CdpUnreachableError(RuntimeError):
+    """Raised when Chrome DevTools Protocol cannot be reached (e.g. connection refused)."""
+
+
+_CDP_UNREACHABLE_RE = re.compile(
+    r"econnrefused|connection\s+refused|err_connection_refused|"
+    r"cdp\s+unreachable|cannot\s+connect|could\s+not\s+connect|failed\s+to\s+connect|"
+    r"ehostunreach|enetunreach|enotfound|econnreset|socket\s+hang\s+up|"
+    r"connect_over_cdp.*(?:refused|unreachable|timed?\s*out|timeout|failed|error|closed|reset)",
+    re.IGNORECASE,
+)
+
+
+def _is_cdp_unreachable_error(exc: BaseException) -> bool:
+    if isinstance(
+        exc,
+        (
+            CdpUnreachableError,
+            ConnectionRefusedError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+        ),
+    ):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (
+        errno.ECONNREFUSED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+    ):
+        return True
+    return bool(_CDP_UNREACHABLE_RE.search(str(exc)))
+
+
+def _is_loopback_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return False
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_extension_bridge_connected(status_resp: Any) -> bool:
+    if not isinstance(status_resp, dict):
+        return False
+    if status_resp.get("ok") is False or status_resp.get("network_error"):
+        return False
+    nested = status_resp.get("bridge")
+    src = nested if isinstance(nested, dict) else status_resp
+    if src.get("connected") is not True:
+        return False
+    bridge_id = str(src.get("bridge_id") or "")
+    ext_ver = str(src.get("extension_version") or "")
+    if bridge_id.startswith("cdp-") or ext_ver.startswith("cdp-bridge-"):
+        return False
+    return True
+
+
+def _find_connected_extension_relay(
+    prompt_text: str,
+    mcp_url: Optional[str],
+    relay_url: Optional[str],
+    cwd: Optional[str],
+) -> Optional[str]:
+    if not extract_task_id_from_prompt(prompt_text):
+        return None
+    relay_base = discover_gateway_base(mcp_url, relay_url, cwd)
+    if not relay_base or not _is_loopback_origin(relay_base):
+        return None
+    clean_base = relay_base.rstrip("/")
+    status_resp = http_json(
+        f"{clean_base}/workcell/api/bridge/status",
+        method="GET",
+        timeout=2.0,
+    )
+    if _is_extension_bridge_connected(status_resp):
+        return clean_base
     return None
+
+
+def _format_cdp_unreachable_error(cdp_url: str, exc: BaseException) -> str:
+    return (
+        f"Chrome CDP unreachable at {cdp_url} ({exc}) and no connected Chrome extension relay was found. "
+        "Chrome 136+/159 ignores --remote-debugging-port on the default profile directory; launch Chrome with "
+        "a non-default --user-data-dir (e.g. --remote-debugging-port=9222 "
+        "--user-data-dir=~/.local/share/ai-personas/chrome-acp-profile) or use the extension-first loopback "
+        "relay on :18090 (omit --cdp-url with the AI-Personas Gemini ACP Chrome extension connected)."
+    )
+
+
+def _resolve_relay_timeout_secs(explicit: Optional[float] = None) -> float:
+    if explicit is not None:
+        val = float(explicit)
+        if val > 0:
+            return val
+    raw = os.environ.get("AI_PERSONAS_BROWSER_RELAY_TIMEOUT_SECS")
+    if raw is not None and raw.strip():
+        try:
+            val = float(raw.strip())
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_RELAY_TIMEOUT_SECS
 
 
 def discover_gateway_base(
@@ -704,7 +918,7 @@ def _post_cdp_heartbeat_async(
         "transport": "cdp",
         "bridge_id": f"cdp-{session_id}",
         "browser": "Chrome CDP",
-        "extension_version": "cdp-bridge-1.0",
+        "extension_version": f"cdp-bridge-{BRIDGE_VERSION}",
         "active_gemini_tabs": active_tabs,
         "detected_model": model_name,
         "active_sessions": sessions,
@@ -839,12 +1053,20 @@ def _check_unusual_traffic_or_rate_limit(page: Any, *, url_only: bool = False) -
         return None
 
 
+def _is_sorry_captcha_or_signin_url(cur_url: str) -> bool:
+    """Return True when `cur_url` is a Google /sorry, reCAPTCHA, or sign-in/account-safety page."""
+    return bool(cur_url and _SORRY_CAPTCHA_OR_SIGNIN_URL_RE.search(cur_url))
+
+
 def _click_stop_button_cdp(page: Any) -> None:
-    """Click Gemini's Stop button if visible (never interacts with dialogs/CAPTCHAs)."""
+    """Click Gemini's Stop button if visible (never interacts with /sorry, CAPTCHAs, sign-in pages, or dialogs)."""
     if page is None:
         return
     try:
         if page.is_closed():
+            return
+        cur_url = page.url or ""
+        if _is_sorry_captcha_or_signin_url(cur_url):
             return
         page.evaluate(
             """() => {
@@ -865,6 +1087,35 @@ def _click_stop_button_cdp(page: Any) -> None:
         )
     except Exception:
         pass
+
+
+def _abort_if_unusual_traffic(
+    page: Any,
+    *,
+    session_id: str,
+    task_id: str,
+    eff_mode: str,
+    gateway_base: Optional[str],
+    url_only: bool = False,
+) -> None:
+    """Detect unusual traffic / rate limits and abort cleanly without clicking on /sorry, CAPTCHA, or sign-in pages."""
+    hit = _check_unusual_traffic_or_rate_limit(page, url_only=url_only)
+    if not hit:
+        return
+    cur_url = ""
+    try:
+        if page is not None and not page.is_closed():
+            cur_url = page.url or ""
+    except Exception:
+        cur_url = ""
+    # Only attempt to stop generation on normal Gemini pages — NEVER click UI on /sorry, CAPTCHA, or sign-in pages
+    if not _is_sorry_captcha_or_signin_url(cur_url) and "recaptcha" not in hit.lower():
+        _click_stop_button_cdp(page)
+    _upsert_hud(page, task_id, eff_mode, UNUSUAL_TRAFFIC_HUD_MESSAGE, active=False)
+    reason = f"Google unusual traffic detected — automated browser dispatch halted ({hit})"
+    emit_text_chunk(session_id, f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail: {hit}\n", is_thought=True)
+    _post_bridge_cooldown(gateway_base, task_id, reason, UNUSUAL_TRAFFIC_COOLDOWN_SECS)
+    raise RuntimeError(reason)
 
 
 def _post_bridge_cooldown(
@@ -1721,27 +1972,96 @@ def _select_surface_mode(
         return page
 
     if mode == "agent":
-        _ensure_sidebar_open(page, cancel_event=cancel_event)
-        found, clicked = _click_surface_control(
-            page,
-            ["Agent", "Gemini Agent"],
-            exact_first=True,
-            scope_selectors=["bard-sidenav", "mat-sidenav", "side-navigation", "nav", "aside"],
-            skip_if_active=True,
-            timeout_ms=3000,
-            cancel_event=cancel_event,
-        )
-        if not found:
+        cur_path = ""
+        try:
+            cur_path = urllib.parse.urlparse(page.url or "").path or ""
+        except Exception:
+            cur_path = ""
+        on_agent_path = bool(re.search(r"/agent\b", cur_path, re.IGNORECASE))
+
+        # If already on /agent with prior turns, try an in-view New task / New chat reset if available
+        if on_agent_path and _count_response_nodes(page) > 0:
+            found_new, clicked_new = _click_surface_control(
+                page,
+                ["New task", "New chat", "Start new task"],
+                exact_first=True,
+                scope_selectors=["main", "header"],
+                timeout_ms=1500,
+                cancel_event=cancel_event,
+            )
+            if found_new and clicked_new:
+                cancel_event.wait(0.8)
+
+        # On a clean /app thread, check for composer Agent pill or Tools -> Agent option first
+        selected_clean_app_agent = False
+        if not on_agent_path and _count_response_nodes(page) == 0:
+            composer_tok = _find_visible_composer(page, cancel_event, timeout_secs=6.0)
+            scope_sel = _mark_composer_container(page, composer_tok) if composer_tok else None
+            if scope_sel:
+                handled_ag, clicked_ag = _click_surface_control(
+                    page,
+                    ["Agent", "Agent mode", "Gemini Agent"],
+                    exact_first=True,
+                    scope_selectors=[scope_sel],
+                    skip_if_active=True,
+                    timeout_ms=1200,
+                    cancel_event=cancel_event,
+                )
+                if handled_ag:
+                    selected_clean_app_agent = True
+                    if clicked_ag:
+                        cancel_event.wait(0.6)
+                else:
+                    found_tools, clicked_tools = _click_surface_control(
+                        page,
+                        ["Tools"],
+                        exact_first=True,
+                        scope_selectors=[scope_sel],
+                        timeout_ms=1200,
+                        cancel_event=cancel_event,
+                    )
+                    if found_tools and clicked_tools:
+                        cancel_event.wait(0.4)
+                        found_menu_ag, clicked_menu_ag = _click_surface_control(
+                            page,
+                            ["Agent", "Agent mode", "Gemini Agent"],
+                            exact_first=True,
+                            scope_selectors=['[role="menu"]', ".mat-mdc-menu-panel", ".cdk-overlay-pane"],
+                            allow_dialogs=True,
+                            timeout_ms=1500,
+                            cancel_event=cancel_event,
+                        )
+                        if found_menu_ag and clicked_menu_ag:
+                            selected_clean_app_agent = True
+                            cancel_event.wait(0.7)
+                        else:
+                            try:
+                                page.keyboard.press("Escape")
+                            except Exception:
+                                pass
+
+        if not selected_clean_app_agent:
+            _ensure_sidebar_open(page, cancel_event=cancel_event)
             found, clicked = _click_surface_control(
                 page,
                 ["Agent", "Gemini Agent"],
                 exact_first=True,
+                scope_selectors=["bard-sidenav", "mat-sidenav", "side-navigation", "nav", "aside"],
                 skip_if_active=True,
-                timeout_ms=2500,
+                timeout_ms=3000,
                 cancel_event=cancel_event,
             )
-        if clicked:
-            cancel_event.wait(1.0)
+            if not found:
+                found, clicked = _click_surface_control(
+                    page,
+                    ["Agent", "Gemini Agent"],
+                    exact_first=True,
+                    skip_if_active=True,
+                    timeout_ms=2500,
+                    cancel_event=cancel_event,
+                )
+            if clicked:
+                cancel_event.wait(1.0)
         _dismiss_onboarding_ctas(page, cancel_event, rounds=2)
         _wait_for_hydration(page, cancel_event, timeout_secs=8.0)
         return page
@@ -2283,13 +2603,25 @@ def _scrape_turn_snapshot(page: Any, baseline: int) -> Dict[str, Any]:
     )
 
 
+def _is_clean_gemini_app_url(url: Optional[str]) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+        return (
+            parsed.hostname is not None
+            and parsed.hostname.lower() == "gemini.google.com"
+            and bool(re.match(r"^/(?:u/\d+/)?app/?$", parsed.path or "", re.IGNORECASE))
+        )
+    except Exception:
+        return False
+
+
 def _start_fresh_chat_in_tab(page: Any, cancel_event: threading.Event) -> None:
-    """Reset a reused Gemini tab in-place via 'New chat' (fallback to /app navigation only if needed)."""
+    """Reset a reused Gemini tab in-place via 'New chat', verifying clean /app with 0 responses (fallback to /app navigation)."""
     try:
         cur_url = page.url or ""
         parsed = urllib.parse.urlparse(cur_url)
         is_gemini_host = parsed.hostname is not None and parsed.hostname.lower() == "gemini.google.com"
-        off_landing = not bool(re.match(r"^/(?:u/\d+/)?app/?$", parsed.path or "", re.IGNORECASE))
+        off_landing = not _is_clean_gemini_app_url(cur_url)
     except Exception:
         is_gemini_host = False
         off_landing = True
@@ -2303,19 +2635,66 @@ def _start_fresh_chat_in_tab(page: Any, cancel_event: threading.Event) -> None:
         return
 
     _ensure_sidebar_open(page, cancel_event=cancel_event)
-    found, clicked = _click_surface_control(
-        page,
-        ["New chat"],
-        exact_first=True,
-        scope_selectors=["bard-sidenav", "mat-sidenav", "side-navigation", "nav", "aside", "header"],
-        timeout_ms=2500,
-        cancel_event=cancel_event,
-    )
-    if found and clicked:
-        cancel_event.wait(1.0)
-        return
 
-    if off_landing:
+    # First try direct clean /app link or aria-label="New chat" button (excluding chat history /app/<id> links)
+    clicked_direct = False
+    try:
+        clicked_direct = bool(
+            page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        if (!el || !el.isConnected) return false;
+                        const st = window.getComputedStyle(el);
+                        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 4 && r.height > 4;
+                    };
+                    const sels = [
+                        'a[href="/app"]',
+                        'a[href*="/u/"][href$="/app"]',
+                        'button[aria-label*="new chat" i]',
+                        'a[aria-label*="new chat" i]'
+                    ];
+                    for (const sel of sels) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            if (el.closest('#ap-cdp-acp-hud')) continue;
+                            const a = el.matches('a[href]') ? el : el.closest('a[href]');
+                            if (a && /\\/app\\/[^/?#]+/i.test(a.getAttribute('href') || '')) continue;
+                            if (!isVis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                            el.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:
+        clicked_direct = False
+
+    clicked_any = clicked_direct
+    if not clicked_any:
+        found, clicked = _click_surface_control(
+            page,
+            ["New chat"],
+            exact_first=True,
+            scope_selectors=["bard-sidenav", "mat-sidenav", "side-navigation", "nav", "aside", "header"],
+            timeout_ms=2500,
+            cancel_event=cancel_event,
+        )
+        clicked_any = bool(found and clicked)
+
+    if clicked_any:
+        verify_deadline = time.monotonic() + 2.4
+        while time.monotonic() < verify_deadline:
+            if cancel_event.is_set():
+                return
+            cancel_event.wait(0.2)
+            if _is_clean_gemini_app_url(page.url) and _count_response_nodes(page) == 0:
+                return
+
+    # Fallback: navigate cleanly to /app if still off-landing or prior responses remain
+    if not _is_clean_gemini_app_url(page.url) or _count_response_nodes(page) > 0:
         page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=30000)
         _wait_for_hydration(page, cancel_event, timeout_secs=12.0)
 
@@ -2482,16 +2861,18 @@ def run_via_cdp(
 
     def abort_if_unusual_traffic(*, url_only: bool = False) -> None:
         nonlocal hud_state
-        hit = _check_unusual_traffic_or_rate_limit(page, url_only=url_only)
-        if not hit:
-            return
-        _click_stop_button_cdp(page)
-        hud_state = UNUSUAL_TRAFFIC_HUD_MESSAGE
-        _upsert_hud(page, task_id, eff_mode, UNUSUAL_TRAFFIC_HUD_MESSAGE, active=False)
-        reason = f"Google unusual traffic detected — automated browser dispatch halted ({hit})"
-        emit_text_chunk(session_id, f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail: {hit}\n", is_thought=True)
-        _post_bridge_cooldown(gateway_base, task_id, reason, UNUSUAL_TRAFFIC_COOLDOWN_SECS)
-        raise RuntimeError(reason)
+        try:
+            _abort_if_unusual_traffic(
+                page,
+                session_id=session_id,
+                task_id=task_id,
+                eff_mode=eff_mode,
+                gateway_base=gateway_base,
+                url_only=url_only,
+            )
+        except RuntimeError:
+            hud_state = UNUSUAL_TRAFFIC_HUD_MESSAGE
+            raise
 
     def run_single_turn(turn_num: int, turn_prompt: str, total_turns_label: str) -> Tuple[Optional[str], str]:
         """Submit `turn_prompt` and stream until settled. Returns `(stop_reason_if_cancelled, last_text)`."""
@@ -2702,7 +3083,14 @@ def run_via_cdp(
 
     with sync_playwright() as pw:
         try:
-            browser = pw.chromium.connect_over_cdp(cdp_url)
+            try:
+                browser = pw.chromium.connect_over_cdp(cdp_url)
+            except Exception as exc:
+                if _is_cdp_unreachable_error(exc) or "connect_over_cdp" in str(exc).lower():
+                    raise CdpUnreachableError(
+                        f"Chrome CDP unreachable at {cdp_url}: {exc}"
+                    ) from exc
+                raise
             if not browser.contexts:
                 raise RuntimeError(
                     "Chrome CDP has no active browser context (never creating an unauthenticated incognito context; "
@@ -2769,6 +3157,18 @@ def run_via_cdp(
             maybe_heartbeat("ready", force=True)
 
             next_prompt = prompt_text
+            if eff_mode == "agent":
+                cur_agent_path = ""
+                try:
+                    cur_agent_path = urllib.parse.urlparse(page.url or "").path or ""
+                except Exception:
+                    cur_agent_path = ""
+                on_persistent_agent = (
+                    bool(re.search(r"/agent\b", cur_agent_path, re.IGNORECASE))
+                    or _count_response_nodes(page) > 0
+                )
+                if on_persistent_agent and ISOLATED_SESSION_BOUNDARY not in next_prompt:
+                    next_prompt = f"{ISOLATED_SESSION_BOUNDARY}\n\n{next_prompt}"
             task_done = False
             needs_final_synthesis = False
             pending_synthesis_blocks: List[str] = []
@@ -2855,8 +3255,9 @@ def run_via_cdp(
             return ("cancelled" if cancel_event.is_set() else "end_turn"), final_text
         finally:
             stream_worker.close(wait_timeout=2.0)
-            _upsert_hud(page, task_id, eff_mode, hud_state, active=False)
-            maybe_heartbeat(hud_state.lower(), force=True, active=False)
+            if browser is not None:
+                _upsert_hud(page, task_id, eff_mode, hud_state, active=False)
+                maybe_heartbeat(hud_state.lower(), force=True, active=False)
 
             should_close_created = tab_policy == "close" or (
                 not prompt_sent
@@ -2883,6 +3284,8 @@ def run_via_extension_relay(
     session_id: str,
     prompt_text: str,
     cancel_event: threading.Event,
+    *,
+    timeout_secs: Optional[float] = None,
 ) -> Tuple[str, str]:
     """Stream real-time ACP updates produced by the Chrome MV3 Extension via the loopback gateway event ring."""
     task_id = extract_task_id_from_prompt(prompt_text)
@@ -2890,6 +3293,8 @@ def run_via_extension_relay(
         raise RuntimeError(
             "Relay mode requires a delegated task_id (wc_*) in the prompt; pass --cdp-url for direct browser control."
         )
+
+    effective_timeout = _resolve_relay_timeout_secs(timeout_secs)
 
     # Emit immediate progress so `acp.rs`'s first_progress_timeout never trips while waiting on extension
     emit_text_chunk(
@@ -2904,7 +3309,7 @@ def run_via_extension_relay(
     consecutive_errors = 0
     start = time.monotonic()
 
-    while time.monotonic() - start < 300.0:
+    while time.monotonic() - start < effective_timeout:
         if cancel_event.is_set():
             return "cancelled", "".join(collected)
         qs = urllib.parse.urlencode({"task_id": task_id, "after_seq": after_seq})
@@ -2921,13 +3326,17 @@ def run_via_extension_relay(
                     f"Extension Relay poll transient error ({resp.get('error', 'unreachable')}); retrying…\n",
                     is_thought=True,
                 )
-            backoff = min(2.0, 0.25 * consecutive_errors)
+            remaining = effective_timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                break
+            backoff = min(2.0, 0.25 * consecutive_errors, remaining)
             if cancel_event.wait(backoff):
                 return "cancelled", "".join(collected)
             continue
 
         consecutive_errors = 0
         events = resp.get("events") or []
+        pending_cb_reason: Optional[str] = None
         for ev in events:
             if not isinstance(ev, dict):
                 continue
@@ -2980,6 +3389,31 @@ def run_via_extension_relay(
                     txt,
                     is_start=False,
                 )
+            elif kind == "circuit_breaker_triggered":
+                cb_reason = txt or str(
+                    payload.get("reason")
+                    or "Google unusual traffic / circuit breaker triggered"
+                )
+                emit_text_chunk(
+                    session_id,
+                    f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail: {cb_reason}\n",
+                    is_thought=True,
+                )
+                pending_cb_reason = cb_reason
+            elif kind == "task_failover":
+                target_surface = str(payload.get("execution_surface") or "").strip()
+                failover_msg = txt or str(
+                    payload.get("failover_reason")
+                    or (
+                        f"Browser ACP task failed over to {target_surface}"
+                        if target_surface
+                        else "Browser ACP task failed over to fallback CLI ACP surface"
+                    )
+                )
+                emit_text_chunk(session_id, f"{failover_msg}\n", is_thought=True)
+                if not collected:
+                    collected.append(failover_msg)
+                return "end_turn", "".join(collected)
             elif kind == "task_completed":
                 queue = active_tool_ids.get(tool_name)
                 if queue:
@@ -3000,9 +3434,25 @@ def run_via_extension_relay(
             elif kind == "task_failed":
                 raise RuntimeError(txt or "Browser ACP task failed")
 
-        if cancel_event.wait(0.25):
+        if pending_cb_reason is not None:
+            raise RuntimeError(
+                pending_cb_reason
+                if "circuit breaker" in pending_cb_reason.lower()
+                else f"Browser ACP circuit breaker triggered: {pending_cb_reason}"
+            )
+
+        remaining = effective_timeout - (time.monotonic() - start)
+        if remaining <= 0:
+            break
+        if cancel_event.wait(min(0.25, remaining)):
             return "cancelled", "".join(collected)
-    return "end_turn", "".join(collected)
+
+    if cancel_event.is_set():
+        return "cancelled", "".join(collected)
+    raise RuntimeError(
+        f"Extension relay timed out waiting for browser task completion "
+        f"(task_id={task_id}, timeout={effective_timeout:g}s)"
+    )
 
 
 class BrowserAcpServer:
@@ -3012,11 +3462,13 @@ class BrowserAcpServer:
         relay_url: Optional[str],
         default_mode: str,
         tab_policy: str = "reuse",
+        relay_timeout_secs: Optional[float] = None,
     ):
         self.cdp_url = cdp_url
         self.relay_url = relay_url
         self.default_mode = normalize_mode(default_mode)
         self.tab_policy = tab_policy if tab_policy in ("keep", "close", "reuse") else "reuse"
+        self.relay_timeout_secs = relay_timeout_secs
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._workers: List[threading.Thread] = []
@@ -3048,7 +3500,7 @@ class BrowserAcpServer:
                     "protocolVersion": 1,
                     "agentInfo": {
                         "name": "ai-personas-browser-acp",
-                        "version": "0.2.0",
+                        "version": BRIDGE_VERSION,
                     },
                     "agentCapabilities": {
                         "loadSession": False,
@@ -3156,19 +3608,46 @@ class BrowserAcpServer:
             def _worker() -> None:
                 try:
                     if self.cdp_url:
-                        stop_reason, _ = run_via_cdp(
-                            self.cdp_url,
-                            sid,
-                            snap_mode,
-                            prompt_text,
-                            snap_mcp_url,
-                            snap_lease_token,
-                            cancel_ev,
-                            relay_url=self.relay_url,
-                            cwd=snap_cwd,
-                            tab_policy=self.tab_policy,
-                            model_id=snap_model_id,
-                        )
+                        try:
+                            stop_reason, _ = run_via_cdp(
+                                self.cdp_url,
+                                sid,
+                                snap_mode,
+                                prompt_text,
+                                snap_mcp_url,
+                                snap_lease_token,
+                                cancel_ev,
+                                relay_url=self.relay_url,
+                                cwd=snap_cwd,
+                                tab_policy=self.tab_policy,
+                                model_id=snap_model_id,
+                            )
+                        except Exception as cdp_exc:
+                            if cancel_ev.is_set() or not _is_cdp_unreachable_error(cdp_exc):
+                                raise
+                            fallback_relay = _find_connected_extension_relay(
+                                prompt_text=prompt_text,
+                                mcp_url=snap_mcp_url,
+                                relay_url=self.relay_url,
+                                cwd=snap_cwd,
+                            )
+                            if fallback_relay is not None:
+                                emit_text_chunk(
+                                    sid,
+                                    f"Chrome CDP unreachable; falling back to connected Chrome extension relay on {fallback_relay}\n",
+                                    is_thought=True,
+                                )
+                                stop_reason, _ = run_via_extension_relay(
+                                    fallback_relay,
+                                    sid,
+                                    prompt_text,
+                                    cancel_ev,
+                                    timeout_secs=self.relay_timeout_secs,
+                                )
+                            else:
+                                raise RuntimeError(
+                                    _format_cdp_unreachable_error(self.cdp_url, cdp_exc)
+                                ) from cdp_exc
                     else:
                         relay_base = discover_gateway_base(
                             snap_mcp_url,
@@ -3178,7 +3657,11 @@ class BrowserAcpServer:
                         )
                         assert relay_base is not None
                         stop_reason, _ = run_via_extension_relay(
-                            relay_base, sid, prompt_text, cancel_ev
+                            relay_base,
+                            sid,
+                            prompt_text,
+                            cancel_ev,
+                            timeout_secs=self.relay_timeout_secs,
                         )
                     send_result(
                         req_id,
@@ -3239,6 +3722,15 @@ def main() -> int:
         choices=["keep", "close", "reuse"],
         help="CDP browser tab lifecycle policy: reuse (default), keep, or close",
     )
+    parser.add_argument(
+        "--relay-timeout-secs",
+        type=float,
+        default=None,
+        help=(
+            "Timeout in seconds for Extension Relay task completion "
+            "(default: AI_PERSONAS_BROWSER_RELAY_TIMEOUT_SECS or 1200.0)"
+        ),
+    )
     args = parser.parse_args()
 
     server = BrowserAcpServer(
@@ -3246,6 +3738,7 @@ def main() -> int:
         relay_url=args.relay_url,
         default_mode=normalize_mode(args.mode),
         tab_policy=args.tab_policy,
+        relay_timeout_secs=args.relay_timeout_secs,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:

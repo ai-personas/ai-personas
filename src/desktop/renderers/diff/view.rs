@@ -24,6 +24,7 @@ const MAX_DIFF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 20_000;
 const MAX_ROW_GALLEY_CACHE: usize = 1024;
 const MAX_GUTTER_GALLEY_CACHE: usize = 1024;
+const MAX_SPLIT_WIDTH_CONVERGE_REPAINTS: u8 = 2;
 const CORAL: Color32 = Color32::from_rgb(228, 108, 102);
 const HUNK_BLUE: Color32 = Color32::from_rgb(96, 156, 224);
 
@@ -47,6 +48,15 @@ struct RowGalleyCacheState {
     galley_epoch: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SplitWidthConvergeEpoch {
+    avail_w_px: i32,
+    effective_split: bool,
+    wrap: bool,
+    preview_mixed: bool,
+    galley_epoch: u64,
+}
+
 #[derive(Default)]
 struct DiffRenderCache {
     cached_char_w: Option<(u64, f32, f32)>,
@@ -64,6 +74,12 @@ struct DiffRenderCache {
     observed_split_text_w: f32,
     /// Measured inner code column width of a split half (accounting for scrollbars).
     observed_split_half_text_w: f32,
+    /// Viewport-width epoch for bounding consecutive split-width convergence repaints.
+    split_converge_epoch: Option<SplitWidthConvergeEpoch>,
+    /// Cumulative frame number of the last split-width convergence trigger.
+    split_converge_frame: u64,
+    /// Consecutive split-width convergence repaint streak in `split_converge_epoch`.
+    split_converge_streak: u8,
 }
 
 impl DiffRenderCache {
@@ -107,9 +123,65 @@ impl DiffRenderCache {
             self.observed_max_text_w = 0.0_f32;
             self.observed_split_text_w = 0.0_f32;
             self.observed_split_half_text_w = 0.0_f32;
+            self.split_converge_epoch = None;
+            self.split_converge_frame = 0;
+            self.split_converge_streak = 0;
             self.gutter_epoch = Some(galley_epoch);
         }
         (char_w, glyph_h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_repaint_for_width_convergence(
+        &mut self,
+        ctx: &egui::Context,
+        avail_w: f32,
+        effective_split: bool,
+        wrap: bool,
+        preview_mixed: bool,
+        prev_unified_w: f32,
+        prev_split_w: f32,
+        prev_half_w: f32,
+    ) -> bool {
+        let text_grew = self.observed_max_text_w > prev_unified_w + 1.0_f32
+            || self.observed_split_text_w > prev_split_w + 1.0_f32;
+        let split_half_changed = (self.observed_split_half_text_w - prev_half_w).abs() > 1.0_f32;
+        if !text_grew && !split_half_changed {
+            return false;
+        }
+        // Bound consecutive split-width convergence repaints to at most 2 frames per
+        // viewport-width epoch so scrollbar appearance toggling cannot oscillate indefinitely.
+        let split_converge_repaint = if split_half_changed {
+            let epoch = SplitWidthConvergeEpoch {
+                avail_w_px: avail_w.round() as i32,
+                effective_split,
+                wrap,
+                preview_mixed,
+                galley_epoch: self.gutter_epoch.unwrap_or(0),
+            };
+            let frame = ctx.cumulative_frame_nr();
+            let streak = if self.split_converge_epoch == Some(epoch) {
+                if self.split_converge_streak > 0
+                    && frame <= self.split_converge_frame.saturating_add(1)
+                {
+                    self.split_converge_streak.saturating_add(1)
+                } else if self.split_converge_streak > MAX_SPLIT_WIDTH_CONVERGE_REPAINTS {
+                    self.split_converge_streak
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            self.split_converge_epoch = Some(epoch);
+            self.split_converge_frame = frame;
+            self.split_converge_streak =
+                streak.min(MAX_SPLIT_WIDTH_CONVERGE_REPAINTS.saturating_add(1));
+            streak <= MAX_SPLIT_WIDTH_CONVERGE_REPAINTS
+        } else {
+            false
+        };
+        text_grew || split_converge_repaint
     }
 
     fn get_or_build_row_galley(
@@ -1702,9 +1774,16 @@ impl DiffView {
             })
             .inner;
 
-        let metrics_grew = cache.observed_max_text_w > prev_unified_w + 1.0_f32
-            || cache.observed_split_text_w > prev_split_w + 1.0_f32
-            || (cache.observed_split_half_text_w - prev_half_w).abs() > 1.0_f32;
+        let metrics_grew = cache.should_repaint_for_width_convergence(
+            ui.ctx(),
+            avail_w,
+            effective_split,
+            self.wrap,
+            false,
+            prev_unified_w,
+            prev_split_w,
+            prev_half_w,
+        );
         self.render_cache = cache;
         if metrics_grew {
             ui.ctx().request_repaint();
@@ -1984,9 +2063,16 @@ impl DiffView {
                 }
             });
 
-        let metrics_grew = cache.observed_max_text_w > prev_unified_w + 1.0_f32
-            || cache.observed_split_text_w > prev_split_w + 1.0_f32
-            || (cache.observed_split_half_text_w - prev_half_w).abs() > 1.0_f32;
+        let metrics_grew = cache.should_repaint_for_width_convergence(
+            ui.ctx(),
+            avail_w,
+            effective_split,
+            self.wrap,
+            true,
+            prev_unified_w,
+            prev_split_w,
+            prev_half_w,
+        );
         self.render_cache = cache;
         if metrics_grew {
             ui.ctx().request_repaint();

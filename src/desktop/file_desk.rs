@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-const DEFAULT_TITLE: &str = "File viewer · Persona Studio";
+const DEFAULT_TITLE: &str = "File viewer - Persona Studio";
 const MAX_RETAINED_TEMP_DIRS: usize = 16;
 
 #[derive(Clone)]
@@ -132,7 +132,7 @@ impl eframe::App for Host {
         }
         let window = egui::ViewportBuilder::default()
             .with_title(desk.desired_title())
-            .with_inner_size([1100.0_f32, 740.0_f32])
+            .with_inner_size([1280.0_f32, 840.0_f32])
             .with_min_inner_size([460.0_f32, 330.0_f32])
             .with_app_id("org.ai-personas.desktop");
         let close = ctx.show_viewport_immediate(id, window, |ctx, _| {
@@ -256,12 +256,12 @@ impl Desk {
     fn title_for_trail(&self, trail: &[String]) -> String {
         if !trail.is_empty() {
             let parts: Vec<&str> = trail.iter().rev().map(String::as_str).collect();
-            return format!("{} · {DEFAULT_TITLE}", parts.join(" · "));
+            return format!("{} - {DEFAULT_TITLE}", parts.join(" - "));
         }
         self.selected
             .as_ref()
             .and_then(|p| p.file_name())
-            .map(|name| format!("{} · {DEFAULT_TITLE}", name.to_string_lossy()))
+            .map(|name| format!("{} - {DEFAULT_TITLE}", name.to_string_lossy()))
             .unwrap_or_else(|| DEFAULT_TITLE.to_owned())
     }
 

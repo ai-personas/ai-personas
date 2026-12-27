@@ -256,7 +256,7 @@ pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
         "supported_persona_origins": ["fresh_seed", "imported_prose", "imported_compass"],
         "imported_prose_policy": {
             "origin_variant": "ImportedProse",
-            "initial_compass": "explicit_persona_authored_M0",
+            "initial_compass": "explicit_persona_authored_E1",
             "bio_retired_to_origin_archive": true,
             "ghost_second_system_prompt": false,
         },

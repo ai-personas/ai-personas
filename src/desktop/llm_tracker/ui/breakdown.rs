@@ -356,6 +356,32 @@ pub(super) fn show_breakdown_tab(
                                     } else if is_dc_block {
                                         badge(ui, "502 DISCONNECT", p.amber, p);
                                     }
+                                    if task.delegated_tasks > 0 {
+                                        let wc_lbl = if task.delegated_tasks_active > 0 {
+                                            format!(
+                                                "{} {} ({} active)",
+                                                task.delegated_tasks,
+                                                plural(task.delegated_tasks, "workcell", "workcells"),
+                                                task.delegated_tasks_active,
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} {}",
+                                                task.delegated_tasks,
+                                                plural(task.delegated_tasks, "workcell", "workcells"),
+                                            )
+                                        };
+                                        badge(
+                                            ui,
+                                            &wc_lbl,
+                                            if task.delegated_tasks_active > 0 {
+                                                p.teal
+                                            } else {
+                                                p.muted
+                                            },
+                                            p,
+                                        );
+                                    }
                                     ui.add(
                                         egui::Label::new(
                                             design::semibold(&task.work_title, 12.5).color(p.text),
@@ -695,6 +721,18 @@ pub(super) fn show_breakdown_tab(
                                 } else if is_dc_block {
                                     badge(ui, "502 DISCONNECT", p.amber, p);
                                 }
+                                if ws.delegated_tasks > 0 {
+                                    badge(
+                                        ui,
+                                        &format!(
+                                            "{} {}",
+                                            ws.delegated_tasks,
+                                            plural(ws.delegated_tasks, "workcell", "workcells"),
+                                        ),
+                                        p.muted,
+                                        p,
+                                    );
+                                }
                             },
                             |ui| {
                                 if frameless_link(ui, "Open studio →", p.teal, p) {
@@ -830,6 +868,14 @@ pub(super) fn show_breakdown_tab(
                                         if code == 200 { p.green } else { p.amber },
                                         p,
                                     );
+                                }
+                                if let Some(snap) = super::match_fabric_surface(
+                                    &r.fabric_surfaces,
+                                    &prov.provider_label,
+                                    prov.billing_mode,
+                                ) {
+                                    let tip_ctx = super::fabric_tooltip_ctx(r, &snap.surface_slug);
+                                    super::paint_surface_safety_badges(ui, snap, &tip_ctx, p);
                                 }
                             },
                             |_| {},

@@ -12,6 +12,15 @@ mod prose;
 
 pub(crate) use dock::{paint_hscroll_overflow_controls, show_live_dock, HScrollOverflowSpec};
 #[allow(unused_imports)]
+pub(in crate::desktop::neural::stage) use mind_card::{
+    format_workcell_hover_tooltip, paint_contemplating_live_well, paint_dual_channel_live_well,
+    LiveChannelKind,
+};
+#[allow(unused_imports)]
+pub(in crate::desktop::neural::stage) use prose::{
+    inline_markdown_galley, sanitize_live_voice_prose, ProseBaseStyle,
+};
+#[allow(unused_imports)]
 pub(crate) use prose::{
     paint_cadence_wave, paint_live_snippet_line, paint_micro_cadence_spark, paint_phase_stepper,
     paint_streaming_draft_well, paint_tool_trail,
@@ -194,9 +203,13 @@ impl PersonaStreamTrace {
     }
 
     pub(crate) fn recently_received(&self, ui_time: f64) -> bool {
+        self.recently_received_within(ui_time, WINDOW_SECS)
+    }
+
+    pub(crate) fn recently_received_within(&self, ui_time: f64, secs: f64) -> bool {
         self.last_byte_arrival_t > 0.0_f64
             && ui_time >= self.last_byte_arrival_t
-            && (ui_time - self.last_byte_arrival_t) < WINDOW_SECS
+            && (ui_time - self.last_byte_arrival_t) < secs
     }
 
     fn push_sample(&mut self, value: f32) {
@@ -858,6 +871,7 @@ impl StreamMonitorState {
         if dock_hides_live_views {
             return false;
         }
+        const DRAFT_ANIMATION_STALL_SECS: f64 = 3.0_f64;
         let any_streaming = model.personas.iter().any(|p| {
             if !p.state.is_live() {
                 return false;
@@ -873,17 +887,18 @@ impl StreamMonitorState {
                 .into_iter()
                 .flatten()
                 .any(|s| !s.trim().is_empty());
-            let recent_bytes = self
-                .personas
-                .get(p.id.as_str())
-                .is_some_and(|t| t.recently_received(ui_time));
-            has_draft || recent_bytes
+            let trace = self.personas.get(p.id.as_str());
+            let recent_bytes = trace.is_some_and(|t| t.recently_received(ui_time));
+            let recent_draft_bytes =
+                trace.is_some_and(|t| t.recently_received_within(ui_time, DRAFT_ANIMATION_STALL_SECS));
+            recent_bytes || (has_draft && recent_draft_bytes)
         });
         if any_streaming {
             return true;
         }
         self.personas.values().any(|t| {
-            t.window_peak > 0.5_f32
+            !t.was_live
+                && t.window_peak > 0.5_f32
                 && t.last_active_t > 0.0_f64
                 && ui_time >= t.last_active_t
                 && (ui_time - t.last_active_t) < DECAY_WINDOW_SECS
@@ -1046,7 +1061,7 @@ fn short_target_leaf(target: &str) -> &str {
 
 /// Map internal RPC tool names (e.g. `asset.save`, `result.deliver`, `peer.respond`)
 /// into crisp past-tense human studio craft verbs for Mind Card tool trails.
-pub(super) fn human_tool_verb(raw: &str) -> String {
+pub(in crate::desktop::neural::stage) fn human_tool_verb(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed {
         "asset.save" => "Saved file".to_owned(),
@@ -1059,7 +1074,7 @@ pub(super) fn human_tool_verb(raw: &str) -> String {
         "peer.message" => "Messaged peer".to_owned(),
         "peer.respond" => "Replied to peer".to_owned(),
         "peer.invite" => "Invited peer".to_owned(),
-        "persona.initialize" => "Forged M0".to_owned(),
+        "persona.initialize" => "Forged E1".to_owned(),
         "persona.maintain" | "persona.update" => "Tuned compass".to_owned(),
         "workspace.write" | "file.write" => "Wrote file".to_owned(),
         "workspace.read" | "file.read" => "Read file".to_owned(),
@@ -1104,7 +1119,7 @@ pub(super) fn human_tool_verb_active(raw: &str, queued: bool) -> String {
         "peer.message" => "Messaging peer".to_owned(),
         "peer.respond" => "Replying to peer".to_owned(),
         "peer.invite" => "Inviting peer".to_owned(),
-        "persona.initialize" => "Forging M0".to_owned(),
+        "persona.initialize" => "Forging E1".to_owned(),
         "persona.maintain" | "persona.update" => "Tuning compass".to_owned(),
         "workspace.write" | "file.write" => "Writing file".to_owned(),
         "workspace.read" | "file.read" => "Reading file".to_owned(),
@@ -1154,7 +1169,7 @@ pub(super) fn clip_words(text: &str, max_chars: usize) -> String {
 
 /// Active tool chip strictly for real in-flight tools (`person.tool.is_some()`),
 /// never falling back to `active_phase_detail` (`"Streaming decision"`).
-pub(super) fn format_active_tool_only_chip(
+pub(in crate::desktop::neural::stage) fn format_active_tool_only_chip(
     person: &PersonaNow,
     max_total_chars: usize,
 ) -> Option<(String, String)> {
@@ -1827,6 +1842,117 @@ pub(crate) fn sanitize_single_line_preview(raw: &str) -> String {
     sanitize_preview_body(trimmed)
 }
 
+fn strip_ansi_and_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\r' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if b == b'\t' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        if ch != '\u{feff}' {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Sanitize multiline live streaming previews (inner thinking, outward reply,
+/// peer dialogue, workcell prose) by stripping ANSI/control tokens, `[Turn N]`
+/// tags, noisy tracker prefixes, Rich traceback box-drawing lines, and ASCII pipe
+/// line gutters **without** dropping lines after line 1.
+pub(in crate::desktop::neural::stage) fn sanitize_multiline_live_preview(raw: &str) -> String {
+    let normalized = strip_ansi_and_control_chars(raw);
+    if normalized.trim().is_empty() {
+        return String::new();
+    }
+    let (hint, voice_clean) = prose::sanitize_live_voice_prose(&normalized);
+    let source = if voice_clean.trim().is_empty() {
+        match hint {
+            Some(h) => h,
+            None => return String::new(),
+        }
+    } else {
+        voice_clean
+    };
+
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !lines_out.is_empty() && !prev_blank {
+                lines_out.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        let non_ws_count = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+        let box_count = trimmed.chars().filter(|&c| is_box_drawing_char(c)).count();
+        if non_ws_count > 0 && box_count * 2 >= non_ws_count {
+            continue;
+        }
+        let is_ascii_rule = non_ws_count >= 3
+            && trimmed
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '-' | '=' | '_' | '~' | '+' | '|'));
+        if is_ascii_rule {
+            continue;
+        }
+        let line_no_gutter = strip_pipe_line_gutters(raw_line);
+        let mut cleaned_line = String::with_capacity(line_no_gutter.len());
+        for ch in line_no_gutter.chars() {
+            if is_box_drawing_char(ch) {
+                cleaned_line.push(' ');
+            } else {
+                cleaned_line.push(ch);
+            }
+        }
+        let trimmed_clean = cleaned_line.trim_matches('|').trim();
+        if trimmed_clean.is_empty() {
+            continue;
+        }
+        lines_out.push(trimmed_clean.to_owned());
+        prev_blank = false;
+    }
+    while lines_out.last().is_some_and(String::is_empty) {
+        lines_out.pop();
+    }
+    lines_out.join("\n")
+}
+
 fn split_filename_ext(filename: &str) -> (&str, &str) {
     if let Some(dot) = filename.rfind('.') {
         if dot > 0 {
@@ -1890,4 +2016,95 @@ pub(crate) fn elide_filename_middle_chars(filename: &str, max_chars: usize) -> S
     let prefix_raw: String = chars.iter().take(take_n).collect();
     let prefix = trim_before_ellipsis(&prefix_raw);
     format!("{prefix}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_dock_size_is_docked_for_live_streaming() {
+        assert_eq!(DockSize::default(), DockSize::Docked);
+        let state = StreamMonitorState::default();
+        assert_eq!(state.size, DockSize::Docked);
+        assert_eq!(state.mode, DockMode::LiveAndChanges);
+    }
+
+    #[test]
+    fn sanitize_multiline_live_preview_preserves_paragraphs_and_strips_noise() {
+        let raw = "\u{feff}\x1b[32m[Turn 4 · inv-1] Thinking: First paragraph.\r\n\r\n\r\n\x07Second paragraph.\n╭────────╮\n--------\n| 12 | Third line\n│ Fourth line │\n\n\n";
+        assert_eq!(
+            sanitize_multiline_live_preview(raw),
+            "First paragraph.\n\nSecond paragraph.\nThird line\nFourth line"
+        );
+
+        // Control- and whitespace-only strings collapse cleanly to empty.
+        assert_eq!(sanitize_multiline_live_preview("\x1b[0m \r\n\t\x07 "), "");
+
+        // Bare tool hint without body falls back to humanized cognitive label.
+        assert_eq!(
+            sanitize_multiline_live_preview("Tools: peer.message"),
+            "Messaging peer"
+        );
+
+        // Word-boundary char limit never slices mid-word.
+        let clipped = clip_words("Alpha bravo charlie delta echo", 18);
+        assert_eq!(clipped, "Alpha bravo…");
+        assert!(clipped.chars().count() <= 18);
+
+        // Middle filename elision respects max char limit while keeping extension.
+        let elided = elide_filename_middle_chars("03-refined-recommendation.md", 16);
+        assert!(elided.chars().count() <= 16);
+        assert!(elided.ends_with("md"));
+        assert!(elided.contains('…'));
+    }
+
+    #[test]
+    fn recently_received_and_is_animating_3s_stall_gate_stops_idle_repaints() {
+        let mut person = PersonaNow::test_fixture("solis", NowState::Thinking);
+        person.call_id = Some("call-1".to_owned());
+        person.call_stage = "ordinary".to_owned();
+        person.live_draft = Some("Drafting architectural synthesis...".to_owned());
+        person.stream_bytes = 512;
+
+        let mut model = StageModel::default();
+        model.records_generation = 1;
+        model.personas.push(person);
+
+        let mut monitor = StreamMonitorState::default();
+        monitor.record_sample(&model, 10.0);
+
+        let trace = monitor.trace("solis").expect("solis stream trace recorded");
+        assert!(trace.recently_received(11.5));
+        assert!(!trace.recently_received(12.5));
+        assert!(trace.recently_received_within(12.5, 3.0));
+        assert!(!trace.recently_received_within(13.5, 3.0));
+
+        // Within the 3s draft stall window (< 3.0s elapsed), live animation stays active.
+        assert!(monitor.is_animating(&model, 12.5));
+
+        // Past 3.0s with unchanged stream bytes, sampling must NOT keep 30 Hz repaints alive.
+        monitor.record_sample(&model, 13.5);
+        assert!(!monitor.is_animating(&model, 13.5));
+
+        // Fresh incoming bytes resume animation immediately.
+        model.personas[0].stream_bytes = 1024;
+        monitor.record_sample(&model, 14.0);
+        assert!(monitor.is_animating(&model, 14.5));
+
+        // Expanding DeltaSequence / FlowAndOutputs hides live views and halts animation.
+        monitor.set_size(DockSize::Expanded);
+        monitor.mode = DockMode::DeltaSequence;
+        assert!(!monitor.is_animating(&model, 14.5));
+        monitor.set_size(DockSize::Ticker);
+        monitor.mode = DockMode::LiveAndChanges;
+        assert!(monitor.is_animating(&model, 14.5));
+
+        // Post-completion decay animates briefly (< DECAY_WINDOW_SECS) then settles to 0 Hz.
+        model.personas[0].state = NowState::Idle;
+        model.personas[0].live = false;
+        monitor.record_sample(&model, 14.6);
+        assert!(monitor.is_animating(&model, 15.0));
+        assert!(!monitor.is_animating(&model, 16.7));
+    }
 }

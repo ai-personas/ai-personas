@@ -25,7 +25,7 @@ pub const MCP_CONSULT_POLL_AFTER_MS: u64 = 2500;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkcellDispatchInput {
-    /// Target workcell surface: `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`, `codex`, `claude`, `browser_envelope`, or a configured custom ACP agent id.
+    /// Target workcell surface: `auto` (or `best`, resolving to the healthiest idle enrolled CLI ACP or live Gemini Browser workcell via portfolio spread), `antigravity`, `gemini_cli`, `opencode`, `gemini_web_tasks`, `gemini_web_chat`, `gemini_web_notebook`, `gemini_web_agent`, `codex`, `claude`, `browser_envelope`, or a configured custom ACP agent id.
     pub surface: String,
     /// Optional short title summarizing the delegated task or plan.
     #[serde(default)]
@@ -42,6 +42,7 @@ pub struct WorkcellDispatchInput {
     #[serde(default)]
     pub confidential_workspace: bool,
     /// Optional interaction mode: `"task"` (default), `"planning"`, `"chat"`, `"notebook"`, or `"agent"`.
+    #[schemars(extend("enum" = ["task", "planning", "chat", "notebook", "agent", null]))]
     #[serde(default)]
     pub mode: Option<String>,
     /// Optional model selection across enrolled subscription models (e.g. `"gemini-2.5-pro"`, `"claude-sonnet-4-5"`, `"gpt-5.4"`).
@@ -524,23 +525,179 @@ pub fn poll_consultation(db: &Connection, consultation_id: &str) -> Result<Consu
     }
 }
 
-/// Crash/restart reconciliation: transition expired active leases to `uncertain` without
-/// ever double-charging or re-running an external task; unexpired leases survive seamlessly.
-pub fn reconcile_delegated_tasks(tx: &Transaction<'_>) -> Result<usize> {
+/// Scoped crash/restart reconciliation for delegated workcells.
+/// Skips workcells actively executing inside the current process (`ACTIVE_WORKCELLS`),
+/// immediately transitions dead/orphaned in-process transports (`stdio_acp`, `claude_headless`,
+/// `chrome_cdp`, `cli_acp_failover`, `codex_app_server`), dead-PID rows, and expired leases to
+/// `'uncertain'`, kills any still-alive orphan process group, expires pending consultations, and
+/// emits `delegated_task_completed` wake events while letting unexpired external
+/// `chrome_extension` tasks survive restart.
+pub fn reconcile_delegated_tasks_scoped(
+    tx: &Transaction<'_>,
+    work: Option<&str>,
+    actor: Option<&str>,
+) -> Result<Vec<String>> {
     let ts = now();
-    let expired_tasks = tx.execute(
-        "UPDATE delegated_tasks
-         SET status='uncertain', revision=revision+1, updated=?1
-         WHERE status IN ('queued','running','waiting_consultation') AND lease_expires_at < ?1",
-        params![ts],
-    )?;
+    let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(tx);
+    let sql = if has_exec_cols {
+        "SELECT task_id, work, actor, surface, status, lease_expires_at, pid, proc_start_ticks, execution_transport
+         FROM delegated_tasks
+         WHERE status IN ('queued','running','waiting_consultation')
+           AND (?1 IS NULL OR work=?1)
+           AND (?2 IS NULL OR actor=?2)"
+    } else {
+        "SELECT task_id, work, actor, surface, status, lease_expires_at, pid, proc_start_ticks, NULL
+         FROM delegated_tasks
+         WHERE status IN ('queued','running','waiting_consultation')
+           AND (?1 IS NULL OR work=?1)
+           AND (?2 IS NULL OR actor=?2)"
+    };
+    type OpenRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    );
+    let open_rows: Vec<OpenRow> = {
+        let mut stmt = tx.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![work, actor], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let ws_root = workspace_root_from_conn(tx);
+    let mut reconciled_ids = Vec::new();
+    for (tid, row_work, row_actor, surface, _status, lease_expires_at, pid_opt, ticks_opt, exec_transport) in
+        open_rows
+    {
+        if is_active_in_process_workcell(&tid) {
+            continue;
+        }
+        let lease_expired = lease_expires_at < ts;
+        let transport = exec_transport.as_deref().map(str::trim).unwrap_or("");
+        let is_in_process_transport = matches!(
+            transport,
+            "stdio_acp" | "claude_headless" | "chrome_cdp" | "cli_acp_failover" | "codex_app_server"
+        );
+        let pid_u32 = pid_opt.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 1);
+        let pid_alive = pid_u32.is_some_and(|p| crate::platform::is_same_process_alive(p, ticks_opt));
+        let has_dead_pid = pid_u32.is_some() && !pid_alive;
+
+        if !lease_expired && !is_in_process_transport && !has_dead_pid {
+            continue;
+        }
+
+        if let Some(pid) = pid_u32 {
+            if pid_alive {
+                crate::platform::kill_process_group_by_pid(pid);
+            }
+        }
+
+        let reason = if lease_expired {
+            format!(
+                "Delegated workcell '{tid}' ({surface}) lease expired before completion; marked uncertain during reconciliation."
+            )
+        } else if has_dead_pid {
+            format!(
+                "Delegated workcell '{tid}' ({surface}) subprocess exited unexpectedly (dead PID); marked uncertain during reconciliation."
+            )
+        } else {
+            format!(
+                "Delegated in-process workcell '{tid}' ({surface}, transport={transport}) was orphaned across restart; marked uncertain during reconciliation."
+            )
+        };
+
+        let payload = json!({
+            "task_id": tid,
+            "surface": surface,
+            "execution_transport": exec_transport,
+            "status": "uncertain",
+            "summary": reason,
+            "artifacts": [],
+            "reconciled_at": ts,
+        });
+        let result_digest =
+            store::put_bytes(tx, "application/json", &serde_json::to_vec(&payload)?)?;
+        let changed = tx.execute(
+            "UPDATE delegated_tasks
+             SET status='uncertain',
+                 result_digest=COALESCE(result_digest, ?2),
+                 pid=NULL,
+                 proc_start_ticks=NULL,
+                 revision=revision+1,
+                 updated=?3
+             WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')",
+            params![tid, result_digest, ts],
+        )?;
+        if changed > 0 {
+            let _ = tx.execute(
+                "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+                params![tid],
+            );
+            tx.execute(
+                "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                 VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                params![
+                    row_work,
+                    format!("workcell:{tid}"),
+                    row_actor,
+                    TASK_COMPLETED_EVENT_KIND,
+                    result_digest,
+                    ts,
+                ],
+            )?;
+            let event_seq = tx.last_insert_rowid();
+            let _ = store::record_object_provenance(
+                tx,
+                &result_digest,
+                &row_work,
+                &row_actor,
+                "tool_output",
+                Some("workcell.dispatch"),
+                "work",
+                event_seq,
+            );
+            if let Some(ref root) = ws_root {
+                super::live::remove_workcell(root, &tid);
+            }
+            reconciled_ids.push(tid);
+        }
+    }
+
     let _ = tx.execute(
         "UPDATE delegated_consultations
          SET status='expired'
-         WHERE status='pending' AND expires_at < ?1",
-        params![ts],
+         WHERE status='pending' AND expires_at < ?1
+           AND (?2 IS NULL OR work=?2)
+           AND (?3 IS NULL OR target_actor=?3)",
+        params![ts, work, actor],
     )?;
-    Ok(expired_tasks)
+    Ok(reconciled_ids)
+}
+
+/// Crash/restart reconciliation: transition orphaned in-process transports, dead-PID rows,
+/// and expired active leases to `uncertain` without ever double-charging or re-running an
+/// external task; unexpired external `chrome_extension` leases survive seamlessly.
+pub fn reconcile_delegated_tasks(tx: &Transaction<'_>) -> Result<usize> {
+    Ok(reconcile_delegated_tasks_scoped(tx, None, None)?.len())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -709,6 +866,37 @@ pub fn verify_active_task_lease(
     Ok(())
 }
 
+/// Sliding lease renewal for an active (non-terminal, non-expired) workcell task.
+/// Extends `lease_expires_at` up to `created + max_total_lifetime_secs` while throttling
+/// writes unless either 30s has elapsed since `updated` or `lease_expires_at` increases.
+pub fn renew_active_task_lease(
+    db: &Connection,
+    task_id: &str,
+    min_remaining_secs: i64,
+    max_total_lifetime_secs: i64,
+) {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let ts = now();
+    let min_rem = min_remaining_secs.max(0);
+    let max_life = max_total_lifetime_secs.max(0);
+    let _ = db.execute(
+        "UPDATE delegated_tasks
+         SET lease_expires_at = MIN(created + ?4, MAX(lease_expires_at, ?2 + ?3)),
+             updated = ?2
+         WHERE task_id = ?1
+           AND status IN ('queued', 'running', 'waiting_consultation')
+           AND lease_expires_at >= ?2
+           AND (
+             (?2 - updated) >= 30
+             OR MIN(created + ?4, MAX(lease_expires_at, ?2 + ?3)) > lease_expires_at
+           )",
+        params![tid, ts, min_rem, max_life],
+    );
+}
+
 pub fn claim_task(
     tx: &Transaction<'_>,
     task_id: Option<&str>,
@@ -735,10 +923,16 @@ pub fn claim_task_with_auth(
         )));
     }
     let (status, revision) = if row.status == "queued" {
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2 WHERE task_id=?1 AND status='queued'",
             params![row.task_id, ts],
         )?;
+        if changed == 0 {
+            return Err(failure(format!(
+                "delegated task '{}' was claimed or transitioned concurrently",
+                row.task_id
+            )));
+        }
         ("running".to_owned(), row.revision + 1)
     } else {
         (row.status.clone(), row.revision)
@@ -998,7 +1192,11 @@ pub fn report_task_progress_with_auth(
     )?;
     let event_seq = tx.last_insert_rowid();
     tx.execute(
-        "UPDATE delegated_tasks SET revision=revision+1, updated=?2 WHERE task_id=?1",
+        "UPDATE delegated_tasks
+         SET revision=revision+1,
+             updated=?2,
+             lease_expires_at=MIN(created + 7200, MAX(lease_expires_at, ?2 + 600))
+         WHERE task_id=?1",
         params![row.task_id, ts],
     )?;
     Ok(TaskProgressReceipt {
@@ -1021,34 +1219,457 @@ pub fn complete_task_via_mcp(
     complete_task_via_mcp_with_auth(tx, task_id, lease_token, false, summary, artifacts)
 }
 
-fn active_workcell_cancels(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
-    static CELL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
-    > = std::sync::OnceLock::new();
-    CELL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct ActiveWorkcellEntry {
+    workspace_root: std::path::PathBuf,
+    task_id: String,
+    #[allow(dead_code)]
+    work: String,
+    #[allow(dead_code)]
+    actor: String,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    finished: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+    is_in_process_execution: bool,
 }
 
-fn register_workcell_cancel(task_id: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Ok(mut map) = active_workcell_cancels().lock() {
-        map.insert(task_id.to_owned(), std::sync::Arc::clone(&flag));
-    }
-    flag
+static ACTIVE_WORKCELLS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, ActiveWorkcellEntry>>,
+> = std::sync::OnceLock::new();
+
+fn active_workcells(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, ActiveWorkcellEntry>> {
+    ACTIVE_WORKCELLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn trigger_workcell_cancel(task_id: &str) {
-    if let Ok(map) = active_workcell_cancels().lock() {
-        if let Some(flag) = map.get(task_id) {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+fn canonical_workcell_root(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+struct WorkcellActiveGuard {
+    task_id: String,
+    finished: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for WorkcellActiveGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.finished;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+            }
+            cvar.notify_all();
+        }
+        if let Ok(mut map) = active_workcells().lock() {
+            let should_remove = map
+                .get(&self.task_id)
+                .is_some_and(|entry| std::sync::Arc::ptr_eq(&entry.finished, &self.finished));
+            if should_remove {
+                map.remove(&self.task_id);
+            }
         }
     }
 }
 
-fn unregister_workcell_cancel(task_id: &str) {
-    if let Ok(mut map) = active_workcell_cancels().lock() {
-        map.remove(task_id);
+struct RegisteredWorkcell {
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    finished: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    guard: WorkcellActiveGuard,
+}
+
+fn register_active_workcell(
+    workspace_root: &std::path::Path,
+    task_id: &str,
+    work: &str,
+    actor: &str,
+    is_in_process_execution: bool,
+) -> RegisteredWorkcell {
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let child_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let finished = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let entry = ActiveWorkcellEntry {
+        workspace_root: canonical_workcell_root(workspace_root),
+        task_id: task_id.to_owned(),
+        work: work.to_owned(),
+        actor: actor.to_owned(),
+        cancel_flag: std::sync::Arc::clone(&cancel_flag),
+        completed_flag: std::sync::Arc::clone(&completed_flag),
+        child_pid: std::sync::Arc::clone(&child_pid),
+        finished: std::sync::Arc::clone(&finished),
+        join_handle: None,
+        is_in_process_execution,
+    };
+    if let Ok(mut map) = active_workcells().lock() {
+        if let Some(prev) = map.insert(task_id.to_owned(), entry) {
+            if !prev.is_in_process_execution {
+                prev.cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
+    RegisteredWorkcell {
+        cancel_flag,
+        completed_flag,
+        child_pid,
+        finished: std::sync::Arc::clone(&finished),
+        guard: WorkcellActiveGuard {
+            task_id: task_id.to_owned(),
+            finished,
+        },
+    }
+}
+
+fn attach_workcell_join_handle(
+    task_id: &str,
+    finished: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: std::thread::JoinHandle<()>,
+) {
+    if let Ok(mut map) = active_workcells().lock() {
+        if let Some(entry) = map.get_mut(task_id) {
+            if std::sync::Arc::ptr_eq(&entry.finished, finished) {
+                entry.join_handle = Some(handle);
+            }
+        }
+    }
+}
+
+fn mark_active_workcell_in_process(
+    task_id: &str,
+    finished: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) {
+    if let Ok(mut map) = active_workcells().lock() {
+        if let Some(entry) = map.get_mut(task_id) {
+            if std::sync::Arc::ptr_eq(&entry.finished, finished) {
+                entry.is_in_process_execution = true;
+            }
+        }
+    }
+}
+
+fn trigger_workcell_cancel(task_id: &str) {
+    if let Ok(map) = active_workcells().lock() {
+        if let Some(entry) = map.get(task_id) {
+            entry
+                .cancel_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Signal an active in-process workcell thread that `personas_complete_task` has already
+/// committed terminal completion so it can wrap up cleanly within 5s and stop emitting
+/// live stream chunks that would re-create `.stream-wc-*`.
+pub(crate) fn signal_workcell_completed(task_id: &str) {
+    if let Ok(map) = active_workcells().lock() {
+        if let Some(entry) = map.get(task_id) {
+            entry
+                .completed_flag
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn is_active_in_process_workcell(task_id: &str) -> bool {
+    active_workcells()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(task_id).map(|e| {
+                e.is_in_process_execution
+                    && !e
+                        .finished
+                        .0
+                        .lock()
+                        .map(|done| *done)
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn persist_workcell_child_pid(root: &std::path::Path, task_id: &str, pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let ticks = crate::platform::process_start_ticks(pid);
+    if let Ok(st) = super::store::Store::open_lightweight(root) {
+        let _ = st.db.execute(
+            "UPDATE delegated_tasks SET pid=?2, proc_start_ticks=?3, updated=?4 WHERE task_id=?1",
+            params![task_id, i64::from(pid), ticks, now()],
+        );
+    }
+}
+
+fn sync_persisted_child_pid(
+    root: &std::path::Path,
+    task_id: &str,
+    child_pid: &std::sync::atomic::AtomicU32,
+    last_persisted: &std::sync::atomic::AtomicU32,
+) {
+    let pid = child_pid.load(std::sync::atomic::Ordering::Acquire);
+    if pid > 1 && last_persisted.swap(pid, std::sync::atomic::Ordering::AcqRel) != pid {
+        persist_workcell_child_pid(root, task_id, pid);
+    }
+}
+
+/// Returns `true` when at least one in-process delegated workcell for `root` is still running
+/// in the current process.
+pub fn has_active_in_process_workcells(root: &std::path::Path) -> bool {
+    let canon = canonical_workcell_root(root);
+    active_workcells()
+        .lock()
+        .ok()
+        .is_some_and(|map| {
+            map.values().any(|e| {
+                e.workspace_root == canon
+                    && e.is_in_process_execution
+                    && !e
+                        .finished
+                        .0
+                        .lock()
+                        .map(|done| *done)
+                        .unwrap_or(false)
+            })
+        })
+}
+
+/// Gracefully cancel and tear down all active in-process workcells for `root`, waiting up to
+/// 3 seconds on each thread's `finished` condvar before force-killing any remaining process
+/// groups, settling open in-process rows to `'cancelled'` with `delegated_task_completed` wake
+/// events and zero homeostasis friction, and removing `.stream-wc-*` files.
+pub fn shutdown_active_workcells(
+    mut store: Option<&mut store::Store>,
+    root: &std::path::Path,
+    reason: &str,
+) -> usize {
+    let _critical = crate::process_control::enter_critical_cleanup();
+    let canon = canonical_workcell_root(root);
+    let clean_reason = {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            "Runtime shutdown cancelled active workcell"
+        } else {
+            trimmed
+        }
+    };
+
+    let mut entries: Vec<ActiveWorkcellEntry> = if let Ok(mut map) = active_workcells().lock() {
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| e.workspace_root == canon)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut taken = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = map.remove(&k) {
+                entry
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Release);
+                taken.push(entry);
+            }
+        }
+        taken
+    } else {
+        Vec::new()
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    for entry in &mut entries {
+        let (lock, cvar) = &*entry.finished;
+        let is_done = if let Ok(mut done) = lock.lock() {
+            while !*done {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(done, remaining) {
+                    Ok((g, _)) => done = g,
+                    Err(e) => {
+                        done = e.into_inner().0;
+                        break;
+                    }
+                }
+            }
+            *done
+        } else {
+            false
+        };
+        let pid = entry.child_pid.load(std::sync::atomic::Ordering::Acquire);
+        if !is_done || pid > 1 {
+            if pid > 1 {
+                crate::platform::kill_process_group_by_pid(pid);
+            }
+            let kill_wait = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    let rem = kill_wait.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match cvar.wait_timeout(done, rem) {
+                        Ok((g, _)) => done = g,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let finished_now = lock.lock().map(|d| *d).unwrap_or(false);
+        if finished_now {
+            if let Some(handle) = entry.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let in_process_ids: Vec<String> = entries
+        .iter()
+        .filter(|e| e.is_in_process_execution)
+        .map(|e| e.task_id.clone())
+        .collect();
+
+    let settle_on_store = |st: &mut store::Store| -> Vec<String> {
+        let ts = now();
+        let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(&st.db);
+        st.transaction(|tx| {
+            let sql = if has_exec_cols {
+                "SELECT task_id, work, actor, surface, pid, execution_transport
+                 FROM delegated_tasks
+                 WHERE status IN ('queued','running','waiting_consultation')"
+            } else {
+                "SELECT task_id, work, actor, surface, pid, NULL
+                 FROM delegated_tasks
+                 WHERE status IN ('queued','running','waiting_consultation')"
+            };
+            let rows: Vec<(String, String, String, String, Option<i64>, Option<String>)> = {
+                let mut stmt = tx.prepare(sql)?;
+                let collected = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            };
+
+            let mut settled = Vec::new();
+            for (tid, row_work, row_actor, surface, pid_opt, exec_transport) in rows {
+                let transport = exec_transport.as_deref().map(str::trim).unwrap_or("");
+                let is_in_process_row = in_process_ids.iter().any(|id| id == &tid)
+                    || matches!(
+                        transport,
+                        "stdio_acp"
+                            | "claude_headless"
+                            | "chrome_cdp"
+                            | "cli_acp_failover"
+                            | "codex_app_server"
+                    );
+                if !is_in_process_row {
+                    continue;
+                }
+                if let Some(pid) = pid_opt.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 1) {
+                    crate::platform::kill_process_group_by_pid(pid);
+                }
+                let payload = json!({
+                    "task_id": tid,
+                    "surface": surface,
+                    "execution_transport": exec_transport,
+                    "status": "cancelled",
+                    "cancelled_by": "runtime",
+                    "reason": clean_reason,
+                    "summary": clean_reason,
+                    "artifacts": [],
+                    "cancelled_at": ts,
+                });
+                let result_digest =
+                    store::put_bytes(tx, "application/json", &serde_json::to_vec(&payload)?)?;
+                let changed = tx.execute(
+                    "UPDATE delegated_tasks
+                     SET status='cancelled',
+                         result_digest=COALESCE(result_digest, ?2),
+                         pid=NULL,
+                         proc_start_ticks=NULL,
+                         revision=revision+1,
+                         updated=?3
+                     WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')",
+                    params![tid, result_digest, ts],
+                )?;
+                if changed > 0 {
+                    let _ = tx.execute(
+                        "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+                        params![tid],
+                    );
+                    tx.execute(
+                        "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                         VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                        params![
+                            row_work,
+                            format!("workcell:{tid}"),
+                            row_actor,
+                            TASK_COMPLETED_EVENT_KIND,
+                            result_digest,
+                            ts,
+                        ],
+                    )?;
+                    let event_seq = tx.last_insert_rowid();
+                    let _ = store::record_object_provenance(
+                        tx,
+                        &result_digest,
+                        &row_work,
+                        &row_actor,
+                        "tool_output",
+                        Some("workcell.dispatch"),
+                        "work",
+                        event_seq,
+                    );
+                    settled.push(tid);
+                }
+            }
+            Ok(settled)
+        })
+        .unwrap_or_default()
+    };
+
+    let settled_ids = if let Some(st) = store.as_deref_mut() {
+        settle_on_store(st)
+    } else if let Ok(mut st) = super::store::Store::open_lightweight(root) {
+        settle_on_store(&mut st)
+    } else {
+        Vec::new()
+    };
+
+    let mut cleaned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for tid in settled_ids.iter().chain(in_process_ids.iter()) {
+        if cleaned.insert(tid.clone()) {
+            super::live::remove_workcell(root, tid);
+            super::mcp_gateway::record_browser_acp_event(
+                root,
+                tid,
+                "task_cancelled",
+                Some(clean_reason.to_owned()),
+                None,
+                None,
+                Some("runtime.shutdown".to_owned()),
+                Some("cancelled".to_owned()),
+                None,
+            );
+        }
+    }
+    if !cleaned.is_empty() {
+        super::mcp_gateway::notify_workspace_consultation(root);
+        super::runner::notify_workspace_wakeup(root);
+    }
+
+    settled_ids.len().max(in_process_ids.len())
 }
 
 fn enrich_and_ingest_workcell_artifacts(
@@ -1171,6 +1792,7 @@ pub fn complete_task_via_mcp_with_auth(
         "completed",
         summary,
         artifacts,
+        None,
     )
 }
 
@@ -1181,6 +1803,24 @@ pub fn fail_task_via_mcp_with_auth(
     gateway_verified: bool,
     error_summary: &str,
 ) -> Result<TaskCompletionReceipt> {
+    fail_task_with_partial_via_mcp_with_auth(
+        tx,
+        task_id,
+        lease_token,
+        gateway_verified,
+        error_summary,
+        None,
+    )
+}
+
+pub fn fail_task_with_partial_via_mcp_with_auth(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    lease_token: &str,
+    gateway_verified: bool,
+    error_summary: &str,
+    partial_output: Option<&str>,
+) -> Result<TaskCompletionReceipt> {
     complete_task_inner(
         tx,
         task_id,
@@ -1190,6 +1830,7 @@ pub fn fail_task_via_mcp_with_auth(
         "failed",
         error_summary,
         &[],
+        partial_output,
     )
 }
 
@@ -1208,6 +1849,7 @@ fn complete_task_internal(
         "completed",
         summary,
         artifacts,
+        None,
     )
 }
 
@@ -1225,6 +1867,7 @@ fn fail_task_internal(
         "failed",
         error_summary,
         &[],
+        None,
     )
 }
 
@@ -1238,6 +1881,7 @@ fn complete_task_inner(
     terminal_status: &str,
     summary: &str,
     artifacts: &[Value],
+    partial_output: Option<&str>,
 ) -> Result<TaskCompletionReceipt> {
     let summary_trimmed = summary.trim();
     if summary_trimmed.is_empty() {
@@ -1329,7 +1973,7 @@ fn complete_task_inner(
         .unwrap_or(1);
     let enriched_artifacts =
         enrich_and_ingest_workcell_artifacts(tx, &row.work, &row.actor, provisional_seq, artifacts);
-    let result_payload = json!({
+    let mut result_payload = json!({
         "task_id": row.task_id,
         "surface": row.surface,
         "execution_surface": exec_surface,
@@ -1342,6 +1986,11 @@ fn complete_task_inner(
         "artifacts": enriched_artifacts,
         "completed_at": ts,
     });
+    if let Some(partial) = partial_output.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = result_payload.as_object_mut() {
+            obj.insert("partial_output".to_owned(), json!(partial));
+        }
+    }
     let result_digest =
         store::put_bytes(tx, "application/json", &serde_json::to_vec(&result_payload)?)?;
     tx.execute(
@@ -1371,12 +2020,30 @@ fn complete_task_inner(
         "work",
         event_seq,
     );
-    if is_gemini_browser_surface(&row.surface)
-        && exec_transport.as_deref() != Some("cli_acp_failover")
-    {
+    if row_occupies_gemini_browser_tab(
+        &row.surface,
+        exec_surface.as_deref(),
+        exec_transport.as_deref(),
+    ) {
         if let Some(root) = workspace_root_from_conn(tx) {
             super::mcp_gateway::record_browser_task_activity(&root);
         }
+        if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+            let _ = reg.record_browser_pacing(
+                browser_inter_task_cooldown_with_jitter_secs_in(Some(&reg)),
+                crate::fabric::now_unix_secs(),
+            );
+        }
+    }
+    if terminal_status == "failed" {
+        let friction_surface = exec_surface.as_deref().unwrap_or(&row.surface);
+        super::homeostasis::record_workcell_friction(
+            tx,
+            friction_surface,
+            &row.actor,
+            &row.work,
+            summary_trimmed,
+        );
     }
     Ok(TaskCompletionReceipt {
         task_id: row.task_id,
@@ -1580,24 +2247,51 @@ fn is_http_cdp_json_version_alive(cdp_http_url: &str) -> bool {
 
 fn discover_chrome_devtools_active_port() -> Option<String> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut push_unique = |p: std::path::PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
     if let Ok(raw) = std::env::var("AI_PERSONAS_CHROME_USER_DATA_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            candidates.push(std::path::PathBuf::from(trimmed).join("DevToolsActivePort"));
+            let expanded = if trimmed == "~" {
+                crate::platform::home_dir().unwrap_or_else(|| std::path::PathBuf::from(trimmed))
+            } else if let Some(rest) = trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+            {
+                crate::platform::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| std::path::PathBuf::from(trimmed))
+            } else {
+                std::path::PathBuf::from(trimmed)
+            };
+            push_unique(expanded.join("DevToolsActivePort"));
+        }
+    }
+    push_unique(
+        super::web_handoff::default_acp_chrome_profile_dir().join("DevToolsActivePort"),
+    );
+    if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let base = std::path::PathBuf::from(xdg_cfg);
+        if base.is_absolute() {
+            push_unique(base.join("google-chrome").join("DevToolsActivePort"));
+            push_unique(base.join("chromium").join("DevToolsActivePort"));
         }
     }
     if let Some(home) = crate::platform::home_dir() {
-        candidates.push(
+        push_unique(
             home.join(".config")
                 .join("google-chrome")
                 .join("DevToolsActivePort"),
         );
-        candidates.push(
+        push_unique(
             home.join(".config")
                 .join("chromium")
                 .join("DevToolsActivePort"),
         );
-        candidates.push(
+        push_unique(
             home.join("Library")
                 .join("Application Support")
                 .join("Google")
@@ -1607,7 +2301,7 @@ fn discover_chrome_devtools_active_port() -> Option<String> {
     }
     #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        candidates.push(
+        push_unique(
             std::path::PathBuf::from(local_app_data)
                 .join("Google")
                 .join("Chrome")
@@ -1774,11 +2468,376 @@ pub fn is_gemini_browser_surface(s: &str) -> bool {
     )
 }
 
-fn browser_inter_task_cooldown_secs() -> u64 {
-    std::env::var("AI_PERSONAS_BROWSER_COOLDOWN_SECS")
+fn row_occupies_gemini_browser_tab(
+    surface: &str,
+    exec_surface: Option<&str>,
+    exec_transport: Option<&str>,
+) -> bool {
+    let transport = exec_transport.map(str::trim).unwrap_or("");
+    if transport == "cli_acp_failover" {
+        return false;
+    }
+    is_gemini_browser_surface(surface)
+        || exec_surface.is_some_and(is_gemini_browser_surface)
+        || matches!(transport, "chrome_extension" | "chrome_cdp")
+}
+
+const MIN_BROWSER_COOLDOWN_FLOOR_SECS: u64 = 45;
+
+pub(crate) fn browser_inter_task_cooldown_secs_in(
+    reg: Option<&crate::fabric::FabricRegistry>,
+) -> u64 {
+    let raw = std::env::var("AI_PERSONAS_BROWSER_COOLDOWN_SECS")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(25)
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    #[cfg(test)]
+    if raw == Some(0) {
+        return 0;
+    }
+    let tier_base = reg
+        .and_then(|r| r.effective_browser_budget_preset().ok())
+        .map(|preset| preset.limits(None).2.div_ceil(1000))
+        .unwrap_or(60);
+    let env_base = reg
+        .map(|r| {
+            r.resolve_surface_safety_envelope(
+                crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+                None,
+            )
+            .min_launch_spacing_ms
+            .div_ceil(1000)
+        })
+        .unwrap_or_else(|| {
+            crate::fabric::SurfaceSafetyEnvelope::resolve(
+                crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+                None,
+            )
+            .min_launch_spacing_ms
+            .div_ceil(1000)
+        });
+    let resolved_base = env_base.max(tier_base).max(MIN_BROWSER_COOLDOWN_FLOOR_SECS);
+    match raw {
+        Some(v) => v.max(resolved_base).max(MIN_BROWSER_COOLDOWN_FLOOR_SECS),
+        None => resolved_base,
+    }
+}
+
+pub(crate) fn browser_inter_task_cooldown_secs() -> u64 {
+    let reg = crate::fabric::FabricRegistry::open_default().ok();
+    browser_inter_task_cooldown_secs_in(reg.as_ref())
+}
+
+pub(crate) fn browser_inter_task_cooldown_with_jitter_secs_in(
+    reg: Option<&crate::fabric::FabricRegistry>,
+) -> u64 {
+    let base = browser_inter_task_cooldown_secs_in(reg);
+    if base == 0 {
+        return 0;
+    }
+    let mut byte = [0u8; 1];
+    let jitter = if getrandom::fill(&mut byte).is_ok() {
+        u64::from(byte[0] % 31)
+    } else {
+        15
+    };
+    base.saturating_add(jitter)
+}
+
+fn is_auto_workcell_surface(surface: &str) -> bool {
+    matches!(surface.trim().to_ascii_lowercase().as_str(), "auto" | "best")
+}
+
+fn gemini_browser_surface_for_mode(requested_mode: Option<&str>) -> &'static str {
+    match requested_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("chat" | "planning") => "gemini_web_chat",
+        Some("notebook" | "notebooklm") => "gemini_web_notebook",
+        Some("agent") => "gemini_web_agent",
+        _ => "gemini_web_tasks",
+    }
+}
+
+fn installed_cli_acp_id_for_kind(
+    kind: crate::fabric::PoolSurfaceKind,
+    installed: &[crate::protocol::acp::AcpAgentDescriptor],
+) -> Option<String> {
+    let target_canon = kind.surface_slug();
+    installed
+        .iter()
+        .find(|d| {
+            d.installed
+                && (!d.custom
+                    || matches!(
+                        d.transport,
+                        crate::protocol::acp::AcpTransport::StdioAcp
+                            | crate::protocol::acp::AcpTransport::CodexAppServer
+                    ))
+                && canonical_acp_surface_key(&d.id) == target_canon
+        })
+        .map(|d| d.id.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_auto_workcell_surface_in(
+    db: &Connection,
+    work: &str,
+    ts: i64,
+    confidential_workspace: bool,
+    requested_mode: Option<&str>,
+    guard_root: Option<&std::path::Path>,
+    installed_acp: &[crate::protocol::acp::AcpAgentDescriptor],
+    fabric_reg: Option<&crate::fabric::FabricRegistry>,
+) -> Result<String> {
+    let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
+    let open_sql = if has_exec_cols {
+        "SELECT work, surface, execution_surface, execution_transport
+         FROM delegated_tasks
+         WHERE status IN ('queued','running','waiting_consultation')
+           AND lease_expires_at >= ?1"
+    } else {
+        "SELECT work, surface, NULL, NULL
+         FROM delegated_tasks
+         WHERE status IN ('queued','running','waiting_consultation')
+           AND lease_expires_at >= ?1"
+    };
+    let open_rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = db.prepare(open_sql)?;
+        let rows = stmt
+            .query_map(params![ts], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let mut browser_db_active: usize = 0;
+    let mut work_occupied_surfaces: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for (row_work, row_surface, exec_surface, exec_transport) in &open_rows {
+        if row_occupies_gemini_browser_tab(
+            row_surface,
+            exec_surface.as_deref(),
+            exec_transport.as_deref(),
+        ) {
+            browser_db_active += 1;
+        }
+        if row_work == work {
+            let effective_raw = exec_surface
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(row_surface.as_str());
+            let canon = canonical_acp_surface_key(effective_raw);
+            if !canon.is_empty() {
+                work_occupied_surfaces.insert(canon);
+            }
+            let low = effective_raw.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                work_occupied_surfaces.insert(low);
+            }
+        }
+    }
+
+    let now_u = ts.max(0) as u64;
+    let cooldown_secs = browser_inter_task_cooldown_secs_in(fabric_reg);
+    let browser_fabric_ready = fabric_reg.map_or(true, |reg| {
+        if reg.is_surface_explicitly_disabled("gemini_web_tasks") {
+            return false;
+        }
+        if reg
+            .active_surface_circuit_breaker("gemini_web_tasks", now_u)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        if let Ok(budget) = reg.browser_budget_snapshot(now_u) {
+            if budget.breaker_until_unix.is_some()
+                || budget.hourly_used >= budget.hourly_cap
+                || budget.daily_used >= budget.daily_cap
+                || budget.next_allowed_unix.is_some_and(|u| u > now_u)
+            {
+                return false;
+            }
+        }
+        true
+    });
+
+    let browser_ext_live_and_idle = if !confidential_workspace
+        && browser_db_active == 0
+        && browser_fabric_ready
+    {
+        if let Some(root_dir) = guard_root {
+            let bridge = super::mcp_gateway::browser_bridge_status_live(root_dir);
+            let breaker = super::mcp_gateway::browser_circuit_breaker_state(root_dir);
+            let cooldown_remaining =
+                super::mcp_gateway::browser_cooldown_remaining_secs(root_dir, cooldown_secs);
+            bridge.connected
+                && bridge.active_sessions.is_empty()
+                && breaker.is_none()
+                && cooldown_remaining == 0
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if let Some(reg) = fabric_reg {
+        let portfolio_req = crate::fabric::WorkcellPortfolioRequest {
+            include_direct_wire: false,
+            ..crate::fabric::WorkcellPortfolioRequest::for_workload(
+                crate::fabric::WorkloadKind::DeepWorkcell,
+                confidential_workspace,
+                browser_ext_live_and_idle,
+            )
+        };
+        if let Ok(candidates) = reg.plan_workcell_portfolio(&portfolio_req) {
+            let mut best_idle_unoccupied: Option<String> = None;
+            let mut best_unoccupied: Option<String> = None;
+            let mut best_idle: Option<String> = None;
+            let mut best_any: Option<String> = None;
+
+            for cand in &candidates {
+                let mapped_surface = if cand.surface
+                    == crate::fabric::PoolSurfaceKind::GeminiWebTasks
+                {
+                    if !browser_ext_live_and_idle {
+                        continue;
+                    }
+                    let browser_surf = gemini_browser_surface_for_mode(requested_mode);
+                    if reg.is_surface_explicitly_disabled(browser_surf)
+                        || reg.is_surface_explicitly_disabled("gemini_web_tasks")
+                    {
+                        continue;
+                    }
+                    browser_surf.to_owned()
+                } else {
+                    if confidential_workspace {
+                        continue;
+                    }
+                    let Some(acp_id) =
+                        installed_cli_acp_id_for_kind(cand.surface, installed_acp)
+                    else {
+                        continue;
+                    };
+                    if reg.is_surface_explicitly_disabled(&acp_id)
+                        || reg.is_surface_explicitly_disabled(cand.surface.surface_slug())
+                    {
+                        continue;
+                    }
+                    acp_id
+                };
+
+                let occupied = work_occupied_surfaces.contains(&cand.surface_slug)
+                    || work_occupied_surfaces.contains(cand.surface.surface_slug())
+                    || work_occupied_surfaces.contains(&mapped_surface.to_ascii_lowercase());
+                if best_any.is_none() {
+                    best_any = Some(mapped_surface.clone());
+                }
+                if cand.is_idle && best_idle.is_none() {
+                    best_idle = Some(mapped_surface.clone());
+                }
+                if !occupied && best_unoccupied.is_none() {
+                    best_unoccupied = Some(mapped_surface.clone());
+                }
+                if cand.is_idle && !occupied && best_idle_unoccupied.is_none() {
+                    best_idle_unoccupied = Some(mapped_surface);
+                    break;
+                }
+            }
+
+            if let Some(chosen) = best_idle_unoccupied
+                .or(best_unoccupied)
+                .or(best_idle)
+                .or(best_any)
+            {
+                return Ok(chosen);
+            }
+        }
+    }
+
+    if confidential_workspace {
+        return Err(failure(
+            "confidential workspace forbids auto-selecting ConsumerPlan CLI ACP or browser workcell surfaces; execute directly with private/paid zero-retention workspace tools",
+        ));
+    }
+
+    let occupied_refs: Vec<&str> = work_occupied_surfaces.iter().map(String::as_str).collect();
+    if let Some(desc) =
+        select_fallback_acp_surface_in(installed_acp, fabric_reg, &occupied_refs, now_u)
+    {
+        return Ok(desc.id);
+    }
+    let browser_occupied_in_work = work_occupied_surfaces.contains("gemini_web_tasks");
+    if browser_ext_live_and_idle && !browser_occupied_in_work {
+        return Ok(gemini_browser_surface_for_mode(requested_mode).to_owned());
+    }
+    if let Some(desc) = select_fallback_acp_surface_in(installed_acp, fabric_reg, &[], now_u) {
+        return Ok(desc.id);
+    }
+    if browser_ext_live_and_idle {
+        return Ok(gemini_browser_surface_for_mode(requested_mode).to_owned());
+    }
+    if let Some(claude_desc) = installed_acp.iter().find(|d| {
+        d.installed
+            && !d.custom
+            && d.id.eq_ignore_ascii_case("claude")
+            && !fabric_reg.is_some_and(|r| {
+                r.is_surface_explicitly_disabled("claude")
+                    || r.is_surface_explicitly_disabled("claude_subscription")
+                    || r.active_surface_circuit_breaker("claude_subscription", now_u)
+                        .ok()
+                        .flatten()
+                        .is_some()
+            })
+    }) {
+        let claude_routable = fabric_reg.map_or(true, |r| {
+            r.surface_safety_snapshot(
+                crate::fabric::PoolSurfaceKind::ClaudeSubscription,
+                None,
+                now_u.saturating_mul(1000),
+            )
+            .map_or(true, |snap| {
+                !snap.explicitly_disabled
+                    && snap.circuit_breaker.is_none()
+                    && snap.health.is_routable_at(now_u)
+                    && snap.active_inflight < snap.envelope.max_concurrent_inflight
+            })
+        });
+        if claude_routable {
+            return Ok(claude_desc.id.clone());
+        }
+    }
+
+    Err(failure(
+        "no healthy idle CLI ACP workcell or live Gemini Browser extension is currently available for surface='auto'; proceed directly with workspace tools or specify an explicit surface",
+    ))
+}
+
+fn resolve_auto_workcell_surface(
+    db: &Connection,
+    work: &str,
+    ts: i64,
+    confidential_workspace: bool,
+    requested_mode: Option<&str>,
+    guard_root: Option<&std::path::Path>,
+) -> Result<String> {
+    let installed_acp = crate::protocol::acp::scan_installed_acp_agents();
+    let fabric_reg = crate::fabric::FabricRegistry::open_default().ok();
+    resolve_auto_workcell_surface_in(
+        db,
+        work,
+        ts,
+        confidential_workspace,
+        requested_mode,
+        guard_root,
+        &installed_acp,
+        fabric_reg.as_ref(),
+    )
 }
 
 fn resolve_web_surface(surface_lower: &str) -> Option<crate::neural::web_handoff::SurfaceTarget> {
@@ -1811,7 +2870,11 @@ fn resolve_acp_surface_id_in(
         .iter()
         .find(|d| {
             d.custom
-                && d.transport == crate::protocol::acp::AcpTransport::StdioAcp
+                && matches!(
+                    d.transport,
+                    crate::protocol::acp::AcpTransport::StdioAcp
+                        | crate::protocol::acp::AcpTransport::CodexAppServer
+                )
                 && d.id.eq_ignore_ascii_case(needle)
         })
         .map(|d| d.id.clone())
@@ -1827,6 +2890,15 @@ fn resolve_acp_surface_id(surface_lower: &str) -> Option<String> {
     }
     let scanned = crate::protocol::acp::scan_installed_acp_agents();
     resolve_acp_surface_id_in(needle, &scanned)
+}
+
+fn acp_workcell_prompt_timeout() -> std::time::Duration {
+    let secs = std::env::var("AI_PERSONAS_ACP_WORKCELL_PROMPT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(360)
+        .clamp(60, 900);
+    std::time::Duration::from_secs(secs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1863,9 +2935,11 @@ fn format_acp_execution_prompt(
          Project working directory: `{}` (write any created report/code files inside this directory, never in `.agents/`).{file_listing}\
          IMPORTANT SANDBOX RULE: Do NOT invoke shell/terminal/bash commands (like `ls`, `find`, `grep`, `cat`, `curl`) — shell execution is blocked and triggers session cancellation.\n\
          Use the `ai-personas` MCP tools (`personas_workspace_list`, `personas_workspace_search`, `personas_workspace_read`) or built-in file read/write/web search tools inside the working directory.\n\
-         1. Call `personas_claim_delegated_task` with task_id=\"{task_id}\" to claim your lease.\n\
-         2. Execute the brief below; call `personas_report_progress` on key milestones and `personas_consult_persona` (with target_persona=\"{actor}\", polling via `personas_poll_consultation` if pending) on any open question.\n\
-         3. Call `personas_complete_task` with a grounded summary and artifacts (relative file paths written under the working directory) when done.\n\n\
+         EFFICIENCY & COMPLETION RULES:\n\
+         - Keep research and file reads tightly scoped and bounded (avoid exhaustive loops or redundant re-reads); finish within a few focused tool steps so you never hit turn/time limits.\n\
+         - Call `personas_claim_delegated_task` with task_id=\"{task_id}\" to claim your lease.\n\
+         - Execute the brief below; call `personas_report_progress` on key milestones and `personas_consult_persona` (with target_persona=\"{actor}\", polling via `personas_poll_consultation` if pending) only on genuine open questions.\n\
+         - Call `personas_complete_task` EARLY once you have grounded findings (include your summary and any relative artifact paths written under the working directory), AND ALSO always emit your concise final summary directly as plain assistant text (never end with hidden reasoning alone).\n\n\
          Brief:\n{brief}{expected}",
         working_directory.display()
     )
@@ -1896,6 +2970,7 @@ struct StagedWorkcellActuation {
     work: String,
     actor: String,
     surface: String,
+    confidential_workspace: bool,
     effective_mode: String,
     effective_model: Option<String>,
     title: Option<String>,
@@ -1968,11 +3043,52 @@ pub fn flush_staged_workcell_effects(store: &mut store::Store, invocation: &str)
                 .or_else(|| outcome.get("detail"))
                 .and_then(Value::as_str)
                 .unwrap_or(state);
+            if state == "web_surface_launch_failed" {
+                if let (Some(mcp_url), Some(desc)) = (
+                    item.mcp_url.clone(),
+                    select_fallback_acp_surface(
+                        &[item.surface.as_str()],
+                        crate::fabric::now_unix_secs(),
+                    ),
+                ) {
+                    let effective_workdir = item
+                        .working_directory
+                        .clone()
+                        .filter(|p| p.exists())
+                        .unwrap_or_else(|| item.workspace_root.clone());
+                    let reason = format!(
+                        "Chrome browser ({}) launch failed ({}) — failed over to {} ({})",
+                        item.surface,
+                        summarize_failover_cause(detail),
+                        desc.display_name,
+                        desc.id,
+                    );
+                    let spec = BrowserFailoverSpec {
+                        workspace_root: item.workspace_root.clone(),
+                        working_directory: effective_workdir,
+                        task_id: item.task_id.clone(),
+                        work: item.work.clone(),
+                        actor: item.actor.clone(),
+                        requested_surface: item.surface.clone(),
+                        mode: item.effective_mode.clone(),
+                        brief: item.brief.clone(),
+                        expected_output: item.expected_output.clone(),
+                        lease_token: item.lease_token.clone(),
+                        mcp_url,
+                        fallback_desc: desc,
+                        reason,
+                        already_claimed_in_db: false,
+                    };
+                    if spawn_browser_cli_acp_failover(spec).is_ok() {
+                        continue;
+                    }
+                }
+            }
             let msg = format!(
                 "Delegated workcell '{}' could not launch ({state}): {detail}. Proceed directly or choose another enabled surface.",
                 item.surface
             );
-            let _ = store.transaction(|tx| complete_task_internal(tx, &item.task_id, &msg, &[]));
+            let _ = store.transaction(|tx| fail_task_internal(tx, &item.task_id, &msg));
             super::runner::notify_workspace_wakeup(&item.workspace_root);
         }
     }
@@ -2019,31 +3135,1190 @@ pub fn flush_staged_consultation_notifications(invocation: &str) {
     }
 }
 
-fn pick_honest_cli_acp_fallback() -> Option<crate::protocol::acp::AcpAgentDescriptor> {
+const MAX_ACP_FAILOVER_HOPS: usize = 2;
+
+fn canonical_acp_surface_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(spec) = crate::protocol::acp::find_acp_surface(trimmed) {
+        return crate::fabric::PoolSurfaceKind::canonical_preference_slug(spec.fabric_surface);
+    }
+    crate::fabric::PoolSurfaceKind::canonical_preference_slug(trimmed)
+}
+
+fn acp_failover_tiebreak_rank(id: &str) -> u8 {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "antigravity" => 0,
+        "opencode" => 1,
+        "gemini_cli" => 2,
+        "codex" => 3,
+        "claude" => 4,
+        _ => 5,
+    }
+}
+
+fn select_fallback_acp_surface_in(
+    installed: &[crate::protocol::acp::AcpAgentDescriptor],
+    reg_opt: Option<&crate::fabric::FabricRegistry>,
+    exclude: &[&str],
+    now_unix: u64,
+) -> Option<crate::protocol::acp::AcpAgentDescriptor> {
+    let mut excluded = std::collections::HashSet::new();
+    for raw in exclude {
+        let low = raw.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            excluded.insert(low);
+        }
+        let canon = canonical_acp_surface_key(raw);
+        if !canon.is_empty() {
+            excluded.insert(canon);
+        }
+    }
+
+    let pools = reg_opt
+        .and_then(|r| r.list_pools().ok())
+        .unwrap_or_default();
+    let windows = reg_opt
+        .and_then(|r| r.list_quota_windows().ok())
+        .unwrap_or_default();
+    let pool_info_by_id: std::collections::HashMap<String, (String, bool)> = pools
+        .iter()
+        .map(|p| {
+            (
+                p.pool_id.as_str().to_owned(),
+                (canonical_acp_surface_key(&p.surface), p.enabled),
+            )
+        })
+        .collect();
+
+    struct Candidate {
+        desc: crate::protocol::acp::AcpAgentDescriptor,
+        explicitly_healthy: bool,
+        headroom: f64,
+    }
+
+    let mut candidates = Vec::new();
+    for desc in installed {
+        if !desc.installed
+            || !matches!(
+                desc.transport,
+                crate::protocol::acp::AcpTransport::StdioAcp
+                    | crate::protocol::acp::AcpTransport::CodexAppServer
+            )
+        {
+            continue;
+        }
+        let id_low = desc.id.trim().to_ascii_lowercase();
+        let canon = canonical_acp_surface_key(&desc.id);
+        if excluded.contains(&id_low) || excluded.contains(&canon) {
+            continue;
+        }
+        if reg_opt.is_some_and(|r| {
+            r.is_surface_explicitly_disabled(&desc.id) || r.is_surface_explicitly_disabled(&canon)
+        }) {
+            continue;
+        }
+        if let Some(r) = reg_opt {
+            if r.active_surface_circuit_breaker(&canon, now_unix)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(kind) = crate::fabric::parse_surface_kind(&canon) {
+                if let Ok(snap) =
+                    r.surface_safety_snapshot(kind, None, now_unix.saturating_mul(1000))
+                {
+                    let velocity_exhausted = snap
+                        .envelope
+                        .max_requests_per_minute
+                        .is_some_and(|lim| lim > 0 && snap.used_last_minute >= lim)
+                        || snap
+                            .envelope
+                            .max_requests_per_hour
+                            .is_some_and(|lim| lim > 0 && snap.used_last_hour >= lim)
+                        || snap
+                            .envelope
+                            .max_requests_per_day
+                            .is_some_and(|lim| lim > 0 && snap.used_last_day >= lim);
+                    if snap.explicitly_disabled
+                        || snap.circuit_breaker.is_some()
+                        || snap.active_inflight >= snap.envelope.max_concurrent_inflight
+                        || velocity_exhausted
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let mut matched_any_window = false;
+        let mut any_routable = false;
+        let mut any_explicitly_healthy = false;
+        let mut best_headroom = 0.0f64;
+
+        for win in &windows {
+            let (win_canon, pool_enabled) = match pool_info_by_id.get(win.pool_id.as_str()) {
+                Some((surf, enabled)) => (surf.clone(), *enabled),
+                None => (canonical_acp_surface_key(win.pool_id.surface()), true),
+            };
+            if win_canon != canon || !pool_enabled {
+                continue;
+            }
+            matched_any_window = true;
+            if win.health.is_routable_at(now_unix) {
+                any_routable = true;
+                if matches!(win.health, crate::fabric::PoolHealthState::Healthy) {
+                    any_explicitly_healthy = true;
+                }
+                let hr = if win.headroom.is_finite() {
+                    win.headroom.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if hr > best_headroom {
+                    best_headroom = hr;
+                }
+            }
+        }
+
+        if matched_any_window && !any_routable {
+            continue;
+        }
+
+        let (explicitly_healthy, headroom) = if matched_any_window {
+            (any_explicitly_healthy, best_headroom)
+        } else {
+            (true, 1.0)
+        };
+
+        candidates.push(Candidate {
+            desc: desc.clone(),
+            explicitly_healthy,
+            headroom,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.explicitly_healthy
+            .cmp(&a.explicitly_healthy)
+            .then_with(|| b.headroom.total_cmp(&a.headroom))
+            .then_with(|| {
+                acp_failover_tiebreak_rank(&a.desc.id)
+                    .cmp(&acp_failover_tiebreak_rank(&b.desc.id))
+            })
+            .then_with(|| a.desc.id.cmp(&b.desc.id))
+    });
+
+    candidates.into_iter().next().map(|c| c.desc)
+}
+
+/// Select the best healthy, enabled, installed `StdioAcp` fallback surface not listed in
+/// `exclude`, skipping surfaces that are explicitly disabled or non-routable in `fabric.sqlite`
+/// at `now_unix`, ranked by health and headroom descending.
+pub fn select_fallback_acp_surface(
+    exclude: &[&str],
+    now_unix: u64,
+) -> Option<crate::protocol::acp::AcpAgentDescriptor> {
     let reg_opt = crate::fabric::FabricRegistry::open_default().ok();
     let installed = crate::protocol::acp::scan_installed_acp_agents();
-    ["antigravity", "gemini_cli", "opencode"]
-        .into_iter()
-        .find_map(|id| {
-            let disabled = reg_opt
-                .as_ref()
-                .is_some_and(|r| r.is_surface_explicitly_disabled(id));
-            if disabled {
-                return None;
-            }
-            installed
-                .iter()
-                .find(|d| {
-                    d.id == id
-                        && d.installed
-                        && d.transport == crate::protocol::acp::AcpTransport::StdioAcp
-                })
-                .cloned()
+    select_fallback_acp_surface_in(&installed, reg_opt.as_ref(), exclude, now_unix)
+}
+
+fn record_acp_surface_outcome_in(
+    reg: &crate::fabric::FabricRegistry,
+    surface_id: &str,
+    err: Option<&str>,
+    _now_unix: u64,
+) -> Option<crate::fabric::SurfaceOutcomeAction> {
+    let canon = canonical_acp_surface_key(surface_id);
+    if canon.is_empty() || canon == "browser_acp" {
+        return None;
+    }
+    reg.record_surface_outcome(
+        &canon,
+        None,
+        crate::fabric::SurfaceLaneKind::WorkcellAcp,
+        err,
+        None,
+        None,
+    )
+    .ok()
+}
+
+/// Persist ACP workcell surface health outcome into machine-wide `fabric.sqlite` `quota_windows`.
+pub fn record_acp_surface_outcome(
+    surface_id: &str,
+    err: Option<&str>,
+) -> Option<crate::fabric::SurfaceOutcomeAction> {
+    crate::fabric::FabricRegistry::open_default()
+        .ok()
+        .and_then(|reg| {
+            record_acp_surface_outcome_in(&reg, surface_id, err, crate::fabric::now_unix_secs())
         })
 }
 
+fn is_spillover_eligible_outcome(
+    action: Option<&crate::fabric::SurfaceOutcomeAction>,
+) -> bool {
+    matches!(
+        action,
+        Some(
+            crate::fabric::SurfaceOutcomeAction::RateLimited { .. }
+                | crate::fabric::SurfaceOutcomeAction::Exhausted { .. }
+                | crate::fabric::SurfaceOutcomeAction::AbuseBreakerTripped(_)
+        )
+    )
+}
+
+const WARM_WRAP_UP_NUDGE: &str = "Finish now: do not call any more research or file-reading tools. Immediately call personas_complete_task(...) with your grounded findings so far, and also output your concise final summary directly as plain assistant text.";
+
+fn is_hard_acp_stop_reason(outcome: &crate::protocol::acp::AcpPromptOutcome) -> bool {
+    outcome
+        .result
+        .get("stopReason")
+        .or_else(|| outcome.result.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|low| matches!(low.as_str(), "cancelled" | "canceled" | "refusal" | "error"))
+}
+
+const WORKCELL_LEASE_WAIT_ENV: &str = "AI_PERSONAS_WORKCELL_LEASE_WAIT_MS";
+const WORKCELL_LEASE_WAIT_MAX_MS: u64 = 120_000;
+const WORKCELL_LEASE_WAIT_PRIMARY_DEFAULT_MS: u64 = 25_000;
+const WORKCELL_LEASE_WAIT_FALLBACK_DEFAULT_MS: u64 = 15_000;
+const WORKCELL_LEASE_CONCURRENCY_POLL_MS: u64 = 250;
+const WORKCELL_LEASE_SPACING_MAX_POLL_MS: u64 = 500;
+const WORKCELL_LEASE_CANCEL_CHECK_SLICE_MS: u64 = 50;
+const WORKCELL_LEASE_PROGRESS_REEMIT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+fn resolve_workcell_lease_wait_budget_ms(is_fallback: bool, env_override: Option<&str>) -> u64 {
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            let clamped = parsed.min(WORKCELL_LEASE_WAIT_MAX_MS);
+            return if is_fallback {
+                clamped.min(WORKCELL_LEASE_WAIT_FALLBACK_DEFAULT_MS)
+            } else {
+                clamped
+            };
+        }
+    }
+    if is_fallback {
+        WORKCELL_LEASE_WAIT_FALLBACK_DEFAULT_MS
+    } else {
+        WORKCELL_LEASE_WAIT_PRIMARY_DEFAULT_MS
+    }
+}
+
+fn workcell_lease_wait_budget_ms(is_fallback: bool) -> u64 {
+    #[cfg(test)]
+    {
+        let _ = (is_fallback, WORKCELL_LEASE_WAIT_ENV);
+        0
+    }
+    #[cfg(not(test))]
+    {
+        let raw = std::env::var(WORKCELL_LEASE_WAIT_ENV).ok();
+        resolve_workcell_lease_wait_budget_ms(is_fallback, raw.as_deref())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WorkcellLeaseError {
+    denied: Option<crate::fabric::SurfaceLeaseDenied>,
+    message: String,
+    is_cancelled: bool,
+}
+
+impl WorkcellLeaseError {
+    fn from_denied(surface_slug: &str, denied: crate::fabric::SurfaceLeaseDenied) -> Self {
+        let message = format!("surface safety gate denied `{surface_slug}`: {denied}");
+        Self {
+            denied: Some(denied),
+            message,
+            is_cancelled: false,
+        }
+    }
+
+    fn cancelled(msg: impl Into<String>) -> Self {
+        Self {
+            denied: None,
+            message: msg.into(),
+            is_cancelled: true,
+        }
+    }
+
+    fn is_capacity_or_quota_denial(&self) -> bool {
+        !self.is_cancelled
+            && matches!(
+                self.denied,
+                Some(
+                    crate::fabric::SurfaceLeaseDenied::ConcurrencyFull { .. }
+                        | crate::fabric::SurfaceLeaseDenied::VelocityBudgetExhausted { .. }
+                        | crate::fabric::SurfaceLeaseDenied::Cooldown { .. }
+                        | crate::fabric::SurfaceLeaseDenied::LaunchSpacingWait { .. }
+                        | crate::fabric::SurfaceLeaseDenied::CircuitOpen { .. }
+                )
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkcellLeaseDenialAction {
+    WaitConcurrency {
+        active: u32,
+        max: u32,
+        poll_ms: u64,
+    },
+    WaitLaunchSpacing {
+        wait_ms: u64,
+        poll_ms: u64,
+    },
+    FailFast,
+}
+
+fn evaluate_workcell_lease_denial(
+    err: &crate::fabric::SurfaceLeaseDenied,
+) -> WorkcellLeaseDenialAction {
+    match err {
+        crate::fabric::SurfaceLeaseDenied::ConcurrencyFull { active, max, .. } => {
+            WorkcellLeaseDenialAction::WaitConcurrency {
+                active: *active,
+                max: *max,
+                poll_ms: WORKCELL_LEASE_CONCURRENCY_POLL_MS,
+            }
+        }
+        crate::fabric::SurfaceLeaseDenied::LaunchSpacingWait { wait_ms, .. } => {
+            WorkcellLeaseDenialAction::WaitLaunchSpacing {
+                wait_ms: *wait_ms,
+                poll_ms: (*wait_ms).clamp(10, WORKCELL_LEASE_SPACING_MAX_POLL_MS),
+            }
+        }
+        crate::fabric::SurfaceLeaseDenied::Cooldown { .. }
+        | crate::fabric::SurfaceLeaseDenied::CircuitOpen { .. }
+        | crate::fabric::SurfaceLeaseDenied::Disabled { .. }
+        | crate::fabric::SurfaceLeaseDenied::VelocityBudgetExhausted { .. }
+        | crate::fabric::SurfaceLeaseDenied::RegistryError(_) => {
+            WorkcellLeaseDenialAction::FailFast
+        }
+    }
+}
+
+struct WorkcellLeaseProgressCtx<'a> {
+    workspace_root: &'a std::path::Path,
+    task_id: &'a str,
+    surface: &'a str,
+    surface_label: &'a str,
+    completed_flag: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+struct LeaseWaitProgressEmitter<'a, 'b> {
+    ctx: Option<&'a WorkcellLeaseProgressCtx<'b>>,
+    last_message: Option<String>,
+    last_emitted_at: Option<std::time::Instant>,
+    waited: bool,
+}
+
+impl<'a, 'b> LeaseWaitProgressEmitter<'a, 'b> {
+    fn new(ctx: Option<&'a WorkcellLeaseProgressCtx<'b>>) -> Self {
+        Self {
+            ctx,
+            last_message: None,
+            last_emitted_at: None,
+            waited: false,
+        }
+    }
+
+    fn format_wait_message(label: &str, action: WorkcellLeaseDenialAction) -> Option<String> {
+        match action {
+            WorkcellLeaseDenialAction::WaitConcurrency { active, max, .. } => {
+                Some(format!("Waiting for {label} slot ({active}/{max} active)..."))
+            }
+            WorkcellLeaseDenialAction::WaitLaunchSpacing { wait_ms, .. } => {
+                let secs = wait_ms.div_ceil(1000).max(1);
+                Some(format!("Waiting for {label} launch spacing ({secs}s)..."))
+            }
+            WorkcellLeaseDenialAction::FailFast => None,
+        }
+    }
+
+    fn resolved_label(ctx: &WorkcellLeaseProgressCtx<'b>) -> &'b str {
+        let trimmed = ctx.surface_label.trim();
+        if trimmed.is_empty() {
+            ctx.surface
+        } else {
+            trimmed
+        }
+    }
+
+    fn emit_raw(
+        ctx: &WorkcellLeaseProgressCtx<'_>,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        msg: &str,
+    ) {
+        if is_lease_wait_cancelled(cancel_flag) {
+            return;
+        }
+        if ctx
+            .completed_flag
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return;
+        }
+        super::live::write_workcell_progress(
+            ctx.workspace_root,
+            ctx.task_id,
+            ctx.surface,
+            msg.len().max(1) as u64,
+            Some(msg.to_owned()),
+            None,
+            Some(super::live::LivePreviewKind::Thinking),
+        );
+    }
+
+    fn on_wait(
+        &mut self,
+        action: WorkcellLeaseDenialAction,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        self.waited = true;
+        let Some(ctx) = self.ctx else {
+            return false;
+        };
+        let label = Self::resolved_label(ctx);
+        let Some(msg) = Self::format_wait_message(label, action) else {
+            return false;
+        };
+        let now_inst = std::time::Instant::now();
+        let should_emit = self.last_message.as_deref() != Some(msg.as_str())
+            || self.last_emitted_at.is_none_or(|t| {
+                now_inst.saturating_duration_since(t) >= WORKCELL_LEASE_PROGRESS_REEMIT_INTERVAL
+            });
+        if should_emit {
+            Self::emit_raw(ctx, cancel_flag, &msg);
+            self.last_message = Some(msg);
+            self.last_emitted_at = Some(now_inst);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_acquired(&mut self, cancel_flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
+        if !self.waited {
+            return false;
+        }
+        let Some(ctx) = self.ctx else {
+            return false;
+        };
+        let label = Self::resolved_label(ctx);
+        let msg = format!("Acquired {label} slot — starting session…");
+        Self::emit_raw(ctx, cancel_flag, &msg);
+        self.last_message = Some(msg);
+        self.last_emitted_at = Some(std::time::Instant::now());
+        true
+    }
+}
+
+fn is_lease_wait_cancelled(cancel_flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+async fn sleep_lease_wait_async(
+    total_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    if cancel_flag.is_none() {
+        if total_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(total_ms)).await;
+        }
+        return true;
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(total_ms);
+    loop {
+        if is_lease_wait_cancelled(cancel_flag) {
+            return false;
+        }
+        let rem_ms = end
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        if rem_ms == 0 {
+            return true;
+        }
+        let slice_ms = rem_ms.min(WORKCELL_LEASE_CANCEL_CHECK_SLICE_MS);
+        tokio::time::sleep(std::time::Duration::from_millis(slice_ms)).await;
+    }
+}
+
+fn sleep_lease_wait_blocking(
+    total_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    if cancel_flag.is_none() {
+        if total_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(total_ms));
+        }
+        return true;
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(total_ms);
+    loop {
+        if is_lease_wait_cancelled(cancel_flag) {
+            return false;
+        }
+        let rem_ms = end
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        if rem_ms == 0 {
+            return true;
+        }
+        let slice_ms = rem_ms.min(WORKCELL_LEASE_CANCEL_CHECK_SLICE_MS);
+        std::thread::sleep(std::time::Duration::from_millis(slice_ms));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_honest_cli_acp_failover(
+async fn acquire_workcell_surface_lease_async_in(
+    registry: &crate::fabric::FabricRegistry,
+    surface: crate::fabric::PoolSurfaceKind,
+    lane_kind: crate::fabric::SurfaceLaneKind,
+    owner_label: &str,
+    ttl_secs: u64,
+    max_wait_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress_ctx: Option<&WorkcellLeaseProgressCtx<'_>>,
+) -> std::result::Result<crate::fabric::SurfaceLeaseGuard, WorkcellLeaseError> {
+    let surface_slug = surface.surface_slug();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let mut progress = LeaseWaitProgressEmitter::new(progress_ctx);
+
+    loop {
+        if is_lease_wait_cancelled(cancel_flag) {
+            return Err(WorkcellLeaseError::cancelled(
+                "workcell cancelled while waiting for surface lease",
+            ));
+        }
+        match registry.try_acquire_surface_lease(surface, lane_kind, owner_label, ttl_secs) {
+            Ok(guard) => {
+                if is_lease_wait_cancelled(cancel_flag) {
+                    guard.complete(
+                        "cancelled",
+                        None,
+                        Some("workcell cancelled during lease acquisition"),
+                    );
+                    return Err(WorkcellLeaseError::cancelled(
+                        "workcell cancelled while waiting for surface lease",
+                    ));
+                }
+                progress.on_acquired(cancel_flag);
+                return Ok(guard);
+            }
+            Err(denied) => {
+                let action = evaluate_workcell_lease_denial(&denied);
+                match action {
+                    WorkcellLeaseDenialAction::FailFast => {
+                        return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                    }
+                    WorkcellLeaseDenialAction::WaitConcurrency { poll_ms, .. } => {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64;
+                        if rem_ms == 0 {
+                            return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                        }
+                        progress.on_wait(action, cancel_flag);
+                        if !sleep_lease_wait_async(poll_ms.min(rem_ms), cancel_flag).await {
+                            return Err(WorkcellLeaseError::cancelled(
+                                "workcell cancelled while waiting for surface lease",
+                            ));
+                        }
+                    }
+                    WorkcellLeaseDenialAction::WaitLaunchSpacing { wait_ms, poll_ms } => {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64;
+                        if rem_ms == 0 || wait_ms > rem_ms {
+                            return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                        }
+                        progress.on_wait(action, cancel_flag);
+                        if !sleep_lease_wait_async(poll_ms.min(rem_ms), cancel_flag).await {
+                            return Err(WorkcellLeaseError::cancelled(
+                                "workcell cancelled while waiting for surface lease",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_workcell_surface_lease_async(
+    surface_slug: &str,
+    lane_kind: crate::fabric::SurfaceLaneKind,
+    owner_label: &str,
+    ttl_secs: u64,
+    max_wait_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress_ctx: Option<&WorkcellLeaseProgressCtx<'_>>,
+) -> std::result::Result<Option<crate::fabric::SurfaceLeaseGuard>, WorkcellLeaseError> {
+    if is_lease_wait_cancelled(cancel_flag) {
+        return Err(WorkcellLeaseError::cancelled(
+            "workcell cancelled while waiting for surface lease",
+        ));
+    }
+    let Some(kind) = crate::fabric::parse_surface_kind(surface_slug) else {
+        return Ok(None);
+    };
+    let Some(db_path) = crate::fabric::default_fabric_registry_path() else {
+        return Ok(None);
+    };
+    let registry = crate::fabric::FabricRegistry::open(&db_path).map_err(|err| {
+        WorkcellLeaseError::from_denied(
+            surface_slug,
+            crate::fabric::SurfaceLeaseDenied::RegistryError(err),
+        )
+    })?;
+    acquire_workcell_surface_lease_async_in(
+        &registry,
+        kind,
+        lane_kind,
+        owner_label,
+        ttl_secs,
+        max_wait_ms,
+        cancel_flag,
+        progress_ctx,
+    )
+    .await
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_workcell_surface_lease_blocking_in(
+    registry: &crate::fabric::FabricRegistry,
+    surface: crate::fabric::PoolSurfaceKind,
+    lane_kind: crate::fabric::SurfaceLaneKind,
+    owner_label: &str,
+    ttl_secs: u64,
+    max_wait_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress_ctx: Option<&WorkcellLeaseProgressCtx<'_>>,
+) -> std::result::Result<crate::fabric::SurfaceLeaseGuard, WorkcellLeaseError> {
+    let surface_slug = surface.surface_slug();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let mut progress = LeaseWaitProgressEmitter::new(progress_ctx);
+
+    loop {
+        if is_lease_wait_cancelled(cancel_flag) {
+            return Err(WorkcellLeaseError::cancelled(
+                "workcell cancelled while waiting for surface lease",
+            ));
+        }
+        match registry.try_acquire_surface_lease(surface, lane_kind, owner_label, ttl_secs) {
+            Ok(guard) => {
+                if is_lease_wait_cancelled(cancel_flag) {
+                    guard.complete(
+                        "cancelled",
+                        None,
+                        Some("workcell cancelled during lease acquisition"),
+                    );
+                    return Err(WorkcellLeaseError::cancelled(
+                        "workcell cancelled while waiting for surface lease",
+                    ));
+                }
+                progress.on_acquired(cancel_flag);
+                return Ok(guard);
+            }
+            Err(denied) => {
+                let action = evaluate_workcell_lease_denial(&denied);
+                match action {
+                    WorkcellLeaseDenialAction::FailFast => {
+                        return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                    }
+                    WorkcellLeaseDenialAction::WaitConcurrency { poll_ms, .. } => {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64;
+                        if rem_ms == 0 {
+                            return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                        }
+                        progress.on_wait(action, cancel_flag);
+                        if !sleep_lease_wait_blocking(poll_ms.min(rem_ms), cancel_flag) {
+                            return Err(WorkcellLeaseError::cancelled(
+                                "workcell cancelled while waiting for surface lease",
+                            ));
+                        }
+                    }
+                    WorkcellLeaseDenialAction::WaitLaunchSpacing { wait_ms, poll_ms } => {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u64;
+                        if rem_ms == 0 || wait_ms > rem_ms {
+                            return Err(WorkcellLeaseError::from_denied(surface_slug, denied));
+                        }
+                        progress.on_wait(action, cancel_flag);
+                        if !sleep_lease_wait_blocking(poll_ms.min(rem_ms), cancel_flag) {
+                            return Err(WorkcellLeaseError::cancelled(
+                                "workcell cancelled while waiting for surface lease",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_workcell_surface_lease_blocking(
+    surface_slug: &str,
+    lane_kind: crate::fabric::SurfaceLaneKind,
+    owner_label: &str,
+    ttl_secs: u64,
+    max_wait_ms: u64,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    progress_ctx: Option<&WorkcellLeaseProgressCtx<'_>>,
+) -> std::result::Result<Option<crate::fabric::SurfaceLeaseGuard>, WorkcellLeaseError> {
+    if is_lease_wait_cancelled(cancel_flag) {
+        return Err(WorkcellLeaseError::cancelled(
+            "workcell cancelled while waiting for surface lease",
+        ));
+    }
+    let Some(kind) = crate::fabric::parse_surface_kind(surface_slug) else {
+        return Ok(None);
+    };
+    let Some(db_path) = crate::fabric::default_fabric_registry_path() else {
+        return Ok(None);
+    };
+    let registry = crate::fabric::FabricRegistry::open(&db_path).map_err(|err| {
+        WorkcellLeaseError::from_denied(
+            surface_slug,
+            crate::fabric::SurfaceLeaseDenied::RegistryError(err),
+        )
+    })?;
+    acquire_workcell_surface_lease_blocking_in(
+        &registry,
+        kind,
+        lane_kind,
+        owner_label,
+        ttl_secs,
+        max_wait_ms,
+        cancel_flag,
+        progress_ctx,
+    )
+    .map(Some)
+}
+
+struct AcpStreamState {
+    total_bytes: u64,
+    reasoning_buf: String,
+    clean_reasoning_buf: String,
+    message_buf: String,
+    clean_output_buf: String,
+    last_flush: std::time::Instant,
+}
+
+impl AcpStreamState {
+    const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
+
+    fn new() -> Self {
+        Self {
+            total_bytes: 0,
+            reasoning_buf: String::new(),
+            clean_reasoning_buf: String::new(),
+            message_buf: String::new(),
+            clean_output_buf: String::new(),
+            last_flush: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        }
+    }
+
+    fn absorb_fallback_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(trimmed.len() as u64);
+        append_preview_tail(&mut self.message_buf, trimmed, 1800);
+        push_bounded_utf8(
+            &mut self.clean_output_buf,
+            trimmed,
+            Self::MAX_CLEAN_OUTPUT_BYTES,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_chunk(
+        &mut self,
+        chunk: &crate::protocol::acp::AcpPreviewChunk,
+        force: bool,
+        cancel_flag: &std::sync::atomic::AtomicBool,
+        completed_flag: &std::sync::atomic::AtomicBool,
+        root: &std::path::Path,
+        task_id: &str,
+        surface: &str,
+        model_pair: (Option<String>, Option<String>),
+        failover_meta: Option<(&str, &str, &str)>,
+    ) {
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+            || completed_flag.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if !chunk.text.is_empty() {
+            self.total_bytes = self.total_bytes.saturating_add(chunk.text.len() as u64);
+            if chunk.is_thought {
+                append_preview_tail(&mut self.reasoning_buf, &chunk.text, 1800);
+                push_bounded_utf8(
+                    &mut self.clean_reasoning_buf,
+                    &chunk.text,
+                    Self::MAX_CLEAN_OUTPUT_BYTES,
+                );
+            } else {
+                append_preview_tail(&mut self.message_buf, &chunk.text, 1800);
+                if !chunk.is_tool_status {
+                    push_bounded_utf8(
+                        &mut self.clean_output_buf,
+                        &chunk.text,
+                        Self::MAX_CLEAN_OUTPUT_BYTES,
+                    );
+                }
+            }
+        }
+        if force || self.last_flush.elapsed() >= std::time::Duration::from_millis(150) {
+            self.last_flush = std::time::Instant::now();
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                || completed_flag.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            let preview = (!self.message_buf.trim().is_empty()).then(|| self.message_buf.clone());
+            let reasoning =
+                (!self.reasoning_buf.trim().is_empty()).then(|| self.reasoning_buf.clone());
+            let kind = if preview.is_some() {
+                Some(super::live::LivePreviewKind::Decision)
+            } else {
+                Some(super::live::LivePreviewKind::Thinking)
+            };
+            let prev_live = failover_meta.and_then(|_| super::live::read_workcell(root, task_id));
+            super::live::write_workcell_progress_with_model(
+                root,
+                task_id,
+                surface,
+                self.total_bytes.max(1),
+                preview,
+                reasoning,
+                kind,
+                model_pair.0,
+                model_pair.1,
+            );
+            if let Some((exec_surf, exec_transport, reason)) = failover_meta {
+                let meta_changed = prev_live.as_ref().is_none_or(|p| {
+                    p.workcell_execution_surface.as_deref() != Some(exec_surf)
+                        || p.workcell_execution_transport.as_deref() != Some(exec_transport)
+                });
+                if meta_changed {
+                    let clean_reason = (!reason.trim().is_empty()).then(|| reason.to_owned());
+                    super::live::write_workcell_execution_meta(
+                        root,
+                        task_id,
+                        surface,
+                        Some(exec_surf.to_owned()),
+                        Some(exec_transport.to_owned()),
+                        clean_reason,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_acp_prompt_stop_reason(
+    outcome: &crate::protocol::acp::AcpPromptOutcome,
+    clean_out_empty: bool,
+) -> Option<String> {
+    let stop_reason = outcome
+        .result
+        .get("stopReason")
+        .or_else(|| outcome.result.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let low = stop_reason.to_ascii_lowercase();
+    let bad = matches!(low.as_str(), "cancelled" | "canceled" | "refusal" | "error")
+        || (matches!(low.as_str(), "max_tokens" | "max_turn_requests") && clean_out_empty);
+    bad.then(|| format!("ACP turn ended with stopReason={stop_reason}"))
+}
+
+fn format_reasoning_only_failure(context: &str, clean_reason: &str) -> String {
+    let trimmed = clean_reason.trim();
+    let header = if context.trim().is_empty() {
+        "ACP workcell exited without final output or calling personas_complete_task (reasoning only)"
+            .to_owned()
+    } else {
+        format!(
+            "ACP workcell exited without final output or calling personas_complete_task (reasoning only) [{context}]"
+        )
+    };
+    if trimmed.is_empty() {
+        return header;
+    }
+    let excerpt: String = trimmed.chars().take(1200).collect();
+    let ellipsis = if trimmed.chars().count() > 1200 {
+        "…"
+    } else {
+        ""
+    };
+    format!("{header}\n\nPartial reasoning excerpt:\n{excerpt}{ellipsis}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcpTurnResolution {
+    Complete {
+        summary: String,
+        surface_err: Option<String>,
+    },
+    Fail {
+        error: String,
+    },
+}
+
+fn resolve_acp_turn_outcome(
+    acp_err: Option<&str>,
+    clean_out: &str,
+    clean_reason: &str,
+    context: &str,
+) -> AcpTurnResolution {
+    let out_trimmed = clean_out.trim();
+    let reason_trimmed = clean_reason.trim();
+    if let Some(err) = acp_err {
+        if out_trimmed.is_empty() {
+            let msg = if reason_trimmed.is_empty() {
+                format!("ACP workcell ({context}) error: {err}")
+            } else {
+                let excerpt: String = reason_trimmed.chars().take(1200).collect();
+                let ellipsis = if reason_trimmed.chars().count() > 1200 {
+                    "…"
+                } else {
+                    ""
+                };
+                format!(
+                    "ACP workcell ({context}) error: {err}\n\nPartial reasoning excerpt:\n{excerpt}{ellipsis}"
+                )
+            };
+            AcpTurnResolution::Fail { error: msg }
+        } else {
+            AcpTurnResolution::Complete {
+                summary: format!(
+                    "{out_trimmed}\n\n[ACP workcell ({context}) interrupted with error: {err}]"
+                ),
+                surface_err: Some(err.to_owned()),
+            }
+        }
+    } else if !out_trimmed.is_empty() {
+        AcpTurnResolution::Complete {
+            summary: out_trimmed.to_owned(),
+            surface_err: None,
+        }
+    } else if !reason_trimmed.is_empty() {
+        AcpTurnResolution::Fail {
+            error: format_reasoning_only_failure(context, reason_trimmed),
+        }
+    } else {
+        AcpTurnResolution::Fail {
+            error: format!(
+                "ACP workcell ({context}) exited without final output or calling personas_complete_task."
+            ),
+        }
+    }
+}
+
+pub(crate) fn summarize_failover_cause(msg: &str) -> String {
+    let first_line = msg
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("surface error");
+    let clipped: String = first_line.chars().take(180).collect();
+    if first_line.chars().count() > 180 {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn read_delegated_task_status(root: &std::path::Path, task_id: &str) -> Option<String> {
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let st = match super::store::Store::open_lightweight(root) {
+            Ok(st) => st,
+            Err(err)
+                if attempt == 0
+                    && err
+                        .downcast_ref::<rusqlite::Error>()
+                        .is_some_and(is_sqlite_busy_or_locked) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        match st.db.query_row(
+            "SELECT status FROM delegated_tasks WHERE task_id=?1",
+            params![task_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(status) => return Some(status),
+            Err(err) if attempt == 0 && is_sqlite_busy_or_locked(&err) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn is_delegated_task_open_status(status: &str) -> bool {
+    matches!(status, "queued" | "running" | "waiting_consultation")
+}
+
+fn commit_terminal_workcell_status(
+    root: &std::path::Path,
+    task_id: &str,
+    final_model: Option<(&str, Option<&str>)>,
+    completed: bool,
+    summary_or_error: &str,
+) -> bool {
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+        }
+        let Ok(mut st) = super::store::Store::open_lightweight(root) else {
+            continue;
+        };
+        let tx_res = st.transaction(|tx| {
+            let still_open = tx
+                .query_row(
+                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                    params![task_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .as_deref()
+                .is_some_and(is_delegated_task_open_status);
+            if !still_open {
+                return Ok(false);
+            }
+            if let Some((m_id, m_name)) = final_model {
+                update_task_effective_model(tx, task_id, m_id, m_name);
+            }
+            if completed {
+                complete_task_internal(tx, task_id, summary_or_error, &[])?;
+            } else {
+                fail_task_internal(tx, task_id, summary_or_error)?;
+            }
+            Ok(true)
+        });
+        match tx_res {
+            Ok(true) => {
+                super::runner::notify_workspace_wakeup(root);
+                return true;
+            }
+            Ok(false) => {
+                return true;
+            }
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+enum AcpFailoverHopOutcome {
+    Completed,
+    CancelledOrAlreadyTerminal,
+    StoreError { error: String },
+    LeaseDenied { error: String, capacity_or_quota: bool },
+    Failed { error: String },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BrowserFailoverSpec {
+    pub workspace_root: std::path::PathBuf,
+    pub working_directory: std::path::PathBuf,
+    pub task_id: String,
+    pub work: String,
+    pub actor: String,
+    pub requested_surface: String,
+    pub mode: String,
+    pub brief: String,
+    pub expected_output: Option<String>,
+    pub lease_token: String,
+    pub mcp_url: String,
+    pub fallback_desc: crate::protocol::acp::AcpAgentDescriptor,
+    pub reason: String,
+    pub already_claimed_in_db: bool,
+}
+
+pub(crate) fn spawn_browser_cli_acp_failover(
+    spec: BrowserFailoverSpec,
+) -> std::result::Result<(), String> {
+    let reg = register_active_workcell(
+        &spec.workspace_root,
+        &spec.task_id,
+        &spec.work,
+        &spec.actor,
+        true,
+    );
+    let finished_ref = std::sync::Arc::clone(&reg.finished);
+    let task_id_key = spec.task_id.clone();
+    let thread_name = format!("browser-failover-{}", spec.task_id);
+    let handle = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let _active_guard = reg.guard;
+            run_honest_cli_acp_failover(
+                &spec.workspace_root,
+                &spec.working_directory,
+                &spec.task_id,
+                &spec.work,
+                &spec.actor,
+                &spec.requested_surface,
+                &spec.mode,
+                &spec.brief,
+                spec.expected_output.as_deref(),
+                &spec.lease_token,
+                &spec.mcp_url,
+                &spec.fallback_desc,
+                &spec.reason,
+                false,
+                spec.already_claimed_in_db,
+                reg.cancel_flag,
+                reg.completed_flag,
+                reg.child_pid,
+            );
+        })
+        .map_err(|e| format!("failed to spawn browser CLI ACP failover thread: {e}"))?;
+    attach_workcell_join_handle(&task_id_key, &finished_ref, handle);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_honest_cli_acp_failover_hop(
     root_fb: &std::path::Path,
     workdir_fb: &std::path::Path,
     task_id_fb: &str,
@@ -2058,64 +4333,104 @@ fn run_honest_cli_acp_failover(
     desc: &crate::protocol::acp::AcpAgentDescriptor,
     reason: &str,
     require_queued: bool,
+    already_claimed_in_db: bool,
     cancel_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let claimed = super::store::Store::open(root_fb)
-        .ok()
-        .and_then(|mut st| {
-            st.transaction(|tx| {
-                let ts_fb = now();
-                let sql = if require_queued {
-                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
-                     WHERE task_id=?1 AND status='queued'"
-                } else {
-                    "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
-                     WHERE task_id=?1 AND status IN ('queued','running')"
-                };
-                let changed = tx.execute(sql, params![task_id_fb, ts_fb])?;
-                if changed > 0 {
-                    update_task_execution_provenance(
-                        tx,
-                        task_id_fb,
-                        Some(&desc.id),
-                        Some("cli_acp_failover"),
-                        Some(reason),
-                    );
-                    let failover_payload = json!({
-                        "task_id": task_id_fb,
-                        "milestone": reason,
-                        "requested_surface": surface_fb,
-                        "execution_surface": desc.id,
-                        "execution_transport": "cli_acp_failover",
-                        "failover_reason": reason,
-                        "reported_at": ts_fb,
-                    });
-                    let digest = store::put_bytes(
-                        tx,
-                        "application/json",
-                        &serde_json::to_vec(&failover_payload)?,
-                    )?;
-                    tx.execute(
-                        "INSERT INTO events(work, actor, target, kind, digest, invocation, created) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-                        params![
-                            work_fb,
-                            format!("workcell:{task_id_fb}"),
-                            actor_fb,
-                            TASK_PROGRESS_EVENT_KIND,
-                            digest,
-                            ts_fb,
-                        ],
-                    )?;
-                }
-                Ok(changed > 0)
-            })
-            .ok()
-        })
-        .unwrap_or(false);
-    if !claimed {
-        unregister_workcell_cancel(task_id_fb);
-        return;
+    completed_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid_fb: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> AcpFailoverHopOutcome {
+    if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+        return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal;
     }
+    if !already_claimed_in_db {
+        let mut claim_res: std::result::Result<(bool, bool), String> =
+            Err("state store unavailable".to_owned());
+        for attempt in 0..3u64 {
+            if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal;
+            }
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+            }
+            match super::store::Store::open_lightweight(root_fb).and_then(|mut st| {
+                st.transaction(|tx| {
+                    let ts_fb = now();
+                    let sql = if require_queued {
+                        "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                         WHERE task_id=?1 AND status='queued'"
+                    } else {
+                        "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                         WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')"
+                    };
+                    let changed = tx.execute(sql, params![task_id_fb, ts_fb])?;
+                    let mut expired_consultations = 0usize;
+                    if changed > 0 {
+                        expired_consultations = tx.execute(
+                            "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+                            params![task_id_fb],
+                        )?;
+                        update_task_execution_provenance(
+                            tx,
+                            task_id_fb,
+                            Some(&desc.id),
+                            Some("cli_acp_failover"),
+                            Some(reason),
+                        );
+                        let failover_payload = json!({
+                            "task_id": task_id_fb,
+                            "milestone": reason,
+                            "requested_surface": surface_fb,
+                            "execution_surface": desc.id,
+                            "execution_transport": "cli_acp_failover",
+                            "failover_reason": reason,
+                            "reported_at": ts_fb,
+                        });
+                        let digest = store::put_bytes(
+                            tx,
+                            "application/json",
+                            &serde_json::to_vec(&failover_payload)?,
+                        )?;
+                        tx.execute(
+                            "INSERT INTO events(work, actor, target, kind, digest, invocation, created) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                            params![
+                                work_fb,
+                                format!("workcell:{task_id_fb}"),
+                                actor_fb,
+                                TASK_PROGRESS_EVENT_KIND,
+                                digest,
+                                ts_fb,
+                            ],
+                        )?;
+                    }
+                    Ok((changed > 0, expired_consultations > 0))
+                })
+            }) {
+                Ok(claimed) => {
+                    claim_res = Ok(claimed);
+                    break;
+                }
+                Err(err) => {
+                    claim_res = Err(err.to_string());
+                }
+            }
+        }
+        match claim_res {
+            Ok((true, expired_any)) => {
+                if expired_any {
+                    super::mcp_gateway::notify_workspace_consultation(root_fb);
+                }
+            }
+            Ok((false, _)) => return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal,
+            Err(err) => {
+                return AcpFailoverHopOutcome::StoreError {
+                    error: format!(
+                        "ACP failover ({}) could not claim task in state store: {err}",
+                        desc.id
+                    ),
+                };
+            }
+        }
+    }
+
     super::live::write_workcell_progress_with_model(
         root_fb,
         task_id_fb,
@@ -2149,189 +4464,1170 @@ fn run_honest_cli_acp_failover(
         brief_fb,
         expected_fb,
     );
-    const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
-    let mut reasoning_buf = String::new();
-    let mut clean_reasoning_buf = String::new();
-    let mut message_buf = String::new();
-    let mut clean_output_buf = String::new();
+
+    let mut stream = AcpStreamState::new();
     let mut acp_err: Option<String> = None;
-    let total_bytes = std::sync::atomic::AtomicU64::new(0);
+    let mut lease_denied_err: Option<WorkcellLeaseError> = None;
+    let mut prompt_outcome: Option<crate::protocol::acp::AcpPromptOutcome> = None;
     let active_model = std::sync::Arc::new(std::sync::Mutex::new((
         None::<String>,
         None::<String>,
     )));
-    let mut last_flush = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(1))
-        .unwrap_or_else(std::time::Instant::now);
-
-    let am_chunk = std::sync::Arc::clone(&active_model);
-    let mut emit_fb_chunk = |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
-        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if !chunk.text.is_empty() {
-            total_bytes.fetch_add(
-                chunk.text.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if chunk.is_thought {
-                append_preview_tail(&mut reasoning_buf, &chunk.text, 1800);
-                push_bounded_utf8(&mut clean_reasoning_buf, &chunk.text, MAX_CLEAN_OUTPUT_BYTES);
-            } else {
-                append_preview_tail(&mut message_buf, &chunk.text, 1800);
-                if !chunk.is_tool_status {
-                    push_bounded_utf8(&mut clean_output_buf, &chunk.text, MAX_CLEAN_OUTPUT_BYTES);
-                }
-            }
-        }
-        if force || last_flush.elapsed() >= std::time::Duration::from_millis(150) {
-            last_flush = std::time::Instant::now();
-            let (m_id, m_name) = am_chunk
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or((None, None));
-            let preview = (!message_buf.trim().is_empty()).then(|| message_buf.clone());
-            let reasoning = (!reasoning_buf.trim().is_empty()).then(|| reasoning_buf.clone());
-            let kind = if preview.is_some() {
-                Some(super::live::LivePreviewKind::Decision)
-            } else {
-                Some(super::live::LivePreviewKind::Thinking)
-            };
-            super::live::write_workcell_progress_with_model(
-                root_fb,
-                task_id_fb,
-                &desc.id,
-                total_bytes
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .max(1),
-                preview,
-                reasoning,
-                kind,
-                m_id,
-                m_name,
-            );
-            super::live::write_workcell_execution_meta(
-                root_fb,
-                task_id_fb,
-                &desc.id,
-                Some(desc.id.clone()),
-                Some("cli_acp_failover".to_owned()),
-                Some(reason.to_owned()),
-            );
-        }
+    let persisted_pid = std::sync::atomic::AtomicU32::new(0);
+    let canon_slug = canonical_acp_surface_key(&desc.id);
+    let owner_label = format!("workcell_failover:{task_id_fb}:{}", desc.id);
+    let failover_lease_progress_ctx = WorkcellLeaseProgressCtx {
+        workspace_root: root_fb,
+        task_id: task_id_fb,
+        surface: &desc.id,
+        surface_label: &desc.display_name,
+        completed_flag: Some(completed_fb.as_ref()),
     };
 
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
-        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
-        let am_cb = std::sync::Arc::clone(&active_model);
-        let run_res = rt.block_on(
-            crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
-                desc,
-                workdir_fb,
-                mcp_url_fb,
-                Some(lease_fb),
-                None,
-                None,
-                &agent_prompt,
-                cfg,
-                |notif| {
-                    if let Some(chunk) = crate::protocol::acp::extract_acp_update_chunk(notif) {
-                        emit_fb_chunk(&chunk, false);
+        Ok(rt) => {
+            let lease_guard = match rt.block_on(acquire_workcell_surface_lease_async(
+                &canon_slug,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                &owner_label,
+                900,
+                workcell_lease_wait_budget_ms(true),
+                Some(cancel_fb.as_ref()),
+                Some(&failover_lease_progress_ctx),
+            )) {
+                Ok(g) => g,
+                Err(e) => {
+                    lease_denied_err = Some(e);
+                    None
+                }
+            };
+            if lease_denied_err.is_none() {
+                let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
+                cfg.prompt_timeout = acp_workcell_prompt_timeout();
+                cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
+                cfg.completed_flag = Some(std::sync::Arc::clone(&completed_fb));
+                cfg.active_child_pid = Some(std::sync::Arc::clone(&child_pid_fb));
+
+                if desc.transport == crate::protocol::acp::AcpTransport::CodexAppServer {
+                    let am_cb = std::sync::Arc::clone(&active_model);
+                    let run_res = rt.block_on(
+                        crate::protocol::acp::CodexAppServerSession::run_single_turn_with_callbacks(
+                            desc,
+                            workdir_fb,
+                            mcp_url_fb,
+                            Some(lease_fb),
+                            None,
+                            None,
+                            &agent_prompt,
+                            cfg,
+                            |notif| {
+                                sync_persisted_child_pid(
+                                    root_fb,
+                                    task_id_fb,
+                                    &child_pid_fb,
+                                    &persisted_pid,
+                                );
+                                if let Some(chunk) =
+                                    crate::protocol::acp::extract_acp_update_chunk(notif)
+                                {
+                                    let mp = active_model
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or((None, None));
+                                    stream.emit_chunk(
+                                        &chunk,
+                                        false,
+                                        &cancel_fb,
+                                        &completed_fb,
+                                        root_fb,
+                                        task_id_fb,
+                                        &desc.id,
+                                        mp,
+                                        Some((desc.id.as_str(), "cli_acp_failover", reason)),
+                                    );
+                                }
+                            },
+                            |m_id, m_name, all_models| {
+                                sync_persisted_child_pid(
+                                    root_fb,
+                                    task_id_fb,
+                                    &child_pid_fb,
+                                    &persisted_pid,
+                                );
+                                crate::protocol::acp::cache_acp_models(desc, all_models.clone());
+                                if let Ok(mut g) = am_cb.lock() {
+                                    g.0 = Some(m_id.to_owned());
+                                    g.1 = m_name.map(ToOwned::to_owned);
+                                }
+                                if let Ok(st) = super::store::Store::open_lightweight(root_fb) {
+                                    update_task_effective_model(&st.db, task_id_fb, m_id, m_name);
+                                }
+                            },
+                        ),
+                    );
+                    match run_res {
+                        Ok(outcome) => {
+                            if stream.clean_output_buf.trim().is_empty() {
+                                if let Some(fb_text) =
+                                    crate::protocol::acp::extract_acp_result_fallback_text(
+                                        &outcome.result,
+                                    )
+                                {
+                                    stream.absorb_fallback_text(&fb_text);
+                                }
+                            }
+                            prompt_outcome = Some(outcome);
+                        }
+                        Err(e) => acp_err = Some(e),
                     }
-                },
-                |m_id, m_name, all_models| {
-                    crate::protocol::acp::cache_acp_models(desc, all_models.clone());
-                    if let Ok(mut g) = am_cb.lock() {
-                        g.0 = Some(m_id.to_owned());
-                        g.1 = m_name.map(ToOwned::to_owned);
+                } else {
+                    let blocks = [json!({ "type": "text", "text": agent_prompt })];
+                    let am_cb = std::sync::Arc::clone(&active_model);
+                    let run_res = rt.block_on(async {
+                        let (mut session, mut outcome) =
+                            crate::protocol::acp::StdioAcpSession::connect_and_prompt_with_callbacks(
+                                desc,
+                                workdir_fb,
+                                Some(mcp_url_fb),
+                                Some(lease_fb),
+                                None,
+                                None,
+                                &blocks,
+                                cfg,
+                                |notif| {
+                                    sync_persisted_child_pid(
+                                        root_fb,
+                                        task_id_fb,
+                                        &child_pid_fb,
+                                        &persisted_pid,
+                                    );
+                                    if let Some(chunk) =
+                                        crate::protocol::acp::extract_acp_update_chunk(notif)
+                                    {
+                                        let mp = active_model
+                                            .lock()
+                                            .ok()
+                                            .map(|g| g.clone())
+                                            .unwrap_or((None, None));
+                                        stream.emit_chunk(
+                                            &chunk,
+                                            false,
+                                            &cancel_fb,
+                                            &completed_fb,
+                                            root_fb,
+                                            task_id_fb,
+                                            &desc.id,
+                                            mp,
+                                            Some((desc.id.as_str(), "cli_acp_failover", reason)),
+                                        );
+                                    }
+                                },
+                                |m_id, m_name, all_models| {
+                                    sync_persisted_child_pid(
+                                        root_fb,
+                                        task_id_fb,
+                                        &child_pid_fb,
+                                        &persisted_pid,
+                                    );
+                                    crate::protocol::acp::cache_acp_models(
+                                        desc,
+                                        all_models.clone(),
+                                    );
+                                    if let Ok(mut g) = am_cb.lock() {
+                                        g.0 = Some(m_id.to_owned());
+                                        g.1 = m_name.map(ToOwned::to_owned);
+                                    }
+                                    if let Ok(st) = super::store::Store::open_lightweight(root_fb) {
+                                        update_task_effective_model(
+                                            &st.db,
+                                            task_id_fb,
+                                            m_id,
+                                            m_name,
+                                        );
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        if stream.clean_output_buf.trim().is_empty() {
+                            if let Some(fb_text) =
+                                crate::protocol::acp::extract_acp_result_fallback_text(
+                                    &outcome.result,
+                                )
+                            {
+                                stream.absorb_fallback_text(&fb_text);
+                            }
+                        }
+
+                        let completed_via_mcp = completed_fb
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            || outcome
+                                .result
+                                .get("completed_via_mcp")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                            || read_delegated_task_status(root_fb, task_id_fb)
+                                .is_some_and(|s| !is_delegated_task_open_status(&s));
+                        if stream.clean_output_buf.trim().is_empty()
+                            && !completed_via_mcp
+                            && !cancel_fb.load(std::sync::atomic::Ordering::Relaxed)
+                            && !is_hard_acp_stop_reason(&outcome)
+                        {
+                            session.set_prompt_timeouts(
+                                std::time::Duration::from_secs(120),
+                                std::time::Duration::from_secs(30),
+                                std::time::Duration::from_secs(60),
+                            );
+                            match session
+                                .prompt_with_updates(WARM_WRAP_UP_NUDGE, |notif| {
+                                    if let Some(chunk) =
+                                        crate::protocol::acp::extract_acp_update_chunk(notif)
+                                    {
+                                        let mp = active_model
+                                            .lock()
+                                            .ok()
+                                            .map(|g| g.clone())
+                                            .unwrap_or((None, None));
+                                        stream.emit_chunk(
+                                            &chunk,
+                                            false,
+                                            &cancel_fb,
+                                            &completed_fb,
+                                            root_fb,
+                                            task_id_fb,
+                                            &desc.id,
+                                            mp,
+                                            Some((desc.id.as_str(), "cli_acp_failover", reason)),
+                                        );
+                                    }
+                                })
+                                .await
+                            {
+                                Ok(nudge_outcome) => {
+                                    if stream.clean_output_buf.trim().is_empty() {
+                                        if let Some(fb_text) =
+                                            crate::protocol::acp::extract_acp_result_fallback_text(
+                                                &nudge_outcome.result,
+                                            )
+                                        {
+                                            stream.absorb_fallback_text(&fb_text);
+                                        }
+                                    }
+                                    outcome = nudge_outcome;
+                                }
+                                Err(nudge_err) => {
+                                    if !completed_fb.load(std::sync::atomic::Ordering::Acquire)
+                                        && stream.clean_output_buf.trim().is_empty()
+                                    {
+                                        session.shutdown().await;
+                                        return Err(nudge_err);
+                                    }
+                                }
+                            }
+                        }
+
+                        session.shutdown().await;
+                        Ok(outcome)
+                    });
+                    match run_res {
+                        Ok(outcome) => prompt_outcome = Some(outcome),
+                        Err(e) => acp_err = Some(e),
                     }
-                    if let Ok(st) = super::store::Store::open(root_fb) {
-                        update_task_effective_model(&st.db, task_id_fb, m_id, m_name);
-                    }
-                },
-            ),
-        );
-        if let Err(e) = run_res {
-            acp_err = Some(e);
+                }
+            }
+            if let Some(guard) = lease_guard {
+                let outcome_tag = if acp_err.is_none() { "ok" } else { "error" };
+                guard.complete(outcome_tag, None, acp_err.as_deref());
+            }
+        }
+        Err(e) => {
+            acp_err = Some(format!(
+                "failed to create tokio runtime for ACP failover: {e}"
+            ));
         }
     }
-    emit_fb_chunk(
+
+    if let Some(lease_err) = lease_denied_err {
+        if lease_err.is_cancelled || cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+            return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal;
+        }
+        return AcpFailoverHopOutcome::LeaseDenied {
+            capacity_or_quota: lease_err.is_capacity_or_quota_denial(),
+            error: lease_err.message,
+        };
+    }
+
+    let mp_final = active_model
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or((None, None));
+    stream.emit_chunk(
         &crate::protocol::acp::AcpPreviewChunk {
             is_thought: false,
             is_tool_status: false,
             text: String::new(),
         },
         true,
+        &cancel_fb,
+        &completed_fb,
+        root_fb,
+        task_id_fb,
+        &desc.id,
+        mp_final,
+        Some((desc.id.as_str(), "cli_acp_failover", reason)),
     );
-    unregister_workcell_cancel(task_id_fb);
-    if !cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-        let final_model = active_model
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or((None, None));
-        for attempt in 0..3u64 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
-            }
-            let Ok(mut st) = super::store::Store::open(root_fb) else {
-                continue;
-            };
-            if let Some(ref m_id) = final_model.0 {
-                update_task_effective_model(&st.db, task_id_fb, m_id, final_model.1.as_deref());
-            }
-            let still_open = st
-                .db
-                .query_row(
-                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                    params![task_id_fb],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-                .is_some_and(|s| matches!(s.as_str(), "queued" | "running" | "waiting_consultation"));
-            if !still_open {
-                break;
-            }
-            let clean_out = clean_output_buf.trim();
-            let clean_reason = clean_reasoning_buf.trim();
-            let tx_res = if let Some(ref err) = acp_err {
-                if clean_out.is_empty() {
-                    let msg = if clean_reason.is_empty() {
-                        format!("ACP failover ({}) error: {err}", desc.id)
-                    } else {
-                        format!(
-                            "ACP failover ({}) error: {err}\n\nPartial reasoning:\n{clean_reason}",
-                            desc.id
-                        )
-                    };
-                    st.transaction(|tx| fail_task_internal(tx, task_id_fb, &msg))
-                } else {
-                    let summary_text = format!(
-                        "{clean_out}\n\n[ACP failover ({}) interrupted with error: {err}]",
-                        desc.id
-                    );
-                    st.transaction(|tx| complete_task_internal(tx, task_id_fb, &summary_text, &[]))
-                }
-            } else if !clean_out.is_empty() {
-                st.transaction(|tx| complete_task_internal(tx, task_id_fb, clean_out, &[]))
-            } else if !clean_reason.is_empty() {
-                st.transaction(|tx| complete_task_internal(tx, task_id_fb, clean_reason, &[]))
-            } else {
-                let msg = "Self-sufficient ACP failover exited without output";
-                st.transaction(|tx| fail_task_internal(tx, task_id_fb, msg))
-            };
-            if tx_res.is_ok() {
-                super::runner::notify_workspace_wakeup(root_fb);
-                break;
+    if acp_err.is_none() && !completed_fb.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some(ref outcome) = prompt_outcome {
+            if let Some(stop_err) =
+                check_acp_prompt_stop_reason(outcome, stream.clean_output_buf.trim().is_empty())
+            {
+                acp_err = Some(stop_err);
             }
         }
     }
+    if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+        return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal;
+    }
+
+    let final_model = active_model
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or((None, None));
+    if let Some(ref m_id) = final_model.0 {
+        if let Ok(st) = super::store::Store::open_lightweight(root_fb) {
+            update_task_effective_model(&st.db, task_id_fb, m_id, final_model.1.as_deref());
+        }
+    }
+
+    if let Some(cur_status) = read_delegated_task_status(root_fb, task_id_fb) {
+        if !is_delegated_task_open_status(&cur_status) {
+            if cur_status == "completed" {
+                record_acp_surface_outcome(&desc.id, None);
+                return AcpFailoverHopOutcome::Completed;
+            }
+            return AcpFailoverHopOutcome::CancelledOrAlreadyTerminal;
+        }
+    }
+
+    let model_pair = final_model
+        .0
+        .as_deref()
+        .map(|m_id| (m_id, final_model.1.as_deref()));
+
+    match resolve_acp_turn_outcome(
+        acp_err.as_deref(),
+        stream.clean_output_buf.trim(),
+        stream.clean_reasoning_buf.trim(),
+        &desc.id,
+    ) {
+        AcpTurnResolution::Complete {
+            summary,
+            surface_err,
+        } => {
+            record_acp_surface_outcome(&desc.id, surface_err.as_deref());
+            commit_terminal_workcell_status(root_fb, task_id_fb, model_pair, true, &summary);
+            AcpFailoverHopOutcome::Completed
+        }
+        AcpTurnResolution::Fail { error } => AcpFailoverHopOutcome::Failed { error },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_honest_cli_acp_failover(
+    root_fb: &std::path::Path,
+    workdir_fb: &std::path::Path,
+    task_id_fb: &str,
+    work_fb: &str,
+    actor_fb: &str,
+    surface_fb: &str,
+    mode_fb: &str,
+    brief_fb: &str,
+    expected_fb: Option<&str>,
+    lease_fb: &str,
+    mcp_url_fb: &str,
+    desc: &crate::protocol::acp::AcpAgentDescriptor,
+    reason: &str,
+    require_queued: bool,
+    already_claimed_in_db: bool,
+    cancel_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    completed_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid_fb: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) {
+    let mut tried_surfaces: Vec<String> = vec![surface_fb.to_owned()];
+    if !desc.id.eq_ignore_ascii_case(surface_fb) {
+        tried_surfaces.push(desc.id.clone());
+    }
+    let mut current_desc = desc.clone();
+    let mut current_reason = reason.to_owned();
+    let mut current_require_queued = require_queued;
+    let mut current_already_claimed = already_claimed_in_db;
+    let mut final_failure: Option<String> = None;
+
+    for hop in 1..=MAX_ACP_FAILOVER_HOPS {
+        match run_honest_cli_acp_failover_hop(
+            root_fb,
+            workdir_fb,
+            task_id_fb,
+            work_fb,
+            actor_fb,
+            surface_fb,
+            mode_fb,
+            brief_fb,
+            expected_fb,
+            lease_fb,
+            mcp_url_fb,
+            &current_desc,
+            &current_reason,
+            current_require_queued,
+            current_already_claimed,
+            std::sync::Arc::clone(&cancel_fb),
+            std::sync::Arc::clone(&completed_fb),
+            std::sync::Arc::clone(&child_pid_fb),
+        ) {
+            AcpFailoverHopOutcome::Completed
+            | AcpFailoverHopOutcome::CancelledOrAlreadyTerminal => {
+                final_failure = None;
+                break;
+            }
+            AcpFailoverHopOutcome::StoreError { error } => {
+                final_failure.get_or_insert(error);
+                break;
+            }
+            AcpFailoverHopOutcome::LeaseDenied { error, .. } => {
+                final_failure = Some(error.clone());
+                if hop >= MAX_ACP_FAILOVER_HOPS
+                    || cancel_fb.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
+                let exclude_refs: Vec<&str> =
+                    tried_surfaces.iter().map(String::as_str).collect();
+                let Some(next_desc) = select_fallback_acp_surface(
+                    &exclude_refs,
+                    crate::fabric::now_unix_secs(),
+                ) else {
+                    break;
+                };
+                let failed_id = current_desc.id.clone();
+                current_reason = format!(
+                    "Failover ACP surface ({failed_id}) gated ({}) — hop {}/{MAX_ACP_FAILOVER_HOPS} failover to {} ({})",
+                    summarize_failover_cause(&error),
+                    hop + 1,
+                    next_desc.display_name,
+                    next_desc.id,
+                );
+                tried_surfaces.push(next_desc.id.clone());
+                current_desc = next_desc;
+                current_require_queued = false;
+                current_already_claimed = false;
+            }
+            AcpFailoverHopOutcome::Failed { error } => {
+                record_acp_surface_outcome(&current_desc.id, Some(&error));
+                final_failure = Some(error.clone());
+                if hop >= MAX_ACP_FAILOVER_HOPS
+                    || cancel_fb.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    break;
+                }
+                let exclude_refs: Vec<&str> =
+                    tried_surfaces.iter().map(String::as_str).collect();
+                let Some(next_desc) = select_fallback_acp_surface(
+                    &exclude_refs,
+                    crate::fabric::now_unix_secs(),
+                ) else {
+                    break;
+                };
+                let failed_id = current_desc.id.clone();
+                current_reason = format!(
+                    "Failover ACP surface ({failed_id}) failed ({}) — hop {}/{MAX_ACP_FAILOVER_HOPS} failover to {} ({})",
+                    summarize_failover_cause(&error),
+                    hop + 1,
+                    next_desc.display_name,
+                    next_desc.id,
+                );
+                tried_surfaces.push(next_desc.id.clone());
+                current_desc = next_desc;
+                current_require_queued = false;
+                current_already_claimed = false;
+            }
+        }
+    }
+
+    if let Some(err_msg) = final_failure {
+        if !cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+            commit_terminal_workcell_status(root_fb, task_id_fb, None, false, &err_msg);
+        }
+    }
     super::live::remove_workcell(root_fb, task_id_fb);
+}
+
+fn effective_browser_claim_grace_secs() -> u64 {
+    let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60);
+    if grace_secs == 0 {
+        15
+    } else {
+        grace_secs.clamp(3, 300)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BrowserWatchdogSpec {
+    workspace_root: std::path::PathBuf,
+    working_directory: std::path::PathBuf,
+    task_id: String,
+    work: String,
+    actor: String,
+    browser_surface: String,
+    mode: String,
+    brief: String,
+    expected_output: Option<String>,
+    lease_token: String,
+    mcp_url: String,
+    effective_grace_secs: u64,
+    bridge_started_live: bool,
+}
+
+fn spawn_browser_watchdog(spec: BrowserWatchdogSpec) {
+    let BrowserWatchdogSpec {
+        workspace_root: root_fb,
+        working_directory: workdir_fb,
+        task_id: task_id_fb,
+        work: work_fb,
+        actor: actor_fb,
+        browser_surface: surface_fb,
+        mode: mode_fb,
+        brief: brief_fb,
+        expected_output: expected_fb,
+        lease_token: lease_fb,
+        mcp_url: mcp_url_fb,
+        effective_grace_secs,
+        bridge_started_live,
+    } = spec;
+    let reg_fb = register_active_workcell(
+        &root_fb,
+        &task_id_fb,
+        &work_fb,
+        &actor_fb,
+        false,
+    );
+    let cancel_fb = std::sync::Arc::clone(&reg_fb.cancel_flag);
+    let completed_fb = std::sync::Arc::clone(&reg_fb.completed_flag);
+    let child_pid_fb = std::sync::Arc::clone(&reg_fb.child_pid);
+    let finished_fb = std::sync::Arc::clone(&reg_fb.finished);
+    let finished_for_attach = std::sync::Arc::clone(&reg_fb.finished);
+    let guard_fb = reg_fb.guard;
+    let tid_attach = task_id_fb.clone();
+    let thread_name = format!("browser-watchdog-{task_id_fb}");
+    if let Ok(handle) = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let _active_guard = guard_fb;
+            // Phase 1: Monitor unclaimed `queued` state with grace period.
+            let initial_grace = if bridge_started_live {
+                effective_grace_secs.min(45)
+            } else {
+                effective_grace_secs
+            };
+            let max_total_grace = if bridge_started_live {
+                45
+            } else {
+                (effective_grace_secs * 3).clamp(45, 180)
+            };
+            let started = std::time::Instant::now();
+            let mut deadline = started + std::time::Duration::from_secs(initial_grace);
+            let max_extended_deadline =
+                started + std::time::Duration::from_secs(max_total_grace);
+            let mut bridge_seen_live = bridge_started_live;
+            let mut cb_tripped_reason: Option<String> = None;
+            let mut claimed_for_phase2 = false;
+            while std::time::Instant::now() < deadline {
+                if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let row_state: Option<(String, Option<String>)> =
+                    super::store::Store::open_lightweight(&root_fb)
+                        .ok()
+                        .and_then(|st| {
+                            let has_exec =
+                                store::Store::delegated_tasks_has_execution_columns(&st.db);
+                            let q = if has_exec {
+                                "SELECT status, execution_transport FROM delegated_tasks WHERE task_id=?1"
+                            } else {
+                                "SELECT status, NULL FROM delegated_tasks WHERE task_id=?1"
+                            };
+                            st.db
+                                .query_row(q, params![task_id_fb], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, Option<String>>(1)?,
+                                    ))
+                                })
+                                .ok()
+                        });
+                match row_state {
+                    Some((ref st, _)) if st == "queued" => {}
+                    Some((ref st, ref tr))
+                        if matches!(st.as_str(), "running" | "waiting_consultation") =>
+                    {
+                        let t = tr.as_deref().map(str::trim).unwrap_or("");
+                        if t.is_empty() || t == "chrome_extension" {
+                            claimed_for_phase2 = true;
+                            break;
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+                if let Some((_, reason)) =
+                    super::mcp_gateway::browser_circuit_breaker_state(&root_fb)
+                {
+                    cb_tripped_reason = Some(reason);
+                    break;
+                }
+                if super::mcp_gateway::check_browser_bridge_connected(
+                    &root_fb,
+                    Some(mcp_url_fb.as_str()),
+                ) {
+                    if !bridge_seen_live {
+                        bridge_seen_live = true;
+                        let live_msg = format!(
+                            "ACP · Chrome extension connected for {surface_fb} ({mode_fb}) — waiting for browser claim…"
+                        );
+                        super::live::write_workcell_progress_with_model(
+                            &root_fb,
+                            &task_id_fb,
+                            &surface_fb,
+                            live_msg.len() as u64,
+                            Some(live_msg),
+                            None,
+                            Some(super::live::LivePreviewKind::Thinking),
+                            None,
+                            None,
+                        );
+                    }
+                    let extended = (std::time::Instant::now()
+                        + std::time::Duration::from_secs(15))
+                    .min(max_extended_deadline);
+                    if extended > deadline {
+                        deadline = extended;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+
+            // Phase 2: Claimed-running orphan monitor for `chrome_extension`
+            // (45s bridge-disconnected / 30s missing from active_sessions / 240s zero-progress stall).
+            if claimed_for_phase2 {
+                const BRIDGE_DISCONNECTED_ORPHAN_SECS: u64 = 45;
+                const MISSING_SESSION_ORPHAN_SECS: u64 = 30;
+                const ZERO_PROGRESS_STALL_SECS: u64 = 240;
+
+                let mut disconnected_since: Option<std::time::Instant> = None;
+                let mut missing_session_since: Option<std::time::Instant> = None;
+                let mut last_progress_at = std::time::Instant::now();
+                let mut last_seen_stream_bytes: u64 =
+                    super::live::read_workcell(&root_fb, &task_id_fb)
+                        .map_or(0, |p| p.stream_bytes);
+                let mut last_seen_updated: i64 = 0;
+                let orphan_reason: Option<String>;
+
+                loop {
+                    if cancel_fb.load(std::sync::atomic::Ordering::Relaxed)
+                        || completed_fb.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let db_state: Option<(String, i64, Option<String>)> =
+                        super::store::Store::open_lightweight(&root_fb)
+                            .ok()
+                            .and_then(|st| {
+                                let has_exec =
+                                    store::Store::delegated_tasks_has_execution_columns(
+                                        &st.db,
+                                    );
+                                let q = if has_exec {
+                                    "SELECT status, updated, execution_transport FROM delegated_tasks WHERE task_id=?1"
+                                } else {
+                                    "SELECT status, updated, NULL FROM delegated_tasks WHERE task_id=?1"
+                                };
+                                st.db
+                                    .query_row(q, params![task_id_fb], |r| {
+                                        Ok((
+                                            r.get::<_, String>(0)?,
+                                            r.get::<_, i64>(1)?,
+                                            r.get::<_, Option<String>>(2)?,
+                                        ))
+                                    })
+                                    .ok()
+                            });
+                    let Some((status_now, updated_now, tr_now)) = db_state else {
+                        return;
+                    };
+                    if !is_delegated_task_open_status(&status_now) {
+                        return;
+                    }
+                    let tr_str = tr_now.as_deref().map(str::trim).unwrap_or("");
+                    if !tr_str.is_empty() && tr_str != "chrome_extension" {
+                        return;
+                    }
+                    if status_now == "waiting_consultation" {
+                        last_progress_at = std::time::Instant::now();
+                    }
+                    let cur_bytes = super::live::read_workcell(&root_fb, &task_id_fb)
+                        .map_or(0, |p| p.stream_bytes);
+                    if cur_bytes > last_seen_stream_bytes
+                        || (last_seen_updated > 0 && updated_now > last_seen_updated)
+                    {
+                        last_seen_stream_bytes = cur_bytes;
+                        last_seen_updated = updated_now;
+                        last_progress_at = std::time::Instant::now();
+                    } else if last_seen_updated == 0 {
+                        last_seen_updated = updated_now;
+                    }
+
+                    if let Some((_, cb_reason)) =
+                        super::mcp_gateway::browser_circuit_breaker_state(&root_fb)
+                    {
+                        orphan_reason = Some(format!(
+                            "circuit breaker tripped while running ({cb_reason})"
+                        ));
+                        break;
+                    }
+
+                    let br = super::mcp_gateway::browser_bridge_status_live(&root_fb);
+                    if !br.connected {
+                        missing_session_since = None;
+                        let since = *disconnected_since
+                            .get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed()
+                            >= std::time::Duration::from_secs(BRIDGE_DISCONNECTED_ORPHAN_SECS)
+                        {
+                            orphan_reason = Some(format!(
+                                "Chrome extension bridge disconnected for >{BRIDGE_DISCONNECTED_ORPHAN_SECS}s while running"
+                            ));
+                            break;
+                        }
+                    } else {
+                        disconnected_since = None;
+                        if let Some(sess) = br
+                            .active_sessions
+                            .iter()
+                            .find(|s| s.task_id.trim() == task_id_fb)
+                        {
+                            missing_session_since = None;
+                            if sess.stream_bytes > last_seen_stream_bytes {
+                                last_seen_stream_bytes = sess.stream_bytes;
+                                last_progress_at = std::time::Instant::now();
+                            }
+                        } else {
+                            let since = *missing_session_since
+                                .get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed()
+                                >= std::time::Duration::from_secs(
+                                    MISSING_SESSION_ORPHAN_SECS,
+                                )
+                            {
+                                orphan_reason = Some(format!(
+                                    "Chrome extension stopped reporting task in active_sessions for >{MISSING_SESSION_ORPHAN_SECS}s"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+
+                    if status_now != "waiting_consultation"
+                        && last_progress_at.elapsed()
+                            >= std::time::Duration::from_secs(ZERO_PROGRESS_STALL_SECS)
+                    {
+                        orphan_reason = Some(format!(
+                            "Chrome extension task stalled with zero progress for >{ZERO_PROGRESS_STALL_SECS}s"
+                        ));
+                        break;
+                    }
+
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+
+                if cancel_fb.load(std::sync::atomic::Ordering::Relaxed)
+                    || completed_fb.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return;
+                }
+                let Some(cause) = orphan_reason else {
+                    return;
+                };
+                super::mcp_gateway::clear_browser_task_runtime_state(&root_fb, &task_id_fb);
+                super::mcp_gateway::record_browser_task_activity(&root_fb);
+                if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                    let _ = reg.record_browser_pacing(
+                        browser_inter_task_cooldown_with_jitter_secs_in(Some(&reg)),
+                        crate::fabric::now_unix_secs(),
+                    );
+                }
+                if let Some(desc) = select_fallback_acp_surface(
+                    &[surface_fb.as_str()],
+                    crate::fabric::now_unix_secs(),
+                ) {
+                    let reason = format!(
+                        "Chrome browser ({surface_fb}) orphaned ({cause}) — failed over to {} ({})",
+                        desc.display_name, desc.id
+                    );
+                    mark_active_workcell_in_process(&task_id_fb, &finished_fb);
+                    run_honest_cli_acp_failover(
+                        &root_fb,
+                        &workdir_fb,
+                        &task_id_fb,
+                        &work_fb,
+                        &actor_fb,
+                        &surface_fb,
+                        &mode_fb,
+                        &brief_fb,
+                        expected_fb.as_deref(),
+                        &lease_fb,
+                        &mcp_url_fb,
+                        &desc,
+                        &reason,
+                        false,
+                        false,
+                        cancel_fb,
+                        completed_fb,
+                        child_pid_fb,
+                    );
+                } else {
+                    let msg = format!(
+                        "Chrome browser ({surface_fb}) orphaned ({cause}) and no CLI ACP fallback is available."
+                    );
+                    commit_terminal_workcell_status(&root_fb, &task_id_fb, None, false, &msg);
+                    super::live::remove_workcell(&root_fb, &task_id_fb);
+                }
+                return;
+            }
+
+            let Some(desc) = select_fallback_acp_surface(
+                &[surface_fb.as_str()],
+                crate::fabric::now_unix_secs(),
+            ) else {
+                if let Some(cb_reason) = cb_tripped_reason {
+                    if let Ok(mut st) = super::store::Store::open_lightweight(&root_fb) {
+                        let msg = format!(
+                            "Gemini Browser ACP paused by circuit breaker before claim: {cb_reason}"
+                        );
+                        if st
+                            .transaction(|tx| fail_task_internal(tx, &task_id_fb, &msg))
+                            .is_ok()
+                        {
+                            super::runner::notify_workspace_wakeup(&root_fb);
+                        }
+                    }
+                    super::live::remove_workcell(&root_fb, &task_id_fb);
+                }
+                return;
+            };
+            let waited_secs = started.elapsed().as_secs().max(initial_grace);
+            let reason = if let Some(cb_reason) = cb_tripped_reason {
+                format!(
+                    "Chrome browser ({surface_fb}) paused by circuit breaker ({cb_reason}) — failed over to {} ({})",
+                    desc.display_name, desc.id
+                )
+            } else {
+                format!(
+                    "Chrome browser ({surface_fb}) unclaimed after {waited_secs}s — failed over to {} ({})",
+                    desc.display_name, desc.id
+                )
+            };
+            mark_active_workcell_in_process(&task_id_fb, &finished_fb);
+            run_honest_cli_acp_failover(
+                &root_fb,
+                &workdir_fb,
+                &task_id_fb,
+                &work_fb,
+                &actor_fb,
+                &surface_fb,
+                &mode_fb,
+                &brief_fb,
+                expected_fb.as_deref(),
+                &lease_fb,
+                &mcp_url_fb,
+                &desc,
+                &reason,
+                true,
+                false,
+                cancel_fb,
+                completed_fb,
+                child_pid_fb,
+            );
+        })
+    {
+        attach_workcell_join_handle(&tid_attach, &finished_for_attach, handle);
+    }
+}
+
+static BROWSER_SPILLOVER_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+#[derive(Clone, Debug)]
+struct CliAcpBrowserSpilloverSpec {
+    workspace_root: std::path::PathBuf,
+    working_directory: std::path::PathBuf,
+    task_id: String,
+    work: String,
+    actor: String,
+    requested_surface: String,
+    mode: String,
+    brief: String,
+    expected_output: Option<String>,
+    lease_token: String,
+    mcp_url: String,
+    confidential_workspace: bool,
+    reason: String,
+}
+
+fn try_spillover_cli_acp_to_browser_extension(spec: CliAcpBrowserSpilloverSpec) -> bool {
+    if spec.confidential_workspace {
+        return false;
+    }
+    let _spillover_guard = BROWSER_SPILLOVER_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if !super::mcp_gateway::check_browser_bridge_connected(
+        &spec.workspace_root,
+        Some(spec.mcp_url.as_str()),
+    ) {
+        return false;
+    }
+    let bridge = super::mcp_gateway::browser_bridge_status(&spec.workspace_root);
+    if !bridge.active_sessions.is_empty() {
+        return false;
+    }
+    if super::mcp_gateway::browser_circuit_breaker_state(&spec.workspace_root).is_some() {
+        return false;
+    }
+
+    let Ok(reg) = crate::fabric::FabricRegistry::open_default() else {
+        return false;
+    };
+    let now_ms = crate::fabric::now_unix_ms();
+    let now_u = now_ms / 1000;
+    if reg.is_surface_explicitly_disabled("gemini_web_tasks") {
+        return false;
+    }
+    if reg
+        .active_surface_circuit_breaker("gemini_web_tasks", now_u)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    let Ok(snap) = reg.surface_safety_snapshot(
+        crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+        None,
+        now_ms,
+    ) else {
+        return false;
+    };
+    if snap.explicitly_disabled
+        || snap.circuit_breaker.is_some()
+        || snap.active_inflight > 0
+        || snap.spacing_wait_ms > 0
+    {
+        return false;
+    }
+    let Ok(budget) = reg.browser_budget_snapshot(now_u) else {
+        return false;
+    };
+    if budget.breaker_until_unix.is_some()
+        || budget.hourly_used >= budget.hourly_cap
+        || budget.daily_used >= budget.daily_cap
+        || budget.next_allowed_unix.is_some_and(|u| u > now_u)
+    {
+        return false;
+    }
+    let local_cooldown_secs = browser_inter_task_cooldown_secs_in(Some(&reg));
+    if local_cooldown_secs > 0
+        && super::mcp_gateway::browser_cooldown_remaining_secs(
+            &spec.workspace_root,
+            local_cooldown_secs,
+        ) > 0
+    {
+        return false;
+    }
+
+    let Ok(mut st) = super::store::Store::open_lightweight(&spec.workspace_root) else {
+        return false;
+    };
+    let tx_outcome = st.transaction(|tx| {
+        let cfg_confidential = store::head(tx, "config", "runtime")
+            .ok()
+            .flatten()
+            .and_then(|c| c.body["confidential_workspace"].as_bool())
+            .unwrap_or(false);
+        if cfg_confidential {
+            return Ok((false, false));
+        }
+        if !store::Store::delegated_tasks_has_execution_columns(tx) {
+            return Ok((false, false));
+        }
+        let ts = now();
+        let occupied_by_other = {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, surface, execution_surface, execution_transport
+                 FROM delegated_tasks
+                 WHERE task_id != ?1
+                   AND status IN ('queued','running','waiting_consultation')
+                   AND lease_expires_at >= ?2
+                   AND COALESCE(execution_transport, '') != 'cli_acp_failover'",
+            )?;
+            let rows = stmt
+                .query_map(params![spec.task_id, ts], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().any(|(_, surf, exec_surf, exec_tr)| {
+                row_occupies_gemini_browser_tab(
+                    &surf,
+                    exec_surf.as_deref(),
+                    exec_tr.as_deref(),
+                )
+            })
+        };
+        if occupied_by_other {
+            return Ok((false, false));
+        }
+        let changed = tx.execute(
+            "UPDATE delegated_tasks
+             SET status='queued',
+                 execution_surface='gemini_web_tasks',
+                 execution_transport='chrome_extension',
+                 failover_reason=?2,
+                 pid=NULL,
+                 proc_start_ticks=NULL,
+                 revision=revision+1,
+                 updated=?3
+             WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')",
+            params![spec.task_id, spec.reason, ts],
+        )?;
+        if changed == 0 {
+            return Ok((false, false));
+        }
+        let expired_consultations = tx.execute(
+            "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+            params![spec.task_id],
+        )?;
+        let spillover_payload = json!({
+            "task_id": spec.task_id,
+            "milestone": spec.reason,
+            "requested_surface": spec.requested_surface,
+            "execution_surface": "gemini_web_tasks",
+            "execution_transport": "chrome_extension",
+            "failover_reason": spec.reason,
+            "reported_at": ts,
+        });
+        let digest = store::put_bytes(
+            tx,
+            "application/json",
+            &serde_json::to_vec(&spillover_payload)?,
+        )?;
+        tx.execute(
+            "INSERT INTO events(work, actor, target, kind, digest, invocation, created) VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+            params![
+                spec.work,
+                format!("workcell:{}", spec.task_id),
+                spec.actor,
+                TASK_PROGRESS_EVENT_KIND,
+                digest,
+                ts,
+            ],
+        )?;
+        Ok((true, expired_consultations > 0))
+    });
+
+    let Ok((committed, expired_any)) = tx_outcome else {
+        return false;
+    };
+    if !committed {
+        return false;
+    }
+
+    let _ = reg.record_browser_dispatch(&spec.task_id, now_u);
+    super::mcp_gateway::record_browser_task_activity(&spec.workspace_root);
+    if expired_any {
+        super::mcp_gateway::notify_workspace_consultation(&spec.workspace_root);
+    }
+    let preview = format!(
+        "ACP · Gemini Browser ({}) queued via CLI ACP spillover (reusing extension tab)… {}",
+        spec.mode, spec.reason
+    );
+    super::live::write_workcell_progress_with_model(
+        &spec.workspace_root,
+        &spec.task_id,
+        "gemini_web_tasks",
+        preview.len() as u64,
+        Some(preview),
+        None,
+        Some(super::live::LivePreviewKind::Thinking),
+        None,
+        None,
+    );
+    super::live::write_workcell_execution_meta(
+        &spec.workspace_root,
+        &spec.task_id,
+        "gemini_web_tasks",
+        Some("gemini_web_tasks".to_owned()),
+        Some("chrome_extension".to_owned()),
+        Some(spec.reason),
+    );
+    super::live::notify_studio_wakeup(&spec.workspace_root);
+    spawn_browser_watchdog(BrowserWatchdogSpec {
+        workspace_root: spec.workspace_root,
+        working_directory: spec.working_directory,
+        task_id: spec.task_id,
+        work: spec.work,
+        actor: spec.actor,
+        browser_surface: "gemini_web_tasks".to_owned(),
+        mode: spec.mode,
+        brief: spec.brief,
+        expected_output: spec.expected_output,
+        lease_token: spec.lease_token,
+        mcp_url: spec.mcp_url,
+        effective_grace_secs: effective_browser_claim_grace_secs(),
+        bridge_started_live: true,
+    });
+    true
+}
+
+fn should_prefer_browser_extension_over_cdp(
+    transport_pref: &str,
+    extension_connected: bool,
+    _cdp_tabs_json: Option<&str>,
+) -> bool {
+    let pref = transport_pref.trim().to_ascii_lowercase();
+    if pref == "extension" {
+        return true;
+    }
+    if pref == "cdp" {
+        return false;
+    }
+    extension_connected
 }
 
 fn execute_workcell_actuation(
@@ -2369,6 +5665,21 @@ fn push_bounded_utf8(buf: &mut String, delta: &str, max_bytes: usize) {
     buf.push_str(&take);
 }
 
+fn mcp_config_has_non_empty_bearer(path: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    val.pointer("/mcpServers/ai-personas/headers/Authorization")
+        .and_then(Value::as_str)
+        .and_then(|auth| auth.trim().split_once(' '))
+        .is_some_and(|(scheme, tok)| {
+            scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty()
+        })
+}
+
 fn execute_workcell_actuation_with_store(
     mut store_opt: Option<&mut store::Store>,
     db_opt: Option<&Connection>,
@@ -2383,12 +5694,63 @@ fn execute_workcell_actuation_with_store(
     let mut status = "queued";
     let mut manifest_path_out: Option<String> = None;
 
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_workdir = std::fs::canonicalize(effective_workdir)
+        .unwrap_or_else(|_| effective_workdir.to_path_buf());
+    let workdir_differs_from_root = canonical_workdir != canonical_root;
+
     let shared_mcp_config_path = root.join(".agents").join("mcp_config.json");
     let mcp_config_path = if let Some(ref url) = item.mcp_url {
-        if !shared_mcp_config_path.exists() {
-            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, "").ok()
-        } else {
+        let bootstrap_token = super::mcp_gateway::active_gateway_bootstrap_token(root)
+            .filter(|t| !t.trim().is_empty());
+        let task_token = (!item.lease_token.trim().is_empty()).then_some(item.lease_token.as_str());
+
+        // Never overwrite or create `root/.agents/mcp_config.json` with an empty token.
+        let root_cfg = if shared_mcp_config_path.exists()
+            && mcp_config_has_non_empty_bearer(&shared_mcp_config_path)
+        {
             Some(shared_mcp_config_path)
+        } else if let Some(ref boot_tok) = bootstrap_token {
+            crate::protocol::acp::write_workspace_agents_mcp_config(root, url, boot_tok).ok()
+        } else {
+            None
+        };
+
+        if workdir_differs_from_root {
+            let workdir_token = task_token.or(bootstrap_token.as_deref());
+            workdir_token
+                .and_then(|tok| {
+                    crate::protocol::acp::write_workspace_agents_mcp_config(
+                        effective_workdir,
+                        url,
+                        tok,
+                    )
+                    .ok()
+                })
+                .or(root_cfg)
+        } else {
+            root_cfg.or_else(|| {
+                task_token.and_then(|tok| {
+                    let task_mcp_cfg = json!({
+                        "mcpServers": {
+                            "ai-personas": {
+                                "type": "http",
+                                "serverUrl": url,
+                                "url": url,
+                                "headers": {
+                                    "Authorization": format!("Bearer {tok}")
+                                }
+                            }
+                        }
+                    });
+                    write_private_manifest(
+                        root,
+                        &format!("{}.mcp_config", item.task_id),
+                        &task_mcp_cfg,
+                    )
+                    .ok()
+                })
+            })
         }
     } else {
         None
@@ -2438,10 +5800,23 @@ fn execute_workcell_actuation_with_store(
     }
 
     let launch_outcome = if let Some(target) = item.web_target {
-        if target.is_gemini() {
-            super::mcp_gateway::record_browser_task_activity(root);
-        }
-        let cdp_url_opt = if target.is_gemini() {
+        let browser_transport_pref = std::env::var("AI_PERSONAS_BROWSER_TRANSPORT")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let extension_connected = target.is_gemini()
+            && (super::mcp_gateway::browser_bridge_status(root).connected
+                || super::mcp_gateway::check_browser_bridge_connected(
+                    root,
+                    item.mcp_url.as_deref(),
+                ));
+        let cdp_url_opt = if target.is_gemini()
+            && !should_prefer_browser_extension_over_cdp(
+                &browser_transport_pref,
+                extension_connected,
+                None,
+            )
+        {
             detect_live_chrome_cdp_url()
         } else {
             None
@@ -2452,6 +5827,9 @@ fn execute_workcell_actuation_with_store(
         if let (Some(cdp_url), Some(script_path), Some(mcp_url)) =
             (cdp_url_opt, bridge_script_opt, item.mcp_url.clone())
         {
+            if target.is_gemini() {
+                super::mcp_gateway::record_browser_task_activity(root);
+            }
             let normalized_cdp_mode = match item.effective_mode.trim().to_ascii_lowercase().as_str()
             {
                 "planning" | "chat" => "chat",
@@ -2459,10 +5837,15 @@ fn execute_workcell_actuation_with_store(
                 "agent" => "agent",
                 _ => "task",
             };
+            let python_bin = std::env::var("AI_PERSONAS_PYTHON_BIN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "python3".to_owned());
             let desc = crate::protocol::acp::AcpAgentDescriptor {
                 id: "browser_acp".to_owned(),
                 display_name: format!("Gemini Browser ACP ({normalized_cdp_mode})"),
-                bin: "python3".to_owned(),
+                bin: python_bin.clone(),
                 args: vec![
                     script_path.display().to_string(),
                     "--cdp-url".to_owned(),
@@ -2472,7 +5855,7 @@ fn execute_workcell_actuation_with_store(
                 ],
                 transport: crate::protocol::acp::AcpTransport::StdioAcp,
                 installed: true,
-                resolved_path: Some(std::path::PathBuf::from("python3")),
+                resolved_path: Some(std::path::PathBuf::from(&python_bin)),
                 custom: false,
                 env_passthrough: Vec::new(),
             };
@@ -2499,7 +5882,12 @@ fn execute_workcell_actuation_with_store(
             let brief_owned = item.brief.clone();
             let expected_owned = item.expected_output.clone();
             let mcp_url_owned = mcp_url.clone();
-            let cancel_flag = register_workcell_cancel(&item.task_id);
+            let reg = register_active_workcell(root, &item.task_id, &item.work, &item.actor, true);
+            let cancel_flag = std::sync::Arc::clone(&reg.cancel_flag);
+            let completed_flag = std::sync::Arc::clone(&reg.completed_flag);
+            let child_pid = std::sync::Arc::clone(&reg.child_pid);
+            let finished_ref = std::sync::Arc::clone(&reg.finished);
+            let active_guard = reg.guard;
             let init_msg = format!(
                 "ACP · Gemini Browser ({normalized_cdp_mode}) connecting via CDP ({cdp_url})…"
             );
@@ -2554,136 +5942,159 @@ fn execute_workcell_actuation_with_store(
             }
             let thread_name = format!("browser-acp-{}", item.task_id);
             let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-                const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
-                let mut reasoning_buf = String::new();
-                let mut clean_reasoning_buf = String::new();
-                let mut message_buf = String::new();
-                let mut clean_output_buf = String::new();
+                let _active_guard = active_guard;
+                let mut stream = AcpStreamState::new();
                 let mut acp_err: Option<String> = None;
-                let total_bytes = std::sync::atomic::AtomicU64::new(0);
-                let mut last_flush = std::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(1))
-                    .unwrap_or_else(std::time::Instant::now);
-
-                let mut emit_cdp_chunk =
-                    |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
-                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                        if !chunk.text.is_empty() {
-                            total_bytes.fetch_add(
-                                chunk.text.len() as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            if chunk.is_thought {
-                                append_preview_tail(&mut reasoning_buf, &chunk.text, 1800);
-                                push_bounded_utf8(
-                                    &mut clean_reasoning_buf,
-                                    &chunk.text,
-                                    MAX_CLEAN_OUTPUT_BYTES,
-                                );
-                            } else {
-                                append_preview_tail(&mut message_buf, &chunk.text, 1800);
-                                if !chunk.is_tool_status {
-                                    push_bounded_utf8(
-                                        &mut clean_output_buf,
-                                        &chunk.text,
-                                        MAX_CLEAN_OUTPUT_BYTES,
-                                    );
-                                }
-                            }
-                        }
-                        if force || last_flush.elapsed() >= std::time::Duration::from_millis(150) {
-                            last_flush = std::time::Instant::now();
-                            let prev_live = super::live::read_workcell(&root_owned, &task_id_owned);
-                            let preserved_model = prev_live
-                                .as_ref()
-                                .and_then(|p| p.workcell_model.clone())
-                                .or_else(|| Some(format!("gemini-web-{mode_owned}")));
-                            let preserved_model_name = prev_live
-                                .as_ref()
-                                .and_then(|p| p.workcell_model_name.clone());
-                            let preview =
-                                (!message_buf.trim().is_empty()).then(|| message_buf.clone());
-                            let reasoning =
-                                (!reasoning_buf.trim().is_empty()).then(|| reasoning_buf.clone());
-                            let kind = if preview.is_some() {
-                                Some(super::live::LivePreviewKind::Decision)
-                            } else {
-                                Some(super::live::LivePreviewKind::Thinking)
-                            };
-                            super::live::write_workcell_progress_with_model(
-                                &root_owned,
-                                &task_id_owned,
-                                &surface_owned,
-                                total_bytes
-                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                    .max(1),
-                                preview,
-                                reasoning,
-                                kind,
-                                preserved_model,
-                                preserved_model_name,
-                            );
-                            super::live::write_workcell_execution_meta(
-                                &root_owned,
-                                &task_id_owned,
-                                &surface_owned,
-                                Some(surface_owned.clone()),
-                                Some("chrome_cdp".to_owned()),
-                                None,
-                            );
-                        }
-                    };
+                let mut lease_cancelled = false;
+                let mut prompt_outcome: Option<crate::protocol::acp::AcpPromptOutcome> = None;
+                let persisted_pid = std::sync::atomic::AtomicU32::new(0);
 
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
-                    cfg.first_progress_timeout = std::time::Duration::from_secs(90);
-                    cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
-                    let run_res = rt.block_on(
-                        crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
-                            &desc,
-                            &workdir_owned,
-                            &mcp_url,
-                            Some(&lease_owned),
-                            Some(&format!("gemini-web-{mode_owned}")),
-                            None,
-                            &agent_prompt,
-                            cfg,
-                            |notif| {
-                                if let Some(chunk) =
-                                    crate::protocol::acp::extract_acp_update_chunk(notif)
-                                {
-                                    emit_cdp_chunk(&chunk, false);
-                                }
-                            },
-                            |m_id, m_name, _| {
-                                if let Ok(st) = super::store::Store::open(&root_owned) {
-                                    update_task_effective_model(
-                                        &st.db,
+                    let owner_label = format!("workcell_cdp:{task_id_owned}");
+                    let lease_guard = match rt.block_on(acquire_workcell_surface_lease_async(
+                        "gemini_web_tasks",
+                        crate::fabric::SurfaceLaneKind::WorkcellBrowser,
+                        &owner_label,
+                        900,
+                        0,
+                        Some(cancel_flag.as_ref()),
+                        None,
+                    )) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            lease_cancelled = e.is_cancelled;
+                            acp_err = Some(e.message);
+                            None
+                        }
+                    };
+                    if acp_err.is_none() {
+                        let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
+                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
+                        cfg.first_progress_timeout = std::time::Duration::from_secs(90);
+                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
+                        cfg.completed_flag = Some(std::sync::Arc::clone(&completed_flag));
+                        cfg.active_child_pid = Some(std::sync::Arc::clone(&child_pid));
+                        let run_res = rt.block_on(
+                            crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
+                                &desc,
+                                &workdir_owned,
+                                &mcp_url,
+                                Some(&lease_owned),
+                                Some(&format!("gemini-web-{mode_owned}")),
+                                None,
+                                &agent_prompt,
+                                cfg,
+                                |notif| {
+                                    sync_persisted_child_pid(
+                                        &root_owned,
                                         &task_id_owned,
-                                        m_id,
-                                        m_name,
+                                        &child_pid,
+                                        &persisted_pid,
                                     );
+                                    if let Some(chunk) =
+                                        crate::protocol::acp::extract_acp_update_chunk(notif)
+                                    {
+                                        let prev_live =
+                                            super::live::read_workcell(&root_owned, &task_id_owned);
+                                        let preserved_model = prev_live
+                                            .as_ref()
+                                            .and_then(|p| p.workcell_model.clone())
+                                            .or_else(|| Some(format!("gemini-web-{mode_owned}")));
+                                        let preserved_model_name = prev_live
+                                            .as_ref()
+                                            .and_then(|p| p.workcell_model_name.clone());
+                                        stream.emit_chunk(
+                                            &chunk,
+                                            false,
+                                            &cancel_flag,
+                                            &completed_flag,
+                                            &root_owned,
+                                            &task_id_owned,
+                                            &surface_owned,
+                                            (preserved_model, preserved_model_name),
+                                            Some((surface_owned.as_str(), "chrome_cdp", "")),
+                                        );
+                                    }
+                                },
+                                |m_id, m_name, _| {
+                                    sync_persisted_child_pid(
+                                        &root_owned,
+                                        &task_id_owned,
+                                        &child_pid,
+                                        &persisted_pid,
+                                    );
+                                    if let Ok(st) =
+                                        super::store::Store::open_lightweight(&root_owned)
+                                    {
+                                        update_task_effective_model(
+                                            &st.db,
+                                            &task_id_owned,
+                                            m_id,
+                                            m_name,
+                                        );
+                                    }
+                                },
+                            ),
+                        );
+                        match run_res {
+                            Ok(outcome) => {
+                                if stream.clean_output_buf.trim().is_empty() {
+                                    if let Some(fb_text) =
+                                        crate::protocol::acp::extract_acp_result_fallback_text(
+                                            &outcome.result,
+                                        )
+                                    {
+                                        stream.absorb_fallback_text(&fb_text);
+                                    }
                                 }
-                            },
-                        ),
-                    );
-                    if let Err(e) = run_res {
-                        acp_err = Some(e);
+                                prompt_outcome = Some(outcome);
+                            }
+                            Err(e) => acp_err = Some(e),
+                        }
+                    }
+                    if let Some(guard) = lease_guard {
+                        let tag = if acp_err.is_none() { "ok" } else { "error" };
+                        guard.complete(tag, None, acp_err.as_deref());
                     }
                 }
-                emit_cdp_chunk(
-                    &crate::protocol::acp::AcpPreviewChunk {
-                        is_thought: false,
-                        is_tool_status: false,
-                        text: String::new(),
-                    },
-                    true,
-                );
+                {
+                    let prev_live = super::live::read_workcell(&root_owned, &task_id_owned);
+                    let preserved_model = prev_live
+                        .as_ref()
+                        .and_then(|p| p.workcell_model.clone())
+                        .or_else(|| Some(format!("gemini-web-{mode_owned}")));
+                    let preserved_model_name = prev_live
+                        .as_ref()
+                        .and_then(|p| p.workcell_model_name.clone());
+                    stream.emit_chunk(
+                        &crate::protocol::acp::AcpPreviewChunk {
+                            is_thought: false,
+                            is_tool_status: false,
+                            text: String::new(),
+                        },
+                        true,
+                        &cancel_flag,
+                        &completed_flag,
+                        &root_owned,
+                        &task_id_owned,
+                        &surface_owned,
+                        (preserved_model, preserved_model_name),
+                        Some((surface_owned.as_str(), "chrome_cdp", "")),
+                    );
+                }
+                if acp_err.is_none() && !completed_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Some(ref outcome) = prompt_outcome {
+                        if let Some(stop_err) = check_acp_prompt_stop_reason(
+                            outcome,
+                            stream.clean_output_buf.trim().is_empty(),
+                        ) {
+                            acp_err = Some(stop_err);
+                        }
+                    }
+                }
                 let cdp_needs_signin = acp_err.as_deref().is_some_and(|e| {
                     let low = e.to_ascii_lowercase();
                     low.contains("sign-in required")
@@ -2693,30 +6104,72 @@ fn execute_workcell_actuation_with_store(
                 let cdp_unusual_traffic = acp_err
                     .as_deref()
                     .is_some_and(super::mcp_gateway::is_browser_unusual_traffic_error);
+                let mut cb_secs_triggered = 0u64;
                 if cdp_unusual_traffic {
                     if let Some(ref err) = acp_err {
-                        super::mcp_gateway::trigger_browser_circuit_breaker(&root_owned, 900, err);
+                        let cb_secs = if super::mcp_gateway::is_severe_browser_safety_error(err) {
+                            super::mcp_gateway::SEVERE_BROWSER_CIRCUIT_BREAKER_SECS
+                        } else {
+                            super::mcp_gateway::default_browser_circuit_breaker_secs()
+                        };
+                        cb_secs_triggered = cb_secs;
+                        super::mcp_gateway::trigger_browser_circuit_breaker(
+                            &root_owned,
+                            cb_secs,
+                            err,
+                        );
                     }
                 }
+                let cdp_still_open = read_delegated_task_status(&root_owned, &task_id_owned)
+                    .is_none_or(|s| is_delegated_task_open_status(&s));
                 let allow_cdp_failover = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(60)
                     > 0;
-                if (cdp_needs_signin || cdp_unusual_traffic)
+                let cdp_reasoning_only =
+                    acp_err.is_none() && !stream.clean_reasoning_buf.trim().is_empty();
+                let cdp_unrecoverable = acp_err.is_some()
+                    || cdp_reasoning_only
+                    || stream.clean_output_buf.trim().is_empty();
+                if cdp_still_open
+                    && cdp_unrecoverable
                     && allow_cdp_failover
-                    && clean_output_buf.trim().is_empty()
+                    && stream.clean_output_buf.trim().is_empty()
+                    && !lease_cancelled
                     && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    if let Some(desc) = pick_honest_cli_acp_fallback() {
+                    if let Some(desc) = select_fallback_acp_surface(
+                        &[surface_owned.as_str()],
+                        crate::fabric::now_unix_secs(),
+                    ) {
                         let reason = if cdp_unusual_traffic {
                             format!(
-                                "ACP Chrome ({surface_owned}) triggered Google unusual-traffic/rate-limit check (circuit breaker active 900s) — failed over to {} ({})",
+                                "ACP Chrome ({surface_owned}) triggered Google unusual-traffic/rate-limit check (circuit breaker active {}s) — failed over to {} ({})",
+                                cb_secs_triggered.max(super::mcp_gateway::default_browser_circuit_breaker_secs()),
+                                desc.display_name,
+                                desc.id
+                            )
+                        } else if cdp_needs_signin {
+                            format!(
+                                "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
+                                desc.display_name, desc.id
+                            )
+                        } else if let Some(ref err) = acp_err {
+                            format!(
+                                "ACP Chrome ({surface_owned}) failed ({}) — failed over to {} ({})",
+                                summarize_failover_cause(err),
+                                desc.display_name,
+                                desc.id
+                            )
+                        } else if cdp_reasoning_only {
+                            format!(
+                                "ACP Chrome ({surface_owned}) exited with reasoning only and no final output — failed over to {} ({})",
                                 desc.display_name, desc.id
                             )
                         } else {
                             format!(
-                                "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
+                                "ACP Chrome ({surface_owned}) exited without final output — failed over to {} ({})",
                                 desc.display_name, desc.id
                             )
                         };
@@ -2735,77 +6188,46 @@ fn execute_workcell_actuation_with_store(
                             &desc,
                             &reason,
                             false,
+                            false,
                             cancel_flag,
+                            completed_flag,
+                            child_pid,
                         );
                         return;
                     }
                 }
-                unregister_workcell_cancel(&task_id_owned);
-                if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    for attempt in 0..3u64 {
-                        if attempt > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+                if !lease_cancelled && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    match resolve_acp_turn_outcome(
+                        acp_err.as_deref(),
+                        stream.clean_output_buf.trim(),
+                        stream.clean_reasoning_buf.trim(),
+                        "browser_cdp",
+                    ) {
+                        AcpTurnResolution::Complete { summary, .. } => {
+                            commit_terminal_workcell_status(
+                                &root_owned,
+                                &task_id_owned,
+                                None,
+                                true,
+                                &summary,
+                            );
                         }
-                        let Ok(mut st) = super::store::Store::open(&root_owned) else {
-                            continue;
-                        };
-                        let still_open = st
-                            .db
-                            .query_row(
-                                "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                                params![task_id_owned],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .ok()
-                            .is_some_and(|s| {
-                                matches!(
-                                    s.as_str(),
-                                    "queued" | "running" | "waiting_consultation"
-                                )
-                            });
-                        if !still_open {
-                            break;
-                        }
-                        let clean_out = clean_output_buf.trim();
-                        let clean_reason = clean_reasoning_buf.trim();
-                        let tx_res = if let Some(ref err) = acp_err {
-                            if clean_out.is_empty() {
-                                let msg = if clean_reason.is_empty() {
-                                    format!("Browser ACP (CDP) error: {err}")
-                                } else {
-                                    format!("Browser ACP (CDP) error: {err}\n\nPartial reasoning:\n{clean_reason}")
-                                };
-                                st.transaction(|tx| fail_task_internal(tx, &task_id_owned, &msg))
-                            } else {
-                                let summary_text = format!(
-                                    "{clean_out}\n\n[Browser ACP (CDP) interrupted with error: {err}]"
-                                );
-                                st.transaction(|tx| {
-                                    complete_task_internal(tx, &task_id_owned, &summary_text, &[])
-                                })
-                            }
-                        } else if !clean_out.is_empty() {
-                            st.transaction(|tx| {
-                                complete_task_internal(tx, &task_id_owned, clean_out, &[])
-                            })
-                        } else if !clean_reason.is_empty() {
-                            st.transaction(|tx| {
-                                complete_task_internal(tx, &task_id_owned, clean_reason, &[])
-                            })
-                        } else {
-                            let msg = "Browser ACP bridge exited without output";
-                            st.transaction(|tx| fail_task_internal(tx, &task_id_owned, msg))
-                        };
-                        if tx_res.is_ok() {
-                            super::runner::notify_workspace_wakeup(&root_owned);
-                            break;
+                        AcpTurnResolution::Fail { error } => {
+                            commit_terminal_workcell_status(
+                                &root_owned,
+                                &task_id_owned,
+                                None,
+                                false,
+                                &error,
+                            );
                         }
                     }
                 }
                 super::live::remove_workcell(&root_owned, &task_id_owned);
             });
             match spawn_res {
-                Ok(_) => {
+                Ok(handle) => {
+                    attach_workcell_join_handle(&item.task_id, &finished_ref, handle);
                     status = "running";
                     json!({
                         "state": "browser_acp_cdp_spawned",
@@ -2817,7 +6239,6 @@ fn execute_workcell_actuation_with_store(
                     })
                 }
                 Err(e) => {
-                    unregister_workcell_cancel(&item.task_id);
                     super::live::remove_workcell(root, &item.task_id);
                     json!({
                         "state": "web_surface_launch_failed",
@@ -2827,6 +6248,15 @@ fn execute_workcell_actuation_with_store(
                 }
             }
         } else {
+            if target.is_gemini() {
+                super::mcp_gateway::record_browser_task_activity(root);
+                if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+                    let _ = reg.record_browser_dispatch(
+                        &item.task_id,
+                        crate::fabric::now_unix_secs(),
+                    );
+                }
+            }
             let gateway_port = item
                 .mcp_url
                 .as_deref()
@@ -2837,151 +6267,25 @@ fn execute_workcell_actuation_with_store(
                     root,
                     item.mcp_url.as_deref(),
                 );
-            let grace_secs: u64 = std::env::var("AI_PERSONAS_BROWSER_CLAIM_GRACE_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(60);
-            let spawn_browser_watchdog = |bridge_started_live: bool| {
-                if grace_secs == 0 {
-                    return;
-                }
-                let Some(mcp_url_fb) = item.mcp_url.clone() else {
-                    return;
-                };
-                let root_fb = root.to_path_buf();
-                let workdir_fb = effective_workdir.to_path_buf();
-                let task_id_fb = item.task_id.clone();
-                let work_fb = item.work.clone();
-                let actor_fb = item.actor.clone();
-                let surface_fb = item.surface.clone();
-                let mode_fb = item.effective_mode.clone();
-                let brief_fb = item.brief.clone();
-                let expected_fb = item.expected_output.clone();
-                let lease_fb = item.lease_token.clone();
-                let cancel_fb = register_workcell_cancel(&item.task_id);
-                let _ = std::thread::Builder::new()
-                    .name(format!("browser-watchdog-{}", item.task_id))
-                    .spawn(move || {
-                        let clamped_grace = grace_secs.clamp(3, 300);
-                        let started = std::time::Instant::now();
-                        let mut deadline =
-                            started + std::time::Duration::from_secs(clamped_grace);
-                        let max_extended_deadline = started
-                            + std::time::Duration::from_secs(
-                                (clamped_grace * 3).max(180).min(600),
-                            );
-                        let mut bridge_seen_live = bridge_started_live;
-                        let mut cb_tripped_reason: Option<String> = None;
-                        while std::time::Instant::now() < deadline {
-                            if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-                                unregister_workcell_cancel(&task_id_fb);
-                                return;
-                            }
-                            let still_queued = super::store::Store::open(&root_fb)
-                                .ok()
-                                .and_then(|st| {
-                                    st.db
-                                        .query_row(
-                                            "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                                            params![task_id_fb],
-                                            |r| r.get::<_, String>(0),
-                                        )
-                                        .ok()
-                                })
-                                .is_some_and(|s| s == "queued");
-                            if !still_queued {
-                                unregister_workcell_cancel(&task_id_fb);
-                                return;
-                            }
-                            if let Some((_, reason)) =
-                                super::mcp_gateway::browser_circuit_breaker_state(&root_fb)
-                            {
-                                cb_tripped_reason = Some(reason);
-                                break;
-                            }
-                            if super::mcp_gateway::check_browser_bridge_connected(
-                                &root_fb,
-                                Some(mcp_url_fb.as_str()),
-                            ) {
-                                if !bridge_seen_live {
-                                    bridge_seen_live = true;
-                                    let live_msg = format!(
-                                        "ACP · Chrome extension connected for {surface_fb} ({mode_fb}) — waiting for browser claim…"
-                                    );
-                                    super::live::write_workcell_progress_with_model(
-                                        &root_fb,
-                                        &task_id_fb,
-                                        &surface_fb,
-                                        live_msg.len() as u64,
-                                        Some(live_msg),
-                                        None,
-                                        Some(super::live::LivePreviewKind::Thinking),
-                                        None,
-                                        None,
-                                    );
-                                }
-                                let extended = (std::time::Instant::now()
-                                    + std::time::Duration::from_secs(30))
-                                .min(max_extended_deadline);
-                                if extended > deadline {
-                                    deadline = extended;
-                                }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(500));
-                        }
-                        if cancel_fb.load(std::sync::atomic::Ordering::Relaxed) {
-                            unregister_workcell_cancel(&task_id_fb);
-                            return;
-                        }
-                        let Some(desc) = pick_honest_cli_acp_fallback() else {
-                            if let Some(cb_reason) = cb_tripped_reason {
-                                if let Ok(mut st) = super::store::Store::open(&root_fb) {
-                                    let msg = format!(
-                                        "Gemini Browser ACP paused by circuit breaker before claim: {cb_reason}"
-                                    );
-                                    if st
-                                        .transaction(|tx| {
-                                            fail_task_internal(tx, &task_id_fb, &msg)
-                                        })
-                                        .is_ok()
-                                    {
-                                        super::runner::notify_workspace_wakeup(&root_fb);
-                                    }
-                                }
-                                super::live::remove_workcell(&root_fb, &task_id_fb);
-                            }
-                            unregister_workcell_cancel(&task_id_fb);
-                            return;
-                        };
-                        let reason = if let Some(cb_reason) = cb_tripped_reason {
-                            format!(
-                                "Chrome browser ({surface_fb}) paused by circuit breaker ({cb_reason}) — failed over to {} ({})",
-                                desc.display_name, desc.id
-                            )
-                        } else {
-                            format!(
-                                "Chrome browser ({surface_fb}) unclaimed after {grace_secs}s — failed over to {} ({})",
-                                desc.display_name, desc.id
-                            )
-                        };
-                        run_honest_cli_acp_failover(
-                            &root_fb,
-                            &workdir_fb,
-                            &task_id_fb,
-                            &work_fb,
-                            &actor_fb,
-                            &surface_fb,
-                            &mode_fb,
-                            &brief_fb,
-                            expected_fb.as_deref(),
-                            &lease_fb,
-                            &mcp_url_fb,
-                            &desc,
-                            &reason,
-                            true,
-                            cancel_fb,
-                        );
+            let effective_grace_secs = effective_browser_claim_grace_secs();
+            let launch_browser_watchdog = |bridge_started_live: bool| {
+                if let Some(mcp_url) = item.mcp_url.clone() {
+                    spawn_browser_watchdog(BrowserWatchdogSpec {
+                        workspace_root: root.to_path_buf(),
+                        working_directory: effective_workdir.to_path_buf(),
+                        task_id: item.task_id.clone(),
+                        work: item.work.clone(),
+                        actor: item.actor.clone(),
+                        browser_surface: item.surface.clone(),
+                        mode: item.effective_mode.clone(),
+                        brief: item.brief.clone(),
+                        expected_output: item.expected_output.clone(),
+                        lease_token: item.lease_token.clone(),
+                        mcp_url,
+                        effective_grace_secs,
+                        bridge_started_live,
                     });
+                }
             };
 
             if bridge_live {
@@ -3004,7 +6308,7 @@ fn execute_workcell_actuation_with_store(
                     item.effective_model.clone(),
                     None,
                 );
-                spawn_browser_watchdog(true);
+                launch_browser_watchdog(true);
                 json!({
                     "state": "browser_acp_queued_for_extension",
                     "target": target.surface_key(),
@@ -3012,7 +6316,7 @@ fn execute_workcell_actuation_with_store(
                     "model": item.effective_model,
                     "bridge_connected": true,
                     "reusing_extension_tab": true,
-                    "self_sufficient_failover_secs": grace_secs,
+                    "self_sufficient_failover_secs": effective_grace_secs.min(45),
                     "companion_url": item.companion_url,
                 })
             } else {
@@ -3050,7 +6354,7 @@ fn execute_workcell_actuation_with_store(
                             item.effective_model.clone(),
                             None,
                         );
-                        spawn_browser_watchdog(false);
+                        launch_browser_watchdog(false);
                         json!({
                             "state": "web_surface_launched",
                             "target": target.surface_key(),
@@ -3059,16 +6363,67 @@ fn execute_workcell_actuation_with_store(
                             "launch_url": launch_url,
                             "bridge_connected": false,
                             "reusing_extension_tab": false,
-                            "self_sufficient_failover_secs": grace_secs,
+                            "self_sufficient_failover_secs": effective_grace_secs,
                             "companion_url": item.companion_url,
                             "browser": browser,
                         })
                     }
-                    Err(err) => json!({
-                        "state": "web_surface_launch_failed",
-                        "target": target.surface_key(),
-                        "error": err,
-                    }),
+                    Err(err) => {
+                        if let (Some(mcp_url), Some(desc)) = (
+                            item.mcp_url.clone(),
+                            select_fallback_acp_surface(
+                                &[item.surface.as_str()],
+                                crate::fabric::now_unix_secs(),
+                            ),
+                        ) {
+                            let reason = format!(
+                                "Chrome browser ({}) launch failed ({}) — failed over to {} ({})",
+                                item.surface,
+                                summarize_failover_cause(&err),
+                                desc.display_name,
+                                desc.id,
+                            );
+                            let spec = BrowserFailoverSpec {
+                                workspace_root: root.to_path_buf(),
+                                working_directory: effective_workdir.to_path_buf(),
+                                task_id: item.task_id.clone(),
+                                work: item.work.clone(),
+                                actor: item.actor.clone(),
+                                requested_surface: item.surface.clone(),
+                                mode: item.effective_mode.clone(),
+                                brief: item.brief.clone(),
+                                expected_output: item.expected_output.clone(),
+                                lease_token: item.lease_token.clone(),
+                                mcp_url,
+                                fallback_desc: desc.clone(),
+                                reason: reason.clone(),
+                                already_claimed_in_db: false,
+                            };
+                            if spawn_browser_cli_acp_failover(spec).is_ok() {
+                                status = "running";
+                                json!({
+                                    "state": "browser_launch_failed_over_to_cli_acp",
+                                    "target": target.surface_key(),
+                                    "execution_surface": desc.id,
+                                    "execution_transport": "cli_acp_failover",
+                                    "failover_reason": reason,
+                                    "launch_error": err,
+                                })
+                            } else {
+                                json!({
+                                    "state": "web_surface_launch_failed",
+                                    "target": target.surface_key(),
+                                    "error": err,
+                                })
+                            }
+                        } else {
+                            json!({
+                                "state": "web_surface_launch_failed",
+                                "target": target.surface_key(),
+                                "error": err,
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -3078,7 +6433,12 @@ fn execute_workcell_actuation_with_store(
             .find(|d| {
                 d.id.eq_ignore_ascii_case(agent_id)
                     && d.installed
-                    && (!d.custom || d.transport == crate::protocol::acp::AcpTransport::StdioAcp)
+                    && (!d.custom
+                        || matches!(
+                            d.transport,
+                            crate::protocol::acp::AcpTransport::StdioAcp
+                                | crate::protocol::acp::AcpTransport::CodexAppServer
+                        ))
             });
         match (installed_desc, item.mcp_url.clone(), mcp_config_path) {
             (Some(desc), Some(url), Some(cfg_path)) => {
@@ -3101,14 +6461,24 @@ fn execute_workcell_actuation_with_store(
                 let lease_owned = item.lease_token.clone();
                 let model_owned = item.effective_model.clone();
                 let task_id_owned = item.task_id.clone();
+                let work_owned = item.work.clone();
+                let actor_owned = item.actor.clone();
                 let surface_owned = item.surface.clone();
-                let cancel_flag = register_workcell_cancel(&item.task_id);
-                let direct_transport = if desc.transport
-                    == crate::protocol::acp::AcpTransport::ClaudeHeadless
-                {
-                    "claude_headless"
-                } else {
-                    "stdio_acp"
+                let mode_owned = item.effective_mode.clone();
+                let brief_owned = item.brief.clone();
+                let expected_owned = item.expected_output.clone();
+                let primary_agent_id = desc.id.clone();
+                let confidential_owned = item.confidential_workspace;
+                let reg = register_active_workcell(root, &item.task_id, &item.work, &item.actor, true);
+                let cancel_flag = std::sync::Arc::clone(&reg.cancel_flag);
+                let completed_flag = std::sync::Arc::clone(&reg.completed_flag);
+                let child_pid = std::sync::Arc::clone(&reg.child_pid);
+                let finished_ref = std::sync::Arc::clone(&reg.finished);
+                let active_guard = reg.guard;
+                let direct_transport = match desc.transport {
+                    crate::protocol::acp::AcpTransport::ClaudeHeadless => "claude_headless",
+                    crate::protocol::acp::AcpTransport::CodexAppServer => "codex_app_server",
+                    crate::protocol::acp::AcpTransport::StdioAcp => "stdio_acp",
                 };
                 let init_msg = format!("ACP ({agent_id}) starting delegated session…");
                 super::live::write_workcell_progress_with_model(
@@ -3164,109 +6534,13 @@ fn execute_workcell_actuation_with_store(
                 let thread_name = format!("workcell-{}", item.task_id);
                 let spawn_res =
                     std::thread::Builder::new().name(thread_name).spawn(move || {
-                        fn append_tail(buf: &mut String, delta: &str, max_chars: usize) {
-                            buf.push_str(delta);
-                            if buf.chars().count() > max_chars {
-                                let keep_from = buf
-                                    .char_indices()
-                                    .rev()
-                                    .nth(max_chars.saturating_sub(1))
-                                    .map(|(i, _)| i)
-                                    .unwrap_or(0);
-                                buf.drain(..keep_from);
-                            }
-                        }
-
-                        const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
-                        let total_bytes = std::sync::atomic::AtomicU64::new(0);
-                        let mut reasoning_buf = String::new();
-                        let mut clean_reasoning_buf = String::new();
-                        let mut message_buf = String::new();
-                        let mut clean_output_buf = String::new();
+                        let _active_guard = active_guard;
+                        let mut stream = AcpStreamState::new();
                         let active_model_state = std::sync::Arc::new(std::sync::Mutex::new((
                             model_owned.clone(),
                             None::<String>,
                         )));
-                        let mut last_flush = std::time::Instant::now()
-                            .checked_sub(std::time::Duration::from_secs(1))
-                            .unwrap_or_else(std::time::Instant::now);
-
-                        let model_state_for_chunk = std::sync::Arc::clone(&active_model_state);
-                        let mut emit_chunk =
-                            |chunk: &crate::protocol::acp::AcpPreviewChunk, force: bool| {
-                                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                    return;
-                                }
-                                if !chunk.text.is_empty() {
-                                    total_bytes.fetch_add(
-                                        chunk.text.len() as u64,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    );
-                                    if chunk.is_thought {
-                                        append_tail(&mut reasoning_buf, &chunk.text, 1800);
-                                        if clean_reasoning_buf.len() < MAX_CLEAN_OUTPUT_BYTES {
-                                            let remaining = MAX_CLEAN_OUTPUT_BYTES
-                                                .saturating_sub(clean_reasoning_buf.len());
-                                            let take: String = chunk
-                                                .text
-                                                .chars()
-                                                .scan(0usize, |acc, c| {
-                                                    *acc += c.len_utf8();
-                                                    (*acc <= remaining).then_some(c)
-                                                })
-                                                .collect();
-                                            clean_reasoning_buf.push_str(&take);
-                                        }
-                                    } else {
-                                        append_tail(&mut message_buf, &chunk.text, 1800);
-                                        if !chunk.is_tool_status
-                                            && clean_output_buf.len() < MAX_CLEAN_OUTPUT_BYTES
-                                        {
-                                            let remaining = MAX_CLEAN_OUTPUT_BYTES
-                                                .saturating_sub(clean_output_buf.len());
-                                            let take: String = chunk
-                                                .text
-                                                .chars()
-                                                .scan(0usize, |acc, c| {
-                                                    *acc += c.len_utf8();
-                                                    (*acc <= remaining).then_some(c)
-                                                })
-                                                .collect();
-                                            clean_output_buf.push_str(&take);
-                                        }
-                                    }
-                                }
-                                if force
-                                    || last_flush.elapsed() >= std::time::Duration::from_millis(150)
-                                {
-                                    last_flush = std::time::Instant::now();
-                                    let preview = (!message_buf.trim().is_empty())
-                                        .then(|| message_buf.clone());
-                                    let reasoning = (!reasoning_buf.trim().is_empty())
-                                        .then(|| reasoning_buf.clone());
-                                    let kind = if preview.is_some() {
-                                        Some(super::live::LivePreviewKind::Decision)
-                                    } else {
-                                        Some(super::live::LivePreviewKind::Thinking)
-                                    };
-                                    let (m_id, m_name) = model_state_for_chunk
-                                        .lock()
-                                        .ok()
-                                        .map(|g| g.clone())
-                                        .unwrap_or((None, None));
-                                    super::live::write_workcell_progress_with_model(
-                                        &root_owned,
-                                        &task_id_owned,
-                                        &surface_owned,
-                                        total_bytes.load(std::sync::atomic::Ordering::Relaxed).max(1),
-                                        preview,
-                                        reasoning,
-                                        kind,
-                                        m_id,
-                                        m_name,
-                                    );
-                                }
-                            };
+                        let persisted_pid = std::sync::atomic::AtomicU32::new(0);
 
                         let record_active_model = |model_id: &str, model_name: Option<&str>| {
                             let clean_id = model_id.trim();
@@ -3289,7 +6563,9 @@ fn execute_workcell_actuation_with_store(
                                 true
                             };
                             if changed {
-                                if let Ok(st) = super::store::Store::open(&root_owned) {
+                                if let Ok(st) =
+                                    super::store::Store::open_lightweight(&root_owned)
+                                {
                                     update_task_effective_model(
                                         &st.db,
                                         &task_id_owned,
@@ -3297,189 +6573,638 @@ fn execute_workcell_actuation_with_store(
                                         clean_name.as_deref(),
                                     );
                                 }
-                                let (m_id, m_name) = active_model_state
-                                    .lock()
-                                    .ok()
-                                    .map(|g| g.clone())
-                                    .unwrap_or((Some(clean_id.to_owned()), clean_name));
-                                super::live::write_workcell_progress_with_model(
-                                    &root_owned,
-                                    &task_id_owned,
-                                    &surface_owned,
-                                    total_bytes.load(std::sync::atomic::Ordering::Relaxed).max(1),
-                                    None,
-                                    None,
-                                    Some(super::live::LivePreviewKind::Thinking),
-                                    m_id,
-                                    m_name,
-                                );
+                                if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                                    && !completed_flag.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    let (m_id, m_name) = active_model_state
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or((Some(clean_id.to_owned()), clean_name));
+                                    super::live::write_workcell_progress_with_model(
+                                        &root_owned,
+                                        &task_id_owned,
+                                        &surface_owned,
+                                        1,
+                                        None,
+                                        None,
+                                        Some(super::live::LivePreviewKind::Thinking),
+                                        m_id,
+                                        m_name,
+                                    );
+                                }
                             }
                         };
 
                         let mut acp_err: Option<String> = None;
+                        let mut primary_lease_denied = false;
+                        let mut primary_lease_cancelled = false;
+                        let mut primary_lease_capacity_or_quota = false;
+                        let mut prompt_outcome: Option<crate::protocol::acp::AcpPromptOutcome> =
+                            None;
+                        let canon_primary_slug = canonical_acp_surface_key(&primary_agent_id);
+                        let owner_label = format!("workcell:{task_id_owned}:{primary_agent_id}");
+                        let primary_lease_wait_ms = workcell_lease_wait_budget_ms(false);
+                        let primary_lease_progress_ctx = WorkcellLeaseProgressCtx {
+                            workspace_root: &root_owned,
+                            task_id: &task_id_owned,
+                            surface: &surface_owned,
+                            surface_label: &desc.display_name,
+                            completed_flag: Some(completed_flag.as_ref()),
+                        };
+
                         if desc.transport == crate::protocol::acp::AcpTransport::ClaudeHeadless {
-                            let task_mcp_cfg = json!({
-                                "mcpServers": {
-                                    "ai-personas": {
-                                        "type": "http",
-                                        "serverUrl": url,
-                                        "url": url,
-                                        "headers": {
-                                            "Authorization": format!("Bearer {lease_owned}")
-                                        }
-                                    }
+                            let lease_guard = match acquire_workcell_surface_lease_blocking(
+                                &canon_primary_slug,
+                                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                                &owner_label,
+                                900,
+                                primary_lease_wait_ms,
+                                Some(cancel_flag.as_ref()),
+                                Some(&primary_lease_progress_ctx),
+                            ) {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    primary_lease_denied = true;
+                                    primary_lease_cancelled = e.is_cancelled;
+                                    primary_lease_capacity_or_quota =
+                                        e.is_capacity_or_quota_denial();
+                                    acp_err = Some(e.message);
+                                    None
                                 }
-                            });
-                            let effective_cfg_path = write_private_manifest(
-                                &root_owned,
-                                &format!("{task_id_owned}.mcp_config"),
-                                &task_mcp_cfg,
-                            )
-                            .unwrap_or(cfg_path);
-                            let mut cmd = crate::protocol::acp::build_claude_workcell_command(
-                                &workdir_owned,
-                                &effective_cfg_path,
-                                &agent_prompt,
-                            );
-                            if let Some(ref m) = model_owned {
-                                cmd.args(["--model", m]);
-                            }
-                            match cmd.spawn() {
-                                Ok(mut child) => {
-                                    let stderr_tail =
-                                        std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-                                    let stderr_handle = child.stderr.take().map(|stderr| {
-                                        let tail = std::sync::Arc::clone(&stderr_tail);
-                                        std::thread::spawn(move || {
-                                            use std::io::Read;
-                                            let mut buf = Vec::new();
-                                            let _ = stderr.take(8192).read_to_end(&mut buf);
-                                            if let Ok(mut g) = tail.lock() {
-                                                *g = String::from_utf8_lossy(&buf)
-                                                    .trim()
-                                                    .to_owned();
-                                            }
-                                        })
-                                    });
-                                    let mut raw_ndjson = String::new();
-                                    if let Some(stdout) = child.stdout.take() {
-                                        use std::io::BufRead;
-                                        let reader = std::io::BufReader::new(stdout);
-                                        for line in
-                                            reader.lines().map_while(std::result::Result::ok)
-                                        {
-                                            if cancel_flag
-                                                .load(std::sync::atomic::Ordering::Relaxed)
-                                            {
-                                                crate::platform::kill_process_tree(&mut child);
-                                                acp_err = Some(
-                                                    "Claude workcell cancelled".to_owned(),
-                                                );
-                                                break;
-                                            }
-                                            if raw_ndjson.len() < 128 * 1024 {
-                                                raw_ndjson.push_str(&line);
-                                                raw_ndjson.push('\n');
-                                            }
-                                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                                if let Some(m) =
-                                                    crate::protocol::acp::extract_claude_stream_model(
-                                                        &val,
-                                                    )
-                                                {
-                                                    record_active_model(&m, None);
-                                                }
-                                                if let Some(chunk) =
-                                                    crate::protocol::acp::extract_claude_stream_chunk(
-                                                        &val,
-                                                    )
-                                                {
-                                                    emit_chunk(&chunk, false);
-                                                }
+                            };
+                            if acp_err.is_none() {
+                                let task_mcp_cfg = json!({
+                                    "mcpServers": {
+                                        "ai-personas": {
+                                            "type": "http",
+                                            "serverUrl": url,
+                                            "url": url,
+                                            "headers": {
+                                                "Authorization": format!("Bearer {lease_owned}")
                                             }
                                         }
                                     }
-                                    let exit_status = child.wait().ok();
-                                    if let Some(h) = stderr_handle {
-                                        let _ = h.join();
-                                    }
-                                    let report =
-                                        crate::protocol::acp::parse_claude_stream_json(&raw_ndjson);
-                                    if let Some(ref rm) = report.resolved_model {
-                                        record_active_model(rm, None);
-                                    }
-                                    if report.is_error || !report.mcp_server_errors.is_empty() {
-                                        let err_detail = if !report.mcp_server_errors.is_empty() {
-                                            report.mcp_server_errors.join("; ")
+                                });
+                                let effective_cfg_path = write_private_manifest(
+                                    &root_owned,
+                                    &format!("{task_id_owned}.mcp_config"),
+                                    &task_mcp_cfg,
+                                )
+                                .unwrap_or(cfg_path);
+                                let mut cmd = crate::protocol::acp::build_claude_workcell_command(
+                                    &workdir_owned,
+                                    &effective_cfg_path,
+                                    &agent_prompt,
+                                );
+                                if let Some(ref m) = model_owned {
+                                    cmd.args(["--model", m]);
+                                }
+                                match cmd.spawn() {
+                                    Ok(mut child) => {
+                                        let pid = child.id();
+                                        child_pid.store(pid, std::sync::atomic::Ordering::Release);
+                                        persist_workcell_child_pid(
+                                            &root_owned,
+                                            &task_id_owned,
+                                            pid,
+                                        );
+                                        const CLAUDE_IDLE_TIMEOUT: std::time::Duration =
+                                            std::time::Duration::from_secs(120);
+                                        const CLAUDE_TOTAL_TIMEOUT: std::time::Duration =
+                                            std::time::Duration::from_secs(900);
+                                        const CLAUDE_POLL_INTERVAL: std::time::Duration =
+                                            std::time::Duration::from_millis(250);
+
+                                        let stderr_tail = std::sync::Arc::new(
+                                            std::sync::Mutex::new(String::new()),
+                                        );
+                                        let stderr_handle = child.stderr.take().map(|stderr| {
+                                            let tail = std::sync::Arc::clone(&stderr_tail);
+                                            std::thread::spawn(move || {
+                                                use std::io::Read;
+                                                let mut buf = Vec::new();
+                                                let _ = stderr.take(8192).read_to_end(&mut buf);
+                                                if let Ok(mut g) = tail.lock() {
+                                                    *g = String::from_utf8_lossy(&buf)
+                                                        .trim()
+                                                        .to_owned();
+                                                }
+                                            })
+                                        });
+                                        let (line_tx, line_rx) =
+                                            std::sync::mpsc::channel::<String>();
+                                        let stdout_handle = child.stdout.take().map(|stdout| {
+                                            std::thread::spawn(move || {
+                                                use std::io::BufRead;
+                                                let reader = std::io::BufReader::new(stdout);
+                                                for line in reader
+                                                    .lines()
+                                                    .map_while(std::result::Result::ok)
+                                                {
+                                                    if line_tx.send(line).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            })
+                                        });
+                                        let mut raw_ndjson = String::new();
+                                        let started_at = std::time::Instant::now();
+                                        let mut last_activity = std::time::Instant::now();
+                                        let mut terminated_early = false;
+                                        if stdout_handle.is_some() {
+                                            loop {
+                                                if cancel_flag
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                {
+                                                    crate::platform::kill_process_tree(&mut child);
+                                                    acp_err = Some(
+                                                        "Claude workcell cancelled".to_owned(),
+                                                    );
+                                                    terminated_early = true;
+                                                    break;
+                                                }
+                                                if started_at.elapsed() >= CLAUDE_TOTAL_TIMEOUT {
+                                                    crate::platform::kill_process_tree(&mut child);
+                                                    acp_err = Some(format!(
+                                                        "Claude workcell exceeded total timeout ({}s)",
+                                                        CLAUDE_TOTAL_TIMEOUT.as_secs()
+                                                    ));
+                                                    terminated_early = true;
+                                                    break;
+                                                }
+                                                if last_activity.elapsed() >= CLAUDE_IDLE_TIMEOUT {
+                                                    crate::platform::kill_process_tree(&mut child);
+                                                    acp_err = Some(format!(
+                                                        "Claude workcell idle timeout after {}s with no output",
+                                                        CLAUDE_IDLE_TIMEOUT.as_secs()
+                                                    ));
+                                                    terminated_early = true;
+                                                    break;
+                                                }
+                                                match line_rx.recv_timeout(CLAUDE_POLL_INTERVAL) {
+                                                    Ok(line) => {
+                                                        last_activity = std::time::Instant::now();
+                                                        if raw_ndjson.len() < 128 * 1024 {
+                                                            raw_ndjson.push_str(&line);
+                                                            raw_ndjson.push('\n');
+                                                        }
+                                                        if let Ok(val) =
+                                                            serde_json::from_str::<Value>(&line)
+                                                        {
+                                                            if let Some(m) = crate::protocol::acp::extract_claude_stream_model(&val) {
+                                                                record_active_model(&m, None);
+                                                            }
+                                                            if let Some(chunk) = crate::protocol::acp::extract_claude_stream_chunk(&val) {
+                                                                let mp = active_model_state
+                                                                    .lock()
+                                                                    .ok()
+                                                                    .map(|g| g.clone())
+                                                                    .unwrap_or((None, None));
+                                                                stream.emit_chunk(
+                                                                    &chunk,
+                                                                    false,
+                                                                    &cancel_flag,
+                                                                    &completed_flag,
+                                                                    &root_owned,
+                                                                    &task_id_owned,
+                                                                    &surface_owned,
+                                                                    mp,
+                                                                    None,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(
+                                                        std::sync::mpsc::RecvTimeoutError::Timeout,
+                                                    ) => {}
+                                                    Err(
+                                                        std::sync::mpsc::RecvTimeoutError::Disconnected,
+                                                    ) => break,
+                                                }
+                                            }
+                                        }
+                                        drop(line_rx);
+                                        let exit_status = if terminated_early {
+                                            child.wait().ok()
                                         } else {
-                                            report
-                                                .final_result
-                                                .unwrap_or_else(|| "Claude returned is_error=true".to_owned())
+                                            loop {
+                                                match child.try_wait() {
+                                                    Ok(Some(st)) => break Some(st),
+                                                    Ok(None) => {
+                                                        if cancel_flag.load(
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        ) {
+                                                            crate::platform::kill_process_tree(
+                                                                &mut child,
+                                                            );
+                                                            acp_err = Some(
+                                                                "Claude workcell cancelled"
+                                                                    .to_owned(),
+                                                            );
+                                                            break child.wait().ok();
+                                                        }
+                                                        if started_at.elapsed()
+                                                            >= CLAUDE_TOTAL_TIMEOUT
+                                                        {
+                                                            crate::platform::kill_process_tree(
+                                                                &mut child,
+                                                            );
+                                                            acp_err = Some(format!(
+                                                                "Claude workcell exceeded total timeout ({}s)",
+                                                                CLAUDE_TOTAL_TIMEOUT.as_secs()
+                                                            ));
+                                                            break child.wait().ok();
+                                                        }
+                                                        if last_activity.elapsed()
+                                                            >= CLAUDE_IDLE_TIMEOUT
+                                                        {
+                                                            crate::platform::kill_process_tree(
+                                                                &mut child,
+                                                            );
+                                                            acp_err = Some(format!(
+                                                                "Claude workcell idle timeout after {}s with no output",
+                                                                CLAUDE_IDLE_TIMEOUT.as_secs()
+                                                            ));
+                                                            break child.wait().ok();
+                                                        }
+                                                        std::thread::sleep(CLAUDE_POLL_INTERVAL);
+                                                    }
+                                                    Err(_) => break None,
+                                                }
+                                            }
                                         };
-                                        acp_err = Some(err_detail);
-                                    } else if let Some(st) = exit_status {
-                                        if !st.success() && acp_err.is_none() {
-                                            let serr = stderr_tail
-                                                .lock()
-                                                .ok()
-                                                .map(|s| s.clone())
-                                                .unwrap_or_default();
-                                            acp_err = Some(if serr.is_empty() {
-                                                format!("claude exited with status {st}")
+                                        child_pid.store(0, std::sync::atomic::Ordering::Release);
+                                        if let Some(h) = stdout_handle {
+                                            let _ = h.join();
+                                        }
+                                        if let Some(h) = stderr_handle {
+                                            let _ = h.join();
+                                        }
+                                        let report = crate::protocol::acp::parse_claude_stream_json(
+                                            &raw_ndjson,
+                                        );
+                                        if let Some(ref rm) = report.resolved_model {
+                                            record_active_model(rm, None);
+                                        }
+                                        if acp_err.is_none()
+                                            && (report.is_error
+                                                || !report.mcp_server_errors.is_empty())
+                                        {
+                                            let err_detail = if !report.mcp_server_errors.is_empty()
+                                            {
+                                                report.mcp_server_errors.join("; ")
                                             } else {
-                                                format!("claude exited with status {st}: {serr}")
-                                            });
+                                                report.final_result.unwrap_or_else(|| {
+                                                    "Claude returned is_error=true".to_owned()
+                                                })
+                                            };
+                                            acp_err = Some(err_detail);
+                                        } else if let Some(st) = exit_status {
+                                            if !st.success() && acp_err.is_none() {
+                                                let serr = stderr_tail
+                                                    .lock()
+                                                    .ok()
+                                                    .map(|s| s.clone())
+                                                    .unwrap_or_default();
+                                                acp_err = Some(if serr.is_empty() {
+                                                    format!("claude exited with status {st}")
+                                                } else {
+                                                    format!(
+                                                        "claude exited with status {st}: {serr}"
+                                                    )
+                                                });
+                                            }
                                         }
                                     }
+                                    Err(e) => acp_err = Some(e.to_string()),
                                 }
-                                Err(e) => acp_err = Some(e.to_string()),
+                            }
+                            if let Some(guard) = lease_guard {
+                                let tag = if acp_err.is_none() { "ok" } else { "error" };
+                                guard.complete(tag, None, acp_err.as_deref());
                             }
                         } else if desc.transport
                             == crate::protocol::acp::AcpTransport::CodexAppServer
                         {
-                            acp_err = Some(
-                                "codex-acp is not installed (installed `codex app-server` uses Codex JSON-RPC rather than ACP); install `codex-acp` or dispatch `antigravity` / `gemini_cli` / `claude` / `opencode` / `gemini_web_tasks`."
-                                    .to_owned(),
-                            );
+                            match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt) => {
+                                    let lease_guard = match rt.block_on(
+                                        acquire_workcell_surface_lease_async(
+                                            &canon_primary_slug,
+                                            crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                                            &owner_label,
+                                            900,
+                                            primary_lease_wait_ms,
+                                            Some(cancel_flag.as_ref()),
+                                            Some(&primary_lease_progress_ctx),
+                                        ),
+                                    ) {
+                                        Ok(g) => g,
+                                        Err(e) => {
+                                            primary_lease_denied = true;
+                                            primary_lease_cancelled = e.is_cancelled;
+                                            primary_lease_capacity_or_quota =
+                                                e.is_capacity_or_quota_denial();
+                                            acp_err = Some(e.message);
+                                            None
+                                        }
+                                    };
+                                    if acp_err.is_none() {
+                                        let mut cfg =
+                                            crate::protocol::acp::StdioAcpSessionConfig::default();
+                                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
+                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
+                                        cfg.completed_flag =
+                                            Some(std::sync::Arc::clone(&completed_flag));
+                                        cfg.active_child_pid =
+                                            Some(std::sync::Arc::clone(&child_pid));
+                                        let run_res = rt.block_on(
+                                            crate::protocol::acp::CodexAppServerSession::run_single_turn_with_callbacks(
+                                                &desc,
+                                                &workdir_owned,
+                                                &url,
+                                                Some(&lease_owned),
+                                                model_owned.as_deref(),
+                                                None,
+                                                &agent_prompt,
+                                                cfg,
+                                                |notif| {
+                                                    sync_persisted_child_pid(
+                                                        &root_owned,
+                                                        &task_id_owned,
+                                                        &child_pid,
+                                                        &persisted_pid,
+                                                    );
+                                                    if let Some(chunk) =
+                                                        crate::protocol::acp::extract_acp_update_chunk(
+                                                            notif,
+                                                        )
+                                                    {
+                                                        let mp = active_model_state
+                                                            .lock()
+                                                            .ok()
+                                                            .map(|g| g.clone())
+                                                            .unwrap_or((None, None));
+                                                        stream.emit_chunk(
+                                                            &chunk,
+                                                            false,
+                                                            &cancel_flag,
+                                                            &completed_flag,
+                                                            &root_owned,
+                                                            &task_id_owned,
+                                                            &surface_owned,
+                                                            mp,
+                                                            None,
+                                                        );
+                                                    }
+                                                },
+                                                |model_id, model_name, all_models| {
+                                                    sync_persisted_child_pid(
+                                                        &root_owned,
+                                                        &task_id_owned,
+                                                        &child_pid,
+                                                        &persisted_pid,
+                                                    );
+                                                    crate::protocol::acp::cache_acp_models(
+                                                        &desc,
+                                                        all_models.clone(),
+                                                    );
+                                                    record_active_model(model_id, model_name);
+                                                },
+                                            ),
+                                        );
+                                        match run_res {
+                                            Ok(outcome) => {
+                                                if stream.clean_output_buf.trim().is_empty() {
+                                                    if let Some(fb_text) =
+                                                        crate::protocol::acp::extract_acp_result_fallback_text(
+                                                            &outcome.result,
+                                                        )
+                                                    {
+                                                        stream.absorb_fallback_text(&fb_text);
+                                                    }
+                                                }
+                                                prompt_outcome = Some(outcome);
+                                            }
+                                            Err(e) => acp_err = Some(e),
+                                        }
+                                    }
+                                    if let Some(guard) = lease_guard {
+                                        let tag = if acp_err.is_none() { "ok" } else { "error" };
+                                        guard.complete(tag, None, acp_err.as_deref());
+                                    }
+                                }
+                                Err(e) => {
+                                    acp_err = Some(format!(
+                                        "failed to create tokio runtime for Codex app-server workcell: {e}"
+                                    ));
+                                }
+                            }
                         } else {
                             match tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
                                 .build()
                             {
                                 Ok(rt) => {
-                                    let mut cfg =
-                                        crate::protocol::acp::StdioAcpSessionConfig::default();
-                                    cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
-                                    let run_res = rt.block_on(
-                                        crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
-                                            &desc,
-                                            &workdir_owned,
-                                            &url,
-                                            Some(&lease_owned),
-                                            model_owned.as_deref(),
-                                            None,
-                                            &agent_prompt,
-                                            cfg,
-                                            |notif| {
-                                                if let Some(chunk) =
-                                                    crate::protocol::acp::extract_acp_update_chunk(
-                                                        notif,
+                                    let lease_guard = match rt.block_on(
+                                        acquire_workcell_surface_lease_async(
+                                            &canon_primary_slug,
+                                            crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                                            &owner_label,
+                                            900,
+                                            primary_lease_wait_ms,
+                                            Some(cancel_flag.as_ref()),
+                                            Some(&primary_lease_progress_ctx),
+                                        ),
+                                    ) {
+                                        Ok(g) => g,
+                                        Err(e) => {
+                                            primary_lease_denied = true;
+                                            primary_lease_cancelled = e.is_cancelled;
+                                            primary_lease_capacity_or_quota =
+                                                e.is_capacity_or_quota_denial();
+                                            acp_err = Some(e.message);
+                                            None
+                                        }
+                                    };
+                                    if acp_err.is_none() {
+                                        let mut cfg =
+                                            crate::protocol::acp::StdioAcpSessionConfig::default();
+                                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
+                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
+                                        cfg.completed_flag =
+                                            Some(std::sync::Arc::clone(&completed_flag));
+                                        cfg.active_child_pid =
+                                            Some(std::sync::Arc::clone(&child_pid));
+                                        let blocks = [json!({ "type": "text", "text": agent_prompt })];
+                                        let run_res = rt.block_on(async {
+                                            let (mut session, mut outcome) =
+                                                crate::protocol::acp::StdioAcpSession::connect_and_prompt_with_callbacks(
+                                                    &desc,
+                                                    &workdir_owned,
+                                                    Some(&url),
+                                                    Some(&lease_owned),
+                                                    model_owned.as_deref(),
+                                                    None,
+                                                    &blocks,
+                                                    cfg,
+                                                    |notif| {
+                                                        sync_persisted_child_pid(
+                                                            &root_owned,
+                                                            &task_id_owned,
+                                                            &child_pid,
+                                                            &persisted_pid,
+                                                        );
+                                                        if let Some(chunk) =
+                                                            crate::protocol::acp::extract_acp_update_chunk(
+                                                                notif,
+                                                            )
+                                                        {
+                                                            let mp = active_model_state
+                                                                .lock()
+                                                                .ok()
+                                                                .map(|g| g.clone())
+                                                                .unwrap_or((None, None));
+                                                            stream.emit_chunk(
+                                                                &chunk,
+                                                                false,
+                                                                &cancel_flag,
+                                                                &completed_flag,
+                                                                &root_owned,
+                                                                &task_id_owned,
+                                                                &surface_owned,
+                                                                mp,
+                                                                None,
+                                                            );
+                                                        }
+                                                    },
+                                                    |model_id, model_name, all_models| {
+                                                        sync_persisted_child_pid(
+                                                            &root_owned,
+                                                            &task_id_owned,
+                                                            &child_pid,
+                                                            &persisted_pid,
+                                                        );
+                                                        crate::protocol::acp::cache_acp_models(
+                                                            &desc,
+                                                            all_models.clone(),
+                                                        );
+                                                        record_active_model(model_id, model_name);
+                                                    },
+                                                )
+                                                .await?;
+
+                                            if stream.clean_output_buf.trim().is_empty() {
+                                                if let Some(fb_text) =
+                                                    crate::protocol::acp::extract_acp_result_fallback_text(
+                                                        &outcome.result,
                                                     )
                                                 {
-                                                    emit_chunk(&chunk, false);
+                                                    stream.absorb_fallback_text(&fb_text);
                                                 }
-                                            },
-                                            |model_id, model_name, all_models| {
-                                                crate::protocol::acp::cache_acp_models(
-                                                    &desc,
-                                                    all_models.clone(),
+                                            }
+
+                                            let completed_via_mcp = completed_flag
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                || outcome
+                                                    .result
+                                                    .get("completed_via_mcp")
+                                                    .and_then(Value::as_bool)
+                                                    == Some(true)
+                                                || read_delegated_task_status(
+                                                    &root_owned,
+                                                    &task_id_owned,
+                                                )
+                                                .is_some_and(|s| {
+                                                    !is_delegated_task_open_status(&s)
+                                                });
+
+                                            if stream.clean_output_buf.trim().is_empty()
+                                                && !completed_via_mcp
+                                                && !cancel_flag
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                && !is_hard_acp_stop_reason(&outcome)
+                                            {
+                                                session.set_prompt_timeouts(
+                                                    std::time::Duration::from_secs(120),
+                                                    std::time::Duration::from_secs(30),
+                                                    std::time::Duration::from_secs(60),
                                                 );
-                                                record_active_model(model_id, model_name);
-                                            },
-                                        ),
-                                    );
-                                    if let Err(e) = run_res {
-                                        acp_err = Some(e);
+                                                match session
+                                                    .prompt_with_updates(
+                                                        WARM_WRAP_UP_NUDGE,
+                                                        |notif| {
+                                                            if let Some(chunk) =
+                                                                crate::protocol::acp::extract_acp_update_chunk(
+                                                                    notif,
+                                                                )
+                                                            {
+                                                                let mp = active_model_state
+                                                                    .lock()
+                                                                    .ok()
+                                                                    .map(|g| g.clone())
+                                                                    .unwrap_or((None, None));
+                                                                stream.emit_chunk(
+                                                                    &chunk,
+                                                                    false,
+                                                                    &cancel_flag,
+                                                                    &completed_flag,
+                                                                    &root_owned,
+                                                                    &task_id_owned,
+                                                                    &surface_owned,
+                                                                    mp,
+                                                                    None,
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(nudge_outcome) => {
+                                                        if stream.clean_output_buf.trim().is_empty()
+                                                        {
+                                                            if let Some(fb_text) =
+                                                                crate::protocol::acp::extract_acp_result_fallback_text(
+                                                                    &nudge_outcome.result,
+                                                                )
+                                                            {
+                                                                stream.absorb_fallback_text(
+                                                                    &fb_text,
+                                                                );
+                                                            }
+                                                        }
+                                                        outcome = nudge_outcome;
+                                                    }
+                                                    Err(nudge_err) => {
+                                                        if !completed_flag.load(
+                                                            std::sync::atomic::Ordering::Acquire,
+                                                        ) && stream
+                                                            .clean_output_buf
+                                                            .trim()
+                                                            .is_empty()
+                                                        {
+                                                            session.shutdown().await;
+                                                            return Err(nudge_err);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            session.shutdown().await;
+                                            Ok(outcome)
+                                        });
+                                        match run_res {
+                                            Ok(outcome) => prompt_outcome = Some(outcome),
+                                            Err(e) => acp_err = Some(e),
+                                        }
+                                    }
+                                    if let Some(guard) = lease_guard {
+                                        let tag = if acp_err.is_none() { "ok" } else { "error" };
+                                        guard.complete(tag, None, acp_err.as_deref());
                                     }
                                 }
                                 Err(e) => {
@@ -3490,32 +7215,53 @@ fn execute_workcell_actuation_with_store(
                             }
                         }
 
-                        emit_chunk(
-                            &crate::protocol::acp::AcpPreviewChunk {
-                                is_thought: false,
-                                is_tool_status: false,
-                                text: String::new(),
-                            },
-                            true,
-                        );
-                        unregister_workcell_cancel(&task_id_owned);
+                        if !primary_lease_denied {
+                            let mp = active_model_state
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or((None, None));
+                            stream.emit_chunk(
+                                &crate::protocol::acp::AcpPreviewChunk {
+                                    is_thought: false,
+                                    is_tool_status: false,
+                                    text: String::new(),
+                                },
+                                true,
+                                &cancel_flag,
+                                &completed_flag,
+                                &root_owned,
+                                &task_id_owned,
+                                &surface_owned,
+                                mp,
+                                None,
+                            );
+                        }
+                        if acp_err.is_none()
+                            && !completed_flag.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            if let Some(ref outcome) = prompt_outcome {
+                                if let Some(stop_err) = check_acp_prompt_stop_reason(
+                                    outcome,
+                                    stream.clean_output_buf.trim().is_empty(),
+                                ) {
+                                    acp_err = Some(stop_err);
+                                }
+                            }
+                        }
 
-                        if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        if !primary_lease_cancelled
+                            && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                        {
                             let final_model = active_model_state
                                 .lock()
                                 .ok()
                                 .map(|g| g.clone())
                                 .unwrap_or((None, None));
-                            for attempt in 0..3u64 {
-                                if attempt > 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        120 * attempt,
-                                    ));
-                                }
-                                let Ok(mut st) = super::store::Store::open(&root_owned) else {
-                                    continue;
-                                };
-                                if let Some(ref m_id) = final_model.0 {
+                            if let Some(ref m_id) = final_model.0 {
+                                if let Ok(st) =
+                                    super::store::Store::open_lightweight(&root_owned)
+                                {
                                     update_task_effective_model(
                                         &st.db,
                                         &task_id_owned,
@@ -3523,82 +7269,201 @@ fn execute_workcell_actuation_with_store(
                                         final_model.1.as_deref(),
                                     );
                                 }
-                                let still_open: bool = st
-                                    .db
-                                    .query_row(
-                                        "SELECT status FROM delegated_tasks WHERE task_id=?1",
-                                        params![task_id_owned],
-                                        |r| r.get::<_, String>(0),
-                                    )
-                                    .ok()
-                                    .is_some_and(|s| {
-                                        matches!(
-                                            s.as_str(),
-                                            "queued" | "running" | "waiting_consultation"
-                                        )
-                                    });
-                                if !still_open {
-                                    break;
-                                }
-                                let clean_out = clean_output_buf.trim();
-                                let clean_reason = clean_reasoning_buf.trim();
-                                let tx_res = if let Some(ref err) = acp_err {
-                                    if clean_out.is_empty() {
-                                        let msg = if clean_reason.is_empty() {
-                                            format!("ACP workcell error: {err}")
-                                        } else {
-                                            format!("ACP workcell error: {err}\n\nPartial reasoning:\n{clean_reason}")
-                                        };
-                                        st.transaction(|tx| {
-                                            fail_task_internal(tx, &task_id_owned, &msg)
-                                        })
-                                    } else {
-                                        let summary_text = format!(
-                                            "{clean_out}\n\n[ACP workcell interrupted with error: {err}]"
-                                        );
-                                        st.transaction(|tx| {
-                                            complete_task_internal(
-                                                tx,
-                                                &task_id_owned,
-                                                &summary_text,
-                                                &[],
-                                            )
-                                        })
+                            }
+                            let cur_status =
+                                read_delegated_task_status(&root_owned, &task_id_owned);
+                            if let Some(ref st_str) = cur_status {
+                                if !is_delegated_task_open_status(st_str) {
+                                    if st_str == "completed" {
+                                        record_acp_surface_outcome(&primary_agent_id, None);
                                     }
-                                } else if !clean_out.is_empty() {
-                                    st.transaction(|tx| {
-                                        complete_task_internal(
-                                            tx,
+                                    super::live::remove_workcell(&root_owned, &task_id_owned);
+                                    return;
+                                }
+                            }
+
+                            let model_pair = final_model
+                                .0
+                                .as_deref()
+                                .map(|m_id| (m_id, final_model.1.as_deref()));
+                            match resolve_acp_turn_outcome(
+                                acp_err.as_deref(),
+                                stream.clean_output_buf.trim(),
+                                stream.clean_reasoning_buf.trim(),
+                                &primary_agent_id,
+                            ) {
+                                AcpTurnResolution::Complete {
+                                    summary,
+                                    surface_err,
+                                } => {
+                                    if !primary_lease_denied {
+                                        record_acp_surface_outcome(
+                                            &primary_agent_id,
+                                            surface_err.as_deref(),
+                                        );
+                                    }
+                                    commit_terminal_workcell_status(
+                                        &root_owned,
+                                        &task_id_owned,
+                                        model_pair,
+                                        true,
+                                        &summary,
+                                    );
+                                }
+                                AcpTurnResolution::Fail { error } => {
+                                    let mut saw_capacity_or_quota_failure =
+                                        primary_lease_capacity_or_quota;
+                                    if !primary_lease_denied {
+                                        let primary_action = record_acp_surface_outcome(
+                                            &primary_agent_id,
+                                            Some(&error),
+                                        );
+                                        if is_spillover_eligible_outcome(primary_action.as_ref()) {
+                                            saw_capacity_or_quota_failure = true;
+                                        }
+                                    }
+                                    let mut tried_surfaces: Vec<String> =
+                                        vec![primary_agent_id.clone()];
+                                    if !surface_owned.eq_ignore_ascii_case(&primary_agent_id) {
+                                        tried_surfaces.push(surface_owned.clone());
+                                    }
+                                    let mut last_failed_surface = primary_agent_id.clone();
+                                    let mut last_failure_msg = error;
+                                    let mut handled = false;
+
+                                    for hop in 1..=MAX_ACP_FAILOVER_HOPS {
+                                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                            handled = true;
+                                            break;
+                                        }
+                                        let exclude_refs: Vec<&str> =
+                                            tried_surfaces.iter().map(String::as_str).collect();
+                                        let Some(fb_desc) = select_fallback_acp_surface(
+                                            &exclude_refs,
+                                            crate::fabric::now_unix_secs(),
+                                        ) else {
+                                            break;
+                                        };
+                                        let hop_reason = format!(
+                                            "ACP surface ({last_failed_surface}) failed ({}) — hop {hop}/{MAX_ACP_FAILOVER_HOPS} failover to {} ({})",
+                                            summarize_failover_cause(&last_failure_msg),
+                                            fb_desc.display_name,
+                                            fb_desc.id,
+                                        );
+                                        tried_surfaces.push(fb_desc.id.clone());
+                                        match run_honest_cli_acp_failover_hop(
+                                            &root_owned,
+                                            &workdir_owned,
                                             &task_id_owned,
-                                            clean_out,
-                                            &[],
+                                            &work_owned,
+                                            &actor_owned,
+                                            &surface_owned,
+                                            &mode_owned,
+                                            &brief_owned,
+                                            expected_owned.as_deref(),
+                                            &lease_owned,
+                                            &url,
+                                            &fb_desc,
+                                            &hop_reason,
+                                            false,
+                                            false,
+                                            std::sync::Arc::clone(&cancel_flag),
+                                            std::sync::Arc::clone(&completed_flag),
+                                            std::sync::Arc::clone(&child_pid),
+                                        ) {
+                                            AcpFailoverHopOutcome::Completed
+                                            | AcpFailoverHopOutcome::CancelledOrAlreadyTerminal => {
+                                                handled = true;
+                                                break;
+                                            }
+                                            AcpFailoverHopOutcome::StoreError {
+                                                error: store_err,
+                                            } => {
+                                                last_failure_msg = format!(
+                                                    "{last_failure_msg} (failover claim error: {store_err})"
+                                                );
+                                                break;
+                                            }
+                                            AcpFailoverHopOutcome::LeaseDenied {
+                                                error: lease_err,
+                                                capacity_or_quota,
+                                            } => {
+                                                if capacity_or_quota {
+                                                    saw_capacity_or_quota_failure = true;
+                                                }
+                                                last_failed_surface = fb_desc.id.clone();
+                                                last_failure_msg = lease_err;
+                                            }
+                                            AcpFailoverHopOutcome::Failed { error: hop_err } => {
+                                                let hop_action = record_acp_surface_outcome(
+                                                    &fb_desc.id,
+                                                    Some(&hop_err),
+                                                );
+                                                if is_spillover_eligible_outcome(
+                                                    hop_action.as_ref(),
+                                                ) {
+                                                    saw_capacity_or_quota_failure = true;
+                                                }
+                                                last_failed_surface = fb_desc.id.clone();
+                                                last_failure_msg = hop_err;
+                                            }
+                                        }
+                                    }
+
+                                    if !handled
+                                        && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        let now_u = crate::fabric::now_unix_secs();
+                                        let exclude_refs: Vec<&str> =
+                                            tried_surfaces.iter().map(String::as_str).collect();
+                                        if crate::protocol::acp::find_acp_surface(
+                                            &primary_agent_id,
                                         )
-                                    })
-                                } else if !clean_reason.is_empty() {
-                                    st.transaction(|tx| {
-                                        complete_task_internal(
-                                            tx,
+                                        .is_some()
+                                            && !confidential_owned
+                                            && saw_capacity_or_quota_failure
+                                            && select_fallback_acp_surface(&exclude_refs, now_u)
+                                                .is_none()
+                                        {
+                                            let spillover_reason = format!(
+                                                "CLI ACP exhausted/at capacity (last: {last_failed_surface}: {}) — spilled over to Gemini Browser extension (gemini_web_tasks)",
+                                                summarize_failover_cause(&last_failure_msg),
+                                            );
+                                            let spec = CliAcpBrowserSpilloverSpec {
+                                                workspace_root: root_owned.clone(),
+                                                working_directory: workdir_owned.clone(),
+                                                task_id: task_id_owned.clone(),
+                                                work: work_owned.clone(),
+                                                actor: actor_owned.clone(),
+                                                requested_surface: surface_owned.clone(),
+                                                mode: mode_owned.clone(),
+                                                brief: brief_owned.clone(),
+                                                expected_output: expected_owned.clone(),
+                                                lease_token: lease_owned.clone(),
+                                                mcp_url: url.clone(),
+                                                confidential_workspace: confidential_owned,
+                                                reason: spillover_reason,
+                                            };
+                                            if try_spillover_cli_acp_to_browser_extension(spec) {
+                                                return;
+                                            }
+                                        }
+                                        commit_terminal_workcell_status(
+                                            &root_owned,
                                             &task_id_owned,
-                                            clean_reason,
-                                            &[],
-                                        )
-                                    })
-                                } else {
-                                    let msg = "ACP workcell exited without returning output or calling personas_complete_task.";
-                                    st.transaction(|tx| {
-                                        fail_task_internal(tx, &task_id_owned, msg)
-                                    })
-                                };
-                                if tx_res.is_ok() {
-                                    super::runner::notify_workspace_wakeup(&root_owned);
-                                    break;
+                                            None,
+                                            false,
+                                            &last_failure_msg,
+                                        );
+                                    }
                                 }
                             }
                         }
                         super::live::remove_workcell(&root_owned, &task_id_owned);
                     });
                 match spawn_res {
-                    Ok(_) => {
+                    Ok(handle) => {
+                        attach_workcell_join_handle(&item.task_id, &finished_ref, handle);
                         status = "running";
                         json!({
                             "state": "acp_spawned",
@@ -3609,7 +7474,6 @@ fn execute_workcell_actuation_with_store(
                         })
                     }
                     Err(e) => {
-                        unregister_workcell_cancel(&item.task_id);
                         super::live::remove_workcell(root, &item.task_id);
                         json!({
                             "state": "acp_spawn_failed",
@@ -3688,8 +7552,24 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
     defer_until_commit: bool,
 ) -> Result<Value> {
     assert_not_blind_twin_assessment(is_blind_twin_assessment_invocation(db, invocation)?)?;
-    assert_confidential_surface_allowed(&input.surface, input.confidential_workspace)?;
     let ts = now();
+    let guard_root = workspace_root
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| workspace_root_from_conn(db));
+    let auto_selected = is_auto_workcell_surface(&input.surface);
+    let resolved_surface = if auto_selected {
+        resolve_auto_workcell_surface(
+            db,
+            work,
+            ts,
+            input.confidential_workspace,
+            input.mode.as_deref(),
+            guard_root.as_deref(),
+        )?
+    } else {
+        input.surface.clone()
+    };
+    assert_confidential_surface_allowed(&resolved_surface, input.confidential_workspace)?;
     let ttl = input
         .lease_ttl_secs
         .unwrap_or(DEFAULT_LEASE_TTL_SECS)
@@ -3697,14 +7577,15 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
     let lease_expires_at = ts + ttl;
     let (lease_token, lease_token_hash) = mint_lease_token()?;
 
-    let surface_lower = input.surface.trim().to_ascii_lowercase();
+    let surface_lower = resolved_surface.trim().to_ascii_lowercase();
     let web_target = resolve_web_surface(&surface_lower);
     let acp_id = resolve_acp_surface_id(&surface_lower);
     let canonical_surface = web_target
         .map(|t| t.surface_key())
         .or(acp_id.as_deref())
         .unwrap_or(surface_lower.as_str());
-    if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+    let fabric_reg = crate::fabric::FabricRegistry::open_default().ok();
+    if let Some(ref reg) = fabric_reg {
         let disabled = reg.is_surface_explicitly_disabled(canonical_surface)
             || (matches!(
                 canonical_surface,
@@ -3713,19 +7594,30 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         if disabled {
             return Err(failure(format!(
                 "delegated workcell surface '{}' is currently unselected in Studio Connection settings; proceed directly or use an enabled surface",
-                input.surface
+                resolved_surface
             )));
         }
     }
     // Commit-time circuit-breaker, bounded global browser concurrency, and inter-task cooldown
     // guards for Gemini Browser ACP surfaces so personas maximize parallel throughput across ALL
     // healthy lanes without tripping Google unusual-traffic / rate-limit gates.
-    if is_gemini_browser_surface(canonical_surface) || is_gemini_browser_surface(&input.surface) {
-        let guard_root = workspace_root
-            .map(std::path::Path::to_path_buf)
-            .or_else(|| workspace_root_from_conn(db));
-
-        // 1. Circuit Breaker Check
+    if is_gemini_browser_surface(canonical_surface) || is_gemini_browser_surface(&resolved_surface) {
+        // 1. Circuit Breaker Check (persistent fabric.sqlite + local JSON/in-mem)
+        let now_u = ts.max(0) as u64;
+        if let Some(ref reg) = fabric_reg {
+            if let Ok(Some(cb)) = reg.active_surface_circuit_breaker("gemini_web_tasks", now_u) {
+                let status_detail = if cb.requires_manual_reset && cb.reset_at_unix <= now_u {
+                    "manual reset required".to_owned()
+                } else {
+                    let remaining = cb.reset_at_unix.saturating_sub(now_u).max(1);
+                    format!("{remaining}s left, manual_reset={}", cb.requires_manual_reset)
+                };
+                return Err(failure(format!(
+                    "Gemini Browser ACP is paused in cooldown ({status_detail}) due to: {}. Do not retry browser surfaces yet — use direct workspace tools, Local LLM/Colab, or installed CLI ACP (antigravity, gemini_cli, opencode).",
+                    cb.reason
+                )));
+            }
+        }
         if let Some(ref root_dir) = guard_root {
             if let Some((until, reason)) =
                 super::mcp_gateway::browser_circuit_breaker_state(root_dir)
@@ -3736,46 +7628,118 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
                 )));
             }
         }
+        if let Some(ref reg) = fabric_reg {
+            if let Ok(budget) = reg.browser_budget_snapshot(now_u) {
+                if let Some(until) = budget.breaker_until_unix {
+                    let status_detail = if until <= now_u {
+                        "manual reset required".to_owned()
+                    } else {
+                        format!("{}s left", until.saturating_sub(now_u).max(1))
+                    };
+                    let reason = budget
+                        .breaker_reason
+                        .as_deref()
+                        .unwrap_or("safety circuit breaker active");
+                    return Err(failure(format!(
+                        "Gemini Browser ACP is paused in cooldown ({status_detail}) due to: {reason}. Do not retry browser surfaces yet — use direct workspace tools, Local LLM/Colab, or installed CLI ACP (antigravity, gemini_cli, opencode)."
+                    )));
+                }
+                if budget.hourly_used >= budget.hourly_cap {
+                    let rem = budget
+                        .next_budget_slot_unix
+                        .unwrap_or(now_u.saturating_add(60))
+                        .saturating_sub(now_u)
+                        .max(1);
+                    return Err(failure(format!(
+                        "Gemini Browser ACP hourly budget reached ({}/{} tasks in the past hour; next slot in {rem}s) to prevent Google unusual-traffic triggers. Use direct workspace tools, Local LLM/Colab, or installed CLI ACP (antigravity, gemini_cli, opencode).",
+                        budget.hourly_used, budget.hourly_cap
+                    )));
+                }
+                if budget.daily_used >= budget.daily_cap {
+                    let rem = budget
+                        .next_budget_slot_unix
+                        .unwrap_or(now_u.saturating_add(600))
+                        .saturating_sub(now_u)
+                        .max(1);
+                    return Err(failure(format!(
+                        "Gemini Browser ACP daily budget reached ({}/{} tasks in the past 24 hours; next slot in {rem}s) to prevent Google unusual-traffic triggers. Use direct workspace tools, Local LLM/Colab, or installed CLI ACP (antigravity, gemini_cli, opencode).",
+                        budget.daily_used, budget.daily_cap
+                    )));
+                }
+                if let Some(until) = budget.next_allowed_unix {
+                    if until > now_u {
+                        let rem = until.saturating_sub(now_u).max(1);
+                        return Err(failure(format!(
+                            "Gemini Browser ACP inter-task cooldown active ({rem}s remaining) to avoid unusual-traffic triggers. Use direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode), or retry after cooldown."
+                        )));
+                    }
+                }
+            }
+        }
 
-        // 2. Global Bounded Browser Concurrency (AI_PERSONAS_BROWSER_MAX_CONCURRENCY, default 1, clamped 1..=3)
+        // 2. Global Bounded Browser Concurrency (hard-locked to 1 reusable tab)
         let has_exec_cols = store::Store::delegated_tasks_has_execution_columns(db);
         let active_sql = if has_exec_cols {
-            "SELECT task_id, work, actor, surface FROM delegated_tasks
+            "SELECT task_id, work, actor, surface, execution_surface, execution_transport FROM delegated_tasks
              WHERE status IN ('queued','running','waiting_consultation')
                AND lease_expires_at >= ?1
                AND COALESCE(execution_transport, '') != 'cli_acp_failover'
              ORDER BY created ASC"
         } else {
-            "SELECT task_id, work, actor, surface FROM delegated_tasks
+            "SELECT task_id, work, actor, surface, NULL, NULL FROM delegated_tasks
              WHERE status IN ('queued','running','waiting_consultation')
                AND lease_expires_at >= ?1
              ORDER BY created ASC"
         };
         let mut occ_stmt = db.prepare(active_sql)?;
-        let active_rows: Vec<(String, String, String, String)> = occ_stmt
+        let active_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = occ_stmt
             .query_map(params![ts], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let active_gemini_rows: Vec<(String, String, String, String)> = active_rows
             .into_iter()
-            .filter(|(_, _, _, surf)| is_gemini_browser_surface(surf))
+            .filter(|(_, _, _, surf, exec_surf, exec_tr)| {
+                row_occupies_gemini_browser_tab(
+                    surf,
+                    exec_surf.as_deref(),
+                    exec_tr.as_deref(),
+                )
+            })
+            .map(|(tid, w, act, surf, exec_surf, _)| {
+                let effective_surf = exec_surf
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_gemini_browser_surface(s))
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(surf);
+                (tid, w, act, effective_surf)
+            })
             .collect();
 
-        let max_conc = super::mcp_gateway::browser_max_concurrency();
+        let max_conc = super::mcp_gateway::browser_max_concurrency().min(1);
         if active_gemini_rows.len() >= max_conc {
             let holders = active_gemini_rows
                 .iter()
                 .map(|(tid, _, _, surf)| format!("{tid} on {surf}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let slot_label = if max_conc == 1 {
-                "single reusable tab"
-            } else {
-                "bounded reusable tab pool"
-            };
             return Err(failure(format!(
-                "Gemini Browser ACP runs at most {max_conc} browser session at a time ({slot_label}; currently active: {holders}) to prevent unusual-traffic triggers. Maximize parallel throughput with direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode) instead."
+                "Gemini Browser ACP runs at most {max_conc} browser session at a time (single reusable tab; currently active: {holders}) to prevent unusual-traffic triggers. Maximize parallel throughput with direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode) instead."
             )));
         }
 
@@ -3794,26 +7758,15 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             }
         }
 
-        // 3. Inter-Task Cooldown & Concurrent Slot Launch Spacing
+        // 3. Inter-Task Cooldown (tier-synced 45s Pro/Ultra or 60s Standard + 0..=30s jitter; 0 allowed only in #[cfg(test)])
         if let Some(ref root_dir) = guard_root {
-            let cooldown_secs = browser_inter_task_cooldown_secs();
-            if active_gemini_rows.is_empty() {
+            let cooldown_secs = browser_inter_task_cooldown_secs_in(fabric_reg.as_ref());
+            if active_gemini_rows.is_empty() && cooldown_secs > 0 {
                 let rem =
                     super::mcp_gateway::browser_cooldown_remaining_secs(root_dir, cooldown_secs);
                 if rem > 0 {
                     return Err(failure(format!(
                         "Gemini Browser ACP inter-task cooldown active ({rem}s remaining) to avoid unusual-traffic triggers. Use direct workspace tools or an installed CLI ACP surface (antigravity, gemini_cli, opencode), or retry after cooldown."
-                    )));
-                }
-            } else if max_conc > 1 && cooldown_secs > 0 {
-                let min_launch_spacing_secs = cooldown_secs.min(8);
-                let rem = super::mcp_gateway::browser_cooldown_remaining_secs(
-                    root_dir,
-                    min_launch_spacing_secs,
-                );
-                if rem > 0 {
-                    return Err(failure(format!(
-                        "Gemini Browser ACP launch spacing active ({rem}s remaining between concurrent tabs) to avoid unusual-traffic triggers. Use direct workspace tools or an installed CLI ACP surface, or retry in a few seconds."
                     )));
                 }
             }
@@ -3836,13 +7789,13 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            crate::fabric::FabricRegistry::open_default()
-                .ok()
+            fabric_reg
+                .as_ref()
                 .and_then(|reg| reg.preferred_surface_model(canonical_surface))
         });
 
     let brief_payload = json!({
-        "surface": input.surface,
+        "surface": resolved_surface,
         "mode": effective_mode,
         "model": effective_model,
         "title": input.title,
@@ -3870,7 +7823,7 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             work,
             actor,
             invocation,
-            input.surface,
+            resolved_surface,
             brief_digest,
             lease_token_hash,
             lease_expires_at,
@@ -3915,7 +7868,8 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             task_id: task_id.clone(),
             work: work.to_owned(),
             actor: actor.to_owned(),
-            surface: input.surface.clone(),
+            surface: resolved_surface.clone(),
+            confidential_workspace: input.confidential_workspace,
             effective_mode: effective_mode.clone(),
             effective_model: effective_model.clone(),
             title: input.title.clone(),
@@ -3939,7 +7893,7 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             );
             launch_outcome = json!({
                 "state": "staged_pending_commit",
-                "surface": input.surface,
+                "surface": resolved_surface,
                 "mode": effective_mode,
                 "model": effective_model,
                 "companion_url": companion_url_out,
@@ -3955,9 +7909,9 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "task_id": task_id,
-        "surface": input.surface,
+        "surface": resolved_surface,
         "mode": effective_mode,
         "model": effective_model,
         "status": status,
@@ -3968,7 +7922,14 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
         "mcp_url": mcp_url_out,
         "companion_url": companion_url_out,
         "launch": launch_outcome,
-    }))
+    });
+    if auto_selected {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("auto_selected".to_owned(), json!(true));
+            obj.insert("requested_surface".to_owned(), json!(input.surface));
+        }
+    }
+    Ok(out)
 }
 
 pub fn answer_consultation_conn(
@@ -4309,6 +8270,11 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
 }
 
 #[cfg(test)]
+pub(crate) fn test_env_lock() -> &'static std::sync::Mutex<()> {
+    crate::fabric::test_env_lock()
+}
+
+#[cfg(test)]
 mod custom_acp_surface_tests {
     use super::*;
 
@@ -4322,16 +8288,24 @@ mod custom_acp_surface_tests {
             crate::protocol::acp::AcpTransport::StdioAcp,
         );
         custom_stdio.installed = true;
-        let mut custom_non_stdio = crate::protocol::acp::AcpAgentDescriptor::custom(
+        let mut custom_codex_app = crate::protocol::acp::AcpAgentDescriptor::custom(
             "custom_codex_app",
             "Custom Codex App",
             "codex",
             vec!["app-server".to_owned()],
             crate::protocol::acp::AcpTransport::CodexAppServer,
         );
-        custom_non_stdio.installed = true;
+        custom_codex_app.installed = true;
+        let mut custom_claude_headless = crate::protocol::acp::AcpAgentDescriptor::custom(
+            "custom_claude_headless",
+            "Custom Claude Headless",
+            "claude",
+            vec!["-p".to_owned()],
+            crate::protocol::acp::AcpTransport::ClaudeHeadless,
+        );
+        custom_claude_headless.installed = true;
 
-        let descriptors = vec![custom_stdio, custom_non_stdio];
+        let descriptors = vec![custom_stdio, custom_codex_app, custom_claude_headless];
         assert_eq!(
             resolve_acp_surface_id_in("claude_code", &descriptors).as_deref(),
             Some("claude")
@@ -4345,7 +8319,11 @@ mod custom_acp_surface_tests {
             Some("goose_acp")
         );
         assert_eq!(
-            resolve_acp_surface_id_in("custom_codex_app", &descriptors),
+            resolve_acp_surface_id_in("custom_codex_app", &descriptors).as_deref(),
+            Some("custom_codex_app")
+        );
+        assert_eq!(
+            resolve_acp_surface_id_in("custom_claude_headless", &descriptors),
             None
         );
         assert_eq!(resolve_acp_surface_id_in("unknown_surface", &descriptors), None);
@@ -4362,6 +8340,12 @@ mod custom_acp_surface_tests {
             std::env::set_var(key, val);
             Self { key, prev }
         }
+
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
     }
 
     impl Drop for ScopedEnvVar {
@@ -4376,11 +8360,13 @@ mod custom_acp_surface_tests {
 
     #[test]
     fn gemini_browser_global_single_lane_concurrency_cooldown_and_circuit_breaker() {
-        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let _env_guard = ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_iso = ScopedEnvVar::set(
+            "AI_PERSONAS_FABRIC_DB",
+            &fabric_db.to_string_lossy(),
+        );
         let _cooldown_zero = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
 
         assert!(is_gemini_browser_surface("gemini_web_tasks"));
@@ -4393,7 +8379,6 @@ mod custom_acp_surface_tests {
         assert!(!is_gemini_browser_surface("gemini_cli"));
         assert!(!is_gemini_browser_surface("claude_web"));
 
-        let tmp = tempfile::tempdir().expect("tempdir");
         let state_dir = tmp.path().join("state");
         let workdir = tmp.path().join("workspace");
         std::fs::create_dir_all(&state_dir).expect("state_dir");
@@ -4561,6 +8546,2076 @@ mod custom_acp_surface_tests {
         );
         crate::neural::mcp_gateway::clear_browser_circuit_breaker(&state_dir);
 
+        // 6. Verify 6/hr browser budget enforcement in fabric.sqlite
+        {
+            let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+            let now_u = crate::fabric::now_unix_secs();
+            for i in 0..6 {
+                reg.record_browser_dispatch(&format!("wc_budget_{i}"), now_u.saturating_sub(120 + i))
+                    .expect("record dispatch");
+            }
+            let budget_err = dispatch_task_conn_with_root_and_workdir_deferred(
+                &store.db,
+                "w_conc",
+                "maya",
+                "inv_c1",
+                &make_input("gemini_web_tasks", "task"),
+                Some(&state_dir),
+                Some(&workdir),
+                true,
+            )
+            .expect_err("6/hr browser budget should block 7th dispatch")
+            .to_string();
+            assert!(
+                budget_err.contains("hourly budget"),
+                "expected hourly budget error, got: {budget_err}"
+            );
+        }
+
         discard_staged_workcell_effects("inv_c1");
+    }
+
+    fn make_installed_stdio_desc(id: &str, custom: bool) -> crate::protocol::acp::AcpAgentDescriptor {
+        crate::protocol::acp::AcpAgentDescriptor {
+            id: id.to_owned(),
+            display_name: format!("Test {id}"),
+            transport: crate::protocol::acp::AcpTransport::StdioAcp,
+            bin: id.to_owned(),
+            args: vec!["acp".to_owned()],
+            resolved_path: Some(std::path::PathBuf::from(format!("/usr/bin/{id}"))),
+            installed: true,
+            custom,
+            env_passthrough: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn select_fallback_acp_surface_excludes_tried_disabled_and_unhealthy_and_ranks_headroom() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open fabric");
+        let now_u = crate::fabric::now_unix_secs();
+
+        let mut codex_app_desc = make_installed_stdio_desc("codex", false);
+        codex_app_desc.transport = crate::protocol::acp::AcpTransport::CodexAppServer;
+
+        let installed = vec![
+            make_installed_stdio_desc("antigravity", false),
+            make_installed_stdio_desc("opencode", false),
+            make_installed_stdio_desc("gemini_cli", false),
+            codex_app_desc,
+            make_installed_stdio_desc("goose_acp", true),
+        ];
+
+        // Mark antigravity rate-limited (unroutable) and gemini_cli explicitly disabled.
+        record_acp_surface_outcome_in(
+            &reg,
+            "antigravity",
+            Some("HTTP 429 RESOURCE_EXHAUSTED"),
+            now_u,
+        );
+        reg.set_surface_enabled("gemini_cli", false)
+            .expect("disable gemini_cli");
+
+        // Mark opencode healthy with lower headroom (0.5) and codex (CodexAppServer) healthy with headroom 1.0.
+        record_acp_surface_outcome_in(&reg, "opencode", Some("transient stall"), now_u);
+        record_acp_surface_outcome_in(&reg, "codex", None, now_u);
+        // Also seed goose_acp as degraded (0.5).
+        record_acp_surface_outcome_in(&reg, "goose_acp", Some("transient stall"), now_u);
+
+        // With empty exclude: antigravity is rate-limited, gemini_cli is disabled, codex (CodexAppServer) has headroom 1.0 > opencode 0.5 / goose_acp 0.5.
+        let pick1 = select_fallback_acp_surface_in(&installed, Some(&reg), &[], now_u)
+            .expect("should pick healthy codex");
+        assert_eq!(pick1.id, "codex");
+
+        // Exclude codex via canonical alias "codex_acp" -> should pick opencode (tiebreak rank before custom goose_acp).
+        let pick2 = select_fallback_acp_surface_in(&installed, Some(&reg), &["codex_acp"], now_u)
+            .expect("should pick opencode");
+        assert_eq!(pick2.id, "opencode");
+
+        // Trip abuse circuit breaker on opencode -> should skip opencode and pick custom goose_acp.
+        reg.record_surface_abuse_breaker("opencode", None, "unusual traffic detected")
+            .expect("trip breaker on opencode");
+        let pick3 = select_fallback_acp_surface_in(&installed, Some(&reg), &["codex"], now_u)
+            .expect("should skip circuit-broken opencode and pick goose_acp");
+        assert_eq!(pick3.id, "goose_acp");
+
+        // Exclude all remaining healthy -> None.
+        assert!(select_fallback_acp_surface_in(
+            &installed,
+            Some(&reg),
+            &["codex", "opencode", "goose_acp"],
+            now_u,
+        )
+        .is_none());
+
+        // Once antigravity's 180s cooldown expires, antigravity becomes routable again.
+        let pick_after_cooldown = select_fallback_acp_surface_in(
+            &installed,
+            Some(&reg),
+            &["codex", "opencode", "goose_acp"],
+            now_u + 200,
+        )
+        .expect("antigravity routable after 180s cooldown");
+        assert_eq!(pick_after_cooldown.id, "antigravity");
+    }
+
+    #[test]
+    fn record_acp_surface_outcome_updates_fabric_sqlite_health_states() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open fabric");
+        let now_u = crate::fabric::now_unix_secs();
+
+        // 1. 429 -> RateLimited with >=180s cooldown.
+        record_acp_surface_outcome_in(
+            &reg,
+            "antigravity",
+            Some("ACP RPC error: 429 provider.quota retry loop"),
+            now_u,
+        );
+        let wins = reg.list_quota_windows().expect("windows");
+        assert_eq!(wins.len(), 1);
+        match wins[0].health {
+            crate::fabric::PoolHealthState::RateLimited { retry_after_unix } => {
+                assert!(retry_after_unix >= now_u + 180);
+                assert!(!wins[0].health.is_routable_at(now_u + 60));
+                assert!(wins[0].health.is_routable_at(retry_after_unix));
+            }
+            ref other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        // 2. camelCase usageLimitExceeded + explicit resets_at=<unix> -> Exhausted.
+        let explicit_reset = now_u + 3600;
+        record_acp_surface_outcome_in(
+            &reg,
+            "antigravity",
+            Some(&format!(
+                "codex error: usageLimitExceeded resets_at={explicit_reset}"
+            )),
+            now_u,
+        );
+        let wins = reg.list_quota_windows().expect("windows");
+        match wins[0].health {
+            crate::fabric::PoolHealthState::Exhausted { reset_at_unix } => {
+                assert!(reset_at_unix >= explicit_reset);
+            }
+            ref other => panic!("expected Exhausted, got {other:?}"),
+        }
+
+        // 3. Success -> Healthy with headroom 1.0.
+        record_acp_surface_outcome_in(&reg, "antigravity", None, now_u);
+        let wins = reg.list_quota_windows().expect("windows");
+        assert_eq!(wins[0].health, crate::fabric::PoolHealthState::Healthy);
+        assert!((wins[0].headroom - 1.0).abs() < f64::EPSILON);
+
+        // 4. Auth error on healthy surface -> Unauthenticated.
+        record_acp_surface_outcome_in(
+            &reg,
+            "antigravity",
+            Some("Authentication required: invalid API key (401)"),
+            now_u,
+        );
+        let wins = reg.list_quota_windows().expect("windows");
+        assert_eq!(wins[0].health, crate::fabric::PoolHealthState::Unauthenticated);
+        assert!(!wins[0].health.is_routable_at(now_u + 10_000));
+
+        // 5. Abuse signal trips persistent 6h-24h manual-reset circuit breaker.
+        record_acp_surface_outcome_in(
+            &reg,
+            "antigravity",
+            Some("Our systems detected unusual traffic from your network"),
+            now_u,
+        );
+        let cb = reg
+            .active_surface_circuit_breaker("antigravity", now_u)
+            .expect("query cb")
+            .expect("abuse breaker must trip");
+        assert!(cb.requires_manual_reset);
+        assert!(cb.reset_at_unix >= now_u + 21_600);
+    }
+
+    #[test]
+    fn reasoning_only_exit_and_bad_stop_reason_never_mark_task_completed() {
+        // 1. stopReason checks.
+        let make_outcome = |res: Value| crate::protocol::acp::AcpPromptOutcome {
+            session_id: "s1".to_owned(),
+            result: res,
+            notifications: Vec::new(),
+            resolved_model: None,
+            resolved_model_name: None,
+            available_models: Vec::new(),
+        };
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "cancelled"})), false).is_some());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stop_reason": "refusal"})), false).is_some());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "error"})), false).is_some());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "max_tokens"})), true).is_some());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "max_tokens"})), false).is_none());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "max_turn_requests"})), true).is_some());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "max_turn_requests"})), false).is_none());
+        assert!(check_acp_prompt_stop_reason(&make_outcome(json!({"stopReason": "end_turn"})), true).is_none());
+
+        // 2. Reasoning-only exit resolves to Fail (NEVER Complete).
+        let res = resolve_acp_turn_outcome(
+            None,
+            "   ",
+            "I should first check the workspace files before calling a tool...",
+            "antigravity",
+        );
+        let fail_err = match res {
+            AcpTurnResolution::Fail { error } => error,
+            AcpTurnResolution::Complete { summary, .. } => {
+                panic!("reasoning-only output must NEVER resolve to Complete, got: {summary}");
+            }
+        };
+        assert!(
+            fail_err.contains("reasoning only"),
+            "expected reasoning-only failure explanation, got: {fail_err}"
+        );
+
+        // 3. Persisting failed workcells marks DB status 'failed' and wires homeostasis friction.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_reason" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_r1', 'w_reason', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let make_input = || WorkcellDispatchInput {
+            surface: "antigravity".to_owned(),
+            title: Some("Reasoning-only test".to_owned()),
+            brief: "Analyze repo".to_owned(),
+            expected_output: None,
+            lease_ttl_secs: Some(600),
+            confidential_workspace: false,
+            mode: Some("task".to_owned()),
+            model: None,
+            parent_task_id: None,
+        };
+
+        for _ in 0..3 {
+            let receipt = store
+                .transaction(|tx| dispatch_task(tx, "w_reason", "maya", "inv_r1", None, &make_input()))
+                .expect("dispatch_task");
+            store
+                .transaction(|tx| fail_task_internal(tx, &receipt.task_id, &fail_err))
+                .expect("fail_task_internal");
+            let status: String = store
+                .db
+                .query_row(
+                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                    params![receipt.task_id],
+                    |r| r.get(0),
+                )
+                .expect("query status");
+            assert_eq!(status, "failed");
+        }
+
+        // 3 workcell failures on 'antigravity' for actor 'maya' must persist 1 homeostasis proposal.
+        let proposals = crate::neural::homeostasis::list_proposals(&store.db, Some("w_reason"))
+            .expect("list_proposals");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(
+            proposals[0].trigger_kind,
+            crate::neural::homeostasis::FrictionKind::WorkcellFailure
+        );
+        assert_eq!(proposals[0].source_organ, "antigravity");
+    }
+
+    #[test]
+    fn browser_routing_prefers_connected_extension_over_unsigned_in_cdp() {
+        assert!(should_prefer_browser_extension_over_cdp("extension", false, None));
+        assert!(should_prefer_browser_extension_over_cdp("extension", true, None));
+        assert!(!should_prefer_browser_extension_over_cdp("cdp", true, None));
+        assert!(!should_prefer_browser_extension_over_cdp("cdp", false, None));
+        assert!(!should_prefer_browser_extension_over_cdp("", false, None));
+        assert!(!should_prefer_browser_extension_over_cdp("auto", false, None));
+        let signin_tabs =
+            r#"[{"type":"page","url":"https://accounts.google.com/v3/signin/identifier"}]"#;
+        assert!(should_prefer_browser_extension_over_cdp(
+            "",
+            true,
+            Some(signin_tabs)
+        ));
+        let signed_in_tabs = r#"[{"type":"page","url":"https://gemini.google.com/app"}]"#;
+        // Extension-first default: when connected, prefer the MV3 extension over CDP
+        // unless explicitly overridden via `AI_PERSONAS_BROWSER_TRANSPORT=cdp`.
+        assert!(should_prefer_browser_extension_over_cdp(
+            "",
+            true,
+            Some(signed_in_tabs)
+        ));
+        assert!(should_prefer_browser_extension_over_cdp(
+            "auto",
+            true,
+            Some(signed_in_tabs)
+        ));
+    }
+
+    #[test]
+    fn commit_terminal_workcell_status_does_not_overwrite_model_on_terminal_task() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_iso = ScopedEnvVar::set(
+            "AI_PERSONAS_FABRIC_DB",
+            &fabric_db.to_string_lossy(),
+        );
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_guard" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_g1', 'w_guard', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let receipt = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_guard",
+                    "maya",
+                    "inv_g1",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "antigravity".to_owned(),
+                        title: Some("Model guard test".to_owned()),
+                        brief: "Guard effective_model on terminal tasks".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: Some("gemini-2.5-pro".to_owned()),
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch_task");
+        update_task_effective_model(
+            &store.db,
+            &receipt.task_id,
+            "gemini-2.5-pro",
+            Some("Gemini 2.5 Pro"),
+        );
+        store
+            .transaction(|tx| complete_task_internal(tx, &receipt.task_id, "Completed cleanly", &[]))
+            .expect("complete_task_internal");
+        assert_eq!(
+            read_delegated_task_status(&state_dir, &receipt.task_id).as_deref(),
+            Some("completed")
+        );
+        assert!(read_delegated_task_status(&state_dir, "wc_nonexistent").is_none());
+
+        assert!(commit_terminal_workcell_status(
+            &state_dir,
+            &receipt.task_id,
+            Some(("wrong-model", Some("Wrong Model"))),
+            false,
+            "stale failure",
+        ));
+        let (eff_model, eff_name): (Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT effective_model, effective_model_name FROM delegated_tasks WHERE task_id=?1",
+                params![receipt.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query effective_model");
+        assert_eq!(eff_model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(eff_name.as_deref(), Some("Gemini 2.5 Pro"));
+    }
+
+    #[test]
+    fn reconcile_delegated_tasks_scoped_and_shutdown_active_workcells_settle_orphans_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_rec" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_rec', 'w_rec', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let mk = |surf: &str| WorkcellDispatchInput {
+            surface: surf.to_owned(),
+            title: Some(format!("Task {surf}")),
+            brief: "Test reconciliation".to_owned(),
+            expected_output: None,
+            lease_ttl_secs: Some(600),
+            confidential_workspace: false,
+            mode: Some("task".to_owned()),
+            model: None,
+            parent_task_id: None,
+        };
+
+        let orphan_acp = store
+            .transaction(|tx| dispatch_task(tx, "w_rec", "maya", "inv_rec", None, &mk("antigravity")))
+            .expect("dispatch orphan_acp");
+        let live_acp = store
+            .transaction(|tx| dispatch_task(tx, "w_rec", "maya", "inv_rec", None, &mk("antigravity")))
+            .expect("dispatch live_acp");
+        let ext_browser = store
+            .transaction(|tx| dispatch_task(tx, "w_rec", "maya", "inv_rec", None, &mk("gemini_web_tasks")))
+            .expect("dispatch ext_browser");
+
+        update_task_execution_provenance(&store.db, &orphan_acp.task_id, Some("antigravity"), Some("stdio_acp"), None);
+        update_task_execution_provenance(&store.db, &live_acp.task_id, Some("antigravity"), Some("stdio_acp"), None);
+        update_task_execution_provenance(&store.db, &ext_browser.task_id, Some("gemini_web_tasks"), Some("chrome_extension"), None);
+
+        // Register `live_acp` as actively running in this process.
+        let reg = register_active_workcell(&state_dir, &live_acp.task_id, "w_rec", "maya", true);
+        let cancel_seen = std::sync::Arc::clone(&reg.cancel_flag);
+        let finished_ref = std::sync::Arc::clone(&reg.finished);
+        let worker_guard = reg.guard;
+        let handle = std::thread::spawn(move || {
+            let _g = worker_guard;
+            while !cancel_seen.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        attach_workcell_join_handle(&live_acp.task_id, &finished_ref, handle);
+        assert!(has_active_in_process_workcells(&state_dir));
+
+        let reconciled = store
+            .transaction(|tx| reconcile_delegated_tasks_scoped(tx, Some("w_rec"), Some("maya")))
+            .expect("reconcile_delegated_tasks_scoped");
+        assert_eq!(reconciled, vec![orphan_acp.task_id.clone()]);
+
+        let status_of = |db: &Connection, tid: &str| -> String {
+            db.query_row(
+                "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .expect("query status")
+        };
+        assert_eq!(status_of(&store.db, &orphan_acp.task_id), "uncertain");
+        assert_eq!(status_of(&store.db, &live_acp.task_id), "running");
+        assert_eq!(status_of(&store.db, &ext_browser.task_id), "running");
+
+        // Graceful shutdown cancels `live_acp` with zero homeostasis friction and leaves `ext_browser` intact.
+        let stopped = shutdown_active_workcells(Some(&mut store), &state_dir, "test shutdown");
+        assert_eq!(stopped, 1);
+        assert!(!has_active_in_process_workcells(&state_dir));
+        assert_eq!(status_of(&store.db, &live_acp.task_id), "cancelled");
+        assert_eq!(status_of(&store.db, &ext_browser.task_id), "running");
+        let proposals = crate::neural::homeostasis::list_proposals(&store.db, Some("w_rec"))
+            .expect("list_proposals");
+        assert!(proposals.is_empty(), "shutdown cancel must record zero homeostasis friction");
+    }
+
+    fn write_connected_browser_bridge(state_dir: &std::path::Path) {
+        let agents_dir = state_dir.join(".agents");
+        std::fs::create_dir_all(&agents_dir).expect("create .agents");
+        let payload = json!({
+            "connected": true,
+            "bridge_id": "test-bridge",
+            "browser": "chrome",
+            "extension_version": "1.0.0",
+            "active_gemini_tabs": 1,
+            "detected_model": "Gemini 2.5 Pro",
+            "last_heartbeat_unix": now(),
+            "active_sessions": [],
+        });
+        let bytes = serde_json::to_vec_pretty(&payload).expect("serialize bridge status");
+        std::fs::write(agents_dir.join("browser_bridge_status.json"), bytes)
+            .expect("write browser_bridge_status.json");
+    }
+
+    fn enroll_test_workcell_pool(
+        reg: &crate::fabric::FabricRegistry,
+        kind: crate::fabric::PoolSurfaceKind,
+        account: &str,
+        label: &str,
+        plan_slug: Option<&str>,
+        monthly_list_usd: Option<f64>,
+        now_u: u64,
+    ) {
+        let pool_id =
+            crate::fabric::QuotaPoolId::new(kind.vendor_slug(), kind.surface_slug(), account);
+        let pool = crate::fabric::EnrolledPool {
+            pool_id: pool_id.clone(),
+            vendor: kind.vendor_slug().to_owned(),
+            surface: kind.surface_slug().to_owned(),
+            role: kind.constitutional_role(),
+            label: label.to_owned(),
+            account_hint: account.to_owned(),
+            endpoint: None,
+            default_model: None,
+            plan_slug: plan_slug.map(ToOwned::to_owned),
+            monthly_list_usd,
+            included_units: None,
+            enabled: true,
+            updated_unix: now_u,
+        };
+        reg.upsert_pool(&pool).expect("upsert_pool");
+        let win = crate::fabric::QuotaWindow {
+            pool_id,
+            window_name: kind.surface_slug().to_owned(),
+            headroom: 1.0,
+            remaining_units: None,
+            total_units: None,
+            reset_at_unix: None,
+            server_clock_skew_secs: 0,
+            health: crate::fabric::PoolHealthState::Healthy,
+            queue_depth: 0,
+            ewma_latency_ms: 1500.0,
+            marginal_usd: 0.0,
+            updated_unix: now_u,
+        };
+        reg.upsert_quota_window(&win).expect("upsert_quota_window");
+    }
+
+    #[test]
+    fn auto_workcell_surface_resolves_idle_surface_and_blocks_confidential() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_iso =
+            ScopedEnvVar::set("AI_PERSONAS_FABRIC_DB", &fabric_db.to_string_lossy());
+        let _cooldown_zero = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+        let _strategy_unset = ScopedEnvVar::unset("AI_PERSONAS_ROUTING_STRATEGY");
+
+        assert!(is_auto_workcell_surface("auto"));
+        assert!(is_auto_workcell_surface(" AUTO "));
+        assert!(is_auto_workcell_surface("best"));
+        assert!(is_auto_workcell_surface("Best"));
+        assert!(!is_auto_workcell_surface("antigravity"));
+
+        let state_dir = tmp.path().join("state");
+        let workdir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        write_connected_browser_bridge(&state_dir);
+
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let workdir_str = workdir.to_string_lossy().into_owned();
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str, "confidential_workspace": false }),
+                None,
+            )?;
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_auto" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_auto', 'w_auto', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+        let now_u = crate::fabric::now_unix_secs();
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            "acct-a",
+            "Antigravity",
+            None,
+            None,
+            now_u,
+        );
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::GeminiCli,
+            "acct-b",
+            "Gemini CLI",
+            None,
+            None,
+            now_u,
+        );
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+            "acct-c",
+            "Gemini Browser",
+            None,
+            None,
+            now_u,
+        );
+
+        let installed = vec![
+            make_installed_stdio_desc("antigravity", false),
+            make_installed_stdio_desc("gemini_cli", false),
+        ];
+        let ts = now();
+
+        // 1. Both CLI ACP surfaces idle -> resolves to an installed CLI ACP surface.
+        let pick1 = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_auto",
+            ts,
+            false,
+            Some("task"),
+            Some(&state_dir),
+            &installed,
+            Some(&reg),
+        )
+        .expect("auto surface should pick an idle CLI ACP surface");
+        assert!(
+            pick1 == "antigravity" || pick1 == "gemini_cli",
+            "expected antigravity or gemini_cli, got {pick1}"
+        );
+
+        // 2. Occupy pick1 in `w_auto` -> auto resolves to the OTHER idle surface.
+        let occ_input = WorkcellDispatchInput {
+            surface: pick1.clone(),
+            title: Some("Occupy pick1".to_owned()),
+            brief: "Running slice on pick1".to_owned(),
+            expected_output: None,
+            lease_ttl_secs: Some(600),
+            confidential_workspace: false,
+            mode: Some("task".to_owned()),
+            model: None,
+            parent_task_id: None,
+        };
+        let _occ = store
+            .transaction(|tx| dispatch_task(tx, "w_auto", "maya", "inv_auto", None, &occ_input))
+            .expect("occupy pick1");
+
+        let pick2 = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_auto",
+            ts,
+            false,
+            Some("task"),
+            Some(&state_dir),
+            &installed,
+            Some(&reg),
+        )
+        .expect("auto surface should spread to another idle surface");
+        assert_ne!(
+            pick2, pick1,
+            "auto resolution must spread away from surface already occupied in work"
+        );
+
+        // 3. No installed CLI ACP -> resolves to live/idle Chrome extension mapped by mode.
+        let browser_chat = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_auto",
+            ts,
+            false,
+            Some("chat"),
+            Some(&state_dir),
+            &[],
+            Some(&reg),
+        )
+        .expect("auto surface should fall back to live/idle Gemini Browser extension");
+        assert_eq!(browser_chat, "gemini_web_chat");
+
+        // 4. Confidential workspace must strictly reject ConsumerPlan CLI ACP and browser surfaces.
+        let conf_err = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_auto",
+            ts,
+            true,
+            Some("task"),
+            Some(&state_dir),
+            &installed,
+            Some(&reg),
+        )
+        .expect_err("confidential workspace must block ConsumerPlan auto selection")
+        .to_string();
+        assert!(
+            conf_err.to_ascii_lowercase().contains("confidential"),
+            "expected confidential rejection error, got: {conf_err}"
+        );
+
+        // 5. End-to-end `dispatch_task_conn_with_root_and_workdir_deferred` with `surface: "auto"`.
+        let conf_dispatch_err = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_auto",
+            "maya",
+            "inv_auto",
+            &WorkcellDispatchInput {
+                surface: "auto".to_owned(),
+                title: Some("Confidential auto".to_owned()),
+                brief: "Should be blocked".to_owned(),
+                expected_output: None,
+                lease_ttl_secs: Some(600),
+                confidential_workspace: true,
+                mode: Some("task".to_owned()),
+                model: None,
+                parent_task_id: None,
+            },
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        );
+        assert!(
+            conf_dispatch_err.is_err(),
+            "surface='auto' must fail closed in confidential_workspace"
+        );
+
+        let auto_res = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_auto",
+            "maya",
+            "inv_auto",
+            &WorkcellDispatchInput {
+                surface: "auto".to_owned(),
+                title: Some("Auto dispatch".to_owned()),
+                brief: "Select idle workcell automatically".to_owned(),
+                expected_output: None,
+                lease_ttl_secs: Some(600),
+                confidential_workspace: false,
+                mode: Some("task".to_owned()),
+                model: None,
+                parent_task_id: None,
+            },
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        )
+        .expect("non-confidential surface='auto' dispatch should succeed with live browser bridge");
+        assert_eq!(auto_res["auto_selected"], json!(true));
+        assert_eq!(auto_res["requested_surface"], json!("auto"));
+        let resolved_surf = auto_res["surface"]
+            .as_str()
+            .expect("resolved surface string");
+        assert!(!is_auto_workcell_surface(resolved_surf));
+        let auto_tid = auto_res["task_id"].as_str().expect("auto task_id");
+        let persisted_surf: String = store
+            .db
+            .query_row(
+                "SELECT surface FROM delegated_tasks WHERE task_id=?1",
+                params![auto_tid],
+                |r| r.get(0),
+            )
+            .expect("query persisted surface");
+        assert_eq!(persisted_surf, resolved_surf);
+        discard_staged_workcell_effects("inv_auto");
+    }
+
+    #[test]
+    fn browser_inter_task_cooldown_secs_in_syncs_tier_and_enforces_floor() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _preset_unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_BUDGET_PRESET");
+
+        // Standard tier (no detected Pro/Ultra plan): 60s base.
+        let std_db = tmp.path().join("fabric_std.sqlite");
+        let _fabric_iso = ScopedEnvVar::set("AI_PERSONAS_FABRIC_DB", &std_db.to_string_lossy());
+        let reg_std = crate::fabric::FabricRegistry::open(&std_db).expect("open std fabric");
+
+        // Pro tier: 45s base.
+        let pro_db = tmp.path().join("fabric_pro.sqlite");
+        let reg_pro = crate::fabric::FabricRegistry::open(&pro_db).expect("open pro fabric");
+        reg_pro
+            .record_detected_browser_plan(crate::fabric::BrowserPlanTier::Pro)
+            .expect("record pro browser plan");
+
+        // Ultra tier: 45s base.
+        let ultra_db = tmp.path().join("fabric_ultra.sqlite");
+        let reg_ultra = crate::fabric::FabricRegistry::open(&ultra_db).expect("open ultra fabric");
+        reg_ultra
+            .record_detected_browser_plan(crate::fabric::BrowserPlanTier::Ultra)
+            .expect("record ultra browser plan");
+
+        {
+            let _unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_COOLDOWN_SECS");
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_std)), 60);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_pro)), 45);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_ultra)), 45);
+            assert_eq!(browser_inter_task_cooldown_secs_in(None), 60);
+            let jittered = browser_inter_task_cooldown_with_jitter_secs_in(Some(&reg_pro));
+            assert!(
+                (45..=75).contains(&jittered),
+                "Pro jittered cooldown should be in 45..=75s, got {jittered}"
+            );
+        }
+
+        // Low env override cannot lower below resolved tier base or immutable 45s floor.
+        {
+            let _low = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "10");
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_std)), 60);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_pro)), 45);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_ultra)), 45);
+        }
+
+        // Higher env override raises above tier base cleanly.
+        {
+            let _high = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "95");
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_std)), 95);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_pro)), 95);
+        }
+
+        // Test-only zero escape hatch remains available under #[cfg(test)].
+        {
+            let _zero = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_std)), 0);
+            assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg_pro)), 0);
+            assert_eq!(
+                browser_inter_task_cooldown_with_jitter_secs_in(Some(&reg_pro)),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn cli_acp_browser_spillover_updates_db_atomically_and_enforces_guards() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_iso =
+            ScopedEnvVar::set("AI_PERSONAS_FABRIC_DB", &fabric_db.to_string_lossy());
+        let _cooldown_zero = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "0");
+
+        let state_dir = tmp.path().join("state");
+        let workdir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        write_connected_browser_bridge(&state_dir);
+
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let workdir_str = workdir.to_string_lossy().into_owned();
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str, "confidential_workspace": false }),
+                None,
+            )?;
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_spill" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_sp1', 'w_spill', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let cli_receipt = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_spill",
+                    "maya",
+                    "inv_sp1",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "antigravity".to_owned(),
+                        title: Some("Spillover candidate".to_owned()),
+                        brief: "Analyze architecture".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch CLI ACP task");
+        // Seed dead subprocess PID + stdio_acp provenance to verify spillover clears pid/proc_start_ticks.
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks
+                 SET pid=999999,
+                     proc_start_ticks=42,
+                     execution_surface='antigravity',
+                     execution_transport='stdio_acp'
+                 WHERE task_id=?1",
+                params![cli_receipt.task_id],
+            )
+            .expect("seed pid and provenance");
+
+        let make_spec = |confidential: bool| CliAcpBrowserSpilloverSpec {
+            workspace_root: state_dir.clone(),
+            working_directory: workdir.clone(),
+            task_id: cli_receipt.task_id.clone(),
+            work: "w_spill".to_owned(),
+            actor: "maya".to_owned(),
+            requested_surface: "antigravity".to_owned(),
+            mode: "task".to_owned(),
+            brief: "Analyze architecture".to_owned(),
+            expected_output: None,
+            lease_token: cli_receipt.lease_token.clone(),
+            mcp_url: "http://127.0.0.1:18090/mcp".to_owned(),
+            confidential_workspace: confidential,
+            reason: "CLI ACP exhausted (HTTP 429) — spilled over to Gemini Browser".to_owned(),
+        };
+
+        // 1. Blocked when spec.confidential_workspace == true.
+        assert!(
+            !try_spillover_cli_acp_to_browser_extension(make_spec(true)),
+            "confidential spec must block CLI ACP -> browser spillover"
+        );
+
+        // 2. Blocked when config:runtime has confidential_workspace == true.
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        store
+            .transaction(|tx| {
+                store::write(
+                    tx,
+                    "config",
+                    "runtime",
+                    1,
+                    &json!({ "working_directory": workdir_str, "confidential_workspace": true }),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("enable confidential config");
+        assert!(
+            !try_spillover_cli_acp_to_browser_extension(make_spec(false)),
+            "confidential config:runtime must block CLI ACP -> browser spillover"
+        );
+        store
+            .transaction(|tx| {
+                store::write(
+                    tx,
+                    "config",
+                    "runtime",
+                    2,
+                    &json!({ "working_directory": workdir_str, "confidential_workspace": false }),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("restore non-confidential config");
+
+        // 3. Blocked when another open unexpired row occupies the single Gemini browser tab.
+        let occ_browser = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_spill",
+                    "alex",
+                    "inv_sp1",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "gemini_web_tasks".to_owned(),
+                        title: Some("Occupying browser task".to_owned()),
+                        brief: "Hold tab".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch occupying browser task");
+        assert!(
+            !try_spillover_cli_acp_to_browser_extension(make_spec(false)),
+            "occupied browser tab must block spillover"
+        );
+        store
+            .transaction(|tx| complete_task_internal(tx, &occ_browser.task_id, "Tab freed", &[]))
+            .expect("complete occupying browser task");
+
+        // 4. Succeeds atomically once browser is idle and non-confidential.
+        assert!(
+            try_spillover_cli_acp_to_browser_extension(make_spec(false)),
+            "spillover should succeed when browser extension is live, idle, and non-confidential"
+        );
+
+        let (status, exec_surf, exec_tr, reason, pid, ticks): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        ) = store
+            .db
+            .query_row(
+                "SELECT status, execution_surface, execution_transport, failover_reason, pid, proc_start_ticks
+                 FROM delegated_tasks WHERE task_id=?1",
+                params![cli_receipt.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .expect("query spilled-over row");
+        assert_eq!(status, "queued");
+        assert_eq!(exec_surf.as_deref(), Some("gemini_web_tasks"));
+        assert_eq!(exec_tr.as_deref(), Some("chrome_extension"));
+        assert!(reason.as_deref().is_some_and(|r| r.contains("spilled over")));
+        assert_eq!(pid, None, "spillover must clear pid to prevent false dead-PID orphan reconciliation");
+        assert_eq!(ticks, None, "spillover must clear proc_start_ticks");
+
+        // 5. Reconciliation must NOT mark the spilled-over chrome_extension task uncertain.
+        let reconciled = store
+            .transaction(|tx| reconcile_delegated_tasks_scoped(tx, Some("w_spill"), Some("maya")))
+            .expect("reconcile_delegated_tasks_scoped");
+        assert!(
+            reconciled.is_empty(),
+            "spilled-over chrome_extension task with pid=NULL must survive reconciliation"
+        );
+
+        // 6. Coupled fix: direct `gemini_web_tasks` dispatch cannot double-book the spilled-over browser tab.
+        let double_book = dispatch_task_conn_with_root_and_workdir_deferred(
+            &store.db,
+            "w_spill",
+            "alex",
+            "inv_sp1",
+            &WorkcellDispatchInput {
+                surface: "gemini_web_tasks".to_owned(),
+                title: Some("Direct browser dispatch".to_owned()),
+                brief: "Should be blocked by spilled-over task".to_owned(),
+                expected_output: None,
+                lease_ttl_secs: Some(600),
+                confidential_workspace: false,
+                mode: Some("task".to_owned()),
+                model: None,
+                parent_task_id: None,
+            },
+            Some(&state_dir),
+            Some(&workdir),
+            true,
+        );
+        let double_err = double_book
+            .expect_err("direct browser dispatch must be blocked while spilled-over task holds browser tab")
+            .to_string();
+        assert!(
+            double_err.contains(&cli_receipt.task_id),
+            "error should identify holding spilled-over task, got: {double_err}"
+        );
+
+        // 7. Coupled fix: browser occupancy / pacing helper recognizes spilled-over rows and excludes cli_acp_failover.
+        assert!(row_occupies_gemini_browser_tab(
+            "antigravity",
+            Some("gemini_web_tasks"),
+            Some("chrome_extension"),
+        ));
+        assert!(!row_occupies_gemini_browser_tab(
+            "gemini_web_tasks",
+            Some("antigravity"),
+            Some("cli_acp_failover"),
+        ));
+
+        let _ = shutdown_active_workcells(Some(&mut store), &state_dir, "test cleanup");
+    }
+
+    #[test]
+    fn workcell_lease_wait_acquires_when_concurrency_slot_releases_mid_wait() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("fabric.sqlite");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let reg = crate::fabric::FabricRegistry::open(&db_path).expect("open fabric");
+        let max_conc = reg
+            .resolve_surface_safety_envelope(crate::fabric::PoolSurfaceKind::LocalLlm, None)
+            .max_concurrent_inflight;
+        assert!(max_conc >= 1);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        // 1. Async core: fill all slots, release one mid-wait, verify acquisition + live preview.
+        let mut held = Vec::new();
+        for i in 0..max_conc {
+            held.push(
+                reg.try_acquire_surface_lease(
+                    crate::fabric::PoolSurfaceKind::LocalLlm,
+                    crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                    &format!("async-holder-{i}"),
+                    60,
+                )
+                .expect("acquire occupying lease"),
+            );
+        }
+        let release_guard = held.pop().expect("at least one guard");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            release_guard.complete("ok", None, None);
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress_ctx = WorkcellLeaseProgressCtx {
+            workspace_root: &state_dir,
+            task_id: "wc_wait_async_ok",
+            surface: "local",
+            surface_label: "Local Test",
+            completed_flag: None,
+        };
+        let acquired = rt
+            .block_on(acquire_workcell_surface_lease_async_in(
+                &reg,
+                crate::fabric::PoolSurfaceKind::LocalLlm,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                "async-waiter",
+                60,
+                1_500,
+                Some(&cancel),
+                Some(&progress_ctx),
+            ))
+            .expect("async waiter should acquire once slot releases");
+        releaser.join().expect("join releaser");
+        assert_eq!(acquired.surface(), crate::fabric::PoolSurfaceKind::LocalLlm);
+        let live_after = crate::neural::live::read_workcell(&state_dir, "wc_wait_async_ok")
+            .expect("live progress emitted after waiting");
+        assert!(
+            live_after
+                .live_preview
+                .as_deref()
+                .is_some_and(|p| p.contains("Acquired Local Test slot")),
+            "expected Acquired live preview, got: {:?}",
+            live_after.live_preview
+        );
+        acquired.complete("ok", None, None);
+
+        // 2. Blocking core: fill all slots again, release one mid-wait, verify acquisition.
+        held.push(
+            reg.try_acquire_surface_lease(
+                crate::fabric::PoolSurfaceKind::LocalLlm,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                "blocking-holder-topup",
+                60,
+            )
+            .expect("re-fill last slot"),
+        );
+        let release_guard_blk = held.pop().expect("at least one guard");
+        let releaser_blk = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            release_guard_blk.complete("ok", None, None);
+        });
+        let progress_ctx_blk = WorkcellLeaseProgressCtx {
+            workspace_root: &state_dir,
+            task_id: "wc_wait_blocking_ok",
+            surface: "local",
+            surface_label: "Local Test",
+            completed_flag: None,
+        };
+        let acquired_blk = acquire_workcell_surface_lease_blocking_in(
+            &reg,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            crate::fabric::SurfaceLaneKind::WorkcellAcp,
+            "blocking-waiter",
+            60,
+            1_500,
+            Some(&cancel),
+            Some(&progress_ctx_blk),
+        )
+        .expect("blocking waiter should acquire once slot releases");
+        releaser_blk.join().expect("join blocking releaser");
+        assert_eq!(
+            acquired_blk.surface(),
+            crate::fabric::PoolSurfaceKind::LocalLlm
+        );
+        let live_after_blk = crate::neural::live::read_workcell(&state_dir, "wc_wait_blocking_ok")
+            .expect("blocking live progress emitted after waiting");
+        assert!(
+            live_after_blk
+                .live_preview
+                .as_deref()
+                .is_some_and(|p| p.contains("Acquired Local Test slot")),
+            "expected Acquired live preview for blocking waiter, got: {:?}",
+            live_after_blk.live_preview
+        );
+        acquired_blk.complete("ok", None, None);
+        drop(held);
+    }
+
+    #[test]
+    fn workcell_lease_wait_fails_fast_on_velocity_cooldown_circuit_open_and_disabled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("fabric.sqlite");
+        let reg = crate::fabric::FabricRegistry::open(&db_path).expect("open fabric");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        // Seed OpenCode minute velocity exhaustion with short retry_after (~3s < 5s budget)
+        // and launched_unix_ms 57s ago (> 3s launch spacing) so VelocityBudgetExhausted triggers directly.
+        let rpm_limit = reg
+            .resolve_surface_safety_envelope(crate::fabric::PoolSurfaceKind::OpenCode, None)
+            .max_requests_per_minute
+            .expect("opencode rpm limit");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_millis() as i64;
+        let launched_ms = now_ms.saturating_sub(57_000);
+        for _ in 0..rpm_limit {
+            reg.db
+                .execute(
+                    "INSERT INTO surface_usage_events(surface, pool_id, lane_kind, outcome, launched_unix_ms, detail)
+                     VALUES('opencode', NULL, 'workcell_acp', 'ok', ?1, 'seed-velocity')",
+                    params![launched_ms],
+                )
+                .expect("seed opencode usage event");
+        }
+
+        // Seed Cooldown on GeminiCli, CircuitOpen on Antigravity, Disabled on CodexAcp.
+        reg.record_surface_rate_limit("gemini_cli", None, Some(600), "HTTP 429")
+            .expect("seed rate limit cooldown");
+        reg.record_surface_abuse_breaker("antigravity", None, "unusual traffic")
+            .expect("seed abuse breaker");
+        reg.set_surface_enabled("codex_acp", false)
+            .expect("seed disabled surface");
+
+        let fail_fast_budget_ms = 5_000u64;
+        let max_fast_elapsed = std::time::Duration::from_millis(200);
+
+        for (kind, expect_cap_or_quota, label) in [
+            (
+                crate::fabric::PoolSurfaceKind::OpenCode,
+                true,
+                "VelocityBudgetExhausted",
+            ),
+            (crate::fabric::PoolSurfaceKind::GeminiCli, true, "Cooldown"),
+            (
+                crate::fabric::PoolSurfaceKind::Antigravity,
+                true,
+                "CircuitOpen",
+            ),
+            (crate::fabric::PoolSurfaceKind::CodexAcp, false, "Disabled"),
+        ] {
+            let t_async = std::time::Instant::now();
+            let err_async = rt
+                .block_on(acquire_workcell_surface_lease_async_in(
+                    &reg,
+                    kind,
+                    crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                    "fast-fail-async",
+                    60,
+                    fail_fast_budget_ms,
+                    None,
+                    None,
+                ))
+                .expect_err("async must fail fast");
+            let d_async = t_async.elapsed();
+            assert!(
+                d_async < max_fast_elapsed,
+                "async {label} must fail fast (< {max_fast_elapsed:?}), took {d_async:?}"
+            );
+            assert!(!err_async.is_cancelled, "async {label} must not be cancelled");
+            assert_eq!(
+                err_async.is_capacity_or_quota_denial(),
+                expect_cap_or_quota,
+                "async {label} capacity_or_quota mismatch: {:?}",
+                err_async.denied
+            );
+
+            let t_blk = std::time::Instant::now();
+            let err_blk = acquire_workcell_surface_lease_blocking_in(
+                &reg,
+                kind,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                "fast-fail-blocking",
+                60,
+                fail_fast_budget_ms,
+                None,
+                None,
+            )
+            .expect_err("blocking must fail fast");
+            let d_blk = t_blk.elapsed();
+            assert!(
+                d_blk < max_fast_elapsed,
+                "blocking {label} must fail fast (< {max_fast_elapsed:?}), took {d_blk:?}"
+            );
+            assert!(
+                !err_blk.is_cancelled,
+                "blocking {label} must not be cancelled"
+            );
+            assert_eq!(
+                err_blk.is_capacity_or_quota_denial(),
+                expect_cap_or_quota,
+                "blocking {label} capacity_or_quota mismatch: {:?}",
+                err_blk.denied
+            );
+
+            match kind {
+                crate::fabric::PoolSurfaceKind::OpenCode => {
+                    assert!(matches!(
+                        err_async.denied,
+                        Some(crate::fabric::SurfaceLeaseDenied::VelocityBudgetExhausted { .. })
+                    ));
+                    assert!(matches!(
+                        err_blk.denied,
+                        Some(crate::fabric::SurfaceLeaseDenied::VelocityBudgetExhausted { .. })
+                    ));
+                }
+                crate::fabric::PoolSurfaceKind::GeminiCli => {
+                    assert!(matches!(
+                        err_async.denied,
+                        Some(crate::fabric::SurfaceLeaseDenied::Cooldown { .. })
+                    ));
+                }
+                crate::fabric::PoolSurfaceKind::Antigravity => {
+                    assert!(matches!(
+                        err_async.denied,
+                        Some(crate::fabric::SurfaceLeaseDenied::CircuitOpen { .. })
+                    ));
+                }
+                crate::fabric::PoolSurfaceKind::CodexAcp => {
+                    assert!(matches!(
+                        err_async.denied,
+                        Some(crate::fabric::SurfaceLeaseDenied::Disabled { .. })
+                    ));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn workcell_lease_wait_aborts_promptly_when_cancelled_mid_wait() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("fabric.sqlite");
+        let reg = crate::fabric::FabricRegistry::open(&db_path).expect("open fabric");
+        let max_conc = reg
+            .resolve_surface_safety_envelope(crate::fabric::PoolSurfaceKind::LocalLlm, None)
+            .max_concurrent_inflight;
+        let _held: Vec<_> = (0..max_conc)
+            .map(|i| {
+                reg.try_acquire_surface_lease(
+                    crate::fabric::PoolSurfaceKind::LocalLlm,
+                    crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                    &format!("cancel-holder-{i}"),
+                    60,
+                )
+                .expect("acquire occupying lease")
+            })
+            .collect();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        // Async cancellation mid-wait.
+        let cancel_async = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_async_bg = std::sync::Arc::clone(&cancel_async);
+        let t_cancel_async = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cancel_async_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let start_async = std::time::Instant::now();
+        let err_async = rt
+            .block_on(acquire_workcell_surface_lease_async_in(
+                &reg,
+                crate::fabric::PoolSurfaceKind::LocalLlm,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                "cancel-waiter-async",
+                60,
+                5_000,
+                Some(cancel_async.as_ref()),
+                None,
+            ))
+            .expect_err("async wait should abort on cancel");
+        let elapsed_async = start_async.elapsed();
+        t_cancel_async.join().expect("join async cancel thread");
+        assert!(err_async.is_cancelled, "async error must mark is_cancelled=true");
+        assert!(err_async.denied.is_none());
+        assert!(!err_async.is_capacity_or_quota_denial());
+        assert!(
+            elapsed_async < std::time::Duration::from_millis(500),
+            "async cancel should abort promptly (<500ms), took {elapsed_async:?}"
+        );
+
+        // Blocking cancellation mid-wait.
+        let cancel_blk = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_blk_bg = std::sync::Arc::clone(&cancel_blk);
+        let t_cancel_blk = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cancel_blk_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let start_blk = std::time::Instant::now();
+        let err_blk = acquire_workcell_surface_lease_blocking_in(
+            &reg,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            crate::fabric::SurfaceLaneKind::WorkcellAcp,
+            "cancel-waiter-blocking",
+            60,
+            5_000,
+            Some(cancel_blk.as_ref()),
+            None,
+        )
+        .expect_err("blocking wait should abort on cancel");
+        let elapsed_blk = start_blk.elapsed();
+        t_cancel_blk.join().expect("join blocking cancel thread");
+        assert!(err_blk.is_cancelled, "blocking error must mark is_cancelled=true");
+        assert!(err_blk.denied.is_none());
+        assert!(!err_blk.is_capacity_or_quota_denial());
+        assert!(
+            elapsed_blk < std::time::Duration::from_millis(500),
+            "blocking cancel should abort promptly (<500ms), took {elapsed_blk:?}"
+        );
+    }
+
+    #[test]
+    fn workcell_lease_wait_concurrency_timeout_returns_non_cancelled_error_for_failover() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("fabric.sqlite");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let reg = crate::fabric::FabricRegistry::open(&db_path).expect("open fabric");
+        let max_conc = reg
+            .resolve_surface_safety_envelope(crate::fabric::PoolSurfaceKind::LocalLlm, None)
+            .max_concurrent_inflight;
+        let _held: Vec<_> = (0..max_conc)
+            .map(|i| {
+                reg.try_acquire_surface_lease(
+                    crate::fabric::PoolSurfaceKind::LocalLlm,
+                    crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                    &format!("timeout-holder-{i}"),
+                    60,
+                )
+                .expect("acquire occupying lease")
+            })
+            .collect();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress_ctx = WorkcellLeaseProgressCtx {
+            workspace_root: &state_dir,
+            task_id: "wc_wait_timeout",
+            surface: "local",
+            surface_label: "Local Test",
+            completed_flag: None,
+        };
+
+        let start = std::time::Instant::now();
+        let err = rt
+            .block_on(acquire_workcell_surface_lease_async_in(
+                &reg,
+                crate::fabric::PoolSurfaceKind::LocalLlm,
+                crate::fabric::SurfaceLaneKind::WorkcellAcp,
+                "timeout-waiter-async",
+                60,
+                300,
+                Some(&cancel),
+                Some(&progress_ctx),
+            ))
+            .expect_err("held leases should time out");
+        let elapsed = start.elapsed();
+
+        assert!(!err.is_cancelled, "timeout must not be marked cancelled");
+        assert!(
+            err.is_capacity_or_quota_denial(),
+            "timeout must remain eligible for failover/spillover"
+        );
+        assert!(matches!(
+            err.denied,
+            Some(crate::fabric::SurfaceLeaseDenied::ConcurrencyFull { .. })
+        ));
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "should wait across bounded budget, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "wait must stay bounded, elapsed={elapsed:?}"
+        );
+        let live_waiting = crate::neural::live::read_workcell(&state_dir, "wc_wait_timeout")
+            .expect("waiting progress should be written");
+        assert!(
+            live_waiting
+                .live_preview
+                .as_deref()
+                .is_some_and(|p| p.contains("Waiting for Local Test slot")),
+            "expected Waiting live preview, got: {:?}",
+            live_waiting.live_preview
+        );
+
+        let err_blk = acquire_workcell_surface_lease_blocking_in(
+            &reg,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            crate::fabric::SurfaceLaneKind::WorkcellAcp,
+            "timeout-waiter-blocking",
+            60,
+            250,
+            Some(&cancel),
+            None,
+        )
+        .expect_err("blocking held leases should time out");
+        assert!(!err_blk.is_cancelled);
+        assert!(err_blk.is_capacity_or_quota_denial());
+        assert!(matches!(
+            err_blk.denied,
+            Some(crate::fabric::SurfaceLeaseDenied::ConcurrencyFull { .. })
+        ));
+    }
+
+    #[test]
+    fn workcell_lease_wait_budget_denial_classification_and_progress_throttle() {
+        // Test-mode default is 0ms so unrelated unit tests never stall.
+        assert_eq!(workcell_lease_wait_budget_ms(false), 0);
+        assert_eq!(workcell_lease_wait_budget_ms(true), 0);
+
+        // Production budget resolution & clamping rules.
+        assert_eq!(resolve_workcell_lease_wait_budget_ms(false, None), 25_000);
+        assert_eq!(resolve_workcell_lease_wait_budget_ms(true, None), 15_000);
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(false, Some("45000")),
+            45_000
+        );
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(true, Some("45000")),
+            15_000
+        );
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(false, Some("500000")),
+            120_000
+        );
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(true, Some("500000")),
+            15_000
+        );
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(true, Some("4000")),
+            4_000
+        );
+        assert_eq!(resolve_workcell_lease_wait_budget_ms(false, Some("0")), 0);
+        assert_eq!(resolve_workcell_lease_wait_budget_ms(true, Some("0")), 0);
+        assert_eq!(
+            resolve_workcell_lease_wait_budget_ms(false, Some("invalid")),
+            25_000
+        );
+
+        // Denial classification: only ConcurrencyFull and LaunchSpacingWait are waitable.
+        assert_eq!(
+            evaluate_workcell_lease_denial(&crate::fabric::SurfaceLeaseDenied::ConcurrencyFull {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+                active: 2,
+                max: 2,
+            }),
+            WorkcellLeaseDenialAction::WaitConcurrency {
+                active: 2,
+                max: 2,
+                poll_ms: WORKCELL_LEASE_CONCURRENCY_POLL_MS,
+            }
+        );
+        assert_eq!(
+            evaluate_workcell_lease_denial(&crate::fabric::SurfaceLeaseDenied::LaunchSpacingWait {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+                wait_ms: 2_400,
+            }),
+            WorkcellLeaseDenialAction::WaitLaunchSpacing {
+                wait_ms: 2_400,
+                poll_ms: WORKCELL_LEASE_SPACING_MAX_POLL_MS,
+            }
+        );
+        for hard in [
+            crate::fabric::SurfaceLeaseDenied::Cooldown {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+                reset_at_unix: 9_999,
+                reason: "429".to_owned(),
+            },
+            crate::fabric::SurfaceLeaseDenied::CircuitOpen {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+                reset_at_unix: 9_999,
+                requires_manual_reset: true,
+                reason: "breaker".to_owned(),
+            },
+            crate::fabric::SurfaceLeaseDenied::Disabled {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+            },
+            crate::fabric::SurfaceLeaseDenied::VelocityBudgetExhausted {
+                surface: crate::fabric::PoolSurfaceKind::Antigravity,
+                window: "minute",
+                used: 6,
+                limit: 6,
+                retry_after_ms: 1_000,
+            },
+            crate::fabric::SurfaceLeaseDenied::RegistryError("io".to_owned()),
+        ] {
+            assert_eq!(
+                evaluate_workcell_lease_denial(&hard),
+                WorkcellLeaseDenialAction::FailFast
+            );
+        }
+
+        // Throttled live Studio progress emitter behavior.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let ctx = WorkcellLeaseProgressCtx {
+            workspace_root: &state_dir,
+            task_id: "wc_throttle",
+            surface: "antigravity",
+            surface_label: "Antigravity",
+            completed_flag: None,
+        };
+        let mut emitter = LeaseWaitProgressEmitter::new(Some(&ctx));
+        assert!(!emitter.on_acquired(None), "no acquired message if never waited");
+        assert!(crate::neural::live::read_workcell(&state_dir, "wc_throttle").is_none());
+
+        let conc_action = WorkcellLeaseDenialAction::WaitConcurrency {
+            active: 2,
+            max: 2,
+            poll_ms: 250,
+        };
+        assert!(emitter.on_wait(conc_action, None));
+        assert!(
+            !emitter.on_wait(conc_action, None),
+            "identical consecutive status within 5s must be throttled"
+        );
+        let snap1 = crate::neural::live::read_workcell(&state_dir, "wc_throttle").expect("snap1");
+        assert_eq!(
+            snap1.live_preview.as_deref(),
+            Some("Waiting for Antigravity slot (2/2 active)...")
+        );
+
+        let spacing_action = WorkcellLeaseDenialAction::WaitLaunchSpacing {
+            wait_ms: 2_400,
+            poll_ms: 500,
+        };
+        assert!(
+            emitter.on_wait(spacing_action, None),
+            "changed status text must emit immediately"
+        );
+        let snap2 = crate::neural::live::read_workcell(&state_dir, "wc_throttle").expect("snap2");
+        assert_eq!(
+            snap2.live_preview.as_deref(),
+            Some("Waiting for Antigravity launch spacing (3s)...")
+        );
+
+        assert!(emitter.on_acquired(None));
+        let snap3 = crate::neural::live::read_workcell(&state_dir, "wc_throttle").expect("snap3");
+        assert_eq!(
+            snap3.live_preview.as_deref(),
+            Some("Acquired Antigravity slot — starting session…")
+        );
+    }
+
+    #[test]
+    fn renew_active_task_lease_extends_up_to_max_lifetime_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state_renew_lease");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest =
+                store::put(tx, &json!({ "purpose": "work", "work": "w_renew" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_renew', 'w_renew', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let t1 = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_renew",
+                    "maya",
+                    "inv_renew",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "gemini_web_tasks".to_owned(),
+                        title: Some("Sliding lease task".to_owned()),
+                        brief: "Long-running streaming browser workcell".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(120),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch t1");
+        let t2 = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_renew",
+                    "alex",
+                    "inv_renew",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "antigravity".to_owned(),
+                        title: Some("Terminal task".to_owned()),
+                        brief: "Completed task must not renew".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(120),
+                        confidential_workspace: false,
+                        mode: None,
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch t2");
+
+        let (t1_created, initial_exp): (i64, i64) = store
+            .db
+            .query_row(
+                "SELECT created, lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query initial t1");
+        assert_eq!(initial_exp, t1_created + 120);
+
+        // 1. Sliding renewal extends active task lease from +120s to at least +600s.
+        renew_active_task_lease(&store.db, &t1.task_id, 600, 7200);
+        let extended_exp: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| r.get(0),
+            )
+            .expect("query extended t1");
+        assert!(
+            extended_exp >= t1_created + 600 && extended_exp <= t1_created + 7200,
+            "expected lease_expires_at in [created+600, created+7200], got {extended_exp} (created={t1_created})"
+        );
+
+        // 2. Progress reporting also extends lease_expires_at up to created + 7200.
+        let now_s = now();
+        let prog_created = now_s - 200;
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks SET created = ?2, updated = ?3, lease_expires_at = ?4 WHERE task_id = ?1",
+                params![&t1.task_id, prog_created, now_s - 50, now_s + 90],
+            )
+            .expect("seed progress lease");
+        let _prog = store
+            .transaction(|tx| {
+                report_task_progress_with_auth(
+                    tx,
+                    &t1.task_id,
+                    &t1.lease_token,
+                    false,
+                    "checkpoint 1",
+                )
+            })
+            .expect("report_task_progress_with_auth");
+        let exp_after_prog: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| r.get(0),
+            )
+            .expect("query exp after progress");
+        assert!(
+            exp_after_prog >= now_s + 600 && exp_after_prog <= prog_created + 7200,
+            "progress update must slide lease forward up to created+7200, got {exp_after_prog}"
+        );
+
+        // 3. Renewal strictly respects max_total_lifetime_secs cap (created + 7200).
+        let now_s = now();
+        let near_cap_created = now_s - 7000;
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks SET created = ?2, updated = ?3, lease_expires_at = ?4 WHERE task_id = ?1",
+                params![&t1.task_id, near_cap_created, now_s, now_s + 100],
+            )
+            .expect("seed near-cap task");
+        renew_active_task_lease(&store.db, &t1.task_id, 600, 7200);
+        let capped_exp: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| r.get(0),
+            )
+            .expect("query capped exp");
+        assert_eq!(
+            capped_exp,
+            near_cap_created + 7200,
+            "lease extension must be strictly capped at created + max_total_lifetime_secs"
+        );
+        renew_active_task_lease(&store.db, &t1.task_id, 600, 7200);
+        let capped_exp_again: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| r.get(0),
+            )
+            .expect("query capped exp again");
+        assert_eq!(capped_exp_again, near_cap_created + 7200);
+
+        // 4. Expired lease must never be resurrected.
+        let expired_ts = now() - 10;
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks SET created = ?2, updated = ?3, lease_expires_at = ?4 WHERE task_id = ?1",
+                params![&t1.task_id, now() - 1000, now() - 100, expired_ts],
+            )
+            .expect("seed expired lease");
+        renew_active_task_lease(&store.db, &t1.task_id, 600, 7200);
+        let still_expired: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t1.task_id],
+                |r| r.get(0),
+            )
+            .expect("query expired lease");
+        assert_eq!(still_expired, expired_ts);
+
+        // 5. Terminal task must never be renewed.
+        store
+            .transaction(|tx| complete_task_internal(tx, &t2.task_id, "done", &[]))
+            .expect("complete t2");
+        let term_exp = now() + 60;
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks SET updated = ?2, lease_expires_at = ?3 WHERE task_id = ?1",
+                params![&t2.task_id, now() - 60, term_exp],
+            )
+            .expect("seed terminal exp");
+        renew_active_task_lease(&store.db, &t2.task_id, 600, 7200);
+        let term_exp_after: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id = ?1",
+                params![&t2.task_id],
+                |r| r.get(0),
+            )
+            .expect("query terminal exp");
+        assert_eq!(term_exp_after, term_exp);
+    }
+
+    #[test]
+    fn auto_surface_selects_power_ultra_browser_when_cli_acps_hourly_capped_and_honors_tos_ceilings() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric_power_ultra_auto.sqlite");
+        let _fabric_iso =
+            ScopedEnvVar::set("AI_PERSONAS_FABRIC_DB", &fabric_db.to_string_lossy());
+        let _strategy_unset = ScopedEnvVar::unset("AI_PERSONAS_ROUTING_STRATEGY");
+        let _preset_unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_BUDGET_PRESET");
+        let _hourly_unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_HOURLY_CAP");
+        let _daily_unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_DAILY_CAP");
+        let _cooldown_unset = ScopedEnvVar::unset("AI_PERSONAS_BROWSER_COOLDOWN_SECS");
+        let _conc_unset =
+            ScopedEnvVar::unset("AI_PERSONAS_SURFACE_MAX_CONCURRENCY_GEMINI_WEB_TASKS");
+
+        let state_dir = tmp.path().join("state_ultra");
+        let workdir = tmp.path().join("workspace_ultra");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        write_connected_browser_bridge(&state_dir);
+
+        let store = store::Store::create(&state_dir, |tx| {
+            let workdir_str = workdir.to_string_lossy().into_owned();
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str, "confidential_workspace": false }),
+                None,
+            )?;
+            let snap_digest =
+                store::put(tx, &json!({ "purpose": "work", "work": "w_ultra_auto" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_ultra_auto', 'w_ultra_auto', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let reg = crate::fabric::FabricRegistry::open(&fabric_db).expect("open fabric");
+        let now_u = crate::fabric::now_unix_secs();
+        reg.record_detected_browser_plan(crate::fabric::BrowserPlanTier::Ultra)
+            .expect("record ultra plan");
+        reg.set_browser_budget_preset(crate::fabric::BrowserBudgetPreset::PowerUltra)
+            .expect("set power_ultra preset");
+
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            "acct-agy",
+            "Antigravity",
+            None,
+            None,
+            now_u,
+        );
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::GeminiCli,
+            "acct-gcli",
+            "Gemini CLI",
+            None,
+            None,
+            now_u,
+        );
+        enroll_test_workcell_pool(
+            &reg,
+            crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+            "acct-web",
+            "Gemini Browser",
+            Some("ultra"),
+            None,
+            now_u,
+        );
+
+        // Verify Power Ultra limits and hard-locked ToS ceilings.
+        let browser_env = reg
+            .resolve_surface_safety_envelope(crate::fabric::PoolSurfaceKind::GeminiWebTasks, None);
+        assert_eq!(
+            browser_env.max_concurrent_inflight,
+            crate::fabric::BROWSER_TOS_MAX_CONCURRENT
+        );
+        assert_eq!(
+            browser_env.max_requests_per_minute,
+            Some(crate::fabric::BROWSER_TOS_MAX_PER_MINUTE)
+        );
+        assert_eq!(browser_env.max_requests_per_hour, Some(12));
+        assert_eq!(browser_env.max_requests_per_day, Some(60));
+        assert_eq!(
+            browser_env.min_launch_spacing_ms,
+            crate::fabric::BROWSER_TOS_MIN_LAUNCH_SPACING_MS
+        );
+        assert_eq!(browser_inter_task_cooldown_secs_in(Some(&reg)), 45);
+
+        // Hostile env overrides must never breach immutable ToS ceilings/floors.
+        {
+            let _h = ScopedEnvVar::set("AI_PERSONAS_BROWSER_HOURLY_CAP", "999");
+            let _d = ScopedEnvVar::set("AI_PERSONAS_BROWSER_DAILY_CAP", "999");
+            let _c = ScopedEnvVar::set("AI_PERSONAS_BROWSER_COOLDOWN_SECS", "5");
+            let _m = ScopedEnvVar::set(
+                "AI_PERSONAS_SURFACE_MAX_CONCURRENCY_GEMINI_WEB_TASKS",
+                "8",
+            );
+            let clamped = reg.resolve_surface_safety_envelope(
+                crate::fabric::PoolSurfaceKind::GeminiWebTasks,
+                None,
+            );
+            assert_eq!(
+                clamped.max_concurrent_inflight,
+                crate::fabric::BROWSER_TOS_MAX_CONCURRENT
+            );
+            assert_eq!(
+                clamped.max_requests_per_minute,
+                Some(crate::fabric::BROWSER_TOS_MAX_PER_MINUTE)
+            );
+            assert_eq!(
+                clamped.max_requests_per_hour,
+                Some(crate::fabric::BROWSER_TOS_MAX_HOURLY_CAP)
+            );
+            assert_eq!(
+                clamped.max_requests_per_day,
+                Some(crate::fabric::BROWSER_TOS_MAX_DAILY_CAP)
+            );
+            assert_eq!(
+                clamped.min_launch_spacing_ms,
+                crate::fabric::BROWSER_TOS_MIN_LAUNCH_SPACING_MS
+            );
+        }
+
+        // Exhaust hourly caps on both installed CLI ACP surfaces (events 2m ago -> hourly cap hit).
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_millis() as i64;
+        let seeded_ms = now_ms.saturating_sub(120_000);
+        for (kind, slug) in [
+            (crate::fabric::PoolSurfaceKind::Antigravity, "antigravity"),
+            (crate::fabric::PoolSurfaceKind::GeminiCli, "gemini_cli"),
+        ] {
+            let hourly_limit = reg
+                .resolve_surface_safety_envelope(kind, None)
+                .max_requests_per_hour
+                .expect("CLI ACP hourly limit");
+            for _ in 0..hourly_limit {
+                reg.db
+                    .execute(
+                        "INSERT INTO surface_usage_events(surface, pool_id, lane_kind, outcome, launched_unix_ms, detail)
+                         VALUES(?1, NULL, 'workcell_acp', 'ok', ?2, 'seed-hourly-cap')",
+                        params![slug, seeded_ms],
+                    )
+                    .expect("seed cli hourly usage");
+            }
+        }
+
+        let installed = vec![
+            make_installed_stdio_desc("antigravity", false),
+            make_installed_stdio_desc("gemini_cli", false),
+        ];
+        let ts = now();
+
+        // With CLI ACPs hourly-capped and Power Ultra browser live & idle, auto selects gemini_web_tasks.
+        let picked = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_ultra_auto",
+            ts,
+            false,
+            Some("task"),
+            Some(&state_dir),
+            &installed,
+            Some(&reg),
+        )
+        .expect("auto surface must select Power Ultra browser when CLI ACPs are hourly-capped");
+        assert_eq!(picked, "gemini_web_tasks");
+
+        // Once Power Ultra's 12/hr browser cap is also exhausted, auto selection must refuse (ToS ceiling enforced).
+        for i in 0..12i64 {
+            reg.db
+                .execute(
+                    "INSERT INTO surface_usage_events(surface, pool_id, lane_kind, outcome, launched_unix_ms, detail)
+                     VALUES('gemini_web_tasks', NULL, 'workcell_browser', 'ok', ?1, 'seed-browser-hourly')",
+                    params![now_ms.saturating_sub(120_000 + i * 60_000)],
+                )
+                .expect("seed browser hourly usage");
+        }
+        let snap = reg
+            .browser_budget_snapshot(crate::fabric::now_unix_secs())
+            .expect("browser budget snapshot");
+        assert_eq!(snap.hourly_used, 12);
+        assert_eq!(snap.hourly_cap, 12);
+        assert_eq!(snap.daily_cap, 60);
+        assert_eq!(snap.min_spacing_secs, 45);
+
+        let capped_err = resolve_auto_workcell_surface_in(
+            &store.db,
+            "w_ultra_auto",
+            now(),
+            false,
+            Some("task"),
+            Some(&state_dir),
+            &installed,
+            Some(&reg),
+        );
+        assert!(
+            capped_err.is_err(),
+            "auto selection must fail closed once Power Ultra 12/hr browser ceiling is exhausted: {capped_err:?}"
+        );
     }
 }

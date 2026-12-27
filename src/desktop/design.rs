@@ -3,7 +3,11 @@ use super::theme::{self, Icon};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Ui};
 use std::{
     cell::RefCell,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 fn rich_with_font(text: String, size: f32, family: FontFamily) -> RichText {
@@ -601,7 +605,7 @@ thread_local! {
 /// `Shape::Mesh`) and submit it to `painter`. Zero heap allocations in steady state.
 /// Clears `vertices`/`indices` directly instead of calling `Mesh::clear()`, which drops
 /// vertex capacity in `epaint 0.33.3`.
-fn paint_pooled_mesh(
+pub(crate) fn paint_pooled_mesh(
     painter: &egui::Painter,
     verts_hint: usize,
     tris_hint: usize,
@@ -642,9 +646,23 @@ fn paint_arc(
     segments: usize,
     stroke: Stroke,
 ) {
-    let steps = segments.max(2);
+    let sw_gl = is_software_gl();
+    let steps = if sw_gl {
+        (segments / 2).clamp(6, 10)
+    } else {
+        segments.max(2)
+    };
     let inv = 1.0_f32 / (steps as f32);
     let span = end_angle - start_angle;
+    if sw_gl {
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let a = start_angle + span * ((i as f32) * inv);
+            pts.push(center + egui::vec2(a.cos() * radius, a.sin() * radius));
+        }
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::line(pts, stroke)));
+        return;
+    }
     let mut prev = center + egui::vec2(start_angle.cos() * radius, start_angle.sin() * radius);
     for i in 1..=steps {
         let a = start_angle + span * ((i as f32) * inv);
@@ -657,6 +675,13 @@ fn paint_arc(
 fn paint_closed_poly_stroke(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
     let n = pts.len();
     if n < 2 {
+        return;
+    }
+    if is_software_gl() {
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(
+            pts.to_vec(),
+            stroke,
+        )));
         return;
     }
     for i in 0..n {
@@ -1087,16 +1112,29 @@ fn paint_inward_neural_wave(
         if ctx.size >= 46.0_f32 { 1.2_f32 } else { 0.95_f32 },
         wave_col.gamma_multiply(if ctx.dark { 0.78_f32 } else { 0.72_f32 }),
     );
-    let first = sample_pt(0);
-    let mut prev = first;
-    let mut i = stride;
-    while i < 48 {
-        let cur = sample_pt(i);
-        painter.line_segment([prev, cur], core_stroke);
-        prev = cur;
-        i += stride;
+    if ctx.sw_gl {
+        let mut pts = Vec::with_capacity(48 / stride + 1);
+        let mut i = 0;
+        while i < 48 {
+            pts.push(sample_pt(i));
+            i += stride;
+        }
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(
+            pts,
+            core_stroke,
+        )));
+    } else {
+        let first = sample_pt(0);
+        let mut prev = first;
+        let mut i = stride;
+        while i < 48 {
+            let cur = sample_pt(i);
+            painter.line_segment([prev, cur], core_stroke);
+            prev = cur;
+            i += stride;
+        }
+        painter.line_segment([prev, first], core_stroke);
     }
-    painter.line_segment([prev, first], core_stroke);
 
     // Pass 3 (Portrait): inward resonance ticks from contracting troughs toward crystal core.
     if ctx.size >= 46.0_f32 {
@@ -1305,25 +1343,30 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
     let arousal_val = finite_vad.map_or(0.0_f32, |[_, a, _]| a);
 
     // Single animation clock read & per-pass deduplicated repaint schedule — strictly 0.0 Hz
-    // when `!spec.active`, and at most ONE `calm_animation_interval(100)` request per pass
-    // regardless of how many active sigils render on screen.
+    // when `!spec.active` or on software OpenGL (`llvmpipe`, which renders a steady active
+    // ring instead of burning CPU on continuous pulse rasterization), and at most ONE
+    // `calm_animation_interval(100)` request per pass on hardware GL.
     let (pulse, wave_osc, wave_inward) = if spec.active {
-        let t = ui.input(|i| i.time);
-        {
-            static LAST_SIGIL_REPAINT_PASS: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(u64::MAX);
-            let pass = ui.ctx().cumulative_pass_nr();
-            if LAST_SIGIL_REPAINT_PASS.swap(pass, std::sync::atomic::Ordering::Relaxed) != pass {
-                ui.ctx()
-                    .request_repaint_after(calm_animation_interval(100));
-            }
-        }
-        let osc = if t.is_finite() {
-            (t * 3.1_f64).cos() as f32
+        if sw_gl {
+            (0.55_f32, 0.5_f32, 0.25_f32)
         } else {
-            0.72_f32
-        };
-        (lub_dub_pulse(t, arousal_val), osc, 0.5_f32 * (1.0_f32 - osc))
+            let t = ui.input(|i| i.time);
+            {
+                static LAST_SIGIL_REPAINT_PASS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(u64::MAX);
+                let pass = ui.ctx().cumulative_pass_nr();
+                if LAST_SIGIL_REPAINT_PASS.swap(pass, std::sync::atomic::Ordering::Relaxed) != pass {
+                    ui.ctx()
+                        .request_repaint_after(calm_animation_interval(100));
+                }
+            }
+            let osc = if t.is_finite() {
+                (t * 3.1_f64).cos() as f32
+            } else {
+                0.72_f32
+            };
+            (lub_dub_pulse(t, arousal_val), osc, 0.5_f32 * (1.0_f32 - osc))
+        }
     } else {
         (0.0_f32, 0.72_f32, 0.0_f32)
     };
@@ -3083,14 +3126,156 @@ pub fn search_field(
 }
 
 static SOFTWARE_GL: OnceLock<bool> = OnceLock::new();
+static SW_GL_TESS_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static FRAMEBUFFER_PIXELS: AtomicU64 = AtomicU64::new(0);
+const NO_FRAME_RECORDED: u64 = u64::MAX;
+static LAST_FRAME_START_MS: AtomicU64 = AtomicU64::new(NO_FRAME_RECORDED);
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static SW_GL_STREAM_MS_OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SOFTWARE_GL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_FRAMEBUFFER_PIXELS_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_SW_GL_STREAM_MS_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+fn monotonic_now_ms() -> u64 {
+    let epoch = *MONOTONIC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn parse_sw_gl_stream_ms(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(100, 2000))
+}
+
+fn sw_gl_stream_ms_env() -> Option<u64> {
+    *SW_GL_STREAM_MS_OVERRIDE.get_or_init(|| {
+        parse_sw_gl_stream_ms(std::env::var("AI_PERSONAS_SW_GL_STREAM_MS").ok().as_deref())
+    })
+}
+
+fn software_gl_stream_interval_for(
+    sw_gl: bool,
+    pixels: u64,
+    env_override_ms: Option<u64>,
+) -> Duration {
+    if !sw_gl {
+        return Duration::from_millis(80);
+    }
+    if let Some(ms) = env_override_ms {
+        return Duration::from_millis(ms.clamp(100, 2000));
+    }
+    if pixels >= 8_000_000 {
+        Duration::from_millis(1150)
+    } else if pixels >= 6_000_000 {
+        Duration::from_millis(1000)
+    } else if pixels >= 2_500_000 {
+        Duration::from_millis(400)
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
+/// Record the active framebuffer's physical pixel count and frame-start timestamp so
+/// background data workers can pace software-GL repaints to the display's pixel budget.
+pub(crate) fn record_frame_metrics(ctx: &egui::Context) {
+    let rect = ctx.content_rect();
+    let ppp = ctx.pixels_per_point();
+    let w = if rect.width().is_finite() && ppp.is_finite() {
+        (rect.width() * ppp).max(0.0_f32) as u64
+    } else {
+        0
+    };
+    let h = if rect.height().is_finite() && ppp.is_finite() {
+        (rect.height() * ppp).max(0.0_f32) as u64
+    } else {
+        0
+    };
+    FRAMEBUFFER_PIXELS.store(w.saturating_mul(h), Ordering::Relaxed);
+    LAST_FRAME_START_MS.store(monotonic_now_ms(), Ordering::Relaxed);
+    if is_software_gl()
+        && (ppp >= 1.5 || framebuffer_pixels() >= 4_000_000)
+        && !SW_GL_TESS_APPLIED.swap(true, Ordering::Relaxed)
+    {
+        ctx.tessellation_options_mut(|opts| {
+            opts.feathering = false;
+            opts.bezier_tolerance = 0.6_f32;
+        });
+    }
+}
+
+/// Most recently observed physical framebuffer pixel count (`width_px * height_px`).
+pub(crate) fn framebuffer_pixels() -> u64 {
+    #[cfg(test)]
+    if let Some(override_px) = TEST_FRAMEBUFFER_PIXELS_OVERRIDE.with(std::cell::Cell::get) {
+        return override_px;
+    }
+    FRAMEBUFFER_PIXELS.load(Ordering::Relaxed)
+}
+
+/// Pixel-aware live streaming refresh cadence: 80ms (12.5 Hz) on hardware GL, or
+/// pixel-budgeted pacing on software GL (`llvmpipe`/`softpipe`/`swiftshader`) with an
+/// optional `AI_PERSONAS_SW_GL_STREAM_MS` override clamped to `100..=2000` ms.
+pub(crate) fn software_gl_stream_interval() -> Duration {
+    let pixels = framebuffer_pixels();
+    #[cfg(test)]
+    let env_override = TEST_SW_GL_STREAM_MS_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(sw_gl_stream_ms_env);
+    #[cfg(not(test))]
+    let env_override = sw_gl_stream_ms_env();
+
+    software_gl_stream_interval_for(is_software_gl(), pixels, env_override)
+}
+
+/// Request a repaint for background data updates. Immediate on hardware GL; on software GL,
+/// coalesces all workers into a single frame per `software_gl_stream_interval()` pacing window
+/// while OS mouse/keyboard input remains 0ms-latency.
+pub(crate) fn request_data_repaint(ctx: &egui::Context) {
+    if !is_software_gl() {
+        ctx.request_repaint();
+        return;
+    }
+    let last_ms = LAST_FRAME_START_MS.load(Ordering::Relaxed);
+    if last_ms == NO_FRAME_RECORDED {
+        ctx.request_repaint();
+        return;
+    }
+    let now_ms = monotonic_now_ms();
+    let elapsed_ms = now_ms.saturating_sub(last_ms);
+    let interval_ms = software_gl_stream_interval().as_millis() as u64;
+    if elapsed_ms >= interval_ms {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_millis(interval_ms - elapsed_ms));
+    }
+}
+
+fn env_forces_software_gl_value(val: Option<&str>) -> bool {
+    val.map(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+    .unwrap_or(false)
+}
 
 fn env_forces_software_gl() -> bool {
-    std::env::var("LIBGL_ALWAYS_SOFTWARE")
-        .map(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    env_forces_software_gl_value(std::env::var("LIBGL_ALWAYS_SOFTWARE").ok().as_deref())
+}
+
+fn is_software_gl_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("swiftshader")
+        || lower.contains("lavapipe")
+        || lower.contains("software")
+        || lower.contains("gdi generic")
+        || lower.contains("microsoft basic render")
 }
 
 /// Inspect the active OpenGL renderer once during app initialization so software
@@ -3106,39 +3291,39 @@ pub fn init_gl_renderer(gl: Option<&eframe::glow::Context>) {
             return true;
         };
         let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
-        let lower = renderer.to_ascii_lowercase();
-        lower.contains("llvmpipe")
-            || lower.contains("softpipe")
-            || lower.contains("swrast")
-            || lower.contains("swiftshader")
-            || lower.contains("lavapipe")
-            || lower.contains("software")
-            || lower.contains("gdi generic")
-            || lower.contains("microsoft basic render")
+        is_software_gl_renderer(&renderer)
     });
 }
 
 /// Returns `true` when the desktop UI is rendering via a software OpenGL rasterizer.
 pub fn is_software_gl() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_SOFTWARE_GL_OVERRIDE.with(std::cell::Cell::get) {
+        return override_val;
+    }
     if let Some(&cached) = SOFTWARE_GL.get() {
         return cached;
     }
     env_forces_software_gl()
 }
 
-/// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
-///
-/// Returns `default_ms` on hardware-accelerated GL displays (including remote
-/// Colab / cloud API hosts without a local CUDA GPU), or throttles animations
-/// to at least 300ms (~3.3 Hz) strictly on software OpenGL rasterizers so UI
-/// redraws do not burn CPU cores.
-pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
-    let ms = if is_software_gl() {
-        default_ms.max(300)
+fn calm_animation_interval_for(default_ms: u64, sw_gl: bool) -> std::time::Duration {
+    let ms = if sw_gl {
+        default_ms.max(1000)
     } else {
         default_ms
     };
     std::time::Duration::from_millis(ms)
+}
+
+/// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
+///
+/// Returns `default_ms` on hardware-accelerated GL displays (including remote
+/// Colab / cloud API hosts without a local CUDA GPU), or throttles animations
+/// to at least 1000ms (1 Hz) strictly on software OpenGL rasterizers so UI
+/// redraws do not burn CPU cores.
+pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
+    calm_animation_interval_for(default_ms, is_software_gl())
 }
 
 /// Replaces `egui::Spinner` to avoid 60+ Hz VSync wakeups during in-flight reads.
@@ -4536,4 +4721,476 @@ pub fn modal_sheet<R>(
     }
 
     win_resp.and_then(|resp| resp.inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SoftwareGlGuard(Option<bool>);
+
+    impl SoftwareGlGuard {
+        fn set(enabled: bool) -> Self {
+            let prev = TEST_SOFTWARE_GL_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for SoftwareGlGuard {
+        fn drop(&mut self) {
+            TEST_SOFTWARE_GL_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    struct FramebufferPixelsGuard(Option<u64>);
+
+    impl FramebufferPixelsGuard {
+        fn set(pixels: u64) -> Self {
+            let prev = TEST_FRAMEBUFFER_PIXELS_OVERRIDE.with(|cell| cell.replace(Some(pixels)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for FramebufferPixelsGuard {
+        fn drop(&mut self) {
+            TEST_FRAMEBUFFER_PIXELS_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    struct SwGlStreamMsGuard(Option<Option<u64>>);
+
+    impl SwGlStreamMsGuard {
+        fn set(override_ms: Option<u64>) -> Self {
+            let prev = TEST_SW_GL_STREAM_MS_OVERRIDE.with(|cell| cell.replace(Some(override_ms)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for SwGlStreamMsGuard {
+        fn drop(&mut self) {
+            TEST_SW_GL_STREAM_MS_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    fn headless_input(time_s: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            time: Some(time_s),
+            predicted_dt: 0.0,
+            ..Default::default()
+        }
+    }
+
+    fn warm_up_context(ctx: &egui::Context) {
+        // Drain egui's initial `outstanding = 1` frame and settle CentralPanel layout
+        // so subsequent idle passes report `repaint_delay == Duration::MAX`.
+        for step in 0..3 {
+            let _ = ctx.run(headless_input(step as f64 * 0.5), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+        }
+    }
+
+    fn root_repaint_delay(output: &egui::FullOutput) -> Duration {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay
+    }
+
+    #[test]
+    fn software_gl_renderer_detection() {
+        for sw_renderer in [
+            "llvmpipe (LLVM 15.0.7, 256 bits)",
+            "LLVMPIPE",
+            "softpipe",
+            "Mesa Softpipe",
+            "Google SwiftShader",
+            "swiftshader",
+            "Mesa swrast",
+            "lavapipe",
+            "Software Rasterizer",
+            "GDI Generic",
+            "Microsoft Basic Render Driver",
+        ] {
+            assert!(
+                is_software_gl_renderer(sw_renderer),
+                "expected software GL detection for `{sw_renderer}`"
+            );
+        }
+
+        for hw_renderer in [
+            "NVIDIA GeForce RTX 4090/PCIe/SSE2",
+            "AMD Radeon RX 7900 XTX",
+            "Apple M3 Max",
+            "Mesa Intel(R) UHD Graphics 770 (ADL-S GT1)",
+            "",
+        ] {
+            assert!(
+                !is_software_gl_renderer(hw_renderer),
+                "unexpected software GL detection for hardware renderer `{hw_renderer}`"
+            );
+        }
+
+        assert!(env_forces_software_gl_value(Some("1")));
+        assert!(env_forces_software_gl_value(Some("true")));
+        assert!(env_forces_software_gl_value(Some(" TRUE ")));
+        assert!(!env_forces_software_gl_value(Some("0")));
+        assert!(!env_forces_software_gl_value(Some("false")));
+        assert!(!env_forces_software_gl_value(Some("")));
+        assert!(!env_forces_software_gl_value(None));
+    }
+
+    #[test]
+    fn software_gl_enforces_1000ms_repaint_cadence_floor() {
+        assert_eq!(
+            calm_animation_interval_for(83, true),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            calm_animation_interval_for(83, false),
+            Duration::from_millis(83)
+        );
+
+        let ctx = egui::Context::default();
+        warm_up_context(&ctx);
+
+        {
+            let _guard = SoftwareGlGuard::set(true);
+            assert!(is_software_gl());
+            assert_eq!(calm_animation_interval(0), Duration::from_millis(1000));
+            assert_eq!(calm_animation_interval(83), Duration::from_millis(1000));
+            assert_eq!(calm_animation_interval(100), Duration::from_millis(1000));
+            assert_eq!(calm_animation_interval(999), Duration::from_millis(1000));
+            assert_eq!(calm_animation_interval(1000), Duration::from_millis(1000));
+            assert_eq!(calm_animation_interval(1500), Duration::from_millis(1500));
+
+            let out_sw = ctx.run(headless_input(2.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    calm_spinner(ui, rect, Color32::from_rgb(90, 145, 220));
+                });
+            });
+            assert_eq!(root_repaint_delay(&out_sw), Duration::from_millis(1000));
+        }
+
+        {
+            let _guard = SoftwareGlGuard::set(false);
+            assert!(!is_software_gl());
+            assert_eq!(calm_animation_interval(83), Duration::from_millis(83));
+            assert_eq!(calm_animation_interval(100), Duration::from_millis(100));
+            assert_eq!(calm_animation_interval(1500), Duration::from_millis(1500));
+
+            let out_hw = ctx.run(headless_input(3.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    calm_spinner(ui, rect, Color32::from_rgb(90, 145, 220));
+                });
+            });
+            assert_eq!(root_repaint_delay(&out_hw), Duration::from_millis(83));
+        }
+    }
+
+    #[test]
+    fn active_persona_sigil_is_steady_zero_hz_on_software_gl() {
+        let ctx = egui::Context::default();
+        warm_up_context(&ctx);
+
+        let mut active_medallion = PersonaSigilSpec::seeded("Ada").into_medallion();
+        active_medallion.active = true;
+        active_medallion.inclinations = Some([0.65_f32; 12]);
+        active_medallion.vad = Some([0.35_f32, 0.72_f32, 0.25_f32]);
+        active_medallion.focus = SigilFocus::ThinkingSelf;
+
+        let mut active_squircle = PersonaSigilSpec::seeded("Linus").addressing_peer(true, Some(0.5));
+        active_squircle.active = true;
+
+        let inactive_spec = PersonaSigilSpec::seeded("Ada").into_medallion();
+
+        // On software GL, active sigils render a steady active ring at strictly 0 Hz (no repaint).
+        {
+            let _guard = SoftwareGlGuard::set(true);
+            for time_s in [2.0, 3.5] {
+                let out = ctx.run(headless_input(time_s), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (r1, _) =
+                            ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                        persona_sigil(
+                            ui,
+                            r1,
+                            "Ada",
+                            Color32::from_rgb(90, 145, 220),
+                            &active_medallion,
+                        );
+                        let (r2, _) =
+                            ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                        persona_sigil(
+                            ui,
+                            r2,
+                            "Linus",
+                            Color32::from_rgb(210, 120, 80),
+                            &active_squircle,
+                        );
+                    });
+                });
+                assert_eq!(root_repaint_delay(&out), Duration::MAX);
+                assert!(!ctx.has_requested_repaint());
+            }
+        }
+
+        // On hardware GL, inactive sigils stay at 0 Hz while active sigils schedule 100ms animation.
+        {
+            let _guard = SoftwareGlGuard::set(false);
+            let out_inactive = ctx.run(headless_input(4.0), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    persona_sigil(
+                        ui,
+                        r,
+                        "Ada",
+                        Color32::from_rgb(90, 145, 220),
+                        &inactive_spec,
+                    );
+                });
+            });
+            assert_eq!(root_repaint_delay(&out_inactive), Duration::MAX);
+            assert!(!ctx.has_requested_repaint());
+
+            let out_active = ctx.run(headless_input(4.5), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    persona_sigil(
+                        ui,
+                        r,
+                        "Ada",
+                        Color32::from_rgb(90, 145, 220),
+                        &active_medallion,
+                    );
+                });
+            });
+            assert_eq!(root_repaint_delay(&out_active), Duration::from_millis(100));
+            assert!(ctx.has_requested_repaint());
+        }
+    }
+
+    #[test]
+    fn software_gl_stream_interval_pixel_tiers_and_env_override() {
+        // Hardware GL always stays at 80ms (12.5 Hz) regardless of framebuffer pixel count.
+        {
+            let _sw = SoftwareGlGuard::set(false);
+            let _env = SwGlStreamMsGuard::set(None);
+            for pixels in [0, 2_073_600, 3_686_400, 9_847_656] {
+                let _px = FramebufferPixelsGuard::set(pixels);
+                assert_eq!(
+                    software_gl_stream_interval(),
+                    Duration::from_millis(80),
+                    "HW GL should stay at 80ms for {pixels} px"
+                );
+            }
+        }
+
+        // Software GL scales stream interval by physical pixel-budget tiers.
+        {
+            let _sw = SoftwareGlGuard::set(true);
+            let _env = SwGlStreamMsGuard::set(None);
+
+            // < 2.5 MP (1080p and below) -> 250ms (4.0 Hz)
+            for pixels in [0, 1_280 * 720, 1_920 * 1_080, 2_499_999] {
+                let _px = FramebufferPixelsGuard::set(pixels);
+                assert_eq!(
+                    software_gl_stream_interval(),
+                    Duration::from_millis(250),
+                    "expected 250ms tier for {pixels} px"
+                );
+            }
+
+            // 2.5 MP .. 6.0 MP (QHD / 1440p) -> 400ms (2.5 Hz)
+            for pixels in [2_500_000, 2_560 * 1_440, 5_999_999] {
+                let _px = FramebufferPixelsGuard::set(pixels);
+                assert_eq!(
+                    software_gl_stream_interval(),
+                    Duration::from_millis(400),
+                    "expected 400ms tier for {pixels} px"
+                );
+            }
+
+            // 6.0 MP .. 8.0 MP (QHD+ / ultrawide) -> 1000ms (1.0 Hz)
+            for pixels in [6_000_000, 7_999_999] {
+                let _px = FramebufferPixelsGuard::set(pixels);
+                assert_eq!(
+                    software_gl_stream_interval(),
+                    Duration::from_millis(1000),
+                    "expected 1000ms tier for {pixels} px"
+                );
+            }
+
+            // >= 8.0 MP (4K / HiDPI ultrawide) -> 1150ms (~0.87 Hz)
+            for pixels in [8_000_000, 3_840 * 2_160, 4_212 * 2_338] {
+                let _px = FramebufferPixelsGuard::set(pixels);
+                assert_eq!(
+                    software_gl_stream_interval(),
+                    Duration::from_millis(1150),
+                    "expected 1150ms tier for {pixels} px"
+                );
+            }
+
+            // Env override parsing clamps into 100..=2000ms and overrides pixel tiers.
+            assert_eq!(parse_sw_gl_stream_ms(Some("40")), Some(100));
+            assert_eq!(parse_sw_gl_stream_ms(Some(" 420 ")), Some(420));
+            assert_eq!(parse_sw_gl_stream_ms(Some("9999")), Some(2000));
+            assert_eq!(parse_sw_gl_stream_ms(Some("invalid")), None);
+            assert_eq!(parse_sw_gl_stream_ms(None), None);
+
+            let _px = FramebufferPixelsGuard::set(9_847_656);
+            let _custom = SwGlStreamMsGuard::set(Some(420));
+            assert_eq!(software_gl_stream_interval(), Duration::from_millis(420));
+        }
+
+        // `request_data_repaint` coalesces into a delayed repaint inside the pacing window on SW GL.
+        let ctx = egui::Context::default();
+        warm_up_context(&ctx);
+        {
+            let _sw = SoftwareGlGuard::set(true);
+            let _env = SwGlStreamMsGuard::set(None);
+            let _px = FramebufferPixelsGuard::set(9_847_656);
+            let out = ctx.run(headless_input(5.0), |ctx| {
+                record_frame_metrics(ctx);
+                request_data_repaint(ctx);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            assert_eq!(FRAMEBUFFER_PIXELS.load(Ordering::Relaxed), 640 * 480);
+            let delay = root_repaint_delay(&out);
+            assert!(
+                delay > Duration::ZERO && delay <= Duration::from_millis(1150),
+                "expected paced repaint delay within (0, 1150ms], got {delay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_sig_entry_ignores_observed_at_heartbeat_within_same_freshness_bucket() {
+        let now_ts = 1_750_000_000i64;
+        let mut streams = std::collections::BTreeMap::new();
+        let mut prog = ai_personas::neural::live::Progress::default();
+        prog.stream_bytes = 512;
+        prog.observed_at = now_ts - 2;
+        prog.live_preview = Some("Checking layout".to_owned());
+        streams.insert("workcell:w1:ada".to_owned(), prog);
+
+        {
+            let _sw = SoftwareGlGuard::set(false);
+            // Within the recent <=5s freshness bucket, 1s observed_at heartbeat bumps match.
+            let sig_t0 = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 1;
+            let sig_t1 = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_eq!(sig_t0, sig_t1);
+
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts;
+            let sig_t2 = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_eq!(sig_t0, sig_t2);
+
+            // Crossing out of <=5s into 6..=30s flips `is_recent_5s`, then 1s bumps inside 6..=30s match.
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 15;
+            let sig_mid_a = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_ne!(sig_t0, sig_mid_a);
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 14;
+            let sig_mid_b = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_eq!(sig_mid_a, sig_mid_b);
+
+            // Crossing past 30s flips `is_fresh_30s`, then further stale bumps stay equal.
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 31;
+            let sig_stale_a = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_ne!(sig_mid_a, sig_stale_a);
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 40;
+            let sig_stale_b = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_eq!(sig_stale_a, sig_stale_b);
+
+            // Real stream byte or preview deltas still invalidate the signature immediately on HW GL.
+            streams.get_mut("workcell:w1:ada").unwrap().observed_at = now_ts - 1;
+            streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 513;
+            let sig_bytes = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_ne!(sig_t0, sig_bytes);
+        }
+
+        // On software GL (<4K), all streams quantize stream_bytes (64B under 1 KB, 102B >= 1 KB)
+        // and hash only the last 320 chars of live text fields while keeping metadata exact.
+        {
+            let _sw = SoftwareGlGuard::set(true);
+            let _px = FramebufferPixelsGuard::set(1_920 * 1_080);
+            let tail = "x".repeat(320);
+            let p = streams.get_mut("workcell:w1:ada").unwrap();
+            p.observed_at = now_ts - 1;
+            p.stream_bytes = 512;
+            p.live_preview = Some(format!("HEAD_A_{tail}"));
+            p.reply_draft = Some(ai_personas::neural::live::ReplyDraft {
+                text: format!("DRAFT_HEAD_A_{tail}"),
+                truncated: false,
+            });
+            p.live_peer_text = Some(format!("PEER_HEAD_A_{tail}"));
+            let sig_a = crate::desktop::neural::stream_sigs(&streams, now_ts);
+
+            // Sub-64B delta and head-only preview/draft/peer deltas stay coalesced.
+            let p = streams.get_mut("workcell:w1:ada").unwrap();
+            p.stream_bytes = 560;
+            p.live_preview = Some(format!("HEAD_B_DIFFERENT_{tail}"));
+            p.reply_draft = Some(ai_personas::neural::live::ReplyDraft {
+                text: format!("DRAFT_HEAD_B_DIFFERENT_{tail}"),
+                truncated: false,
+            });
+            p.live_peer_text = Some(format!("PEER_HEAD_B_DIFFERENT_{tail}"));
+            let sig_b = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            assert_eq!(sig_a, sig_b);
+
+            // Crossing a 64B bucket invalidates.
+            streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 576;
+            assert_ne!(sig_a, crate::desktop::neural::stream_sigs(&streams, now_ts));
+
+            // >= 1024 quantizes by 102B (~0.1 KB).
+            streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 2048;
+            let sig_kb_a = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 2090;
+            assert_eq!(sig_kb_a, crate::desktop::neural::stream_sigs(&streams, now_ts));
+            streams.get_mut("workcell:w1:ada").unwrap().stream_bytes = 2160;
+            assert_ne!(sig_kb_a, crate::desktop::neural::stream_sigs(&streams, now_ts));
+
+            // Tail preview change invalidates immediately.
+            let sig_pre_tail = crate::desktop::neural::stream_sigs(&streams, now_ts);
+            streams.get_mut("workcell:w1:ada").unwrap().live_preview =
+                Some(format!("HEAD_B_DIFFERENT_{tail}!"));
+            assert_ne!(
+                sig_pre_tail,
+                crate::desktop::neural::stream_sigs(&streams, now_ts)
+            );
+        }
+
+        // On 4K software GL (>= 6.0 MP), direct (non-workcell) streams also quantize by 256B / 512B.
+        {
+            let _sw = SoftwareGlGuard::set(true);
+            let _px = FramebufferPixelsGuard::set(3_840 * 2_160);
+            let mut direct_streams = std::collections::BTreeMap::new();
+            let mut dp = ai_personas::neural::live::Progress::default();
+            dp.observed_at = now_ts - 1;
+            dp.stream_bytes = 512;
+            direct_streams.insert("call:ada".to_owned(), dp);
+            let sig_4k_a = crate::desktop::neural::stream_sigs(&direct_streams, now_ts);
+
+            direct_streams.get_mut("call:ada").unwrap().stream_bytes = 700;
+            assert_eq!(sig_4k_a, crate::desktop::neural::stream_sigs(&direct_streams, now_ts));
+
+            direct_streams.get_mut("call:ada").unwrap().stream_bytes = 768;
+            assert_ne!(sig_4k_a, crate::desktop::neural::stream_sigs(&direct_streams, now_ts));
+
+            direct_streams.get_mut("call:ada").unwrap().stream_bytes = 2048;
+            let sig_4k_kb = crate::desktop::neural::stream_sigs(&direct_streams, now_ts);
+            direct_streams.get_mut("call:ada").unwrap().stream_bytes = 2500;
+            assert_eq!(sig_4k_kb, crate::desktop::neural::stream_sigs(&direct_streams, now_ts));
+            direct_streams.get_mut("call:ada").unwrap().stream_bytes = 2560;
+            assert_ne!(sig_4k_kb, crate::desktop::neural::stream_sigs(&direct_streams, now_ts));
+        }
+    }
 }

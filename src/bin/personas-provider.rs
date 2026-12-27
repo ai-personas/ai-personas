@@ -352,6 +352,7 @@ mod cli {
                     effort: effort.to_owned(),
                     max_output_tokens: None,
                     endpoint_url: None,
+                    acp_agent: None,
                     custom_headers: Default::default(),
                     credentials: CredentialReference::ApiKey {
                         key_env: key_ref.clone(),

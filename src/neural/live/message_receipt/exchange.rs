@@ -2,7 +2,7 @@
 use super::{supplied, Event};
 use crate::neural::{
     accepted_choice::Choice, context::Snapshot, experience::recall, failure, operations,
-    peer_timing, provider_evidence, tools, tray, Result,
+    peer_timing, provider_evidence, store, tools, tray, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -14,6 +14,15 @@ fn published(db: &Connection, event: &Event) -> Result<(Choice, Value)> {
         .as_deref()
         .ok_or_else(|| failure("Message has no sending decision"))?;
     let choice = Choice::recorded(db, &event.actor, call)?;
+    let sent = published_in_choice(db, &choice, event)?;
+    Ok((choice, sent))
+}
+
+fn published_in_choice(db: &Connection, choice: &Choice, event: &Event) -> Result<Value> {
+    let call = event
+        .invocation
+        .as_deref()
+        .ok_or_else(|| failure("Message has no sending decision"))?;
     let s = &choice.accepted.snapshot;
     if s.model.is_none() || s.work != event.work || !choice.contains(event.seq) {
         return Err(failure("Message is outside the sending persona’s decision"));
@@ -39,18 +48,96 @@ fn published(db: &Connection, event: &Event) -> Result<(Choice, Value)> {
                 "The published reply differs from the accepted answer",
             ));
         }
-        return Ok((choice, sent));
+        return Ok(sent);
     }
     if event.kind != "message" {
         return Err(failure("Not a published message"));
     }
-    let (op, result, seq) = choice.operation(db, "peer.message", "event", &json!(event.seq))?;
+    let mut q = db.prepare(
+        "SELECT seq, digest FROM events
+         WHERE work=?1 AND invocation=?2 AND actor=?3 AND target=?3
+           AND kind='tool_result'
+         ORDER BY seq",
+    )?;
+    let mut rows = q.query(params![event.work, call, event.actor])?;
+    let mut matched_seqs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let result_seq: i64 = row.get(0)?;
+        if !choice.contains(result_seq) {
+            continue;
+        }
+        let receipt_ev: Value = store::object(db, &row.get::<_, String>(1)?)?;
+        if receipt_ev["tool"] != "peer.message"
+            || !receipt_ev["effect"].is_null()
+            || receipt_ev["context"] != "complete"
+        {
+            continue;
+        }
+        let Some(digest) = receipt_ev["result"]
+            .as_str()
+            .and_then(|v| v.strip_prefix("object:"))
+        else {
+            continue;
+        };
+        let result_body: Value = store::object(db, digest)?;
+        let claims_event = result_body["event"].as_i64() == Some(event.seq)
+            || result_body["cc_deliveries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["event"].as_i64() == Some(event.seq))
+            });
+        if claims_event {
+            matched_seqs.push(result_seq);
+        }
+    }
+    let (op, result, seq) = match matched_seqs.as_slice() {
+        [] => {
+            return Err(failure(
+                "The accepted operation and its retained result do not identify this event",
+            ))
+        }
+        [result_seq] => choice.at_result(db, "peer.message", *result_seq)?,
+        _ => {
+            return Err(failure(
+                "Competing operations claim the same published event",
+            ))
+        }
+    };
     let message: tools::Message = serde_json::from_value(op.input)?;
+    let inbox_receipt_ok = result["delivered_to_inbox"].as_bool() == Some(true)
+        && result["read_or_accepted"].as_bool() == Some(false);
+    let primary_match = inbox_receipt_ok
+        && result["event"].as_i64() == Some(event.seq)
+        && message.to == event.target;
+    let cc_match = inbox_receipt_ok
+        && result["event"]
+            .as_i64()
+            .is_some_and(|primary| choice.contains(primary) && primary < event.seq)
+        && message.to != event.target
+        && message.cc.iter().any(|r| r == &event.target)
+        && result["cc_deliveries"].as_array().is_some_and(|entries| {
+            let mut matched = entries
+                .iter()
+                .filter(|entry| entry["event"].as_i64() == Some(event.seq));
+            let mut target_entries = entries
+                .iter()
+                .filter(|entry| entry["to"].as_str() == Some(event.target.as_str()));
+            matches!(
+                (
+                    matched.next(),
+                    matched.next(),
+                    target_entries.next(),
+                    target_entries.next(),
+                ),
+                (Some(entry), None, Some(_), None)
+                    if entry["to"].as_str() == Some(event.target.as_str())
+                        && entry["delivered_to_inbox"].as_bool() == Some(true)
+                        && entry["read_or_accepted"].as_bool() == Some(false)
+            )
+        });
     if seq <= event.seq
-        || message.to != event.target
         || serde_json::to_value(&message)? != event.body
-        || result["delivered_to_inbox"] != true
-        || result["read_or_accepted"] != false
+        || (!primary_match && !cc_match)
     {
         return Err(failure(
             "Peer message differs from its accepted operation or inbox result",
@@ -58,7 +145,7 @@ fn published(db: &Connection, event: &Event) -> Result<(Choice, Value)> {
     }
     sent["operation"] = json!(op.id);
     sent["receipt"] = json!(format!("experience:event-{seq}@1"));
-    Ok((choice, sent))
+    Ok(sent)
 }
 
 /// A roster card names an outgoing publication, not its author's inbox. This
@@ -295,4 +382,535 @@ pub(super) fn exchange(db: &Connection, event: &Event) -> Result<Value> {
         "sent":sent,"sending_window":timing,"received":received,"replies":replies,"unverified_inputs":gaps,"unverified_replies":unverified,
         "through_event":db.query_row("SELECT max(seq) FROM events",[],|r|r.get::<_,i64>(0))?}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_snapshot(work: &str, actor: &str, call: &str) -> Snapshot {
+        Snapshot {
+            contract_object: "object:contract".to_owned(),
+            invocation: call.to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            epoch: 1,
+            model: Some("m1".to_owned()),
+            cursor: 0,
+            observation_through: 0,
+            work_delivery_head: None,
+            data: json!({"work": {"record": {"id": work, "kind": "task"}}}),
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        }
+    }
+
+    fn record_choice(
+        db: &Connection,
+        snapshot: Snapshot,
+        response: Value,
+        first_event_exclusive: i64,
+        last_event: i64,
+    ) -> Choice {
+        let call = snapshot.invocation.clone();
+        let snap_digest = store::put(db, &snapshot).expect("put snapshot");
+        let resp_digest = store::put(db, &response).expect("put response");
+        let receipt_digest = store::put(db, &json!({"ok": true})).expect("put receipt");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+             VALUES(?1,?2,?3,'accepted',?4,?5,?6,1,1)",
+            params![
+                call,
+                snapshot.work,
+                snapshot.actor,
+                snap_digest,
+                resp_digest,
+                receipt_digest
+            ],
+        )
+        .expect("insert invocation");
+        store::write(
+            db,
+            "decision_effects",
+            &call,
+            0,
+            &json!({
+                "owner": snapshot.actor,
+                "work": snapshot.work,
+                "model": snapshot.model,
+                "first_event_exclusive": first_event_exclusive,
+                "last_event": last_event,
+                "response": format!("object:{resp_digest}")
+            }),
+            Some(&call),
+        )
+        .expect("write decision_effects");
+        let accepted = provider_evidence::Accepted {
+            input_digest: snap_digest,
+            receipt_digest,
+            snapshot,
+            response,
+            binding: "provider_completion",
+        };
+        Choice::from_accepted(db, accepted).expect("choice from accepted")
+    }
+
+    #[test]
+    fn published_verifies_primary_and_cc_deliveries_across_multiple_ops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        let call = "call-cc-1";
+        let msg1 = tools::Message {
+            to: "bob".to_owned(),
+            cc: vec!["carol".to_owned(), "dave".to_owned()],
+            text: "Syncing design".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let msg2 = tools::Message {
+            to: "erin".to_owned(),
+            cc: Vec::new(),
+            text: "Separate note".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let ev_bob = store::event(db, "w1", "alice", "bob", "message", &msg1, Some(call)).unwrap();
+        let ev_carol =
+            store::event(db, "w1", "alice", "carol", "message", &msg1, Some(call)).unwrap();
+        let ev_dave =
+            store::event(db, "w1", "alice", "dave", "message", &msg1, Some(call)).unwrap();
+        let res1_digest = store::put(
+            db,
+            &json!({
+                "event": ev_bob,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false,
+                "cc_deliveries": [
+                    {"to": "carol", "event": ev_carol, "delivered_to_inbox": true, "read_or_accepted": false},
+                    {"to": "dave", "event": ev_dave, "delivered_to_inbox": true, "read_or_accepted": false}
+                ]
+            }),
+        )
+        .unwrap();
+        let tr1 = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res1_digest}"), "context": "complete", "bootstrap": false}),
+            Some(call),
+        )
+        .unwrap();
+
+        let ev_erin =
+            store::event(db, "w1", "alice", "erin", "message", &msg2, Some(call)).unwrap();
+        let res2_digest = store::put(
+            db,
+            &json!({
+                "event": ev_erin,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false
+            }),
+        )
+        .unwrap();
+        let tr2 = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m2", "tool": "peer.message", "result": format!("object:{res2_digest}"), "context": "complete", "bootstrap": false}),
+            Some(call),
+        )
+        .unwrap();
+
+        let response = json!({
+            "invocation": call,
+            "operations": [
+                {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg1).unwrap()},
+                {"id": "m2", "tool": "peer.message", "input": serde_json::to_value(&msg2).unwrap()}
+            ]
+        });
+        let choice = record_choice(db, test_snapshot("w1", "alice", call), response, 0, tr2);
+
+        for (seq, expected_op, expected_tr) in [
+            (ev_bob, "m1", tr1),
+            (ev_carol, "m1", tr1),
+            (ev_dave, "m1", tr1),
+            (ev_erin, "m2", tr2),
+        ] {
+            let ev = Event::get(db, seq).unwrap().unwrap();
+            let sent = published_in_choice(db, &choice, &ev).expect("published matches");
+            assert_eq!(sent["operation"], json!(expected_op));
+            assert_eq!(sent["receipt"], json!(format!("experience:event-{expected_tr}@1")));
+        }
+    }
+
+    #[test]
+    fn published_rejects_invalid_cc_delivery_receipts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        let call = "call-cc-bad";
+        let msg = tools::Message {
+            to: "bob".to_owned(),
+            cc: vec!["carol".to_owned(), "dave".to_owned(), "frank".to_owned()],
+            text: "Hello".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let ev_bob = store::event(db, "w1", "alice", "bob", "message", &msg, Some(call)).unwrap();
+        let ev_carol =
+            store::event(db, "w1", "alice", "carol", "message", &msg, Some(call)).unwrap();
+        let ev_dave =
+            store::event(db, "w1", "alice", "dave", "message", &msg, Some(call)).unwrap();
+        let ev_unlisted =
+            store::event(db, "w1", "alice", "erin", "message", &msg, Some(call)).unwrap();
+        let ev_frank =
+            store::event(db, "w1", "alice", "frank", "message", &msg, Some(call)).unwrap();
+        let res_digest = store::put(
+            db,
+            &json!({
+                "event": ev_bob,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false,
+                "cc_deliveries": [
+                    {"to": "carol", "event": ev_carol, "delivered_to_inbox": false, "read_or_accepted": false},
+                    {"to": "dave", "event": ev_dave, "delivered_to_inbox": true, "read_or_accepted": true},
+                    {"to": "erin", "event": ev_unlisted, "delivered_to_inbox": true, "read_or_accepted": false},
+                    {"to": "bob", "event": ev_frank, "delivered_to_inbox": true, "read_or_accepted": false}
+                ]
+            }),
+        )
+        .unwrap();
+        let tr = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res_digest}"), "context": "complete", "bootstrap": false}),
+            Some(call),
+        )
+        .unwrap();
+        let response = json!({
+            "invocation": call,
+            "operations": [
+                {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg).unwrap()}
+            ]
+        });
+        let choice = record_choice(db, test_snapshot("w1", "alice", call), response, 0, tr);
+
+        assert!(published_in_choice(db, &choice, &Event::get(db, ev_bob).unwrap().unwrap()).is_ok());
+        for bad_seq in [ev_carol, ev_dave, ev_unlisted, ev_frank] {
+            let ev = Event::get(db, bad_seq).unwrap().unwrap();
+            assert!(
+                published_in_choice(db, &choice, &ev).is_err(),
+                "expected tampered CC event {bad_seq} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn published_rejects_competing_cc_claims_duplicate_cc_targets_and_bad_primary_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        // 1. Competing claim: op1 claims ev_bob as primary, tampered op2 claims ev_bob in cc_deliveries.
+        let call1 = "call-competing-primary-cc";
+        let msg1 = tools::Message {
+            to: "bob".to_owned(),
+            cc: Vec::new(),
+            text: "Primary".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let msg2 = tools::Message {
+            to: "erin".to_owned(),
+            cc: vec!["bob".to_owned()],
+            text: "Tampered CC".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let ev_bob = store::event(db, "w1", "alice", "bob", "message", &msg1, Some(call1)).unwrap();
+        let res1 = store::put(
+            db,
+            &json!({"event": ev_bob, "delivered_to_inbox": true, "read_or_accepted": false}),
+        )
+        .unwrap();
+        let _tr1 = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res1}"), "context": "complete", "bootstrap": false}),
+            Some(call1),
+        )
+        .unwrap();
+        let ev_erin =
+            store::event(db, "w1", "alice", "erin", "message", &msg2, Some(call1)).unwrap();
+        let res2 = store::put(
+            db,
+            &json!({
+                "event": ev_erin,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false,
+                "cc_deliveries": [
+                    {"to": "bob", "event": ev_bob, "delivered_to_inbox": true, "read_or_accepted": false}
+                ]
+            }),
+        )
+        .unwrap();
+        let tr2 = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m2", "tool": "peer.message", "result": format!("object:{res2}"), "context": "complete", "bootstrap": false}),
+            Some(call1),
+        )
+        .unwrap();
+        let choice1 = record_choice(
+            db,
+            test_snapshot("w1", "alice", call1),
+            json!({
+                "invocation": call1,
+                "operations": [
+                    {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg1).unwrap()},
+                    {"id": "m2", "tool": "peer.message", "input": serde_json::to_value(&msg2).unwrap()}
+                ]
+            }),
+            0,
+            tr2,
+        );
+        let err = published_in_choice(db, &choice1, &Event::get(db, ev_bob).unwrap().unwrap())
+            .expect_err("competing primary + CC claim must fail");
+        assert!(
+            err.to_string()
+                .contains("Competing operations claim the same published event"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Competing claim with an earlier tool_result (seq <= event.seq) must still be caught.
+        let call2 = "call-competing-early-seq";
+        let first_before_call2: i64 = db
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let predicted_ev_bob2 = first_before_call2 + 2;
+        let res_early = store::put(
+            db,
+            &json!({
+                "event": first_before_call2,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false,
+                "cc_deliveries": [
+                    {"to": "bob", "event": predicted_ev_bob2, "delivered_to_inbox": true, "read_or_accepted": false}
+                ]
+            }),
+        )
+        .unwrap();
+        let tr_early = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m0", "tool": "peer.message", "result": format!("object:{res_early}"), "context": "complete", "bootstrap": false}),
+            Some(call2),
+        )
+        .unwrap();
+        let ev_bob2 =
+            store::event(db, "w1", "alice", "bob", "message", &msg1, Some(call2)).unwrap();
+        assert_eq!(ev_bob2, predicted_ev_bob2);
+        assert!(tr_early < ev_bob2);
+        let res_real = store::put(
+            db,
+            &json!({"event": ev_bob2, "delivered_to_inbox": true, "read_or_accepted": false}),
+        )
+        .unwrap();
+        let tr_real = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res_real}"), "context": "complete", "bootstrap": false}),
+            Some(call2),
+        )
+        .unwrap();
+        let choice2 = record_choice(
+            db,
+            test_snapshot("w1", "alice", call2),
+            json!({
+                "invocation": call2,
+                "operations": [
+                    {"id": "m0", "tool": "peer.message", "input": serde_json::to_value(&msg2).unwrap()},
+                    {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg1).unwrap()}
+                ]
+            }),
+            first_before_call2,
+            tr_real,
+        );
+        let err = published_in_choice(db, &choice2, &Event::get(db, ev_bob2).unwrap().unwrap())
+            .expect_err("earlier-seq competing claim must fail");
+        assert!(
+            err.to_string()
+                .contains("Competing operations claim the same published event"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Duplicate `to` entries in cc_deliveries must be rejected for both CC events.
+        let call3 = "call-dup-cc-to";
+        let first_before_call3: i64 = db
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let msg_cc = tools::Message {
+            to: "bob".to_owned(),
+            cc: vec!["carol".to_owned()],
+            text: "Dup target".to_owned(),
+            references: Vec::new(),
+            reply_to: None,
+        };
+        let ev_p3 =
+            store::event(db, "w1", "alice", "bob", "message", &msg_cc, Some(call3)).unwrap();
+        let ev_c3a =
+            store::event(db, "w1", "alice", "carol", "message", &msg_cc, Some(call3)).unwrap();
+        let ev_c3b =
+            store::event(db, "w1", "alice", "carol", "message", &msg_cc, Some(call3)).unwrap();
+        let res3 = store::put(
+            db,
+            &json!({
+                "event": ev_p3,
+                "delivered_to_inbox": true,
+                "read_or_accepted": false,
+                "cc_deliveries": [
+                    {"to": "carol", "event": ev_c3a, "delivered_to_inbox": true, "read_or_accepted": false},
+                    {"to": "carol", "event": ev_c3b, "delivered_to_inbox": true, "read_or_accepted": false}
+                ]
+            }),
+        )
+        .unwrap();
+        let tr3 = store::event(
+            db,
+            "w1",
+            "alice",
+            "alice",
+            "tool_result",
+            &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res3}"), "context": "complete", "bootstrap": false}),
+            Some(call3),
+        )
+        .unwrap();
+        let choice3 = record_choice(
+            db,
+            test_snapshot("w1", "alice", call3),
+            json!({
+                "invocation": call3,
+                "operations": [
+                    {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg_cc).unwrap()}
+                ]
+            }),
+            first_before_call3,
+            tr3,
+        );
+        assert!(published_in_choice(db, &choice3, &Event::get(db, ev_c3a).unwrap().unwrap()).is_err());
+        assert!(published_in_choice(db, &choice3, &Event::get(db, ev_c3b).unwrap().unwrap()).is_err());
+
+        // 4. cc_match requires primary event to be inside the choice and strictly < cc event.
+        for (idx, bad_primary_kind) in ["null", "outside", "after"].into_iter().enumerate() {
+            let call4 = format!("call-bad-primary-{idx}");
+            let first_before: i64 = db
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+                .unwrap();
+            let ev_cc = store::event(
+                db,
+                "w1",
+                "alice",
+                "carol",
+                "message",
+                &msg_cc,
+                Some(call4.as_str()),
+            )
+            .unwrap();
+            let ev_after = store::event(
+                db,
+                "w1",
+                "alice",
+                "bob",
+                "message",
+                &msg_cc,
+                Some(call4.as_str()),
+            )
+            .unwrap();
+            let primary_val = match bad_primary_kind {
+                "null" => Value::Null,
+                "outside" => json!(first_before),
+                "after" => json!(ev_after),
+                _ => unreachable!(),
+            };
+            let res4 = store::put(
+                db,
+                &json!({
+                    "event": primary_val,
+                    "delivered_to_inbox": true,
+                    "read_or_accepted": false,
+                    "cc_deliveries": [
+                        {"to": "carol", "event": ev_cc, "delivered_to_inbox": true, "read_or_accepted": false}
+                    ]
+                }),
+            )
+            .unwrap();
+            let tr4 = store::event(
+                db,
+                "w1",
+                "alice",
+                "alice",
+                "tool_result",
+                &json!({"operation": "m1", "tool": "peer.message", "result": format!("object:{res4}"), "context": "complete", "bootstrap": false}),
+                Some(call4.as_str()),
+            )
+            .unwrap();
+            let choice4 = record_choice(
+                db,
+                test_snapshot("w1", "alice", &call4),
+                json!({
+                    "invocation": call4.as_str(),
+                    "operations": [
+                        {"id": "m1", "tool": "peer.message", "input": serde_json::to_value(&msg_cc).unwrap()}
+                    ]
+                }),
+                first_before,
+                tr4,
+            );
+            assert!(
+                published_in_choice(db, &choice4, &Event::get(db, ev_cc).unwrap().unwrap())
+                    .is_err(),
+                "expected bad primary ({bad_primary_kind}) CC receipt to be rejected"
+            );
+        }
+    }
 }

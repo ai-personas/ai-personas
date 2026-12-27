@@ -4218,7 +4218,7 @@ fn humanize_next_model_summary(raw: &str) -> String {
         "evolve" | "update" | "change" | "revise" => {
             "Compass scheduled for epoch revision".to_owned()
         }
-        "initialize" | "init" => "Forging initial M0 character compass".to_owned(),
+        "initialize" | "init" => "Forging initial Epoch 1 character compass".to_owned(),
         _ => {
             let cleaned = trimmed.replace('_', " ");
             let mut chars = cleaned.chars();

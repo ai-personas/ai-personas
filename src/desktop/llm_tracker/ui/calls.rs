@@ -20,6 +20,17 @@ use crate::desktop::{design, theme};
 use eframe::egui::{self, vec2, Align, CornerRadius, Layout, Rect, RichText, Stroke, Ui};
 use std::borrow::Cow;
 
+const MAX_PREFIX_DIRTY_REPAINTS: u8 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct PrefixDirtyRetryState {
+    /// `(anchor_w_bucket, total, vis_start, vis_end)` epoch for bounding consecutive
+    /// `prefix_dirty` repaints without latching scroll convergence or slow resize drags.
+    epoch: Option<(i32, usize, usize, usize)>,
+    last_frame: u64,
+    streak: u8,
+}
+
 fn estimate_call_row_height(item: &EnrichedCall, avail_w: f32) -> f32 {
     let c = &item.raw;
     let header_h = if avail_w < 640.0 { 42.0_f32 } else { 22.0_f32 };
@@ -110,6 +121,7 @@ pub(super) fn show_calls_tab(
     ui.add_space(8.0);
 
     // Memoized CallFilterCache: only rescan `recent_calls` when rollup, filter, or query changes!
+    let retry_state_id = ui.id().with("llm-tracker-calls-prefix-retry");
     let q = ctrl.call_search.trim().to_ascii_lowercase();
     if ctrl.call_filter_cache.rollup_seq != ctrl.rollup_seq
         || ctrl.call_filter_cache.filter != ctrl.call_filter
@@ -120,7 +132,10 @@ pub(super) fn show_calls_tab(
             let matches_filter = match ctrl.call_filter {
                 CallFilter::All => true,
                 CallFilter::QuotaAnd429 => is_true_rate_limit_or_quota(&c.raw),
-                CallFilter::Failed => c.raw.state == "provider_failed" || c.raw.state == "failed",
+                CallFilter::Failed => {
+                    (c.raw.state == "provider_failed" || c.raw.state == "failed")
+                        && !c.raw.is_local_acp_pacing
+                }
                 CallFilter::Rejected => matches!(
                     c.raw.state.as_str(),
                     "rejected" | "probe_invalid" | "unverified_response"
@@ -170,6 +185,8 @@ pub(super) fn show_calls_tab(
         ctrl.call_filter_cache.prefix_y.clear();
         ctrl.call_filter_cache.width_bucket = -1;
         ctrl.call_filter_cache.prefix_dirty = false;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(retry_state_id, PrefixDirtyRetryState::default()));
     }
 
     let match_count = ctrl.call_filter_cache.indices.len();
@@ -206,9 +223,10 @@ pub(super) fn show_calls_tab(
         .show_viewport(ui, |ui, viewport| {
             let avail_w = ui.available_width().max(160.0_f32);
             let w_bucket = (avail_w / 16.0_f32).round() as i32;
-            if cache.heights.len() != cache.indices.len() || cache.width_bucket != w_bucket {
+            let total = cache.indices.len();
+            if cache.heights.len() != total || cache.width_bucket != w_bucket {
                 cache.heights.clear();
-                cache.heights.reserve(cache.indices.len());
+                cache.heights.reserve(total);
                 for &idx in &cache.indices {
                     let h = r
                         .recent_calls
@@ -220,12 +238,23 @@ pub(super) fn show_calls_tab(
                 rebuild_prefix_y(&cache.heights, &mut cache.prefix_y);
                 cache.width_bucket = w_bucket;
                 cache.prefix_dirty = false;
+                let reset_retry = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<PrefixDirtyRetryState>(retry_state_id))
+                    .and_then(|s| s.epoch)
+                    .is_some_and(|(anchor_w, plen, _, _)| {
+                        plen != total || anchor_w.abs_diff(w_bucket) > 1
+                    });
+                if reset_retry {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(retry_state_id, PrefixDirtyRetryState::default());
+                    });
+                }
             } else if cache.prefix_dirty {
                 rebuild_prefix_y(&cache.heights, &mut cache.prefix_y);
                 cache.prefix_dirty = false;
             }
 
-            let total = cache.indices.len();
             let total_h = cache.prefix_y.get(total).copied().unwrap_or(0.0_f32) + 12.0_f32;
             ui.set_height(total_h);
 
@@ -270,7 +299,46 @@ pub(super) fn show_calls_tab(
             });
 
             if cache.prefix_dirty {
-                ui.ctx().request_repaint();
+                let frame = ui.ctx().cumulative_frame_nr();
+                let prev = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<PrefixDirtyRetryState>(retry_state_id))
+                    .unwrap_or_default();
+                let anchored_epoch = prev.epoch.filter(|&(anchor_w, plen, pvs, pve)| {
+                    plen == total
+                        && pvs == vis_start
+                        && pve == vis_end
+                        && anchor_w.abs_diff(w_bucket) <= 1
+                });
+                let (next_epoch, streak) = match anchored_epoch {
+                    // Allow up to a 2-frame gap so a rebuild frame that toggles the
+                    // scrollbar on the following frame still counts as the same oscillation.
+                    Some(anchor_epoch)
+                        if prev.streak > 0 && frame <= prev.last_frame.saturating_add(2) =>
+                    {
+                        (anchor_epoch, prev.streak.saturating_add(1))
+                    }
+                    Some(anchor_epoch) if prev.streak > MAX_PREFIX_DIRTY_REPAINTS => {
+                        (anchor_epoch, prev.streak)
+                    }
+                    _ => ((w_bucket, total, vis_start, vis_end), 1),
+                };
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        retry_state_id,
+                        PrefixDirtyRetryState {
+                            epoch: Some(next_epoch),
+                            last_frame: frame,
+                            streak: streak.min(MAX_PREFIX_DIRTY_REPAINTS.saturating_add(1)),
+                        },
+                    );
+                });
+                if streak <= MAX_PREFIX_DIRTY_REPAINTS {
+                    ui.ctx().request_repaint();
+                } else {
+                    rebuild_prefix_y(&cache.heights, &mut cache.prefix_y);
+                    cache.prefix_dirty = false;
+                }
             }
         });
 }
@@ -319,6 +387,10 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
         (Cow::Borrowed("UNCERTAIN (Lane C)"), uncertain_tone)
     } else if is_abandoned_prep {
         (Cow::Borrowed("ABANDONED"), abandoned_tone)
+    } else if c.is_local_acp_velocity_pacing {
+        (Cow::Borrowed("TOS PACING"), p.muted)
+    } else if c.is_local_acp_pacing {
+        (Cow::Borrowed("ACP PACING"), p.muted)
     } else if c.is_daily_free_limit {
         (Cow::Borrowed("429 DAILY LIMIT"), p.coral)
     } else if c.is_quota_error {
@@ -457,6 +529,14 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                     st_resp.on_hover_text("Invocation abandoned before provider completion.");
                 } else if c.state == "probe_complete" {
                     st_resp.on_hover_text("Blind Twin rehearsal invocation (probe_complete).");
+                } else if c.is_local_acp_velocity_pacing {
+                    st_resp.on_hover_text(
+                        "Local ToS velocity pacing backoff (rolling request budget reached; not an upstream rate-limit or quota error).",
+                    );
+                } else if c.is_local_acp_pacing {
+                    st_resp.on_hover_text(
+                        "Local ACP concurrency pacing backoff (all slots busy; not an upstream rate-limit or quota error).",
+                    );
                 } else if is_colab_dc {
                     st_resp.on_hover_text(
                         "Google Colab runtime or tunnel disconnect (not a 429 rate limit).",
@@ -704,10 +784,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
             if let Some(err) = &c.error_message {
                 ui.add_space(2.0);
                 let err_line = match c.http_status {
-                    Some(s) => format!("HTTP {s} · {err}"),
-                    None => err.clone(),
+                    Some(s) if !c.is_local_acp_pacing => format!("HTTP {s} · {err}"),
+                    _ => err.clone(),
                 };
-                let err_tone = if is_colab_dc { p.amber } else { p.coral };
+                let err_tone = if c.is_local_acp_pacing {
+                    p.muted
+                } else if is_colab_dc {
+                    p.amber
+                } else {
+                    p.coral
+                };
                 ui.add(
                     egui::Label::new(
                         RichText::new(err_line)
@@ -730,11 +816,16 @@ fn paint_call_card(ui: &mut Ui, item: &EnrichedCall, p: theme::Palette) {
                     parts.push(format!("retry_after={ra}"));
                 }
                 if !parts.is_empty() {
+                    let rl_tone = if c.is_local_acp_pacing {
+                        p.muted
+                    } else {
+                        p.amber
+                    };
                     ui.label(
                         RichText::new(format!("Headers: {}", parts.join(" · ")))
                             .monospace()
                             .size(11.0)
-                            .color(p.ink_on(p.amber, p.panel)),
+                            .color(p.ink_on(rl_tone, p.panel)),
                     );
                 }
             }

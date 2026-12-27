@@ -5,6 +5,7 @@ use crate::neural::{
     failure, protocol::PendingResume, tray, Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// The state on entry is not the decision that followed. A resume is addressed
 /// permission for a choice, not a new brief, a matched wait signal, or a peer's
@@ -277,4 +278,316 @@ pub(super) fn resource_choices(supplied: &[SuppliedResource<'_>]) -> Vec<Value> 
         }
     }
     choices
+}
+
+fn event_sequence(experience: &Value) -> Option<u64> {
+    experience
+        .as_str()
+        .and_then(|s| s.strip_prefix("experience:event-"))
+        .and_then(|s| s.strip_suffix("@1"))
+        .and_then(|n| n.parse::<u64>().ok())
+}
+
+fn sanitize_workcell_artifacts(artifacts: &Value) -> Vec<Value> {
+    let Some(items) = artifacts.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !super::is_isolated_leak_prefix(trimmed)
+                    && !crate::secret_hygiene::is_sensitive_workspace_filename(trimmed)
+                {
+                    out.push(json!({ "path": trimmed }));
+                }
+            }
+            Value::Object(obj) => {
+                if ["path", "file"].iter().any(|k| {
+                    obj.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(crate::secret_hygiene::is_sensitive_workspace_filename)
+                }) {
+                    continue;
+                }
+                let mut clean = serde_json::Map::new();
+                for key in ["path", "file", "name", "title", "kind", "mime", "sha256"] {
+                    if let Some(s) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !super::is_isolated_leak_prefix(s))
+                    {
+                        clean.insert(key.to_owned(), json!(s));
+                    }
+                }
+                if let Some(bytes) = obj.get("bytes").and_then(Value::as_u64) {
+                    clean.insert("bytes".to_owned(), json!(bytes));
+                }
+                for ref_key in ["content_reference", "reference"] {
+                    if let Some(r) = obj
+                        .get(ref_key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !super::is_isolated_leak_prefix(s))
+                    {
+                        clean.insert(ref_key.to_owned(), json!(r));
+                    }
+                }
+                if !clean.is_empty() {
+                    out.push(Value::Object(clean));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Project allowlisted metadata from frozen `delegated_task_completed` events
+/// observed in the inbox or explicitly supplied resources. Never opens live
+/// database rows, disk files, or artifact bodies.
+pub(super) fn workcell_completions(
+    snapshot: &Snapshot,
+    supplied: &[SuppliedResource<'_>],
+) -> Vec<Value> {
+    let project_entry = |experience: &str,
+                         from: &Value,
+                         to: &Value,
+                         time: &Value,
+                         via: &str,
+                         result_reference: Option<String>,
+                         body: &Value|
+     -> Value {
+        let mut entry = json!({
+            "experience": experience,
+            "from": from,
+            "to": to,
+            "time": time,
+            "via": via,
+        });
+        if let Some(res_ref) = result_reference.filter(|r| !super::is_isolated_leak_prefix(r)) {
+            entry["result_reference"] = json!(res_ref);
+        }
+        for field in [
+            "task_id",
+            "surface",
+            "execution_surface",
+            "execution_transport",
+            "failover_reason",
+            "status",
+            "effective_model",
+            "effective_model_name",
+            "summary",
+            "completed_at",
+        ] {
+            if let Some(value) = body.get(field).filter(|v| !v.is_null()) {
+                entry[field] = value.clone();
+            }
+        }
+        if let Some(artifacts) = body.get("artifacts") {
+            let sanitized = sanitize_workcell_artifacts(artifacts);
+            if !sanitized.is_empty() {
+                entry["artifacts"] = json!(sanitized);
+            }
+        }
+        entry
+    };
+
+    let mut entries = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for event in tray::new_events(&snapshot.data) {
+        if event["kind"] != "delegated_task_completed" || !event["body"].is_object() {
+            continue;
+        }
+        let Some(address) = event["experience"].as_str() else {
+            continue;
+        };
+        if !seen.insert(address.to_owned()) {
+            continue;
+        }
+        let result_ref = event["digest"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("object:{d}"))
+            .or_else(|| {
+                event["source"]
+                    .as_str()
+                    .filter(|s| s.starts_with("object:"))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                event["body"]["result_reference"]
+                    .as_str()
+                    .filter(|s| s.starts_with("object:"))
+                    .map(str::to_owned)
+            });
+        entries.push(project_entry(
+            address,
+            &event["actor"],
+            &event["target"],
+            &event["created"],
+            "inbox",
+            result_ref,
+            &event["body"],
+        ));
+    }
+    for item in supplied {
+        let record = &item.value["record"];
+        let reference = &item.value["reference"];
+        let Some(address) = reference
+            .as_str()
+            .filter(|s| s.starts_with("experience:event-"))
+        else {
+            continue;
+        };
+        if record["reference"] == *reference
+            && record["work"] == snapshot.work
+            && record["kind"] == "delegated_task_completed"
+            && record["body"].is_object()
+            && seen.insert(address.to_owned())
+        {
+            let result_ref = record["source"]
+                .as_str()
+                .filter(|s| s.starts_with("object:"))
+                .map(str::to_owned)
+                .or_else(|| {
+                    record["digest"]
+                        .as_str()
+                        .filter(|d| !d.is_empty())
+                        .map(|d| format!("object:{d}"))
+                })
+                .or_else(|| {
+                    record["body"]["result_reference"]
+                        .as_str()
+                        .filter(|s| s.starts_with("object:"))
+                        .map(str::to_owned)
+                });
+            entries.push(project_entry(
+                address,
+                &record["actor"],
+                &record["target"],
+                &record["time"],
+                "supplied_resource",
+                result_ref,
+                &record["body"],
+            ));
+        }
+    }
+    entries.sort_by_key(|e| (e["time"].as_i64(), event_sequence(&e["experience"])));
+    entries
+}
+
+/// Project allowlisted metadata from frozen `decision_rejected` events observed
+/// in the inbox or explicitly supplied resources, omitting `rejected_response`,
+/// `invocation`, and retry-schedule fields, and skipping character-leaking reasons.
+pub(super) fn runtime_rejections(
+    snapshot: &Snapshot,
+    supplied: &[SuppliedResource<'_>],
+) -> Vec<Value> {
+    let project_entry = |experience: &str,
+                         from: &Value,
+                         to: &Value,
+                         time: &Value,
+                         via: &str,
+                         body: &Value|
+     -> Option<Value> {
+        let reason = body["reason"].as_str()?;
+        if super::rejection_reason_has_character_leak(reason) {
+            return None;
+        }
+        if body["pause_reason"]
+            .as_str()
+            .is_some_and(super::rejection_reason_has_character_leak)
+        {
+            return None;
+        }
+        let mut entry = json!({
+            "experience": experience,
+            "from": from,
+            "to": to,
+            "time": time,
+            "via": via,
+            "reason": reason,
+        });
+        for field in [
+            "effects_adopted",
+            "consecutive_rejections",
+            "same_reason_streak",
+            "auto_paused",
+        ] {
+            if let Some(value) = body.get(field).filter(|v| !v.is_null()) {
+                entry[field] = value.clone();
+            }
+        }
+        if let Some(pause_reason) = body["pause_reason"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            entry["pause_reason"] = json!(pause_reason);
+        }
+        Some(entry)
+    };
+
+    let mut entries = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for event in tray::new_events(&snapshot.data) {
+        if event["kind"] != "decision_rejected"
+            || event["actor"] != "runtime"
+            || event["target"] != snapshot.actor
+            || !event["body"].is_object()
+        {
+            continue;
+        }
+        let Some(address) = event["experience"].as_str() else {
+            continue;
+        };
+        if !seen.insert(address.to_owned()) {
+            continue;
+        }
+        if let Some(entry) = project_entry(
+            address,
+            &event["actor"],
+            &event["target"],
+            &event["created"],
+            "inbox",
+            &event["body"],
+        ) {
+            entries.push(entry);
+        }
+    }
+    for item in supplied {
+        let record = &item.value["record"];
+        let reference = &item.value["reference"];
+        let Some(address) = reference
+            .as_str()
+            .filter(|s| s.starts_with("experience:event-"))
+        else {
+            continue;
+        };
+        if record["reference"] == *reference
+            && record["work"] == snapshot.work
+            && record["kind"] == "decision_rejected"
+            && record["actor"] == "runtime"
+            && record["target"] == snapshot.actor
+            && record["body"].is_object()
+            && seen.insert(address.to_owned())
+        {
+            if let Some(entry) = project_entry(
+                address,
+                &record["actor"],
+                &record["target"],
+                &record["time"],
+                "supplied_resource",
+                &record["body"],
+            ) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries.sort_by_key(|e| (e["time"].as_i64(), event_sequence(&e["experience"])));
+    entries
 }

@@ -523,9 +523,9 @@ impl Decoder {
     }
 }
 
-const LIVE_PREVIEW_MAX_CHARS: usize = 240;
-const LIVE_DETAIL_MAX_CHARS: usize = 600;
-const LIVE_PEER_DECODE_TAIL_BYTES: usize = 2400; // >= 600 multi-byte UTF-8 chars
+const LIVE_PREVIEW_MAX_CHARS: usize = 480;
+const LIVE_DETAIL_MAX_CHARS: usize = 2400;
+const LIVE_PEER_DECODE_TAIL_BYTES: usize = 9600; // >= 2400 multi-byte UTF-8 chars
 const LIVE_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
 const LIVE_PREVIEW_MIN_NEW_BYTES: usize = 64;
 
@@ -808,7 +808,7 @@ fn format_tail_preview(prefix: &str, raw: &str, max_chars: usize) -> Option<Stri
 }
 
 fn collapse_sanitized_multiline(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(1024));
+    let mut out = String::with_capacity(raw.len().min(4096));
     let mut prev_space = true;
     let mut newline_run: u8 = 0;
     let mut prev_cr = false;
@@ -957,7 +957,7 @@ impl WatchedJsonKey {
 
     const fn max_tail_bytes(self) -> usize {
         match self {
-            Self::PeerText | Self::PeerContribution | Self::Commitment => {
+            Self::PeerText | Self::PeerContribution | Self::Commitment | Self::Reason => {
                 LIVE_PEER_DECODE_TAIL_BYTES
             }
             _ => 1024,

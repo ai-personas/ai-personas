@@ -7,7 +7,8 @@ use super::{
     count_label, dedup_timeline_indices, delivery_card, drawer_markdown, drawer_message_markdown,
     drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
     non_empty, outcome_display_status, outcome_row, ownership_state_color, paint_model_chip_raw,
-    persona_chip, sanitize_diagnostic_text, secondary_link, section, section_with_meta,
+    persona_chip, request_bottom_panel_convergence, sanitize_diagnostic_text, secondary_link,
+    section, section_with_meta,
     should_show_ownership_badge, status_pill, subtle_expand_button, timeline_entry_index,
     timeline_for_node, timeline_list, work_chip, workcell_hover_tooltip, workcell_owner_persona,
     workcell_status_tone, workcell_surface_name, OutcomeLinkedDeliveriesCache, State, CORAL, TEAL,
@@ -346,7 +347,7 @@ pub(super) fn work(
     // Bottom-pinned room composer (open works only) BEFORE `drawer_scroll_body`
     // so typing never shifts or clips off-screen when sections above change height.
     if w.is_open() {
-        let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let avail_before_composer = ui.available_rect_before_wrap();
         let has_stopped = w
             .members
             .iter()
@@ -375,12 +376,12 @@ pub(super) fn work(
                     let work_key = format!("work:{id}");
                     room_composer_ex(ui, view, state, &work_key, w, false, actions);
                 });
-        let composer_rect = composer_panel.response.rect;
-        if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
-            && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
-        {
-            ui.ctx().request_repaint();
-        }
+        request_bottom_panel_convergence(
+            ui.ctx(),
+            egui::Id::new("drawer-work-composer-conv"),
+            composer_panel.response.rect,
+            avail_before_composer,
+        );
     }
 
     drawer_scroll_body(ui, ("stage-drawer-work", id), 4, 16, |ui| {
@@ -1208,7 +1209,7 @@ pub(super) fn work(
             w.deliveries.as_slice()
         };
         for r in visible_deliveries {
-            delivery_card(ui, view, r, focus, true);
+            delivery_card(ui, view, r, focus, actions, true);
         }
         if truncate_deliveries {
             let label = format!("Show all {} deliveries", w.deliveries.len());
@@ -1232,7 +1233,7 @@ pub(super) fn work(
                 filtered_deliveries
             };
             for r in visible {
-                delivery_card(ui, view, r, focus, true);
+                delivery_card(ui, view, r, focus, actions, true);
             }
             if capped {
                 ui.label(
@@ -1657,7 +1658,7 @@ pub(super) fn outcome(
         });
     } else {
         for d_ref in linked_refs.iter().take(8) {
-            delivery_card(ui, view, d_ref, focus, true);
+            delivery_card(ui, view, d_ref, focus, actions, true);
         }
     }
 

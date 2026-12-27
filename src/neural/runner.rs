@@ -57,6 +57,96 @@ pub struct WorkspaceRemoteEndpointConfig {
     pub custom_headers: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAcpConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceProviderBinding {
+    Codex(AuthRoute),
+    PlatformKeyFile { path: PathBuf },
+    OpenRouterKeyFile { path: PathBuf },
+    AnthropicKeyFile { path: PathBuf },
+    GeminiKeyFile { path: PathBuf },
+    ApiKeyEnv {
+        mode: provider::AccessMode,
+        env: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    RemoteEndpoint(WorkspaceRemoteEndpointConfig),
+    LocalLlm(crate::local_llm::WorkspaceLocalLlmConfig),
+    ColabCli(crate::colab_cli::WorkspaceColabConfig),
+    AcpCli(WorkspaceAcpConfig),
+}
+
+impl WorkspaceProviderBinding {
+    pub fn access_mode(&self) -> provider::AccessMode {
+        match self {
+            Self::Codex(_) => provider::AccessMode::ChatgptOAuth,
+            Self::PlatformKeyFile { .. } => provider::AccessMode::PlatformApiKey,
+            Self::OpenRouterKeyFile { .. } => provider::AccessMode::OpenRouterApiKey,
+            Self::AnthropicKeyFile { .. } => provider::AccessMode::AnthropicApiKey,
+            Self::GeminiKeyFile { .. } => provider::AccessMode::GeminiApiKey,
+            Self::ApiKeyEnv { mode, .. } => *mode,
+            Self::RemoteEndpoint(_) => provider::AccessMode::RemoteEndpoint,
+            Self::LocalLlm(_) => provider::AccessMode::LocalLlm,
+            Self::ColabCli(_) => provider::AccessMode::ColabCli,
+            Self::AcpCli(_) => provider::AccessMode::Acp,
+        }
+    }
+
+    pub fn privacy_tier(&self) -> crate::fabric::PrivacyTier {
+        match self {
+            Self::Codex(_) | Self::AcpCli(_) => crate::fabric::PrivacyTier::ConsumerPlan,
+            Self::PlatformKeyFile { .. }
+            | Self::OpenRouterKeyFile { .. }
+            | Self::AnthropicKeyFile { .. }
+            | Self::GeminiKeyFile { .. }
+            | Self::ApiKeyEnv { .. } => crate::fabric::PrivacyTier::PaidApiZeroRetention,
+            Self::RemoteEndpoint(_) | Self::LocalLlm(_) | Self::ColabCli(_) => {
+                crate::fabric::PrivacyTier::SelfHostedPrivate
+            }
+        }
+    }
+
+    pub fn is_confidential_safe(&self) -> bool {
+        self.privacy_tier().is_confidential_safe()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::RemoteEndpoint(remote) => {
+                if remote.key_file.is_some()
+                    && remote
+                        .api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(failure(
+                        "Remote endpoint configuration cannot specify both key_file and api_key_env",
+                    ));
+                }
+            }
+            Self::ApiKeyEnv { mode, env, .. } => {
+                if !mode.is_api_key() || env.trim().is_empty() {
+                    return Err(failure(
+                        "API key env provider binding requires an API-key access mode and non-empty environment variable name",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -76,11 +166,25 @@ pub struct Config {
     pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colab_cli: Option<crate::colab_cli::WorkspaceColabConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_cli: Option<WorkspaceAcpConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_local_proxy_env: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confidential_workspace: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_direct_wire_failover_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elastic_pool_routing: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_bindings: std::collections::BTreeMap<String, WorkspaceProviderBinding>,
 }
 
 impl Config {
+    pub fn is_multi_surface(&self) -> bool {
+        self.elastic_pool_routing || !self.provider_bindings.is_empty()
+    }
+
     pub fn validate_route_exclusivity(&self) -> Result<()> {
         let active_routes = usize::from(self.auth_route.is_some())
             + usize::from(self.platform_key_file.is_some())
@@ -89,7 +193,8 @@ impl Config {
             + usize::from(self.gemini_key_file.is_some())
             + usize::from(self.remote_endpoint.is_some())
             + usize::from(self.local_llm.is_some())
-            + usize::from(self.colab_cli.is_some());
+            + usize::from(self.colab_cli.is_some())
+            + usize::from(self.acp_cli.is_some());
         if active_routes > 1 {
             return Err(failure(
                 "Workspace runtime configuration specifies multiple mutually exclusive provider routes",
@@ -108,7 +213,258 @@ impl Config {
                 ));
             }
         }
+        if !self.is_multi_surface() {
+            return Ok(());
+        }
+        if self.confidential_workspace {
+            if self.auth_route.is_some() || self.acp_cli.is_some() {
+                return Err(failure(
+                    "Confidential workspace forbids consumer-plan provider routes in multi-surface mode",
+                ));
+            }
+            for (key, binding) in &self.provider_bindings {
+                if !binding.is_confidential_safe() {
+                    return Err(failure(format!(
+                        "Confidential workspace forbids consumer-plan provider binding '{key}'"
+                    )));
+                }
+            }
+        }
+        for binding in self.provider_bindings.values() {
+            binding.validate()?;
+        }
         Ok(())
+    }
+
+    fn resolve_local_llm(
+        &self,
+        settings: &provider::DirectSettings,
+    ) -> Option<&crate::local_llm::WorkspaceLocalLlmConfig> {
+        let target_ep = settings
+            .endpoint_url
+            .as_deref()
+            .and_then(|u| crate::local_llm::normalize_loopback_endpoint_base(u).ok());
+        let matches_ep = |local: &crate::local_llm::WorkspaceLocalLlmConfig| -> bool {
+            let Some(ref target) = target_ep else {
+                return false;
+            };
+            let mut norm = local.clone();
+            norm.normalize();
+            crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base)
+                .ok()
+                .as_deref()
+                == Some(target.as_str())
+        };
+        if let Some(local) = &self.local_llm {
+            if target_ep.is_none() || matches_ep(local) {
+                return Some(local);
+            }
+        }
+        let mut first_binding = None;
+        for binding in self.provider_bindings.values() {
+            if let WorkspaceProviderBinding::LocalLlm(local) = binding {
+                if matches_ep(local) {
+                    return Some(local);
+                }
+                if first_binding.is_none() {
+                    first_binding = Some(local);
+                }
+            }
+        }
+        if self.is_multi_surface()
+            && (target_ep.is_some()
+                || settings
+                    .endpoint_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return None;
+        }
+        self.local_llm.as_ref().or(first_binding)
+    }
+
+    fn resolve_colab_cli(
+        &self,
+        settings: &provider::DirectSettings,
+    ) -> Option<&crate::colab_cli::WorkspaceColabConfig> {
+        let target_ep = settings
+            .endpoint_url
+            .as_deref()
+            .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok());
+        let matches_ep = |colab: &crate::colab_cli::WorkspaceColabConfig| -> bool {
+            let Some(ref target) = target_ep else {
+                return false;
+            };
+            let mut norm = colab.clone();
+            norm.normalize();
+            crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base)
+                .ok()
+                .as_deref()
+                == Some(target.as_str())
+        };
+        if let Some(colab) = &self.colab_cli {
+            if target_ep.is_none() || matches_ep(colab) {
+                return Some(colab);
+            }
+        }
+        let mut first_binding = None;
+        for binding in self.provider_bindings.values() {
+            if let WorkspaceProviderBinding::ColabCli(colab) = binding {
+                if matches_ep(colab) {
+                    return Some(colab);
+                }
+                if first_binding.is_none() {
+                    first_binding = Some(colab);
+                }
+            }
+        }
+        if self.is_multi_surface()
+            && (target_ep.is_some()
+                || settings
+                    .endpoint_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return None;
+        }
+        self.colab_cli.as_ref().or(first_binding)
+    }
+
+    fn resolve_remote_endpoint(
+        &self,
+        settings: &provider::DirectSettings,
+    ) -> Option<&WorkspaceRemoteEndpointConfig> {
+        let target_ep = settings.endpoint_url.as_deref().and_then(|u| {
+            crate::provider::capability_probe::normalize_remote_endpoint_base(u).ok()
+        });
+        let matches_ep = |remote: &WorkspaceRemoteEndpointConfig| -> bool {
+            let Some(ref target) = target_ep else {
+                return false;
+            };
+            crate::provider::capability_probe::normalize_remote_endpoint_base(
+                &remote.endpoint_base,
+            )
+            .ok()
+            .as_deref()
+                == Some(target.as_str())
+        };
+        if let Some(remote) = &self.remote_endpoint {
+            if target_ep.is_none() || matches_ep(remote) {
+                return Some(remote);
+            }
+        }
+        let mut first_binding = None;
+        for binding in self.provider_bindings.values() {
+            if let WorkspaceProviderBinding::RemoteEndpoint(remote) = binding {
+                if matches_ep(remote) {
+                    return Some(remote);
+                }
+                if first_binding.is_none() {
+                    first_binding = Some(remote);
+                }
+            }
+        }
+        if self.is_multi_surface()
+            && (target_ep.is_some()
+                || settings
+                    .endpoint_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return None;
+        }
+        self.remote_endpoint.as_ref().or(first_binding)
+    }
+
+    fn resolve_acp_cli(&self, settings: &provider::DirectSettings) -> Option<&WorkspaceAcpConfig> {
+        let target_agent = settings
+            .acp_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches_agent = |acp: &WorkspaceAcpConfig| -> bool {
+            match (
+                acp.agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                target_agent,
+            ) {
+                (None, _) => true,
+                (Some(cfg_a), _) if cfg_a.eq_ignore_ascii_case("auto") => true,
+                (Some(cfg_a), Some(set_a)) => cfg_a.eq_ignore_ascii_case(set_a),
+                (Some(_), None) => true,
+            }
+        };
+        if let Some(acp) = &self.acp_cli {
+            if matches_agent(acp) {
+                return Some(acp);
+            }
+        }
+        let mut first_binding = None;
+        for binding in self.provider_bindings.values() {
+            if let WorkspaceProviderBinding::AcpCli(acp) = binding {
+                if matches_agent(acp) {
+                    return Some(acp);
+                }
+                if first_binding.is_none() {
+                    first_binding = Some(acp);
+                }
+            }
+        }
+        if self.is_multi_surface() && target_agent.is_some() {
+            return None;
+        }
+        self.acp_cli.as_ref().or(first_binding)
+    }
+
+    fn resolve_codex_auth_route(&self) -> Option<&AuthRoute> {
+        if let Some(route) = &self.auth_route {
+            return Some(route);
+        }
+        self.provider_bindings.values().find_map(|b| match b {
+            WorkspaceProviderBinding::Codex(route) => Some(route),
+            _ => None,
+        })
+    }
+
+    fn resolve_key_file(&self, mode: provider::AccessMode) -> Option<&PathBuf> {
+        match mode {
+            provider::AccessMode::PlatformApiKey => {
+                self.platform_key_file.as_ref().or_else(|| {
+                    self.provider_bindings.values().find_map(|b| match b {
+                        WorkspaceProviderBinding::PlatformKeyFile { path } => Some(path),
+                        _ => None,
+                    })
+                })
+            }
+            provider::AccessMode::OpenRouterApiKey => {
+                self.openrouter_key_file.as_ref().or_else(|| {
+                    self.provider_bindings.values().find_map(|b| match b {
+                        WorkspaceProviderBinding::OpenRouterKeyFile { path } => Some(path),
+                        _ => None,
+                    })
+                })
+            }
+            provider::AccessMode::AnthropicApiKey => {
+                self.anthropic_key_file.as_ref().or_else(|| {
+                    self.provider_bindings.values().find_map(|b| match b {
+                        WorkspaceProviderBinding::AnthropicKeyFile { path } => Some(path),
+                        _ => None,
+                    })
+                })
+            }
+            provider::AccessMode::GeminiApiKey => self.gemini_key_file.as_ref().or_else(|| {
+                self.provider_bindings.values().find_map(|b| match b {
+                    WorkspaceProviderBinding::GeminiKeyFile { path } => Some(path),
+                    _ => None,
+                })
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -600,68 +956,164 @@ const DISPATCH_TIER_BACKGROUND: u8 = 3;
 struct PriorityWaiter {
     actor: Option<String>,
     current_tier: std::sync::atomic::AtomicU8,
+    wave: u64,
+    completed_turns: u64,
+    seq: u64,
     notify: tokio::sync::Notify,
     granted: std::sync::atomic::AtomicBool,
+    granted_slot: std::sync::atomic::AtomicI32,
     canceled: std::sync::atomic::AtomicBool,
 }
 
 struct PrioritySemState {
-    available: usize,
-    in_flight: usize,
     max_permits: usize,
+    free_slots: Vec<i32>,
+    in_flight_slots: BTreeSet<i32>,
+    slot_last_actor: Vec<Option<String>>,
     next_seq: u64,
-    waiters: std::collections::BTreeMap<(u8, u64), Arc<PriorityWaiter>>,
+    waiters: std::collections::BTreeMap<u64, Arc<PriorityWaiter>>,
     tier1_streak: u8,
 }
 
 impl PrioritySemState {
-    fn pop_next_waiter(&mut self) -> Option<Arc<PriorityWaiter>> {
-        let (&(min_tier, _), _) = self.waiters.first_key_value()?;
-        if min_tier == DISPATCH_TIER_DIRECT_OPERATOR {
-            return self.waiters.pop_first().map(|(_, w)| w);
+    fn sync_free_slots_for_max(&mut self) {
+        if self.slot_last_actor.len() < self.max_permits {
+            self.slot_last_actor.resize(self.max_permits, None);
         }
-        if min_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
-            let tier2_key = self
-                .waiters
-                .range((DISPATCH_TIER_READY, 0u64)..=(DISPATCH_TIER_READY, u64::MAX))
-                .next()
-                .map(|(&k, _)| k);
-            if self.tier1_streak >= 2 {
-                if let Some(k2) = tier2_key {
-                    self.tier1_streak = 0;
-                    return self.waiters.remove(&k2);
-                }
+        let max_i32 = self.max_permits as i32;
+        self.free_slots
+            .retain(|&s| s >= 0 && s < max_i32 && !self.in_flight_slots.contains(&s));
+        for s in 0..max_i32 {
+            if !self.in_flight_slots.contains(&s) && !self.free_slots.contains(&s) {
+                self.free_slots.push(s);
             }
-            self.tier1_streak = self.tier1_streak.saturating_add(1);
-            return self.waiters.pop_first().map(|(_, w)| w);
         }
-        self.tier1_streak = 0;
-        self.waiters.pop_first().map(|(_, w)| w)
     }
 
-    fn release_one(&mut self) -> Option<Arc<PriorityWaiter>> {
-        debug_assert!(self.in_flight > 0);
-        self.in_flight = self.in_flight.saturating_sub(1);
-        if self.in_flight < self.max_permits {
-            self.available = self.max_permits - self.in_flight;
-            while self.available > 0 {
-                let Some(waiter) = self.pop_next_waiter() else {
-                    break;
-                };
-                if waiter.canceled.load(std::sync::atomic::Ordering::Acquire) {
-                    continue;
-                }
-                self.available -= 1;
-                self.in_flight += 1;
-                waiter
-                    .granted
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return Some(waiter);
+    fn take_immediate_slot(&mut self, actor: Option<&str>) -> Option<i32> {
+        if self.in_flight_slots.len() >= self.max_permits {
+            return None;
+        }
+        if self.free_slots.is_empty() {
+            self.sync_free_slots_for_max();
+        }
+        if self.free_slots.is_empty() {
+            return None;
+        }
+        // Prefer a free slot whose last_actor matches this actor (KV cache hit),
+        // then an unused slot (preserving other actors' cached slots), then lowest slot id.
+        let chosen_idx = actor
+            .and_then(|a| {
+                self.free_slots.iter().position(|&s| {
+                    self.slot_last_actor
+                        .get(s as usize)
+                        .and_then(|last| last.as_deref())
+                        == Some(a)
+                })
+            })
+            .or_else(|| {
+                self.free_slots.iter().position(|&s| {
+                    self.slot_last_actor
+                        .get(s as usize)
+                        .is_none_or(Option::is_none)
+                })
+            })
+            .unwrap_or(0);
+        let slot_id = self.free_slots.remove(chosen_idx);
+        self.in_flight_slots.insert(slot_id);
+        Some(slot_id)
+    }
+
+    fn pop_next_waiter(&mut self, freed_slot_id: i32) -> Option<Arc<PriorityWaiter>> {
+        self.waiters
+            .retain(|_, w| !w.canceled.load(std::sync::atomic::Ordering::Acquire));
+        if self.waiters.is_empty() {
+            return None;
+        }
+        let slot_actor = self
+            .slot_last_actor
+            .get(freed_slot_id as usize)
+            .and_then(|a| a.as_deref());
+        let min_tier = self
+            .waiters
+            .values()
+            .map(|w| w.current_tier.load(std::sync::atomic::Ordering::Acquire))
+            .min()?;
+
+        let target_tier = if min_tier == DISPATCH_TIER_DIRECT_OPERATOR {
+            Some(DISPATCH_TIER_DIRECT_OPERATOR)
+        } else if min_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
+            let has_tier2 = self.waiters.values().any(|w| {
+                w.current_tier.load(std::sync::atomic::Ordering::Acquire) == DISPATCH_TIER_READY
+            });
+            if self.tier1_streak >= 2 && has_tier2 {
+                self.tier1_streak = 0;
+                Some(DISPATCH_TIER_READY)
+            } else {
+                self.tier1_streak = self.tier1_streak.saturating_add(1);
+                Some(DISPATCH_TIER_URGENT_OR_BROADCAST)
             }
         } else {
-            self.available = 0;
+            self.tier1_streak = 0;
+            None
+        };
+
+        let chosen_seq = self
+            .waiters
+            .iter()
+            .filter(|(_, w)| {
+                let t = w.current_tier.load(std::sync::atomic::Ordering::Acquire);
+                target_tier.is_none_or(|want| t == want)
+            })
+            .min_by_key(|(_, w)| {
+                let tier = w.current_tier.load(std::sync::atomic::Ordering::Acquire);
+                let slot_affinity_hit =
+                    slot_actor.is_some() && w.actor.as_deref() == slot_actor;
+                let slot_affinity_miss = u8::from(!slot_affinity_hit);
+                (tier, w.wave, slot_affinity_miss, w.completed_turns, w.seq)
+            })
+            .map(|(&seq, _)| seq)?;
+
+        self.waiters.remove(&chosen_seq)
+    }
+
+    fn release_slot(&mut self, slot_id: i32, actor: Option<&str>) -> Option<Arc<PriorityWaiter>> {
+        self.in_flight_slots.remove(&slot_id);
+        if let Some(actor_name) = actor {
+            if slot_id >= 0 {
+                let idx = slot_id as usize;
+                if idx >= self.slot_last_actor.len() {
+                    self.slot_last_actor.resize(idx + 1, None);
+                }
+                self.slot_last_actor[idx] = Some(actor_name.to_owned());
+            }
         }
-        None
+        if slot_id >= 0 && (slot_id as usize) < self.max_permits && !self.free_slots.contains(&slot_id)
+        {
+            self.free_slots.push(slot_id);
+        }
+        if self.in_flight_slots.len() >= self.max_permits {
+            return None;
+        }
+        if self.free_slots.is_empty() {
+            self.sync_free_slots_for_max();
+        }
+        let candidate_idx = self
+            .free_slots
+            .iter()
+            .position(|&s| s == slot_id)
+            .unwrap_or(0);
+        let candidate_slot = *self.free_slots.get(candidate_idx)?;
+        let waiter = self.pop_next_waiter(candidate_slot)?;
+        self.free_slots.remove(candidate_idx);
+        self.in_flight_slots.insert(candidate_slot);
+        waiter
+            .granted_slot
+            .store(candidate_slot, std::sync::atomic::Ordering::Release);
+        waiter
+            .granted
+            .store(true, std::sync::atomic::Ordering::Release);
+        Some(waiter)
     }
 }
 
@@ -671,6 +1123,14 @@ struct PrioritySemaphore {
 
 struct PriorityPermit<'a> {
     sem: &'a PrioritySemaphore,
+    slot_id: i32,
+    actor: Option<String>,
+}
+
+impl PriorityPermit<'_> {
+    pub(super) fn slot_id(&self) -> i32 {
+        self.slot_id
+    }
 }
 
 impl Drop for PriorityPermit<'_> {
@@ -681,7 +1141,7 @@ impl Drop for PriorityPermit<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.release_one()
+            state.release_slot(self.slot_id, self.actor.as_deref())
         };
         if let Some(waiter) = to_wake {
             waiter.notify.notify_one();
@@ -710,20 +1170,18 @@ impl Drop for PriorityWaiterGuard<'_> {
             self.waiter
                 .canceled
                 .store(true, std::sync::atomic::Ordering::Release);
-            let cur_key = (
-                self.waiter
-                    .current_tier
-                    .load(std::sync::atomic::Ordering::Acquire),
-                self.seq,
-            );
-            if state.waiters.remove(&cur_key).is_some() {
+            if state.waiters.remove(&self.seq).is_some() {
                 None
             } else if self
                 .waiter
                 .granted
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                state.release_one()
+                let slot_id = self
+                    .waiter
+                    .granted_slot
+                    .load(std::sync::atomic::Ordering::Acquire);
+                state.release_slot(slot_id, None)
             } else {
                 None
             }
@@ -739,9 +1197,10 @@ impl PrioritySemaphore {
         let max_permits = permits.clamp(1, 16);
         Self {
             state: std::sync::Mutex::new(PrioritySemState {
-                available: max_permits,
-                in_flight: 0,
                 max_permits,
+                free_slots: (0..max_permits as i32).collect(),
+                in_flight_slots: BTreeSet::new(),
+                slot_last_actor: vec![None; max_permits],
                 next_seq: 0,
                 waiters: std::collections::BTreeMap::new(),
                 tier1_streak: 0,
@@ -749,8 +1208,49 @@ impl PrioritySemaphore {
         }
     }
 
-    fn sync_permits(&self, new_max: usize) {
-        let new_max = new_max.clamp(1, 16);
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiters
+            .len()
+    }
+
+    fn utilization(&self) -> (usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.in_flight_slots.len(), state.max_permits)
+    }
+
+    fn free_slot_actors(&self) -> Vec<(i32, Option<String>)> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.in_flight_slots.len() >= state.max_permits {
+            return Vec::new();
+        }
+        state
+            .free_slots
+            .iter()
+            .map(|&s| {
+                (
+                    s,
+                    state
+                        .slot_last_actor
+                        .get(s as usize)
+                        .cloned()
+                        .flatten(),
+                )
+            })
+            .collect()
+    }
+
+    fn resize(&self, new_permits: usize) {
+        let new_max = new_permits.clamp(1, 16);
         let mut to_wake = Vec::new();
         {
             let mut state = self
@@ -758,16 +1258,17 @@ impl PrioritySemaphore {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.max_permits = new_max;
-            state.available = state.max_permits.saturating_sub(state.in_flight);
-            while state.available > 0 {
-                let Some(waiter) = state.pop_next_waiter() else {
+            state.sync_free_slots_for_max();
+            while state.in_flight_slots.len() < state.max_permits && !state.free_slots.is_empty() {
+                let candidate_slot = state.free_slots[0];
+                let Some(waiter) = state.pop_next_waiter(candidate_slot) else {
                     break;
                 };
-                if waiter.canceled.load(std::sync::atomic::Ordering::Acquire) {
-                    continue;
-                }
-                state.available -= 1;
-                state.in_flight += 1;
+                state.free_slots.remove(0);
+                state.in_flight_slots.insert(candidate_slot);
+                waiter
+                    .granted_slot
+                    .store(candidate_slot, std::sync::atomic::Ordering::Release);
                 waiter
                     .granted
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -779,58 +1280,86 @@ impl PrioritySemaphore {
         }
     }
 
+    fn sync_permits(&self, new_max: usize) {
+        self.resize(new_max);
+    }
+
     fn promote_actor(&self, actor: &str, new_tier: u8) {
-        let mut state = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let to_promote: Vec<(u8, u64)> = state
-            .waiters
-            .iter()
-            .filter_map(|(&k, w)| {
-                (k.0 > new_tier && w.actor.as_deref() == Some(actor)).then_some(k)
-            })
-            .collect();
-        for old_key in to_promote {
-            if let Some(waiter) = state.waiters.remove(&old_key) {
+        for waiter in state.waiters.values() {
+            if waiter.actor.as_deref() == Some(actor) {
                 waiter
                     .current_tier
-                    .store(new_tier, std::sync::atomic::Ordering::Release);
-                state.waiters.insert((new_tier, old_key.1), waiter);
+                    .fetch_min(new_tier, std::sync::atomic::Ordering::AcqRel);
             }
         }
     }
 
-    async fn acquire(&self, tier: u8, actor: Option<&str>) -> PriorityPermit<'_> {
-        let registered = {
+    async fn acquire_fair(
+        &self,
+        tier: u8,
+        wave: u64,
+        completed_turns: u64,
+        actor: Option<&str>,
+    ) -> PriorityPermit<'_> {
+        let immediate_or_waiter = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.available > 0 && state.waiters.is_empty() {
-                state.available -= 1;
-                state.in_flight += 1;
-                if tier >= DISPATCH_TIER_READY {
-                    state.tier1_streak = 0;
+            if state.waiters.is_empty() {
+                if let Some(slot_id) = state.take_immediate_slot(actor) {
+                    if tier >= DISPATCH_TIER_READY {
+                        state.tier1_streak = 0;
+                    }
+                    Ok(slot_id)
+                } else {
+                    let seq = state.next_seq;
+                    state.next_seq = state.next_seq.wrapping_add(1);
+                    let waiter = Arc::new(PriorityWaiter {
+                        actor: actor.map(ToOwned::to_owned),
+                        current_tier: std::sync::atomic::AtomicU8::new(tier),
+                        wave,
+                        completed_turns,
+                        seq,
+                        notify: tokio::sync::Notify::new(),
+                        granted: std::sync::atomic::AtomicBool::new(false),
+                        granted_slot: std::sync::atomic::AtomicI32::new(-1),
+                        canceled: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    state.waiters.insert(seq, Arc::clone(&waiter));
+                    Err((seq, waiter))
                 }
-                None
             } else {
                 let seq = state.next_seq;
                 state.next_seq = state.next_seq.wrapping_add(1);
-                let key = (tier, seq);
                 let waiter = Arc::new(PriorityWaiter {
                     actor: actor.map(ToOwned::to_owned),
                     current_tier: std::sync::atomic::AtomicU8::new(tier),
+                    wave,
+                    completed_turns,
+                    seq,
                     notify: tokio::sync::Notify::new(),
                     granted: std::sync::atomic::AtomicBool::new(false),
+                    granted_slot: std::sync::atomic::AtomicI32::new(-1),
                     canceled: std::sync::atomic::AtomicBool::new(false),
                 });
-                state.waiters.insert(key, Arc::clone(&waiter));
-                Some((seq, waiter))
+                state.waiters.insert(seq, Arc::clone(&waiter));
+                Err((seq, waiter))
             }
         };
-        let Some((seq, waiter)) = registered else {
-            return PriorityPermit { sem: self };
+        let (seq, waiter) = match immediate_or_waiter {
+            Ok(slot_id) => {
+                return PriorityPermit {
+                    sem: self,
+                    slot_id,
+                    actor: actor.map(ToOwned::to_owned),
+                };
+            }
+            Err(pair) => pair,
         };
         let mut guard = PriorityWaiterGuard {
             sem: self,
@@ -848,10 +1377,23 @@ impl PrioritySemaphore {
                 .load(std::sync::atomic::Ordering::Acquire)
             {
                 guard.consumed = true;
-                return PriorityPermit { sem: self };
+                let slot_id = guard
+                    .waiter
+                    .granted_slot
+                    .load(std::sync::atomic::Ordering::Acquire);
+                return PriorityPermit {
+                    sem: self,
+                    slot_id,
+                    actor: actor.map(ToOwned::to_owned),
+                };
             }
             notified.await;
         }
+    }
+
+    #[allow(dead_code)]
+    async fn acquire(&self, tier: u8, actor: Option<&str>) -> PriorityPermit<'_> {
+        self.acquire_fair(tier, 0, 0, actor).await
     }
 }
 
@@ -873,6 +1415,10 @@ struct LocalLlmDispatchGuard {
 impl LocalLlmDispatchGuard {
     fn release_heavy(&mut self) {
         self.heavy = None;
+    }
+
+    pub(super) fn slot_id(&self) -> i32 {
+        self._permit.slot_id()
     }
 }
 
@@ -916,7 +1462,7 @@ fn resolve_local_endpoint_for_gate(
         .as_deref()
         .and_then(|u| crate::local_llm::normalize_loopback_endpoint_base(u).ok())
         .or_else(|| {
-            cfg.local_llm.as_ref().and_then(|l| {
+            cfg.resolve_local_llm(settings).and_then(|l| {
                 let mut norm = l.clone();
                 norm.normalize();
                 crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base).ok()
@@ -1015,28 +1561,43 @@ impl LocalLlmDispatchGate {
     }
 }
 
+fn resolve_local_llm_checked<'a>(
+    cfg: &'a Config,
+    settings: &provider::DirectSettings,
+) -> Result<Option<&'a crate::local_llm::WorkspaceLocalLlmConfig>> {
+    if settings.mode != provider::AccessMode::LocalLlm {
+        return Ok(None);
+    }
+    if !cfg.is_multi_surface() {
+        let Some(local) = &cfg.local_llm else {
+            return Ok(None);
+        };
+        if cfg.auth_route.is_some()
+            || cfg.platform_key_file.is_some()
+            || cfg.openrouter_key_file.is_some()
+            || cfg.anthropic_key_file.is_some()
+            || cfg.gemini_key_file.is_some()
+            || cfg.remote_endpoint.is_some()
+            || cfg.colab_cli.is_some()
+            || cfg.acp_cli.is_some()
+        {
+            return Err(failure(
+                "The saved Local LLM configuration does not match this provider configuration",
+            ));
+        }
+        return Ok(Some(local));
+    }
+    cfg.validate_route_exclusivity()?;
+    Ok(cfg.resolve_local_llm(settings))
+}
+
 async fn local_llm_needs_start(
     cfg: &Config,
     settings: &provider::DirectSettings,
 ) -> Result<bool> {
-    if settings.mode != provider::AccessMode::LocalLlm {
-        return Ok(false);
-    }
-    let Some(local) = &cfg.local_llm else {
+    let Some(local) = resolve_local_llm_checked(cfg, settings)? else {
         return Ok(false);
     };
-    if cfg.auth_route.is_some()
-        || cfg.platform_key_file.is_some()
-        || cfg.openrouter_key_file.is_some()
-        || cfg.anthropic_key_file.is_some()
-        || cfg.gemini_key_file.is_some()
-        || cfg.remote_endpoint.is_some()
-        || cfg.colab_cli.is_some()
-    {
-        return Err(failure(
-            "The saved Local LLM configuration does not match this provider configuration",
-        ));
-    }
     let mut local_norm = local.clone();
     local_norm.normalize();
     let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
@@ -1358,6 +1919,8 @@ async fn acquire_local_llm_guard_base(
     cfg: &Config,
     settings: &provider::DirectSettings,
     urgency_tier: u8,
+    wave: u64,
+    completed_turns: u64,
     cancel_policy: DispatchWaitCancel<'_>,
     mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<LocalLlmDispatchGuard> {
@@ -1380,7 +1943,9 @@ async fn acquire_local_llm_guard_base(
     .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?;
 
     // Strict lock ordering: semaphore -> startup -> lifecycle -> heavy_dispatch.
-    let acquire = gate.semaphore.acquire(urgency_tier, Some(actor));
+    let acquire = gate
+        .semaphore
+        .acquire_fair(urgency_tier, wave, completed_turns, Some(actor));
     tokio::pin!(acquire);
     let permit = loop {
         tokio::select! {
@@ -1623,24 +2188,9 @@ async fn ensure_local_llm_ready(
     cancel_policy: DispatchWaitCancel<'_>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    if settings.mode != provider::AccessMode::LocalLlm {
-        return Ok(());
-    }
-    let Some(local) = &cfg.local_llm else {
+    let Some(local) = resolve_local_llm_checked(cfg, settings)? else {
         return Ok(());
     };
-    if cfg.auth_route.is_some()
-        || cfg.platform_key_file.is_some()
-        || cfg.openrouter_key_file.is_some()
-        || cfg.anthropic_key_file.is_some()
-        || cfg.gemini_key_file.is_some()
-        || cfg.remote_endpoint.is_some()
-        || cfg.colab_cli.is_some()
-    {
-        return Err(failure(
-            "The saved Local LLM configuration does not match this provider configuration",
-        ));
-    }
     let mut local_norm = local.clone();
     local_norm.normalize();
     let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
@@ -1764,21 +2314,515 @@ impl ColabCliDispatchGuard {
     fn release_heavy(&mut self) {
         self.heavy = None;
     }
+
+    pub(super) fn slot_id(&self) -> i32 {
+        self._permit.slot_id()
+    }
+}
+
+struct AcpCliDispatchGate {
+    semaphore: PrioritySemaphore,
+}
+
+struct AcpCliDispatchGuard {
+    _permit: PriorityPermit<'static>,
+    agent_key: Option<String>,
+}
+
+static ACP_CLI_DISPATCH_GATE: std::sync::OnceLock<AcpCliDispatchGate> =
+    std::sync::OnceLock::new();
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_else(|| u64::try_from(now()).unwrap_or(0).saturating_mul(1000))
+}
+
+fn direct_wire_lease_surface(mode: provider::AccessMode) -> Option<crate::fabric::PoolSurfaceKind> {
+    use crate::fabric::PoolSurfaceKind;
+    match mode {
+        provider::AccessMode::ChatgptOAuth => Some(PoolSurfaceKind::ChatgptCodexResponses),
+        provider::AccessMode::PlatformApiKey => Some(PoolSurfaceKind::PlatformApi),
+        provider::AccessMode::OpenRouterApiKey => Some(PoolSurfaceKind::OpenRouterApi),
+        provider::AccessMode::AnthropicApiKey => Some(PoolSurfaceKind::AnthropicApiKey),
+        provider::AccessMode::GeminiApiKey => Some(PoolSurfaceKind::GeminiApiCredits),
+        provider::AccessMode::RemoteEndpoint => Some(PoolSurfaceKind::RemoteEndpoint),
+        _ => None,
+    }
+}
+
+fn is_surface_snapshot_locally_velocity_paced(
+    snap: &crate::fabric::SurfaceSafetySnapshot,
+) -> bool {
+    snap.envelope
+        .max_requests_per_minute
+        .is_some_and(|lim| snap.used_last_minute >= lim)
+        || snap
+            .envelope
+            .max_requests_per_hour
+            .is_some_and(|lim| snap.used_last_hour >= lim)
+}
+
+fn is_surface_snapshot_unavailable(
+    snap: &crate::fabric::SurfaceSafetySnapshot,
+    now_unix: u64,
+) -> bool {
+    snap.explicitly_disabled
+        || snap.circuit_breaker.is_some()
+        || !snap.health.is_routable_at(now_unix)
+        || snap.health.active_limit_until(now_unix).is_some()
+        || snap
+            .envelope
+            .max_requests_per_day
+            .is_some_and(|lim| snap.used_last_day >= lim)
+        || snap
+            .effective_headroom_at(now_unix)
+            .is_some_and(|h| h <= 0.01)
+}
+
+fn is_surface_snapshot_momentarily_busy(
+    snap: &crate::fabric::SurfaceSafetySnapshot,
+    now_unix: u64,
+) -> bool {
+    !is_surface_snapshot_unavailable(snap, now_unix)
+        && (snap.active_inflight >= snap.envelope.max_concurrent_inflight
+            || snap.spacing_wait_ms > 0
+            || is_surface_snapshot_locally_velocity_paced(snap))
+}
+
+fn active_workcell_inflight_for_surface(
+    registry: &crate::fabric::FabricRegistry,
+    kind: crate::fabric::PoolSurfaceKind,
+    now_ms: u64,
+) -> u32 {
+    registry
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM surface_leases
+             WHERE surface = ?1 AND lane_kind = ?2 AND expires_unix_ms > ?3",
+            params![
+                kind.surface_slug(),
+                crate::fabric::SurfaceLaneKind::WorkcellAcp.as_str(),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|c| u32::try_from(c.max(0)).ok())
+        .unwrap_or(0)
+}
+
+fn healthy_acp_cli_permits_raw(
+    registry: Option<&crate::fabric::FabricRegistry>,
+    safety_map: &std::collections::BTreeMap<
+        crate::fabric::PoolSurfaceKind,
+        crate::fabric::SurfaceSafetySnapshot,
+    >,
+    now_ms: u64,
+) -> usize {
+    let installed = provider::acp::list_installed_acp_brain_agents();
+    let installed_ids: Vec<&str> = installed.iter().map(|d| d.id.as_str()).collect();
+    healthy_acp_cli_permits_raw_for_installed(registry, safety_map, now_ms, &installed_ids)
+}
+
+fn healthy_acp_cli_permits_raw_for_installed(
+    registry: Option<&crate::fabric::FabricRegistry>,
+    safety_map: &std::collections::BTreeMap<
+        crate::fabric::PoolSurfaceKind,
+        crate::fabric::SurfaceSafetySnapshot,
+    >,
+    now_ms: u64,
+    installed_ids: &[&str],
+) -> usize {
+    let explicit_cap = std::env::var("AI_PERSONAS_ACP_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let now_unix = now_ms / 1000;
+
+    let mut total = 0usize;
+    let mut seen_surfaces = BTreeSet::new();
+
+    let snap_blocked = |snap: &crate::fabric::SurfaceSafetySnapshot| -> bool {
+        is_surface_snapshot_unavailable(snap, now_unix)
+            || is_surface_snapshot_locally_velocity_paced(snap)
+    };
+
+    if let Some(registry) = registry {
+        let pools = registry.list_pools().unwrap_or_default();
+        for id in installed_ids {
+            if let Some(kind) = crate::fabric::parse_installed_cli_acp_surface(id) {
+                if !seen_surfaces.insert(kind) {
+                    continue;
+                }
+                let matching_pools: Vec<&crate::fabric::EnrolledPool> = pools
+                    .iter()
+                    .filter(|p| crate::fabric::parse_surface_kind(&p.surface) == Some(kind))
+                    .collect();
+                if !matching_pools.is_empty() && !matching_pools.iter().any(|p| p.enabled) {
+                    continue;
+                }
+                let snap = safety_map
+                    .get(&kind)
+                    .cloned()
+                    .or_else(|| registry.surface_safety_snapshot(kind, None, now_ms).ok());
+                if let Some(snap) = snap {
+                    if snap_blocked(&snap) {
+                        continue;
+                    }
+                    let workcell_inflight =
+                        active_workcell_inflight_for_surface(registry, kind, now_ms);
+                    total = total.saturating_add(
+                        snap.envelope
+                            .max_concurrent_inflight
+                            .saturating_sub(workcell_inflight) as usize,
+                    );
+                } else if !registry.is_surface_explicitly_disabled(kind.surface_slug()) {
+                    let env = crate::fabric::SurfaceSafetyEnvelope::resolve(kind, None);
+                    let workcell_inflight =
+                        active_workcell_inflight_for_surface(registry, kind, now_ms);
+                    total = total.saturating_add(
+                        env.max_concurrent_inflight
+                            .saturating_sub(workcell_inflight) as usize,
+                    );
+                }
+            } else {
+                total = total.saturating_add(2);
+            }
+        }
+    } else {
+        for id in installed_ids {
+            if let Some(kind) = crate::fabric::parse_installed_cli_acp_surface(id) {
+                if !seen_surfaces.insert(kind) {
+                    continue;
+                }
+                if let Some(snap) = safety_map.get(&kind) {
+                    if snap_blocked(snap) {
+                        continue;
+                    }
+                    total = total.saturating_add(snap.envelope.max_concurrent_inflight as usize);
+                } else {
+                    let env = crate::fabric::SurfaceSafetyEnvelope::resolve(kind, None);
+                    total = total.saturating_add(env.max_concurrent_inflight as usize);
+                }
+            } else {
+                total = total.saturating_add(2);
+            }
+        }
+    }
+
+    let mut permits = total.min(16);
+    if let Some(cap) = explicit_cap {
+        permits = permits.min(cap);
+    }
+    permits
+}
+
+fn desired_acp_cli_permits_dynamic() -> usize {
+    let now_ms = now_unix_ms();
+    match crate::fabric::FabricRegistry::open_default() {
+        Ok(registry) => {
+            let safety_map: std::collections::BTreeMap<
+                crate::fabric::PoolSurfaceKind,
+                crate::fabric::SurfaceSafetySnapshot,
+            > = registry
+                .list_surface_safety(now_ms)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|snap| (snap.surface, snap))
+                .collect();
+            healthy_acp_cli_permits_raw(Some(&registry), &safety_map, now_ms)
+                .max(1)
+                .clamp(1, 16)
+        }
+        Err(_) => {
+            let empty = std::collections::BTreeMap::new();
+            healthy_acp_cli_permits_raw(None, &empty, now_ms)
+                .max(1)
+                .clamp(1, 16)
+        }
+    }
+}
+
+impl AcpCliDispatchGate {
+    fn global() -> &'static Self {
+        ACP_CLI_DISPATCH_GATE.get_or_init(|| Self {
+            semaphore: PrioritySemaphore::new(desired_acp_cli_permits_dynamic()),
+        })
+    }
+
+    fn sync_permits(&self, desired: usize) {
+        self.semaphore.sync_permits(desired);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_acp_cli_guard_base(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+    urgency_tier: u8,
+    wave: u64,
+    completed_turns: u64,
+    cancel_policy: DispatchWaitCancel<'_>,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<AcpCliDispatchGuard> {
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        || dispatch_wait_canceled_async(root, work, actor, cancel_policy).await
+    {
+        return Err(Box::new(InvocationCanceled(
+            "control stopped before provider dispatch".into(),
+        )));
+    }
+    let gate = tokio::task::spawn_blocking(|| {
+        let desired = desired_acp_cli_permits_dynamic();
+        let gate = AcpCliDispatchGate::global();
+        gate.sync_permits(desired);
+        gate
+    })
+    .await
+    .map_err(|e| failure(format!("ACP CLI dispatch gate init failed: {e}")))?;
+    let acquire = gate
+        .semaphore
+        .acquire_fair(urgency_tier, wave, completed_turns, Some(actor));
+    tokio::pin!(acquire);
+    let permit = loop {
+        tokio::select! {
+            p = &mut acquire => break p,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
+            _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {
+                if dispatch_wait_canceled_async(root, work, actor, cancel_policy).await {
+                    return Err(Box::new(InvocationCanceled(
+                        "control stopped before provider dispatch".into(),
+                    )));
+                }
+            }
+        }
+    };
+    let agent_key = settings
+        .acp_agent
+        .clone()
+        .or_else(|| cfg.resolve_acp_cli(settings).and_then(|c| c.agent.clone()));
+    Ok(AcpCliDispatchGuard {
+        _permit: permit,
+        agent_key,
+    })
+}
+
+enum DirectWireLeaseOutcome {
+    Acquired(Option<crate::fabric::SurfaceLeaseGuard>),
+    Deferred {
+        retry_at_unix: u64,
+        reason: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_direct_wire_surface_lease(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    invocation: Option<&str>,
+    surface: crate::fabric::PoolSurfaceKind,
+    cancel_policy: DispatchWaitCancel<'_>,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<DirectWireLeaseOutcome> {
+    use crate::fabric::{SurfaceLaneKind, SurfaceLeaseDenied};
+
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        || dispatch_wait_canceled_async(root, work, actor, cancel_policy).await
+    {
+        return Err(Box::new(InvocationCanceled(
+            "control stopped before provider dispatch".into(),
+        )));
+    }
+    let Some(db_path) = crate::fabric::default_fabric_registry_path() else {
+        return Ok(DirectWireLeaseOutcome::Acquired(None));
+    };
+    let owner_label = match invocation {
+        Some(inv) => format!("brain:{work}:{actor}:{inv}"),
+        None => format!("brain:{work}:{actor}"),
+    };
+    const LEASE_TTL_SECS: u64 = 900;
+    const WAIT_SLICE_MS: u64 = 500;
+    const MAX_SHORT_VELOCITY_WAIT_MS: u64 = 65_000;
+    const MAX_SHORT_COOLDOWN_WAIT_SECS: u64 = 15;
+
+    loop {
+        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            || dispatch_wait_canceled_async(root, work, actor, cancel_policy).await
+        {
+            return Err(Box::new(InvocationCanceled(
+                "control stopped before provider dispatch".into(),
+            )));
+        }
+        let db_path_c = db_path.clone();
+        let owner_c = owner_label.clone();
+        let attempt = tokio::select! {
+            res = crate::fabric::acquire_surface_lease_or_wait(
+                db_path_c,
+                surface,
+                SurfaceLaneKind::BrainDirectWire,
+                owner_c,
+                LEASE_TTL_SECS,
+                WAIT_SLICE_MS,
+            ) => res,
+            _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                return Err(Box::new(InvocationCanceled(
+                    "control stopped before provider dispatch".into(),
+                )));
+            }
+        };
+        match attempt {
+            Ok(guard) => return Ok(DirectWireLeaseOutcome::Acquired(Some(guard))),
+            Err(SurfaceLeaseDenied::LaunchSpacingWait { wait_ms, .. }) => {
+                let sleep_ms = wait_ms.clamp(25, 500);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                    _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                        return Err(Box::new(InvocationCanceled(
+                            "control stopped before provider dispatch".into(),
+                        )));
+                    }
+                }
+            }
+            Err(SurfaceLeaseDenied::ConcurrencyFull { .. }) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(DISPATCH_WAIT_POLL_INTERVAL) => {}
+                    _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                        return Err(Box::new(InvocationCanceled(
+                            "control stopped before provider dispatch".into(),
+                        )));
+                    }
+                }
+            }
+            Err(SurfaceLeaseDenied::VelocityBudgetExhausted {
+                surface,
+                window,
+                used,
+                limit,
+                retry_after_ms,
+            }) => {
+                if retry_after_ms <= MAX_SHORT_VELOCITY_WAIT_MS {
+                    let sleep_ms = retry_after_ms.clamp(50, 500);
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                        _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                            return Err(Box::new(InvocationCanceled(
+                                "control stopped before provider dispatch".into(),
+                            )));
+                        }
+                    }
+                } else {
+                    let wait_secs = (retry_after_ms.saturating_add(999) / 1000).max(1);
+                    let now_u64 = u64::try_from(now()).unwrap_or(0);
+                    return Ok(DirectWireLeaseOutcome::Deferred {
+                        retry_at_unix: now_u64.saturating_add(wait_secs),
+                        reason: format!(
+                            "Provider surface '{}' {window} velocity budget exhausted ({used}/{limit}); retry after {wait_secs}s",
+                            surface.surface_slug(),
+                        ),
+                    });
+                }
+            }
+            Err(SurfaceLeaseDenied::Cooldown {
+                surface,
+                reset_at_unix,
+                reason,
+            }) => {
+                let now_u64 = u64::try_from(now()).unwrap_or(0);
+                let rem_secs = reset_at_unix.saturating_sub(now_u64);
+                if rem_secs <= MAX_SHORT_COOLDOWN_WAIT_SECS {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                        _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                            return Err(Box::new(InvocationCanceled(
+                                "control stopped before provider dispatch".into(),
+                            )));
+                        }
+                    }
+                } else {
+                    return Ok(DirectWireLeaseOutcome::Deferred {
+                        retry_at_unix: reset_at_unix.max(now_u64.saturating_add(1)),
+                        reason: format!(
+                            "Provider surface '{}' is cooling down until {reset_at_unix} ({reason})",
+                            surface.surface_slug()
+                        ),
+                    });
+                }
+            }
+            Err(SurfaceLeaseDenied::Disabled { surface }) => {
+                return Err(failure(format!(
+                    "Provider surface '{}' is disabled in fabric safety policy",
+                    surface.surface_slug()
+                )));
+            }
+            Err(SurfaceLeaseDenied::CircuitOpen {
+                surface,
+                reset_at_unix,
+                requires_manual_reset,
+                reason,
+            }) => {
+                if requires_manual_reset {
+                    return Err(failure(format!(
+                        "Provider surface '{}' circuit breaker is open until {reset_at_unix} ({reason})",
+                        surface.surface_slug()
+                    )));
+                }
+                let now_u64 = u64::try_from(now()).unwrap_or(0);
+                let rem_secs = reset_at_unix.saturating_sub(now_u64);
+                if rem_secs <= MAX_SHORT_COOLDOWN_WAIT_SECS {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                        _ = wait_shutdown_signal(&mut shutdown_rx) => {
+                            return Err(Box::new(InvocationCanceled(
+                                "control stopped before provider dispatch".into(),
+                            )));
+                        }
+                    }
+                } else {
+                    return Ok(DirectWireLeaseOutcome::Deferred {
+                        retry_at_unix: reset_at_unix.max(now_u64.saturating_add(1)),
+                        reason: format!(
+                            "Provider surface '{}' circuit breaker is open until {reset_at_unix} ({reason})",
+                            surface.surface_slug()
+                        ),
+                    });
+                }
+            }
+            Err(SurfaceLeaseDenied::RegistryError(_)) => {
+                return Ok(DirectWireLeaseOutcome::Acquired(None));
+            }
+        }
+    }
 }
 
 enum PreDispatchGuard {
     None,
     LocalLlm(LocalLlmDispatchGuard),
     ColabCli(ColabCliDispatchGuard),
+    Acp(AcpCliDispatchGuard),
+    DirectWire(crate::fabric::SurfaceLeaseGuard),
 }
 
 impl PreDispatchGuard {
     fn matches(&self, cfg: &Config, settings: &provider::DirectSettings) -> bool {
         match self {
-            Self::None => !matches!(
-                settings.mode,
-                provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
-            ),
+            Self::None => {
+                !matches!(
+                    settings.mode,
+                    provider::AccessMode::LocalLlm
+                        | provider::AccessMode::ColabCli
+                        | provider::AccessMode::Acp
+                ) && direct_wire_lease_surface(settings.mode).is_none()
+            }
             Self::LocalLlm(g) => {
                 settings.mode == provider::AccessMode::LocalLlm
                     && g.model_id == settings.model
@@ -1794,6 +2838,17 @@ impl PreDispatchGuard {
                     .map(|(base, req)| (base, req.model_id));
                 g.target_key == cur_key
             }
+            Self::Acp(g) => {
+                if settings.mode != provider::AccessMode::Acp {
+                    return false;
+                }
+                let cur_key = settings
+                    .acp_agent
+                    .clone()
+                    .or_else(|| cfg.resolve_acp_cli(settings).and_then(|c| c.agent.clone()));
+                g.agent_key == cur_key
+            }
+            Self::DirectWire(g) => direct_wire_lease_surface(settings.mode) == Some(g.surface()),
         }
     }
 }
@@ -2091,21 +3146,32 @@ fn resolve_colab_target(
     if settings.mode != provider::AccessMode::ColabCli {
         return Ok(None);
     }
-    let Some(colab) = &cfg.colab_cli else {
-        return Ok(None);
+    let colab = if !cfg.is_multi_surface() {
+        let Some(colab) = &cfg.colab_cli else {
+            return Ok(None);
+        };
+        if cfg.auth_route.is_some()
+            || cfg.platform_key_file.is_some()
+            || cfg.openrouter_key_file.is_some()
+            || cfg.anthropic_key_file.is_some()
+            || cfg.gemini_key_file.is_some()
+            || cfg.remote_endpoint.is_some()
+            || cfg.local_llm.is_some()
+            || cfg.acp_cli.is_some()
+        {
+            return Err(ColabSetupFailure::plain(
+                "The saved Google Colab CLI configuration does not match this provider configuration",
+            ));
+        }
+        colab
+    } else {
+        cfg.validate_route_exclusivity()
+            .map_err(|e| ColabSetupFailure::plain(e.to_string()))?;
+        let Some(colab) = cfg.resolve_colab_cli(settings) else {
+            return Ok(None);
+        };
+        colab
     };
-    if cfg.auth_route.is_some()
-        || cfg.platform_key_file.is_some()
-        || cfg.openrouter_key_file.is_some()
-        || cfg.anthropic_key_file.is_some()
-        || cfg.gemini_key_file.is_some()
-        || cfg.remote_endpoint.is_some()
-        || cfg.local_llm.is_some()
-    {
-        return Err(ColabSetupFailure::plain(
-            "The saved Google Colab CLI configuration does not match this provider configuration",
-        ));
-    }
     let mut colab_norm = colab.clone();
     colab_norm.normalize();
     let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
@@ -2833,6 +3899,269 @@ async fn schedule_colab_pre_dispatch_recovery_async(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn schedule_direct_wire_pre_dispatch_deferral_async(
+    store: &mut AsyncStore,
+    work: &str,
+    actor: &str,
+    call_id: Option<&str>,
+    surface: crate::fabric::PoolSurfaceKind,
+    retry_at_unix: u64,
+    reason: &str,
+    probe: bool,
+) -> Result<bool> {
+    if probe {
+        return Ok(false);
+    }
+    let clean_reason = {
+        let raw = reason.to_owned();
+        store
+            .run(move |s| Ok(sanitize_user_facing_error_for_db(&s.db, &raw)))
+            .await?
+    };
+    let work_owned = work.to_owned();
+    let actor_owned = actor.to_owned();
+    let call_owned = call_id.map(str::to_owned);
+    let clean_for_tx = clean_reason.clone();
+    let scheduled_meta = store
+        .retry_busy_tx(move |db| {
+            if crate::process_control::signal().is_some()
+                || store::stopped(db, &work_owned, &actor_owned)?.is_some()
+            {
+                return Ok(None);
+            }
+            let (latest_inv_rowid, cutoff_rowid): (i64, i64) =
+                if let Some(cid) = call_owned.as_deref() {
+                    let untouched: bool = db.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM invocations
+                            WHERE id=?1 AND work=?2 AND actor=?3 AND state='prepared' AND response IS NULL
+                         )
+                         AND NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
+                         AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)",
+                        params![cid, &work_owned, &actor_owned],
+                        |row| row.get(0),
+                    )?;
+                    if !untouched {
+                        return Ok(None);
+                    }
+                    let cur_rowid: i64 = db.query_row(
+                        "SELECT COALESCE((SELECT rowid FROM invocations WHERE id=?1), 0)",
+                        [cid],
+                        |r| r.get(0),
+                    )?;
+                    let prev_actor_rowid: i64 = db.query_row(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                         WHERE actor=?1
+                           AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                           AND state NOT GLOB 'probe_*'
+                           AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                           AND rowid < ?2",
+                        params![&actor_owned, cur_rowid],
+                        |r| r.get(0),
+                    )?;
+                    (cur_rowid, prev_actor_rowid)
+                } else {
+                    let has_inflight: bool = db.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM invocations
+                            WHERE actor=?1 AND state IN ('prepared','dispatched','responded')
+                         )",
+                        [&actor_owned],
+                        |row| row.get(0),
+                    )?;
+                    if has_inflight {
+                        return Ok(None);
+                    }
+                    let latest: i64 = db.query_row(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                         WHERE actor=?1
+                           AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                           AND state NOT GLOB 'probe_*'
+                           AND state NOT IN ('abandoned_preparation', 'canceled_response')",
+                        [&actor_owned],
+                        |r| r.get(0),
+                    )?;
+                    (latest, latest)
+                };
+
+            let (prev_consecutive, prev_deferrals) = if let Some((_, _, val)) =
+                recovery::latest_standalone_pre_prepare_recovery(
+                    db,
+                    Some(&work_owned),
+                    &actor_owned,
+                    cutoff_rowid,
+                )? {
+                (
+                    val["consecutive_failures"].as_u64().unwrap_or(0),
+                    val["pre_dispatch_deferrals"].as_u64().unwrap_or(0),
+                )
+            } else {
+                let prev_inv: Option<(String, String)> = if let Some(cid) = call_owned.as_deref() {
+                    db.query_row(
+                        "SELECT id, work FROM invocations
+                         WHERE actor=?1
+                           AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                           AND state NOT GLOB 'probe_*'
+                           AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                           AND rowid < (SELECT rowid FROM invocations WHERE id=?2)
+                         ORDER BY rowid DESC LIMIT 1",
+                        params![&actor_owned, cid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                } else {
+                    db.query_row(
+                        "SELECT id, work FROM invocations
+                         WHERE actor=?1
+                           AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                           AND state NOT GLOB 'probe_*'
+                           AND state NOT IN ('abandoned_preparation', 'canceled_response')
+                         ORDER BY rowid DESC LIMIT 1",
+                        [&actor_owned],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                };
+                match prev_inv {
+                    Some((prev_id, prev_work)) => {
+                        let prev_rec: Option<(i64, Value)> = db
+                            .query_row(
+                                "SELECT seq, digest FROM events
+                                 WHERE invocation=?1 AND kind='inference_recovery_scheduled'
+                                 ORDER BY seq DESC LIMIT 1",
+                                [&prev_id],
+                                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                            )
+                            .optional()?
+                            .map(|(seq, digest)| {
+                                Ok::<_, super::Error>((seq, store::object::<Value>(db, &digest)?))
+                            })
+                            .transpose()?;
+                        match prev_rec {
+                            Some((seq, value)) => {
+                                let reset_prev = recovery::operator_reset_seq(
+                                    db,
+                                    &prev_work,
+                                    &actor_owned,
+                                )?;
+                                let reset_cur = if prev_work == work_owned {
+                                    reset_prev
+                                } else {
+                                    recovery::operator_reset_seq(db, &work_owned, &actor_owned)?
+                                };
+                                if seq > reset_prev.max(reset_cur) {
+                                    (value["consecutive_failures"].as_u64().unwrap_or(0), 0)
+                                } else {
+                                    (0, 0)
+                                }
+                            }
+                            None => (0, 0),
+                        }
+                    }
+                    None => (0, 0),
+                }
+            };
+
+            let deferral_count = prev_deferrals.saturating_add(1);
+            let current_unix = now();
+            let target_unix =
+                i64::try_from(retry_at_unix).unwrap_or_else(|_| current_unix.saturating_add(60));
+            let base_wait = target_unix.saturating_sub(current_unix).clamp(1, 86_400);
+            let max_stagger = if base_wait < 30 { 15 } else { 30 };
+            let seed_id = call_owned.as_deref().unwrap_or("direct_wire_pre_prepare");
+            let stagger = recovery::deterministic_persona_stagger_secs(
+                &actor_owned,
+                seed_id,
+                deferral_count,
+                max_stagger,
+            );
+            let delay_seconds = base_wait.saturating_add(stagger);
+            let not_before_unix = current_unix
+                .checked_add(delay_seconds)
+                .ok_or_else(|| failure("inference recovery time overflow"))?;
+
+            let receipt = store::put(
+                db,
+                &json!({
+                    "error": clean_for_tx,
+                    "dispatch_observation": "DirectWire provider surface is cooling down or locally velocity-paced before provider dispatch; fresh inference deferred until retry window",
+                    "surface": surface.surface_slug(),
+                    "retry_at_unix": retry_at_unix,
+                }),
+            )?;
+            if let Some(cid) = call_owned.as_deref() {
+                let changed = db.execute(
+                    "UPDATE invocations SET state='provider_failed', receipt=?2, updated=?3
+                     WHERE id=?1 AND state='prepared'",
+                    params![cid, receipt, current_unix],
+                )?;
+                if changed != 1 {
+                    return Ok(None);
+                }
+            }
+            let mut recovery_body = json!({
+                "failed_invocation": call_owned,
+                "failed_receipt": format!("object:{receipt}"),
+                "cause": "direct_wire_surface_cooldown",
+                "surface": surface.surface_slug(),
+                "earliest_retry_unix": target_unix,
+                "stagger_seconds": stagger,
+                "consecutive_failures": prev_consecutive,
+                "pre_dispatch_deferrals": deferral_count,
+                "delay_seconds": delay_seconds,
+                "not_before_unix": not_before_unix,
+                "fresh_inference": true,
+                "prior_response_adopted": false,
+                "external_operations_replayed": false,
+                "remote_stop_confirmed": true,
+                "remote_effects_and_charges_may_remain": false,
+                "meaning": "The provider surface is cooling down or locally velocity-paced before provider dispatch and adopted no state or operations. Fresh inference is deferred until the surface retry window with bounded persona stagger. All controls, explicit stops and current authority still apply."
+            });
+            if call_owned.is_none() {
+                recovery_body["after_invocation_rowid"] = json!(latest_inv_rowid);
+            }
+            store::event(
+                db,
+                &work_owned,
+                "runtime",
+                &actor_owned,
+                "inference_recovery_scheduled",
+                &recovery_body,
+                call_owned.as_deref(),
+            )?;
+            Ok(Some((
+                target_unix,
+                stagger,
+                delay_seconds,
+                not_before_unix,
+            )))
+        })
+        .await?;
+
+    match scheduled_meta {
+        None => Ok(false),
+        Some((target_unix, stagger, delay_seconds, not_before_unix)) => {
+            if call_id.is_none() {
+                emit_runner_jsonl(json!({
+                    "event": "inference_recovery_scheduled",
+                    "work": work,
+                    "actor": actor,
+                    "invocation": Value::Null,
+                    "cause": "direct_wire_surface_cooldown",
+                    "surface": surface.surface_slug(),
+                    "earliest_retry_unix": target_unix,
+                    "stagger_seconds": stagger,
+                    "delay_seconds": delay_seconds,
+                    "not_before_unix": not_before_unix,
+                    "reason": clean_reason,
+                }));
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn acquire_colab_cli_guard_base(
     root: &Path,
     work: &str,
@@ -2841,6 +4170,8 @@ async fn acquire_colab_cli_guard_base(
     cfg: &Config,
     settings: &provider::DirectSettings,
     urgency_tier: u8,
+    wave: u64,
+    completed_turns: u64,
     cancel_policy: DispatchWaitCancel<'_>,
     mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> std::result::Result<ColabCliDispatchGuard, ColabSetupFailure> {
@@ -2864,7 +4195,7 @@ async fn acquire_colab_cli_guard_base(
             });
         }
     }
-    let colab_cfg = cfg.colab_cli.clone();
+    let colab_cfg = cfg.resolve_colab_cli(settings).cloned();
     let gate = tokio::task::spawn_blocking(move || {
         let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
         gate.sync_permits(desired_colab_cli_permits(colab_cfg.as_ref()));
@@ -2876,7 +4207,9 @@ async fn acquire_colab_cli_guard_base(
     })?;
 
     // Strict lock ordering: semaphore -> startup -> lifecycle -> heavy_dispatch.
-    let acquire = gate.semaphore.acquire(urgency_tier, Some(actor));
+    let acquire = gate
+        .semaphore
+        .acquire_fair(urgency_tier, wave, completed_turns, Some(actor));
     tokio::pin!(acquire);
     let permit = loop {
         tokio::select! {
@@ -3060,7 +4393,7 @@ async fn acquire_colab_cli_guard_base(
     .await?;
     clear_colab_setup_failure();
 
-    let colab_cfg_after = cfg.colab_cli.clone();
+    let colab_cfg_after = cfg.resolve_colab_cli(settings).cloned();
     let _ = tokio::task::spawn_blocking(move || {
         gate.sync_permits(desired_colab_cli_permits(colab_cfg_after.as_ref()));
     })
@@ -3095,7 +4428,7 @@ async fn attach_colab_cli_heavy_guard(
         return Ok(());
     }
     let colab_target = resolve_colab_target(cfg, settings)?;
-    let colab_cfg = cfg.colab_cli.clone();
+    let colab_cfg = cfg.resolve_colab_cli(settings).cloned();
     let (gate, needs_heavy) = tokio::task::spawn_blocking(move || {
         let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
         (gate, colab_is_constrained_gpu(colab_cfg.as_ref()))
@@ -3402,227 +4735,312 @@ pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
 ) -> Result<provider::DirectProvider> {
-    if let Some(colab) = &config.colab_cli {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || settings.mode != provider::AccessMode::ColabCli
-        {
-            return Err(failure("The saved Google Colab CLI configuration does not match this provider configuration"));
-        }
-        let mut colab_norm = colab.clone();
-        colab_norm.normalize();
-        let endpoint_base =
-            crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
-                .map_err(failure)?;
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(provider::ColabCliCredentialSource::new(
-                endpoint_base.as_str(),
-            )),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(local) = &config.local_llm {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::LocalLlm
-        {
-            return Err(failure("The saved Local LLM configuration does not match this provider configuration"));
-        }
-        let mut local_norm = local.clone();
-        local_norm.normalize();
-        let endpoint_base =
-            crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
-                .map_err(failure)?;
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(provider::LocalLlmCredentialSource::new(&endpoint_base)),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(remote) = &config.remote_endpoint {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::RemoteEndpoint
-        {
-            return Err(failure("The saved remote endpoint configuration does not match this provider configuration"));
-        }
-        let api_key_env = remote
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if remote.key_file.is_some() && api_key_env.is_some() {
-            return Err(failure(
-                "The saved remote endpoint configuration cannot specify both key_file and api_key_env",
-            ));
-        }
-        let normalized_base =
-            crate::provider::capability_probe::normalize_remote_endpoint_base(&remote.endpoint_base)
-                .map_err(failure)?;
-        if settings.endpoint_url.as_deref() != Some(normalized_base.as_str()) {
-            return Err(failure(
-                "The saved remote endpoint URL does not match this provider configuration",
-            ));
-        }
-        if let Some(path) = &remote.key_file {
-            return Ok(provider::DirectProvider::new(
-                settings,
-                Arc::new(super::platform_key::FileSource::for_mode(
-                    path.clone(),
-                    provider::AccessMode::RemoteEndpoint,
-                )),
-                provider::ReqwestTransport::shared()?,
-                Arc::new(provider::SystemClock),
-            )?);
-        }
-        if let Some(env_name) = api_key_env {
-            match &settings.credentials {
-                provider::CredentialReference::ApiKey { key_env, .. }
-                    if key_env.env == env_name => {}
-                _ => {
-                    return Err(failure(
-                        "The saved remote endpoint API key environment variable does not match this provider configuration",
-                    ));
-                }
+    if !config.is_multi_surface() {
+        if config.acp_cli.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || settings.mode != provider::AccessMode::Acp
+            {
+                return Err(failure(
+                    "The saved ACP CLI configuration does not match this provider configuration",
+                ));
             }
-            return Ok(provider::DirectProvider::new(
-                settings,
-                Arc::new(provider::EnvironmentCredentialSource),
-                provider::ReqwestTransport::shared()?,
-                Arc::new(provider::SystemClock),
-            )?);
-        }
-        return Ok(settings.connect()?);
-    }
-    if let Some(path) = &config.anthropic_key_file {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::AnthropicApiKey
-        {
-            return Err(failure("The saved Anthropic key file does not match this provider configuration"));
-        }
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(super::platform_key::FileSource::for_mode(
-                path.clone(),
-                provider::AccessMode::AnthropicApiKey,
-            )),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(path) = &config.gemini_key_file {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::GeminiApiKey
-        {
-            return Err(failure("The saved Gemini key file does not match this provider configuration"));
-        }
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(super::platform_key::FileSource::for_mode(
-                path.clone(),
-                provider::AccessMode::GeminiApiKey,
-            )),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(path) = &config.openrouter_key_file {
-        if config.auth_route.is_some()
-            || config.platform_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::OpenRouterApiKey
-        {
-            return Err(failure("The saved OpenRouter key file does not match this provider configuration"));
-        }
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(super::platform_key::FileSource::for_mode(
-                path.clone(),
-                provider::AccessMode::OpenRouterApiKey,
-            )),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(path) = &config.platform_key_file {
-        if config.auth_route.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::PlatformApiKey
-        {
-            return Err(failure("The saved key file does not match this provider configuration"));
-        }
-        return Ok(provider::DirectProvider::new(
-            settings,
-            Arc::new(super::platform_key::FileSource::for_mode(
-                path.clone(),
-                provider::AccessMode::PlatformApiKey,
-            )),
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?);
-    }
-    if let Some(route) = &config.auth_route {
-        if config.platform_key_file.is_some()
-            || config.openrouter_key_file.is_some()
-            || config.anthropic_key_file.is_some()
-            || config.gemini_key_file.is_some()
-            || config.remote_endpoint.is_some()
-            || config.local_llm.is_some()
-            || config.colab_cli.is_some()
-            || settings.mode != provider::AccessMode::ChatgptOAuth
+        } else if config.colab_cli.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::ColabCli
+            {
+                return Err(failure("The saved Google Colab CLI configuration does not match this provider configuration"));
+            }
+        } else if config.local_llm.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::LocalLlm
+            {
+                return Err(failure("The saved Local LLM configuration does not match this provider configuration"));
+            }
+        } else if config.remote_endpoint.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::RemoteEndpoint
+            {
+                return Err(failure("The saved remote endpoint configuration does not match this provider configuration"));
+            }
+        } else if config.anthropic_key_file.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::AnthropicApiKey
+            {
+                return Err(failure("The saved Anthropic key file does not match this provider configuration"));
+            }
+        } else if config.gemini_key_file.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::GeminiApiKey
+            {
+                return Err(failure("The saved Gemini key file does not match this provider configuration"));
+            }
+        } else if config.openrouter_key_file.is_some() {
+            if config.auth_route.is_some()
+                || config.platform_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::OpenRouterApiKey
+            {
+                return Err(failure("The saved OpenRouter key file does not match this provider configuration"));
+            }
+        } else if config.platform_key_file.is_some() {
+            if config.auth_route.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::PlatformApiKey
+            {
+                return Err(failure("The saved key file does not match this provider configuration"));
+            }
+        } else if config.auth_route.is_some()
+            && (config.platform_key_file.is_some()
+                || config.openrouter_key_file.is_some()
+                || config.anthropic_key_file.is_some()
+                || config.gemini_key_file.is_some()
+                || config.remote_endpoint.is_some()
+                || config.local_llm.is_some()
+                || config.colab_cli.is_some()
+                || config.acp_cli.is_some()
+                || settings.mode != provider::AccessMode::ChatgptOAuth)
         {
             return Err(failure(
                 "The saved Codex auth route does not match this provider configuration",
             ));
         }
-        let source = shared_codex_credential_source(route, &settings.evidence.account_sha256)?;
-        Ok(provider::DirectProvider::new(
-            settings,
-            source,
-            provider::ReqwestTransport::shared()?,
-            Arc::new(provider::SystemClock),
-        )?)
     } else {
-        Ok(settings.connect()?)
+        config.validate_route_exclusivity()?;
+    }
+
+    let is_consumer_plan_mode = matches!(
+        settings.mode,
+        provider::AccessMode::ChatgptOAuth
+            | provider::AccessMode::SiwcOAuth
+            | provider::AccessMode::Acp
+            | provider::AccessMode::OpenCodeApiKey
+    );
+    if is_consumer_plan_mode {
+        let strict_zero_retention = config.confidential_workspace
+            || std::env::var("AI_PERSONAS_ROUTING_STRATEGY")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<crate::fabric::RoutingStrategy>().ok())
+                .map(|s| s == crate::fabric::RoutingStrategy::StrictZeroRetention)
+                .unwrap_or_else(|| {
+                    crate::fabric::FabricRegistry::open_default()
+                        .ok()
+                        .and_then(|reg| reg.get_routing_strategy().ok())
+                        == Some(crate::fabric::RoutingStrategy::StrictZeroRetention)
+                });
+        if strict_zero_retention {
+            let msg = if config.confidential_workspace {
+                "Confidential workspace forbids consumer-plan provider dispatch"
+            } else {
+                "Strict Zero-Retention routing strategy forbids consumer-plan provider dispatch"
+            };
+            return Err(failure(msg));
+        }
+    }
+
+    match settings.mode {
+        provider::AccessMode::Acp => {
+            if let Some(acp) = config.resolve_acp_cli(&settings) {
+                if let Some(cfg_agent) = acp
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                {
+                    if let Some(set_agent) = settings
+                        .acp_agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !set_agent.eq_ignore_ascii_case(cfg_agent) {
+                            return Err(failure(
+                                "The saved ACP CLI agent does not match this provider configuration",
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(settings
+                .connect()?
+                .with_working_directory(config.working_directory.clone()))
+        }
+        provider::AccessMode::ColabCli => {
+            if let Some(colab) = config.resolve_colab_cli(&settings) {
+                let mut colab_norm = colab.clone();
+                colab_norm.normalize();
+                let endpoint_base =
+                    crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
+                        .map_err(failure)?;
+                return Ok(provider::DirectProvider::new(
+                    settings,
+                    Arc::new(provider::ColabCliCredentialSource::new(
+                        endpoint_base.as_str(),
+                    )),
+                    provider::ReqwestTransport::shared()?,
+                    Arc::new(provider::SystemClock),
+                )?);
+            }
+            Ok(settings.connect()?)
+        }
+        provider::AccessMode::LocalLlm => {
+            if let Some(local) = config.resolve_local_llm(&settings) {
+                let mut local_norm = local.clone();
+                local_norm.normalize();
+                let endpoint_base =
+                    crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
+                        .map_err(failure)?;
+                return Ok(provider::DirectProvider::new(
+                    settings,
+                    Arc::new(provider::LocalLlmCredentialSource::new(&endpoint_base)),
+                    provider::ReqwestTransport::shared()?,
+                    Arc::new(provider::SystemClock),
+                )?);
+            }
+            Ok(settings.connect()?)
+        }
+        provider::AccessMode::RemoteEndpoint => {
+            if let Some(remote) = config.resolve_remote_endpoint(&settings) {
+                let api_key_env = remote
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if remote.key_file.is_some() && api_key_env.is_some() {
+                    return Err(failure(
+                        "The saved remote endpoint configuration cannot specify both key_file and api_key_env",
+                    ));
+                }
+                let normalized_base =
+                    crate::provider::capability_probe::normalize_remote_endpoint_base(
+                        &remote.endpoint_base,
+                    )
+                    .map_err(failure)?;
+                if settings.endpoint_url.as_deref() != Some(normalized_base.as_str()) {
+                    return Err(failure(
+                        "The saved remote endpoint URL does not match this provider configuration",
+                    ));
+                }
+                if let Some(path) = &remote.key_file {
+                    return Ok(provider::DirectProvider::new(
+                        settings,
+                        Arc::new(super::platform_key::FileSource::for_mode(
+                            path.clone(),
+                            provider::AccessMode::RemoteEndpoint,
+                        )),
+                        provider::ReqwestTransport::shared()?,
+                        Arc::new(provider::SystemClock),
+                    )?);
+                }
+                if let Some(env_name) = api_key_env {
+                    match &settings.credentials {
+                        provider::CredentialReference::ApiKey { key_env, .. }
+                            if key_env.env == env_name => {}
+                        _ => {
+                            return Err(failure(
+                                "The saved remote endpoint API key environment variable does not match this provider configuration",
+                            ));
+                        }
+                    }
+                    return Ok(provider::DirectProvider::new(
+                        settings,
+                        Arc::new(provider::EnvironmentCredentialSource),
+                        provider::ReqwestTransport::shared()?,
+                        Arc::new(provider::SystemClock),
+                    )?);
+                }
+                return Ok(settings.connect()?);
+            }
+            Ok(settings.connect()?)
+        }
+        provider::AccessMode::AnthropicApiKey
+        | provider::AccessMode::GeminiApiKey
+        | provider::AccessMode::OpenRouterApiKey
+        | provider::AccessMode::PlatformApiKey => {
+            if super::platform_key::uses_key_file_binding(&settings) {
+                if let Some(path) = config.resolve_key_file(settings.mode) {
+                    let mode = settings.mode;
+                    return Ok(provider::DirectProvider::new(
+                        settings,
+                        Arc::new(super::platform_key::FileSource::for_mode(
+                            path.clone(),
+                            mode,
+                        )),
+                        provider::ReqwestTransport::shared()?,
+                        Arc::new(provider::SystemClock),
+                    )?);
+                }
+            }
+            Ok(settings.connect()?)
+        }
+        provider::AccessMode::ChatgptOAuth => {
+            if let Some(route) = config.resolve_codex_auth_route() {
+                let source =
+                    shared_codex_credential_source(route, &settings.evidence.account_sha256)?;
+                return Ok(provider::DirectProvider::new(
+                    settings,
+                    source,
+                    provider::ReqwestTransport::shared()?,
+                    Arc::new(provider::SystemClock),
+                )?);
+            }
+            Ok(settings.connect()?)
+        }
+        provider::AccessMode::SiwcOAuth | provider::AccessMode::OpenCodeApiKey => {
+            Ok(settings.connect()?)
+        }
     }
 }
 
@@ -4537,6 +5955,1051 @@ impl std::fmt::Display for InvocationCanceled {
 
 impl std::error::Error for InvocationCanceled {}
 
+#[derive(Debug)]
+struct DirectWireFailoverRetriable(String);
+
+impl std::fmt::Display for DirectWireFailoverRetriable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DirectWireFailoverRetriable {}
+
+fn concurrent_refresh_cause(error: &super::Error) -> Option<&'static str> {
+    if error
+        .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
+        .is_some()
+    {
+        Some("concurrent_operator_event")
+    } else if error
+        .downcast_ref::<super::operations::ConcurrentDeliveryConflict>()
+        .is_some()
+    {
+        Some("concurrent_delivery_conflict")
+    } else {
+        None
+    }
+}
+
+fn access_mode_pool_surface(mode: provider::AccessMode) -> Option<crate::fabric::PoolSurfaceKind> {
+    use crate::fabric::PoolSurfaceKind;
+    match mode {
+        provider::AccessMode::ChatgptOAuth => Some(PoolSurfaceKind::ChatgptCodexResponses),
+        provider::AccessMode::PlatformApiKey => Some(PoolSurfaceKind::PlatformApi),
+        provider::AccessMode::OpenRouterApiKey => Some(PoolSurfaceKind::OpenRouterApi),
+        provider::AccessMode::AnthropicApiKey => Some(PoolSurfaceKind::AnthropicApiKey),
+        provider::AccessMode::GeminiApiKey => Some(PoolSurfaceKind::GeminiApiCredits),
+        provider::AccessMode::LocalLlm => Some(PoolSurfaceKind::LocalLlm),
+        provider::AccessMode::ColabCli => Some(PoolSurfaceKind::ColabCu),
+        provider::AccessMode::RemoteEndpoint => Some(PoolSurfaceKind::RemoteEndpoint),
+        provider::AccessMode::SiwcOAuth
+        | provider::AccessMode::OpenCodeApiKey
+        | provider::AccessMode::Acp => None,
+    }
+}
+
+fn access_mode_surface_slug(mode: provider::AccessMode) -> &'static str {
+    if let Some(surface) = access_mode_pool_surface(mode) {
+        surface.surface_slug()
+    } else {
+        match mode {
+            provider::AccessMode::SiwcOAuth => "siwc_oauth",
+            provider::AccessMode::OpenCodeApiKey => "opencode_api",
+            provider::AccessMode::Acp => "acp",
+            _ => mode.destination(),
+        }
+    }
+}
+
+fn is_unrecoverable_auth_billing_quota_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("quota")
+        || lower.contains("credit")
+        || lower.contains("billing")
+        || lower.contains("expired")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication")
+        || lower.contains("token expired")
+        || lower.contains("subscription")
+        || lower.contains("limit reached")
+        || lower.contains("insufficient")
+        || lower.contains("payment required")
+}
+
+fn diagnostic_indicates_auth_billing_or_quota(d: &provider::HttpErrorDiagnostic) -> bool {
+    matches!(
+        d.error_type,
+        Some(
+            "authentication_error"
+                | "permission_error"
+                | "billing_error"
+                | "insufficient_quota"
+        )
+    ) || matches!(
+        d.error_code,
+        Some("invalid_api_key" | "insufficient_quota")
+    ) || d
+        .message
+        .as_deref()
+        .is_some_and(is_unrecoverable_auth_billing_quota_message)
+}
+
+fn is_failover_eligible_direct_wire_error(
+    mode: provider::AccessMode,
+    error: &provider::ProviderError,
+) -> bool {
+    if mode == provider::AccessMode::Acp {
+        return false;
+    }
+    if recovery::is_hard_quota_provider_error(error) {
+        return true;
+    }
+    match error {
+        provider::ProviderError::Rejected(
+            provider::Failure::CredentialExpired
+            | provider::Failure::InvalidCredential
+            | provider::Failure::CredentialMissing,
+        ) => true,
+        provider::ProviderError::Attempt { failure, receipt } => {
+            if matches!(
+                failure,
+                provider::Failure::CredentialExpired
+                    | provider::Failure::InvalidCredential
+                    | provider::Failure::CredentialMissing
+            ) {
+                return true;
+            }
+            match receipt.http_status {
+                Some(401 | 402) => true,
+                Some(403) => {
+                    receipt
+                        .http_diagnostic
+                        .as_ref()
+                        .is_some_and(diagnostic_indicates_auth_billing_or_quota)
+                        || receipt
+                            .stream_error_diagnostic
+                            .as_ref()
+                            .is_some_and(diagnostic_indicates_auth_billing_or_quota)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn provider_failure_friction_kind(
+    error: &provider::ProviderError,
+) -> Option<super::homeostasis::FrictionKind> {
+    use super::homeostasis::FrictionKind;
+    match error {
+        provider::ProviderError::Attempt { failure, receipt } => {
+            match provider::acp::classify_local_acp_pacing_backoff(
+                receipt.http_status,
+                receipt.stream_progress.as_ref(),
+            ) {
+                provider::acp::SyntheticAcp429BackoffDisposition::SuppressFriction
+                | provider::acp::SyntheticAcp429BackoffDisposition::NonQuotaBusyFallback {
+                    has_transport_failure: false,
+                } => return None,
+                provider::acp::SyntheticAcp429BackoffDisposition::NonQuotaBusyFallback {
+                    has_transport_failure: true,
+                } => return Some(FrictionKind::TransportError),
+                provider::acp::SyntheticAcp429BackoffDisposition::NotLocalPacing => {}
+            }
+            if recovery::is_hard_quota_provider_error(error) || receipt.http_status == Some(429) {
+                return Some(FrictionKind::QuotaExhausted);
+            }
+            let is_context_overflow = receipt.http_diagnostic.as_ref().is_some_and(|d| {
+                d.error_code == Some("context_length_exceeded")
+                    || d.error_type == Some("exceed_context_size_error")
+            }) || receipt.stream_error_diagnostic.as_ref().is_some_and(|d| {
+                d.error_code == Some("context_length_exceeded")
+                    || d.error_type == Some("exceed_context_size_error")
+            });
+            let is_unsupported_capability = !is_context_overflow
+                && (receipt.http_status == Some(400)
+                    || receipt.http_diagnostic.as_ref().is_some_and(|d| {
+                        d.unsupported_parameter.is_some()
+                            || matches!(
+                                d.error_type,
+                                Some("invalid_request_error" | "not_found_error")
+                            )
+                            || matches!(
+                                d.error_code,
+                                Some(
+                                    "unsupported_parameter"
+                                        | "unknown_parameter"
+                                        | "invalid_value"
+                                        | "model_not_found"
+                                )
+                            )
+                    })
+                    || receipt.stream_error_diagnostic.as_ref().is_some_and(|d| {
+                        d.unsupported_parameter.is_some()
+                            || matches!(
+                                d.error_type,
+                                Some("invalid_request_error" | "not_found_error")
+                            )
+                            || matches!(
+                                d.error_code,
+                                Some(
+                                    "unsupported_parameter"
+                                        | "unknown_parameter"
+                                        | "invalid_value"
+                                        | "model_not_found"
+                                )
+                            )
+                    }));
+            if is_unsupported_capability {
+                return Some(FrictionKind::UnsupportedCapability);
+            }
+            let is_transport_error = matches!(
+                failure,
+                provider::Failure::Network
+                    | provider::Failure::Timeout
+                    | provider::Failure::Protocol
+            ) || receipt
+                .http_status
+                .is_some_and(|status| status == 408 || status >= 500);
+            if is_transport_error {
+                return Some(FrictionKind::TransportError);
+            }
+            None
+        }
+        provider::ProviderError::Rejected(
+            provider::Failure::ModelUnavailable | provider::Failure::Configuration,
+        ) => Some(FrictionKind::UnsupportedCapability),
+        provider::ProviderError::Rejected(_) => None,
+    }
+}
+
+fn quota_reset_unix_from_diagnostic(
+    d: &provider::HttpErrorDiagnostic,
+    now_u64: u64,
+) -> Option<u64> {
+    d.resets_at_unix
+        .filter(|&ts| ts > now_u64)
+        .or_else(|| {
+            d.resets_in_seconds
+                .filter(|&s| s > 0)
+                .map(|s| now_u64.saturating_add(s))
+        })
+        .or_else(|| {
+            d.retry_delay_secs
+                .filter(|&s| s > 0)
+                .map(|s| now_u64.saturating_add(s))
+        })
+        .or_else(|| {
+            d.retry_after_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| now_u64.saturating_add(ms.saturating_add(999) / 1000))
+        })
+}
+
+fn apply_clock_skew_unix(server_unix: u64, skew_secs: i64) -> u64 {
+    if skew_secs >= 0 {
+        server_unix.saturating_add(skew_secs as u64)
+    } else {
+        server_unix.saturating_sub(skew_secs.unsigned_abs())
+    }
+}
+
+fn parse_retry_after_ms_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
+        .strip_suffix("ms")
+        .or_else(|| trimmed.strip_suffix("MS"))
+        .or_else(|| trimmed.strip_suffix("Ms"))
+        .or_else(|| trimmed.strip_suffix("mS"))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(ms) = numeric.parse::<u64>() {
+        return (ms > 0).then(|| ms.saturating_add(999) / 1000);
+    }
+    let ms_f = numeric.parse::<f64>().ok()?;
+    if ms_f.is_finite() && ms_f > 0.0 {
+        let secs = (ms_f / 1000.0).ceil().min(u64::MAX as f64) as u64;
+        return (secs > 0).then_some(secs);
+    }
+    None
+}
+
+fn parse_retry_after_header_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ms_part) = trimmed
+        .strip_suffix("ms")
+        .or_else(|| trimmed.strip_suffix("MS"))
+        .or_else(|| trimmed.strip_suffix("Ms"))
+        .or_else(|| trimmed.strip_suffix("mS"))
+    {
+        return parse_retry_after_ms_secs(ms_part);
+    }
+    let numeric = trimmed
+        .strip_suffix('s')
+        .or_else(|| trimmed.strip_suffix('S'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(secs) = numeric.parse::<u64>() {
+        return (secs > 0).then_some(secs);
+    }
+    if let Ok(secs_f) = numeric.parse::<f64>() {
+        if secs_f.is_finite() && secs_f > 0.0 {
+            let secs = secs_f.ceil().min(u64::MAX as f64) as u64;
+            return (secs > 0).then_some(secs);
+        }
+    }
+    None
+}
+
+fn parse_compact_duration_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_secs = 0.0f64;
+    let mut matched = false;
+
+    while i < bytes.len() {
+        let num_start = i;
+        let mut seen_digit = false;
+        let mut seen_dot = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                seen_digit = true;
+                i += 1;
+            } else if b == b'.' && !seen_dot {
+                seen_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        if unit.eq_ignore_ascii_case("ms") {
+            total_secs += val / 1000.0;
+        } else if unit.eq_ignore_ascii_case("s") {
+            total_secs += val;
+        } else if unit.eq_ignore_ascii_case("m") {
+            total_secs += val * 60.0;
+        } else if unit.eq_ignore_ascii_case("h") {
+            total_secs += val * 3600.0;
+        } else if unit.eq_ignore_ascii_case("d") {
+            total_secs += val * 86_400.0;
+        } else {
+            return None;
+        }
+        matched = true;
+    }
+
+    if !matched || !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    if total_secs == 0.0 {
+        return Some(0);
+    }
+    let secs = total_secs.ceil().min(u64::MAX as f64) as u64;
+    Some(secs.max(1))
+}
+
+fn parse_rate_limit_reset_unix(raw: &str, now_unix: u64, skew_secs: i64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        if n > 1_000_000_000_000 {
+            return Some(apply_clock_skew_unix(n / 1000, skew_secs));
+        }
+        if n > 1_000_000_000 {
+            return Some(apply_clock_skew_unix(n, skew_secs));
+        }
+        return Some(now_unix.saturating_add(n));
+    }
+    if let Some(ts) = crate::fabric::parse_rfc3339_unix(trimmed) {
+        return Some(apply_clock_skew_unix(ts, skew_secs));
+    }
+    if let Some(ts) = crate::fabric::parse_imf_fixdate_unix(trimmed) {
+        return Some(apply_clock_skew_unix(ts, skew_secs));
+    }
+    if let Some(secs) = parse_compact_duration_secs(trimmed) {
+        return Some(now_unix.saturating_add(secs));
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            let n = f.ceil().min(u64::MAX as f64) as u64;
+            if n > 1_000_000_000_000 {
+                return Some(apply_clock_skew_unix(n / 1000, skew_secs));
+            }
+            if n > 1_000_000_000 {
+                return Some(apply_clock_skew_unix(n, skew_secs));
+            }
+            return Some(now_unix.saturating_add(n));
+        }
+    }
+    None
+}
+
+fn extract_quota_reset_unix_from_parts(
+    http_diagnostic: Option<&provider::HttpErrorDiagnostic>,
+    stream_error_diagnostic: Option<&provider::HttpErrorDiagnostic>,
+    rate_limit: Option<&provider::RateLimitDiagnostic>,
+    now_u64: u64,
+) -> Option<u64> {
+    if let Some(ts) = http_diagnostic.and_then(|d| quota_reset_unix_from_diagnostic(d, now_u64)) {
+        return Some(ts);
+    }
+    if let Some(ts) =
+        stream_error_diagnostic.and_then(|d| quota_reset_unix_from_diagnostic(d, now_u64))
+    {
+        return Some(ts);
+    }
+    if let Some(rl) = rate_limit {
+        if let Some(secs) = rl.retry_after_seconds.filter(|&s| s > 0) {
+            return Some(now_u64.saturating_add(secs));
+        }
+        if let Some(secs) = rl
+            .retry_after_ms
+            .as_deref()
+            .and_then(parse_retry_after_ms_secs)
+        {
+            return Some(now_u64.saturating_add(secs));
+        }
+        if let Some(raw) = rl.retry_after.as_deref() {
+            if let Some(secs) = parse_retry_after_header_secs(raw) {
+                return Some(now_u64.saturating_add(secs));
+            }
+            let skew_secs = rl
+                .server_clock_skew_secs
+                .or_else(|| {
+                    rl.server_date_unix
+                        .map(|srv| (now_u64 as i64).saturating_sub(srv as i64))
+                })
+                .unwrap_or(0);
+            if let Some(ts) = crate::fabric::parse_imf_fixdate_unix(raw)
+                .or_else(|| crate::fabric::parse_rfc3339_unix(raw))
+                .map(|srv| apply_clock_skew_unix(srv, skew_secs))
+                .filter(|&ts| ts > now_u64)
+            {
+                return Some(ts);
+            }
+            if let Some(secs) = parse_compact_duration_secs(raw).filter(|&s| s > 0) {
+                return Some(now_u64.saturating_add(secs));
+            }
+        }
+    }
+    None
+}
+
+fn extract_quota_reset_unix(error: &provider::ProviderError) -> Option<u64> {
+    let provider::ProviderError::Attempt { receipt, .. } = error else {
+        return None;
+    };
+    let now_u64 = u64::try_from(now()).unwrap_or(0);
+    extract_quota_reset_unix_from_parts(
+        receipt.http_diagnostic.as_ref(),
+        receipt.stream_error_diagnostic.as_ref(),
+        receipt.rate_limit.as_ref(),
+        now_u64,
+    )
+}
+
+static WORKSPACE_FAILOVER_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+fn workspace_failover_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let map = WORKSPACE_FAILOVER_LOCKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(root) {
+            return Arc::clone(existing);
+        }
+    }
+    let key = canonical_state_root(root);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() > 64 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::clone(&lock));
+    lock
+}
+
+fn match_failed_direct_wire_pool_id(
+    pools: &[crate::fabric::EnrolledPool],
+    failed_surface: crate::fabric::PoolSurfaceKind,
+    failed_endpoint: Option<&str>,
+    failed_account_sha256: &str,
+) -> Option<crate::fabric::QuotaPoolId> {
+    use crate::fabric::{ConstitutionalRole, PoolSurfaceKind};
+    let same_surface: Vec<&crate::fabric::EnrolledPool> = pools
+        .iter()
+        .filter(|p| {
+            p.role == ConstitutionalRole::DirectWire
+                && PoolSurfaceKind::from_slug(&p.surface) == Some(failed_surface)
+        })
+        .collect();
+    if same_surface.is_empty() {
+        return None;
+    }
+    if let Some(ep) = failed_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_failed = ep.trim_end_matches('/');
+        if let Some(matched) = same_surface.iter().find(|p| {
+            p.endpoint
+                .as_deref()
+                .map(|s| s.trim().trim_end_matches('/'))
+                == Some(norm_failed)
+        }) {
+            return Some(matched.pool_id.clone());
+        }
+    }
+    let prefix = failed_account_sha256
+        .get(..12)
+        .unwrap_or(failed_account_sha256);
+    if !prefix.is_empty() {
+        if let Some(matched) = same_surface
+            .iter()
+            .find(|p| p.pool_id.account_hash() == prefix)
+        {
+            return Some(matched.pool_id.clone());
+        }
+    }
+    None
+}
+
+enum DirectWireFailoverAction {
+    RetryOnNewProvider,
+    Pause(String),
+}
+
+fn format_direct_wire_quota_exhausted_reason(
+    resets_at_unix: Option<u64>,
+    auto_failover_disabled: bool,
+    clean_error: &str,
+) -> String {
+    let suffix = if auto_failover_disabled {
+        "automatic DirectWire failover is disabled"
+    } else {
+        "no healthy live DirectWire fallback pool available"
+    };
+    if let Some(ts) = resets_at_unix {
+        format!("direct_wire_quota_exhausted (resets_at_unix={ts}): {suffix}; {clean_error}")
+    } else {
+        format!("direct_wire_quota_exhausted: {suffix}; {clean_error}")
+    }
+}
+
+fn is_billing_exhaustion_provider_error(
+    error: &provider::ProviderError,
+    clean_error: &str,
+) -> bool {
+    let mut http_status = None;
+    if let provider::ProviderError::Attempt { receipt, .. } = error {
+        http_status = receipt.http_status;
+        if http_status == Some(402) {
+            return true;
+        }
+        let diag_is_billing = |d: &provider::HttpErrorDiagnostic| -> bool {
+            d.error_type == Some("billing_error")
+                || d.error_code == Some("billing_error")
+                || d.message.as_deref().is_some_and(|m| {
+                    crate::fabric::is_billing_exhaustion_error(http_status, Some(m))
+                })
+        };
+        if receipt.http_diagnostic.as_ref().is_some_and(diag_is_billing)
+            || receipt
+                .stream_error_diagnostic
+                .as_ref()
+                .is_some_and(diag_is_billing)
+        {
+            return true;
+        }
+        if receipt.stream_diagnostic.as_ref().is_some_and(|sd| {
+            sd.remote_error_type == Some("billing_error")
+                || sd.remote_error_code == Some("billing_error")
+        }) {
+            return true;
+        }
+    }
+    crate::fabric::is_billing_exhaustion_error(http_status, Some(clean_error))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_direct_wire_quota_failover(
+    store: &mut AsyncStore,
+    root: &Path,
+    work: &str,
+    actor: &str,
+    failed_invocation: &str,
+    failed_receipt: &str,
+    failed_cfg_sha256: Option<&str>,
+    failed_mode: provider::AccessMode,
+    failed_endpoint: Option<&str>,
+    failed_account_sha256: &str,
+    error: &provider::ProviderError,
+    clean_error: &str,
+) -> Result<DirectWireFailoverAction> {
+    let resets_at_unix = extract_quota_reset_unix(error);
+    let failed_surface = access_mode_pool_surface(failed_mode);
+    let now_u64 = u64::try_from(now()).unwrap_or(0);
+    let broker_resets_at_unix = if is_billing_exhaustion_provider_error(error, clean_error) {
+        let floor = now_u64.saturating_add(crate::fabric::BILLING_EXHAUSTION_COOLDOWN_SECS);
+        Some(resets_at_unix.map_or(floor, |ts| ts.max(floor)))
+    } else {
+        resets_at_unix
+    };
+
+    // Serialize failover per workspace so when concurrent personas hit 429
+    // `insufficient_quota` together, ONLY the first persona executes the atomic
+    // rebind while the rest observe the updated `configuration_sha256` and retry
+    // immediately on the new live DirectWire provider.
+    let failover_lock = workspace_failover_lock(root);
+    let _failover_guard = failover_lock.lock().await;
+
+    // Re-read fresh workspace config so mid-flight changes to
+    // `confidential_workspace` or `auto_direct_wire_failover_disabled` never race.
+    let actor_check = actor.to_owned();
+    let (fresh_cfg, current_provider, pre_fabric_strict) = store
+        .retry_busy(
+            move |s| -> Result<(
+                Config,
+                Option<(provider::AccessMode, String, String, Option<String>)>,
+                bool,
+            )> {
+                let fresh_cfg = config(s)?;
+                let fabric_strict = crate::fabric::FabricRegistry::open_default()
+                    .ok()
+                    .and_then(|reg| reg.get_routing_strategy().ok())
+                    .unwrap_or_default()
+                    == crate::fabric::RoutingStrategy::StrictZeroRetention;
+                let current_provider = match store::head(&s.db, "persona", &actor_check)? {
+                    Some(rec) => {
+                        let p: Persona = serde_json::from_value(rec.body)?;
+                        let cfg_sha = p.provider.configuration_sha256().ok();
+                        Some((
+                            p.provider.mode,
+                            p.provider.model,
+                            p.provider.evidence.account_sha256,
+                            cfg_sha,
+                        ))
+                    }
+                    None => None,
+                };
+                Ok((fresh_cfg, current_provider, fabric_strict))
+            },
+        )
+        .await?;
+
+    let confidential_workspace = fresh_cfg.confidential_workspace || pre_fabric_strict;
+    let auto_failover_disabled = fresh_cfg.auto_direct_wire_failover_disabled;
+
+    if auto_failover_disabled {
+        if let Some(surface) = failed_surface {
+            let ep_owned = failed_endpoint.map(str::to_owned);
+            let acct_owned = failed_account_sha256.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(registry) = crate::fabric::FabricRegistry::open_default() {
+                    let failed_pool_id = registry.list_pools().ok().and_then(|pools| {
+                        match_failed_direct_wire_pool_id(
+                            &pools,
+                            surface,
+                            ep_owned.as_deref(),
+                            &acct_owned,
+                        )
+                    });
+                    let broker = crate::fabric::FabricFailoverBroker::new(&registry);
+                    let _ = broker.record_quota_exhausted_and_select_next(
+                        failed_pool_id.as_ref(),
+                        Some(surface),
+                        broker_resets_at_unix,
+                        confidential_workspace,
+                        now_u64,
+                    );
+                }
+            })
+            .await;
+        }
+        emit_runner_jsonl(json!({
+            "event": "direct_wire_quota_exhausted",
+            "work": work,
+            "actor": actor,
+            "invocation": failed_invocation,
+            "failed_receipt": failed_receipt,
+            "mode": failed_mode,
+            "resets_at_unix": resets_at_unix,
+            "confidential_workspace": confidential_workspace,
+            "auto_failover_disabled": true,
+            "fallback_available": false,
+        }));
+        return Ok(DirectWireFailoverAction::Pause(
+            format_direct_wire_quota_exhausted_reason(resets_at_unix, true, clean_error),
+        ));
+    }
+
+    if let Some((cur_mode, cur_model, cur_account_sha, cur_cfg_sha)) = current_provider {
+        let already_rebound = match (failed_cfg_sha256, cur_cfg_sha.as_deref()) {
+            (Some(old), Some(new)) => old != new,
+            _ => cur_mode != failed_mode || cur_account_sha != failed_account_sha256,
+        };
+        if already_rebound {
+            emit_runner_jsonl(json!({
+                "event": "direct_wire_failover_reused",
+                "work": work,
+                "actor": actor,
+                "failed_invocation": failed_invocation,
+                "failed_receipt": failed_receipt,
+                "previous_mode": failed_mode,
+                "selected_mode": cur_mode,
+                "selected_model": cur_model,
+                "selected_configuration_sha256": cur_cfg_sha,
+            }));
+            notify_workspace_wakeup(root);
+            return Ok(DirectWireFailoverAction::RetryOnNewProvider);
+        }
+    }
+
+    enum FailoverWriteOutcome {
+        Rebound(super::connection::DirectWireFailoverOutcome),
+        AlreadyRebound {
+            mode: provider::AccessMode,
+            model: String,
+            cfg_sha: Option<String>,
+        },
+        Disabled {
+            confidential_workspace: bool,
+        },
+        Exhausted {
+            confidential_workspace: bool,
+        },
+    }
+
+    let root_for_tx = root.to_path_buf();
+    let work_for_tx = work.to_owned();
+    let actor_for_tx = actor.to_owned();
+    let failed_inv_owned = failed_invocation.to_owned();
+    let failed_rcpt_owned = failed_receipt.to_owned();
+    let failed_cfg_sha_owned = failed_cfg_sha256.map(str::to_owned);
+    let failed_ep_owned = failed_endpoint.map(str::to_owned);
+    let failed_acct_owned = failed_account_sha256.to_owned();
+
+    let outcome = store
+        .retry_busy_write(move |s| -> Result<FailoverWriteOutcome> {
+            let latest_cfg = config(s)?;
+            let fabric_strict = crate::fabric::FabricRegistry::open_default()
+                .ok()
+                .and_then(|reg| reg.get_routing_strategy().ok())
+                .unwrap_or_default()
+                == crate::fabric::RoutingStrategy::StrictZeroRetention;
+            let latest_confidential = latest_cfg.confidential_workspace || fabric_strict;
+            let latest_disabled = latest_cfg.auto_direct_wire_failover_disabled;
+
+            if latest_disabled {
+                if let (Some(surface), Ok(registry)) = (
+                    failed_surface,
+                    crate::fabric::FabricRegistry::open_default(),
+                ) {
+                    let failed_pool_id = registry.list_pools().ok().and_then(|pools| {
+                        match_failed_direct_wire_pool_id(
+                            &pools,
+                            surface,
+                            failed_ep_owned.as_deref(),
+                            &failed_acct_owned,
+                        )
+                    });
+                    let broker = crate::fabric::FabricFailoverBroker::new(&registry);
+                    let _ = broker.record_quota_exhausted_and_select_next(
+                        failed_pool_id.as_ref(),
+                        Some(surface),
+                        broker_resets_at_unix,
+                        latest_confidential,
+                        now_u64,
+                    );
+                }
+                return Ok(FailoverWriteOutcome::Disabled {
+                    confidential_workspace: latest_confidential,
+                });
+            }
+
+            if let Some(rec) = store::head(&s.db, "persona", &actor_for_tx)? {
+                let p: Persona = serde_json::from_value(rec.body)?;
+                let cur_cfg_sha = p.provider.configuration_sha256().ok();
+                let already_rebound = match (failed_cfg_sha_owned.as_deref(), cur_cfg_sha.as_deref())
+                {
+                    (Some(old), Some(new)) => old != new,
+                    _ => {
+                        p.provider.mode != failed_mode
+                            || p.provider.evidence.account_sha256 != failed_acct_owned
+                    }
+                };
+                if already_rebound {
+                    return Ok(FailoverWriteOutcome::AlreadyRebound {
+                        mode: p.provider.mode,
+                        model: p.provider.model,
+                        cfg_sha: cur_cfg_sha,
+                    });
+                }
+            }
+
+            if let Ok(registry) = crate::fabric::FabricRegistry::open_default() {
+                let failed_pool_id = failed_surface.and_then(|surface| {
+                    registry.list_pools().ok().and_then(|pools| {
+                        match_failed_direct_wire_pool_id(
+                            &pools,
+                            surface,
+                            failed_ep_owned.as_deref(),
+                            &failed_acct_owned,
+                        )
+                    })
+                });
+                let broker = crate::fabric::FabricFailoverBroker::new(&registry);
+                if let Ok(candidates) = broker.record_quota_exhausted_and_select_next(
+                    failed_pool_id.as_ref(),
+                    failed_surface,
+                    broker_resets_at_unix,
+                    latest_confidential,
+                    now_u64,
+                ) {
+                    for candidate in &candidates {
+                        match super::connection::failover_to_direct_wire_pool(
+                            s,
+                            &root_for_tx,
+                            candidate,
+                            &failed_inv_owned,
+                            &failed_rcpt_owned,
+                            resets_at_unix,
+                        ) {
+                            Ok(Some(rebound)) => {
+                                return Ok(FailoverWriteOutcome::Rebound(rebound));
+                            }
+                            Ok(None) => continue,
+                            Err(err) if is_transient_sqlite_busy(&err) => return Err(err),
+                            Err(err) => {
+                                emit_runner_jsonl(json!({
+                                    "event": "direct_wire_failover_candidate_skipped",
+                                    "work": &work_for_tx,
+                                    "actor": &actor_for_tx,
+                                    "failed_invocation": &failed_inv_owned,
+                                    "candidate_pool_id": candidate.pool_id.as_str(),
+                                    "candidate_surface": &candidate.surface,
+                                    "error": sanitize_user_facing_error_for_db(&s.db, &err.to_string()),
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let (post_confidential, post_disabled) = match config(s) {
+                Ok(post_cfg) => (
+                    post_cfg.confidential_workspace || fabric_strict,
+                    post_cfg.auto_direct_wire_failover_disabled,
+                ),
+                Err(_) => (latest_confidential, false),
+            };
+            if post_disabled {
+                return Ok(FailoverWriteOutcome::Disabled {
+                    confidential_workspace: post_confidential,
+                });
+            }
+            if !post_confidential && failed_mode != provider::AccessMode::Acp {
+                let installed_acp = provider::acp::list_installed_acp_brain_agents();
+                if !installed_acp.is_empty() {
+                    let installed_slugs: Vec<&str> = installed_acp
+                        .iter()
+                        .map(|desc| desc.id.as_str())
+                        .collect();
+                    let has_custom_acp = installed_acp.iter().any(|desc| {
+                        crate::fabric::parse_installed_cli_acp_surface(&desc.id).is_none()
+                    });
+                    let acp_fallback_healthy = match crate::fabric::FabricRegistry::open_default() {
+                        Ok(registry) => {
+                            if registry.get_routing_strategy().unwrap_or_default()
+                                == crate::fabric::RoutingStrategy::StrictZeroRetention
+                            {
+                                false
+                            } else if registry
+                                .select_best_acp_fallback_surface_for_installed(
+                                    &installed_slugs,
+                                    post_confidential,
+                                )
+                                .is_some()
+                                || has_custom_acp
+                            {
+                                true
+                            } else {
+                                let now_ms = now_unix_ms();
+                                let now_snap_unix = now_ms / 1000;
+                                let pools = registry.list_pools().unwrap_or_default();
+                                let safety_map: std::collections::BTreeMap<
+                                    crate::fabric::PoolSurfaceKind,
+                                    crate::fabric::SurfaceSafetySnapshot,
+                                > = registry
+                                    .list_surface_safety(now_ms)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| (s.surface, s))
+                                    .collect();
+                                let snapshot_for = |kind: crate::fabric::PoolSurfaceKind| {
+                                    safety_map.get(&kind).cloned().or_else(|| {
+                                        registry.surface_safety_snapshot(kind, None, now_ms).ok()
+                                    })
+                                };
+                                !acp_auto_surface_metrics(
+                                    &installed_slugs,
+                                    &pools,
+                                    &snapshot_for,
+                                    now_snap_unix,
+                                )
+                                .unavailable
+                            }
+                        }
+                        Err(_) => true,
+                    };
+                    if acp_fallback_healthy {
+                        match super::connection::failover_to_acp(
+                            s,
+                            &root_for_tx,
+                            &work_for_tx,
+                            Some("auto"),
+                            &failed_inv_owned,
+                            &failed_rcpt_owned,
+                            resets_at_unix,
+                        ) {
+                            Ok(Some(rebound)) => return Ok(FailoverWriteOutcome::Rebound(rebound)),
+                            Ok(None) => {}
+                            Err(err) if is_transient_sqlite_busy(&err) => return Err(err),
+                            Err(err) => {
+                                emit_runner_jsonl(json!({
+                                    "event": "direct_wire_failover_candidate_skipped",
+                                    "work": &work_for_tx,
+                                    "actor": &actor_for_tx,
+                                    "failed_invocation": &failed_inv_owned,
+                                    "candidate_pool_id": "acp:auto",
+                                    "candidate_surface": "acp",
+                                    "error": sanitize_user_facing_error_for_db(&s.db, &err.to_string()),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(FailoverWriteOutcome::Exhausted {
+                confidential_workspace: post_confidential,
+            })
+        })
+        .await?;
+
+    match outcome {
+        FailoverWriteOutcome::Rebound(rebound) => {
+            emit_runner_jsonl(json!({
+                "event": "direct_wire_failover_rebound",
+                "work": work,
+                "actor": actor,
+                "failed_invocation": failed_invocation,
+                "failed_receipt": failed_receipt,
+                "resets_at_unix": resets_at_unix,
+                "previous_mode": failed_mode,
+                "target_pool_id": rebound.pool_id,
+                "target_surface": rebound.surface,
+                "workspace_connection": rebound.workspace_connection,
+                "selected_mode": rebound.mode,
+                "selected_transport_profile": rebound.transport_profile,
+                "selected_model": rebound.model,
+                "selected_effort": rebound.effort,
+                "selected_account_sha256": rebound.account_sha256,
+                "selected_configuration_sha256": rebound.configuration_sha256,
+                "personas_changed": rebound.personas_changed,
+                "config": rebound.detail["config"],
+            }));
+            notify_workspace_wakeup(root);
+            Ok(DirectWireFailoverAction::RetryOnNewProvider)
+        }
+        FailoverWriteOutcome::AlreadyRebound {
+            mode,
+            model,
+            cfg_sha,
+        } => {
+            emit_runner_jsonl(json!({
+                "event": "direct_wire_failover_reused",
+                "work": work,
+                "actor": actor,
+                "failed_invocation": failed_invocation,
+                "failed_receipt": failed_receipt,
+                "previous_mode": failed_mode,
+                "selected_mode": mode,
+                "selected_model": model,
+                "selected_configuration_sha256": cfg_sha,
+            }));
+            notify_workspace_wakeup(root);
+            Ok(DirectWireFailoverAction::RetryOnNewProvider)
+        }
+        FailoverWriteOutcome::Disabled {
+            confidential_workspace,
+        } => {
+            emit_runner_jsonl(json!({
+                "event": "direct_wire_quota_exhausted",
+                "work": work,
+                "actor": actor,
+                "invocation": failed_invocation,
+                "failed_receipt": failed_receipt,
+                "mode": failed_mode,
+                "resets_at_unix": resets_at_unix,
+                "confidential_workspace": confidential_workspace,
+                "auto_failover_disabled": true,
+                "fallback_available": false,
+            }));
+            Ok(DirectWireFailoverAction::Pause(
+                format_direct_wire_quota_exhausted_reason(resets_at_unix, true, clean_error),
+            ))
+        }
+        FailoverWriteOutcome::Exhausted {
+            confidential_workspace,
+        } => {
+            emit_runner_jsonl(json!({
+                "event": "direct_wire_quota_exhausted",
+                "work": work,
+                "actor": actor,
+                "invocation": failed_invocation,
+                "failed_receipt": failed_receipt,
+                "mode": failed_mode,
+                "resets_at_unix": resets_at_unix,
+                "confidential_workspace": confidential_workspace,
+                "auto_failover_disabled": false,
+                "fallback_available": false,
+            }));
+            Ok(DirectWireFailoverAction::Pause(
+                format_direct_wire_quota_exhausted_reason(resets_at_unix, false, clean_error),
+            ))
+        }
+    }
+}
+
 fn provider_error_is_cancelled(error: &provider::ProviderError) -> bool {
     matches!(
         error,
@@ -4759,6 +7222,54 @@ struct DecisionInvokeMeta {
     ordinary: bool,
 }
 
+fn resolve_preferred_llama_slot(
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+    slot_id: i32,
+) -> Option<i32> {
+    if slot_id < 0 {
+        return None;
+    }
+    match settings.mode {
+        provider::AccessMode::ColabCli => {
+            let state = crate::colab_cli::runtime::load_live_colab_state()?;
+            if state.engine != crate::colab_cli::ColabServingEngine::LlamaServer {
+                return None;
+            }
+            let matches_endpoint = cfg.resolve_colab_cli(settings).is_none_or(|c| {
+                let mut norm = c.clone();
+                norm.normalize();
+                crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base)
+                    .ok()
+                    .is_some_and(|base| {
+                        crate::colab_cli::runtime::endpoint_matches_managed(&state, &base)
+                    })
+            });
+            if !matches_endpoint {
+                return None;
+            }
+            let live_parallel_slots = i32::try_from(state.parallel_slots).unwrap_or(0);
+            (live_parallel_slots > 0 && slot_id < live_parallel_slots).then_some(slot_id)
+        }
+        provider::AccessMode::LocalLlm => {
+            let ep = resolve_local_endpoint_for_gate(cfg, settings);
+            if crate::local_llm::runtime::is_vllm_or_sglang_endpoint(ep.as_deref()) {
+                return None;
+            }
+            let state = crate::local_llm::load_live_server_state()?;
+            let matches_endpoint = ep
+                .as_deref()
+                .is_none_or(|target| crate::local_llm::endpoint_matches_managed(&state, target));
+            if !matches_endpoint {
+                return None;
+            }
+            let live_parallel_slots = i32::try_from(state.parallel_slots).unwrap_or(0);
+            (live_parallel_slots > 0 && slot_id < live_parallel_slots).then_some(slot_id)
+        }
+        _ => None,
+    }
+}
+
 pub async fn invoke(
     root: &Path,
     work: &str,
@@ -4774,7 +7285,7 @@ pub async fn invoke(
     } else {
         DISPATCH_TIER_READY
     };
-    let (output, _) = invoke_inner(
+    let (output, _, _guard) = invoke_inner(
         &mut store,
         work,
         actor,
@@ -4784,11 +7295,439 @@ pub async fn invoke(
         probe,
         false,
         urgency_tier,
+        0,
+        0,
         PreDispatchGuard::None,
         None,
     )
     .await?;
     Ok(output)
+}
+
+fn parse_nonneg_f64_header(raw: Option<&str>) -> Option<f64> {
+    let v = raw?.trim().parse::<f64>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn resolve_telemetry_surface(
+    mode: provider::AccessMode,
+    settings_acp_agent: Option<&str>,
+    stream_progress: Option<&Value>,
+) -> Option<crate::fabric::PoolSurfaceKind> {
+    if let Some(surface) = access_mode_pool_surface(mode) {
+        return Some(surface);
+    }
+    match mode {
+        provider::AccessMode::SiwcOAuth => Some(crate::fabric::PoolSurfaceKind::ChatgptCodexResponses),
+        provider::AccessMode::OpenCodeApiKey => Some(crate::fabric::PoolSurfaceKind::OpenCode),
+        provider::AccessMode::Acp => {
+            let from_progress = stream_progress
+                .and_then(|p| p.get("acp_agent"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+            let from_settings = settings_acp_agent
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+            from_progress
+                .or(from_settings)
+                .and_then(crate::fabric::parse_surface_kind)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_quota_observation(
+    http_status: Option<u16>,
+    rate_limit: Option<&provider::RateLimitDiagnostic>,
+    http_diagnostic: Option<&provider::HttpErrorDiagnostic>,
+    stream_error_diagnostic: Option<&provider::HttpErrorDiagnostic>,
+    elapsed_ms: u64,
+    is_hard_quota: bool,
+    error_summary: Option<String>,
+    now_unix: u64,
+) -> crate::fabric::LiveQuotaObservation {
+    let server_clock_skew_secs = rate_limit.and_then(|rl| {
+        rl.server_clock_skew_secs.or_else(|| {
+            rl.server_date_unix
+                .map(|srv| (now_unix as i64).saturating_sub(srv as i64))
+        })
+    });
+    let skew_secs = server_clock_skew_secs.unwrap_or(0);
+
+    let mut best_bucket: Option<(f64, Option<f64>, Option<f64>, Option<u64>)> = None;
+    let mut zero_remaining_reset: Option<u64> = None;
+    let mut any_header_reset: Option<u64> = None;
+
+    let mut consider_bucket =
+        |headroom: f64, remaining: Option<f64>, total: Option<f64>, reset_unix: Option<u64>| {
+            if !headroom.is_finite() {
+                return;
+            }
+            let clamped = headroom.clamp(0.0, 1.0);
+            let effective_reset = if clamped <= 0.0 {
+                reset_unix
+            } else {
+                reset_unix.filter(|&ts| ts > now_unix)
+            };
+            if clamped <= 0.0 {
+                if let Some(ts) = effective_reset {
+                    zero_remaining_reset =
+                        Some(zero_remaining_reset.map_or(ts, |cur| cur.max(ts)));
+                }
+            }
+            let replace = match best_bucket {
+                None => true,
+                Some((cur_hr, _, _, cur_reset)) => {
+                    clamped < cur_hr || (clamped == cur_hr && effective_reset > cur_reset)
+                }
+            };
+            if replace {
+                best_bucket = Some((clamped, remaining, total, effective_reset));
+            }
+        };
+
+    if let Some(rl) = rate_limit {
+        for (rem_raw, lim_raw, reset_raw) in [
+            (
+                rl.remaining_requests.as_deref(),
+                rl.limit_requests.as_deref(),
+                rl.reset_requests.as_deref(),
+            ),
+            (
+                rl.remaining_tokens.as_deref(),
+                rl.limit_tokens.as_deref(),
+                rl.reset_tokens.as_deref(),
+            ),
+            (
+                rl.remaining_input_tokens.as_deref(),
+                rl.limit_input_tokens.as_deref(),
+                rl.reset_input_tokens.as_deref(),
+            ),
+            (
+                rl.remaining_output_tokens.as_deref(),
+                rl.limit_output_tokens.as_deref(),
+                rl.reset_output_tokens.as_deref(),
+            ),
+        ] {
+            let parsed_reset = reset_raw
+                .and_then(|raw| parse_rate_limit_reset_unix(raw, now_unix, skew_secs));
+            if let Some(ts) = parsed_reset.filter(|&ts| ts > now_unix) {
+                any_header_reset = Some(any_header_reset.map_or(ts, |cur| cur.max(ts)));
+            }
+            let rem_opt = parse_nonneg_f64_header(rem_raw);
+            let lim_opt = parse_nonneg_f64_header(lim_raw);
+            if let (Some(rem), Some(lim)) = (rem_opt, lim_opt) {
+                if lim > 0.0 {
+                    consider_bucket(rem / lim, Some(rem), Some(lim), parsed_reset);
+                }
+            } else if let Some(rem) = rem_opt.filter(|&r| r <= 0.0) {
+                consider_bucket(0.0, Some(rem), None, parsed_reset);
+            }
+        }
+        if let Some(used) = rl.used_percent_primary.filter(|v| v.is_finite()) {
+            let rem_pct = (100.0 - used).clamp(0.0, 100.0);
+            let reset_unix = rl
+                .reset_primary_secs
+                .filter(|&s| s > 0)
+                .map(|s| now_unix.saturating_add(s));
+            consider_bucket(rem_pct / 100.0, Some(rem_pct), Some(100.0), reset_unix);
+        }
+        if let Some(used) = rl.used_percent_secondary.filter(|v| v.is_finite()) {
+            let rem_pct = (100.0 - used).clamp(0.0, 100.0);
+            let reset_unix = rl
+                .reset_secondary_secs
+                .filter(|&s| s > 0)
+                .map(|s| now_unix.saturating_add(s));
+            consider_bucket(rem_pct / 100.0, Some(rem_pct), Some(100.0), reset_unix);
+        }
+    }
+
+    let mut reset_at_unix = extract_quota_reset_unix_from_parts(
+        http_diagnostic,
+        stream_error_diagnostic,
+        rate_limit,
+        now_unix,
+    );
+    if reset_at_unix.is_none() {
+        reset_at_unix = zero_remaining_reset
+            .or_else(|| best_bucket.and_then(|(_, _, _, reset)| reset));
+    }
+    if reset_at_unix.is_none() {
+        if let Some(rl) = rate_limit {
+            let codex_reset_secs = match (
+                rl.used_percent_primary,
+                rl.reset_primary_secs,
+                rl.used_percent_secondary,
+                rl.reset_secondary_secs,
+            ) {
+                (Some(p), Some(ps), Some(s), Some(ss))
+                    if (s > p || (s == p && ss > ps)) && ss > 0 =>
+                {
+                    Some(ss)
+                }
+                (_, Some(ps), _, _) if ps > 0 => Some(ps),
+                (_, _, _, Some(ss)) if ss > 0 => Some(ss),
+                _ => None,
+            };
+            if let Some(secs) = codex_reset_secs {
+                reset_at_unix = Some(now_unix.saturating_add(secs));
+            }
+        }
+    }
+    if reset_at_unix.is_none() {
+        reset_at_unix = any_header_reset;
+    }
+
+    let retry_after_secs = http_diagnostic
+        .and_then(|d| {
+            d.retry_delay_secs
+                .filter(|&s| s > 0)
+                .or_else(|| {
+                    d.retry_after_ms
+                        .filter(|&ms| ms > 0)
+                        .map(|ms| ms.saturating_add(999) / 1000)
+                })
+                .or_else(|| d.resets_in_seconds.filter(|&s| s > 0))
+        })
+        .or_else(|| {
+            stream_error_diagnostic.and_then(|d| {
+                d.retry_delay_secs
+                    .filter(|&s| s > 0)
+                    .or_else(|| {
+                        d.retry_after_ms
+                            .filter(|&ms| ms > 0)
+                            .map(|ms| ms.saturating_add(999) / 1000)
+                    })
+                    .or_else(|| d.resets_in_seconds.filter(|&s| s > 0))
+            })
+        })
+        .or_else(|| {
+            rate_limit.and_then(|rl| {
+                rl.retry_after_seconds
+                    .filter(|&s| s > 0)
+                    .or_else(|| {
+                        rl.retry_after_ms
+                            .as_deref()
+                            .and_then(parse_retry_after_ms_secs)
+                    })
+                    .or_else(|| {
+                        rl.retry_after
+                            .as_deref()
+                            .and_then(parse_retry_after_header_secs)
+                    })
+            })
+        })
+        .or_else(|| reset_at_unix.and_then(|ts| (ts > now_unix).then_some(ts - now_unix)));
+
+    let (headroom, remaining_units, total_units) = match best_bucket {
+        Some((hr, rem, tot, _)) => (Some(hr), rem, tot),
+        None => (None, None, None),
+    };
+
+    crate::fabric::LiveQuotaObservation {
+        http_status,
+        headroom,
+        remaining_units,
+        total_units,
+        retry_after_secs,
+        reset_at_unix,
+        server_clock_skew_secs,
+        latency_ms: Some((elapsed_ms as f64).max(1.0)),
+        is_hard_quota,
+        error_summary,
+    }
+}
+
+fn spawn_live_quota_success_telemetry(
+    mode: provider::AccessMode,
+    endpoint_url: Option<String>,
+    account_sha256: String,
+    settings_acp_agent: Option<String>,
+    http_status: Option<u16>,
+    rate_limit: Option<provider::RateLimitDiagnostic>,
+    elapsed_ms: u64,
+    stream_progress: Option<Value>,
+) {
+    let now_unix = u64::try_from(now()).unwrap_or(0);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(registry) = crate::fabric::FabricRegistry::open_default() else {
+            return;
+        };
+        // `provider/acp.rs::dispatch_guarded` already persists every real ACP
+        // subprocess attempt (both intermediate failed hops and the winning
+        // healthy turn) into `fabric.sqlite` via `record_surface_outcome`.
+        // Skip duplicate writes here and only apply EWMA latency observation below.
+        let Some(surface) = resolve_telemetry_surface(
+            mode,
+            settings_acp_agent.as_deref(),
+            stream_progress.as_ref(),
+        ) else {
+            return;
+        };
+        let obs = build_live_quota_observation(
+            http_status.or(Some(200)),
+            rate_limit.as_ref(),
+            None,
+            None,
+            elapsed_ms,
+            false,
+            None,
+            now_unix,
+        );
+        let acct = (!account_sha256.trim().is_empty()).then_some(account_sha256.as_str());
+        let _ = registry.apply_live_quota_observation(
+            surface,
+            endpoint_url.as_deref(),
+            acct,
+            &obs,
+            now_unix,
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_live_quota_error_telemetry(
+    mode: provider::AccessMode,
+    endpoint_url: Option<String>,
+    account_sha256: String,
+    settings_acp_agent: Option<String>,
+    error: &provider::ProviderError,
+    clean_error: &str,
+) {
+    let now_unix = u64::try_from(now()).unwrap_or(0);
+    let is_hard_quota = recovery::is_hard_quota_provider_error(error);
+
+    let (
+        raw_http_status,
+        rate_limit,
+        http_diag,
+        stream_err_diag,
+        elapsed_ms,
+        stream_progress,
+        combined_error_text,
+    ) = match error {
+        provider::ProviderError::Attempt { receipt, .. } => {
+            let mut parts: Vec<&str> = Vec::new();
+            if let Some(msg) = receipt
+                .http_diagnostic
+                .as_ref()
+                .and_then(|d| d.message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(msg);
+            }
+            if let Some(msg) = receipt
+                .stream_error_diagnostic
+                .as_ref()
+                .and_then(|d| d.message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !parts.contains(&msg) {
+                    parts.push(msg);
+                }
+            }
+            let clean_trimmed = clean_error.trim();
+            if !clean_trimmed.is_empty() && !parts.iter().any(|p| clean_trimmed.contains(p)) {
+                parts.push(clean_trimmed);
+            }
+            let summary = if parts.is_empty() {
+                clean_trimmed.to_owned()
+            } else {
+                parts.join(" | ")
+            };
+            (
+                receipt.http_status,
+                receipt.rate_limit.clone(),
+                receipt.http_diagnostic.clone(),
+                receipt.stream_error_diagnostic.clone(),
+                receipt.elapsed_ms,
+                receipt.stream_progress.clone(),
+                summary,
+            )
+        }
+        provider::ProviderError::Rejected(
+            provider::Failure::CredentialExpired
+            | provider::Failure::InvalidCredential
+            | provider::Failure::CredentialMissing,
+        ) => (
+            Some(401),
+            None,
+            None,
+            None,
+            0,
+            None,
+            clean_error.trim().to_owned(),
+        ),
+        provider::ProviderError::Rejected(_) => return,
+    };
+
+    // Never pass a 2xx HTTP status into error telemetry (e.g. SSE mid-stream failure
+    // on an HTTP 200 response) so `apply_live_quota_observation` never marks it Healthy.
+    let eff_http_status = raw_http_status.filter(|s| !(200..=299).contains(s));
+    let err_summary_opt = (!combined_error_text.is_empty()).then_some(combined_error_text.clone());
+    let obs = build_live_quota_observation(
+        eff_http_status,
+        rate_limit.as_ref(),
+        http_diag.as_ref(),
+        stream_err_diag.as_ref(),
+        elapsed_ms,
+        is_hard_quota,
+        err_summary_opt,
+        now_unix,
+    );
+
+    // `provider/acp.rs::dispatch_guarded` already persists every real ACP
+    // subprocess error (with exact per-agent HTTP status, retry-after, and
+    // error text) into `fabric.sqlite` via `record_surface_outcome`, and
+    // deliberately omits local `ConcurrencyFull`/`LaunchSpacingWait` pacing
+    // skips and synthetic `acp_all_surfaces_cooling` 429 retries so busy
+    // healthy surfaces are never falsely placed into 180s cooldowns.
+    if mode == provider::AccessMode::Acp {
+        return;
+    }
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(registry) = crate::fabric::FabricRegistry::open_default() else {
+            return;
+        };
+
+        let Some(surface) = resolve_telemetry_surface(
+            mode,
+            settings_acp_agent.as_deref(),
+            stream_progress.as_ref(),
+        ) else {
+            return;
+        };
+        let has_abuse_signal = crate::fabric::detect_abuse_or_tos_signal(
+            eff_http_status,
+            combined_error_text.as_str(),
+        )
+        .is_some();
+        let acct = (!account_sha256.trim().is_empty()).then_some(account_sha256.as_str());
+        if eff_http_status.is_some() || obs.is_hard_quota || has_abuse_signal {
+            let _ = registry.apply_live_quota_observation(
+                surface,
+                endpoint_url.as_deref(),
+                acct,
+                &obs,
+                now_unix,
+            );
+        } else {
+            let _ = registry.record_surface_outcome(
+                surface.surface_slug(),
+                None,
+                crate::fabric::SurfaceLaneKind::BrainDirectWire,
+                Some(combined_error_text.as_str()),
+                obs.retry_after_secs,
+                None,
+            );
+        }
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4798,21 +7737,35 @@ async fn invoke_inner(
     actor: &str,
     cfg: Config,
     settings: provider::DirectSettings,
-    request: provider::ProviderRequest,
+    mut request: provider::ProviderRequest,
     probe: bool,
     defer_benchmark: bool,
     urgency_tier: u8,
+    wave: u64,
+    completed_turns: u64,
     pre_guard: PreDispatchGuard,
     decision_meta: Option<DecisionInvokeMeta>,
-) -> Result<(provider::ProviderOutput, Option<MeasuredSpeedSample>)> {
+) -> Result<(
+    provider::ProviderOutput,
+    Option<MeasuredSpeedSample>,
+    PreDispatchGuard,
+)> {
     let root = store.root.clone();
     let call_id = request.invocation_id.clone();
+    let failed_cfg_sha256 = settings.configuration_sha256().ok();
+    let failed_access_mode = settings.mode;
+    let failed_endpoint_url = settings.endpoint_url.clone();
+    let failed_account_sha256 = settings.evidence.account_sha256.clone();
+    let settings_acp_agent = settings.acp_agent.clone();
+    let provider_surface_label = access_mode_surface_slug(settings.mode);
     let is_local_llm = settings.mode == provider::AccessMode::LocalLlm;
     let is_colab_cli = settings.mode == provider::AccessMode::ColabCli;
+    let is_acp_cli = settings.mode == provider::AccessMode::Acp;
+    let direct_wire_surface = direct_wire_lease_surface(settings.mode);
     let local_model_id = is_local_llm.then(|| settings.model.clone());
     let colab_model_id = is_colab_cli.then(|| settings.model.clone());
     let endpoint_probe_cache_key: Option<String> = if is_local_llm {
-        cfg.local_llm.as_ref().and_then(|local| {
+        cfg.resolve_local_llm(&settings).and_then(|local| {
             let mut norm = local.clone();
             norm.normalize();
             let base =
@@ -4832,7 +7785,10 @@ async fn invoke_inner(
             settings
                 .endpoint_url
                 .clone()
-                .or_else(|| cfg.colab_cli.as_ref().map(|c| c.endpoint_base.clone()))
+                .or_else(|| {
+                    cfg.resolve_colab_cli(&settings)
+                        .map(|c| c.endpoint_base.clone())
+                })
         })
         .flatten();
     let prompt_bytes = request.prompt.len();
@@ -4842,10 +7798,14 @@ async fn invoke_inner(
         urgency_tier
     };
     // Reuse a matching pre-acquired dispatch slot (from `decision()`), or acquire
-    // the base semaphore/lifecycle guard now (`semaphore -> startup -> lifecycle`).
-    let (mut local_llm_guard, mut colab_guard) = match pre_guard {
-        PreDispatchGuard::LocalLlm(g) if is_local_llm => (Some(g), None),
-        PreDispatchGuard::ColabCli(g) if is_colab_cli => (None, Some(g)),
+    // the base semaphore/lifecycle/DirectWire safety lease guard now.
+    let (mut local_llm_guard, mut colab_guard, acp_guard, direct_wire_guard) = match pre_guard {
+        PreDispatchGuard::LocalLlm(g) if is_local_llm => (Some(g), None, None, None),
+        PreDispatchGuard::ColabCli(g) if is_colab_cli => (None, Some(g), None, None),
+        PreDispatchGuard::Acp(g) if is_acp_cli => (None, None, Some(g), None),
+        PreDispatchGuard::DirectWire(g) if direct_wire_surface == Some(g.surface()) => {
+            (None, None, None, Some(g))
+        }
         other => {
             drop(other);
             let local_g = if is_local_llm {
@@ -4857,6 +7817,8 @@ async fn invoke_inner(
                     &cfg,
                     &settings,
                     dispatch_tier,
+                    wave,
+                    completed_turns,
                     DispatchWaitCancel::StoppedOnly,
                     None,
                 )
@@ -4886,6 +7848,8 @@ async fn invoke_inner(
                     &cfg,
                     &settings,
                     dispatch_tier,
+                    wave,
+                    completed_turns,
                     DispatchWaitCancel::StoppedOnly,
                     None,
                 )
@@ -4903,7 +7867,84 @@ async fn invoke_inner(
             } else {
                 None
             };
-            (local_g, colab_g)
+            let acp_g = if is_acp_cli {
+                match acquire_acp_cli_guard_base(
+                    &root,
+                    work,
+                    actor,
+                    &cfg,
+                    &settings,
+                    dispatch_tier,
+                    wave,
+                    completed_turns,
+                    DispatchWaitCancel::StoppedOnly,
+                    None,
+                )
+                .await
+                {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        if let Err(cleanup_err) =
+                            abandon_prepared_invocation_async(store, &call_id).await
+                        {
+                            if err.downcast_ref::<InvocationCanceled>().is_some() {
+                                return Err(cleanup_err);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            let dw_g = if let Some(surface) = direct_wire_surface {
+                match acquire_direct_wire_surface_lease(
+                    &root,
+                    work,
+                    actor,
+                    Some(&call_id),
+                    surface,
+                    DispatchWaitCancel::StoppedOnly,
+                    None,
+                )
+                .await
+                {
+                    Ok(DirectWireLeaseOutcome::Acquired(guard)) => guard,
+                    Ok(DirectWireLeaseOutcome::Deferred {
+                        retry_at_unix,
+                        reason,
+                    }) => {
+                        let scheduled = schedule_direct_wire_pre_dispatch_deferral_async(
+                            store,
+                            work,
+                            actor,
+                            Some(&call_id),
+                            surface,
+                            retry_at_unix,
+                            &reason,
+                            probe,
+                        )
+                        .await?;
+                        if !scheduled {
+                            let _ = abandon_prepared_invocation_async(store, &call_id).await;
+                        }
+                        return Err(failure(reason));
+                    }
+                    Err(err) => {
+                        if let Err(cleanup_err) =
+                            abandon_prepared_invocation_async(store, &call_id).await
+                        {
+                            if err.downcast_ref::<InvocationCanceled>().is_some() {
+                                return Err(cleanup_err);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            (local_g, colab_g, acp_g, dw_g)
         }
     };
     // Now `prompt_bytes` is known: attach prefill-only `heavy_dispatch` lock if constrained GPU.
@@ -4939,9 +7980,19 @@ async fn invoke_inner(
             return Err(err);
         }
     }
+    let active_llama_slot_id = colab_guard
+        .as_ref()
+        .map(ColabCliDispatchGuard::slot_id)
+        .or_else(|| local_llm_guard.as_ref().map(LocalLlmDispatchGuard::slot_id));
     let (prepared, intent) = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || -> Result<_> {
+            if request.preferred_slot_id.is_none() {
+                if let Some(slot_id) = active_llama_slot_id {
+                    request.preferred_slot_id =
+                        resolve_preferred_llama_slot(&cfg, &settings, slot_id);
+                }
+            }
             let provider = connect(settings, &cfg)?;
             let intent = provider.intent();
             Ok((provider.prepare(request)?, intent))
@@ -5319,10 +8370,51 @@ async fn invoke_inner(
         }
     }
     progress.finish().await;
-    drop(local_llm_guard);
-    drop(colab_guard);
+    if let Some(dw_guard) = direct_wire_guard {
+        let (outcome_str, http_status, detail_str) = match &response {
+            Ok(out) => ("ok", out.attempt.http_status.or(Some(200)), None),
+            Err(err) => {
+                let status = match err {
+                    provider::ProviderError::Attempt { receipt, .. } => receipt.http_status,
+                    _ => None,
+                };
+                let outcome = if provider_error_is_cancelled(err) {
+                    "cancelled"
+                } else {
+                    "error"
+                };
+                let detail = err.to_string().chars().take(240).collect::<String>();
+                (outcome, status, Some(detail))
+            }
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            dw_guard.complete(outcome_str, http_status, detail_str.as_deref());
+        });
+    }
+    if let Some(g) = local_llm_guard.as_mut() {
+        g.release_heavy();
+    }
+    if let Some(g) = colab_guard.as_mut() {
+        g.release_heavy();
+    }
+    let held_guard = match (local_llm_guard, colab_guard, acp_guard) {
+        (Some(g), _, _) => PreDispatchGuard::LocalLlm(g),
+        (_, Some(g), _) => PreDispatchGuard::ColabCli(g),
+        (_, _, Some(g)) => PreDispatchGuard::Acp(g),
+        _ => PreDispatchGuard::None,
+    };
     match response {
         Ok(mut output) => {
+            spawn_live_quota_success_telemetry(
+                failed_access_mode,
+                failed_endpoint_url.clone(),
+                failed_account_sha256.clone(),
+                settings_acp_agent.clone(),
+                output.attempt.http_status,
+                output.attempt.rate_limit.clone(),
+                output.attempt.elapsed_ms,
+                output.attempt.stream_progress.clone(),
+            );
             output.attempt.reported_model.clone_from(&output.reported_model);
             let response_digest = crate::store::sha256_bytes(output.response.as_bytes());
             let prepared_evidence = if output.attempt.private_output_items.is_some() {
@@ -5493,12 +8585,13 @@ async fn invoke_inner(
                 if let Some(sample) = speed_sample {
                     record_measured_speed_fire_and_forget(sample);
                 }
-                Ok((output, None))
+                Ok((output, None, held_guard))
             } else {
-                Ok((output, speed_sample))
+                Ok((output, speed_sample, held_guard))
             }
         }
         Err(error) => {
+            drop(held_guard);
             let raw_err_str = error.to_string();
             let clean_error = {
                 let raw = raw_err_str;
@@ -5507,6 +8600,17 @@ async fn invoke_inner(
                     .await?
             };
             let error_is_cancelled = provider_error_is_cancelled(&error);
+            if !error_is_cancelled {
+                record_live_quota_error_telemetry(
+                    failed_access_mode,
+                    failed_endpoint_url.clone(),
+                    failed_account_sha256.clone(),
+                    settings_acp_agent.clone(),
+                    &error,
+                    &clean_error,
+                )
+                .await;
+            }
             let prepared_err_evidence = if error_is_cancelled {
                 None
             } else {
@@ -5530,7 +8634,7 @@ async fn invoke_inner(
             let call_id_owned = call_id.clone();
             let clean_for_tx = clean_error.clone();
             let anchor_for_tx = decision_anchor.clone();
-            let (error, (was_cancelled, recovery_outcome)) = match store
+            let (error, (was_cancelled, recovery_outcome, failed_receipt_ref)) = match store
                 .retry_busy_tx_with(error, move |db, error| {
                     let stale = !probe
                         && (stale_during_stream
@@ -5557,7 +8661,7 @@ async fn invoke_inner(
                             "UPDATE invocations SET state='interrupted',updated=?2 WHERE id=?1 AND state IN ('dispatched','probe_dispatched')",
                             params![&call_id_owned, now()],
                         )?;
-                        return Ok((true, recovery::ScheduleOutcome::NotEligible));
+                        return Ok((true, recovery::ScheduleOutcome::NotEligible, None));
                     }
                     let receipt = match (&*error, prepared_err_evidence.as_ref()) {
                         (provider::ProviderError::Attempt { receipt, .. }, Some(prepared)) => {
@@ -5573,14 +8677,15 @@ async fn invoke_inner(
                         params![&call_id_owned, receipt, now()],
                     )?;
                     if changed != 1 {
-                        return Ok((false, recovery::ScheduleOutcome::NotEligible));
+                        return Ok((false, recovery::ScheduleOutcome::NotEligible, None));
                     }
+                    let receipt_ref = format!("object:{receipt}");
                     let recovery_outcome = recovery::schedule(
                         db,
                         &work_owned,
                         &actor_owned,
                         &call_id_owned,
-                        &format!("object:{receipt}"),
+                        &receipt_ref,
                         error,
                         probe,
                     )?;
@@ -5589,7 +8694,7 @@ async fn invoke_inner(
                     let mut failure_body = json!({
                         "invocation": call_id_owned,
                         "error": clean_for_tx,
-                        "receipt": format!("object:{receipt}"),
+                        "receipt": receipt_ref,
                         "automatic_retry": fresh_inference_scheduled,
                         "fresh_inference_scheduled": fresh_inference_scheduled,
                     });
@@ -5613,7 +8718,19 @@ async fn invoke_inner(
                         &failure_body,
                         Some(&call_id_owned),
                     )?;
-                    Ok((false, recovery_outcome))
+                    if !probe {
+                        if let Some(friction_kind) = provider_failure_friction_kind(error) {
+                            super::homeostasis::record_runtime_friction(
+                                db,
+                                friction_kind,
+                                provider_surface_label,
+                                Some(&actor_owned),
+                                Some(&work_owned),
+                                &clean_for_tx,
+                            );
+                        }
+                    }
+                    Ok((false, recovery_outcome, Some(receipt_ref)))
                 })
                 .await
             {
@@ -5627,6 +8744,38 @@ async fn invoke_inner(
                 return Err(Box::new(InvocationCanceled(clean_error)));
             }
             if !was_cancelled {
+                // Constitutionally honest DirectWire quota/auth/billing failover: strictly NEVER during
+                // blind-twin assessments (`probe == true`). Failed invocation stays permanently
+                // recorded as `state = 'provider_failed'` with its honest original receipt.
+                if !probe && is_failover_eligible_direct_wire_error(failed_access_mode, &error) {
+                    if let Some(receipt_ref) = failed_receipt_ref {
+                        match attempt_direct_wire_quota_failover(
+                            store,
+                            &root,
+                            work,
+                            actor,
+                            &call_id,
+                            &receipt_ref,
+                            failed_cfg_sha256.as_deref(),
+                            failed_access_mode,
+                            failed_endpoint_url.as_deref(),
+                            &failed_account_sha256,
+                            &error,
+                            &clean_error,
+                        )
+                        .await?
+                        {
+                            DirectWireFailoverAction::RetryOnNewProvider => {
+                                return Err(Box::new(DirectWireFailoverRetriable(
+                                    "direct_wire_quota_failover_rebound".to_owned(),
+                                )));
+                            }
+                            DirectWireFailoverAction::Pause(reason) => {
+                                return Err(failure(reason));
+                            }
+                        }
+                    }
+                }
                 if let recovery::ScheduleOutcome::Exhausted {
                     consecutive_failures,
                     max_attempts,
@@ -5918,6 +9067,23 @@ fn reject_tx(
         &event_body,
         Some(&snapshot.invocation),
     )?;
+    if same_reason_streak >= 3 || auto_paused {
+        let surface_label = source_persona(db, snapshot)
+            .ok()
+            .map(|p| access_mode_surface_slug(p.provider.mode))
+            .unwrap_or("direct_wire");
+        super::homeostasis::record_runtime_friction(
+            db,
+            super::homeostasis::FrictionKind::DecisionRejectionStreak,
+            surface_label,
+            Some(&snapshot.actor),
+            Some(&snapshot.work),
+            &format!(
+                "decision_rejected (streak={same_reason_streak}, consecutive={consecutive_rejections}, auto_paused={auto_paused}): {}",
+                clip_reason(&safe_error, 240),
+            ),
+        );
+    }
     let mut pause_applied = false;
     if let Some(ref reason) = pause_reason {
         let scope = format!("persona:{}", snapshot.actor);
@@ -5926,6 +9092,16 @@ fn reject_tx(
             // MUST pass `None` as invocation so `Refused::load` / `provider_evidence::unadopted_reply`
             // never sees a `control` version or `control_changed` event tagged with `snapshot.invocation`.
             pause(db, &snapshot.actor, reason, None)?;
+            let clip = clip_reason(reason, 240);
+            store::event(
+                db,
+                &snapshot.work,
+                "runtime",
+                "*",
+                "peer_paused",
+                &json!({"persona": snapshot.actor, "reason": clip}),
+                None,
+            )?;
         }
     }
     Ok(Some(RejectOutcome {
@@ -6022,6 +9198,842 @@ fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -
     Ok(true)
 }
 
+fn binding_surface_kind(binding: &WorkspaceProviderBinding) -> Option<crate::fabric::PoolSurfaceKind> {
+    match binding {
+        WorkspaceProviderBinding::Codex(_) => {
+            Some(crate::fabric::PoolSurfaceKind::ChatgptCodexResponses)
+        }
+        WorkspaceProviderBinding::PlatformKeyFile { .. } => {
+            Some(crate::fabric::PoolSurfaceKind::PlatformApi)
+        }
+        WorkspaceProviderBinding::OpenRouterKeyFile { .. } => {
+            Some(crate::fabric::PoolSurfaceKind::OpenRouterApi)
+        }
+        WorkspaceProviderBinding::AnthropicKeyFile { .. } => {
+            Some(crate::fabric::PoolSurfaceKind::AnthropicApiKey)
+        }
+        WorkspaceProviderBinding::GeminiKeyFile { .. } => {
+            Some(crate::fabric::PoolSurfaceKind::GeminiApiCredits)
+        }
+        WorkspaceProviderBinding::ApiKeyEnv { mode, .. } => access_mode_pool_surface(*mode),
+        WorkspaceProviderBinding::RemoteEndpoint(_) => {
+            Some(crate::fabric::PoolSurfaceKind::RemoteEndpoint)
+        }
+        WorkspaceProviderBinding::LocalLlm(_) => Some(crate::fabric::PoolSurfaceKind::LocalLlm),
+        WorkspaceProviderBinding::ColabCli(_) => Some(crate::fabric::PoolSurfaceKind::ColabCu),
+        WorkspaceProviderBinding::AcpCli(acp) => acp
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .and_then(crate::fabric::parse_surface_kind),
+    }
+}
+
+fn normalize_acp_agent_slug(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "auto".to_owned();
+    };
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return "auto".to_owned();
+    }
+    crate::fabric::parse_surface_kind(trimmed)
+        .map(|k| k.surface_slug().to_owned())
+        .unwrap_or_else(|| trimmed.to_ascii_lowercase())
+}
+
+fn binding_matches_current_settings(
+    binding: &WorkspaceProviderBinding,
+    current: &provider::DirectSettings,
+) -> bool {
+    if binding.access_mode() != current.mode {
+        return false;
+    }
+    match binding {
+        WorkspaceProviderBinding::LocalLlm(l) => {
+            let mut norm = l.clone();
+            norm.normalize();
+            let b_ep = crate::local_llm::normalize_loopback_endpoint_base(&norm.endpoint_base).ok();
+            let c_ep = current
+                .endpoint_url
+                .as_deref()
+                .and_then(|u| crate::local_llm::normalize_loopback_endpoint_base(u).ok());
+            b_ep.is_none() || c_ep.is_none() || b_ep == c_ep
+        }
+        WorkspaceProviderBinding::ColabCli(c) => {
+            let mut norm = c.clone();
+            norm.normalize();
+            let b_ep = crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base).ok();
+            let c_ep = current
+                .endpoint_url
+                .as_deref()
+                .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok());
+            b_ep.is_none() || c_ep.is_none() || b_ep == c_ep
+        }
+        WorkspaceProviderBinding::RemoteEndpoint(r) => {
+            let b_ep = crate::provider::capability_probe::normalize_remote_endpoint_base(
+                &r.endpoint_base,
+            )
+            .ok();
+            let c_ep = current.endpoint_url.as_deref().and_then(|u| {
+                crate::provider::capability_probe::normalize_remote_endpoint_base(u).ok()
+            });
+            b_ep.is_none() || c_ep.is_none() || b_ep == c_ep
+        }
+        WorkspaceProviderBinding::ApiKeyEnv { env, .. } => {
+            let trimmed = env.trim();
+            matches!(
+                &current.credentials,
+                provider::CredentialReference::ApiKey { key_env, .. }
+                    if key_env.env == trimmed
+            )
+        }
+        WorkspaceProviderBinding::PlatformKeyFile { .. }
+        | WorkspaceProviderBinding::OpenRouterKeyFile { .. }
+        | WorkspaceProviderBinding::AnthropicKeyFile { .. }
+        | WorkspaceProviderBinding::GeminiKeyFile { .. } => {
+            super::platform_key::uses_key_file_binding(current)
+        }
+        WorkspaceProviderBinding::AcpCli(acp) => {
+            normalize_acp_agent_slug(acp.agent.as_deref())
+                == normalize_acp_agent_slug(current.acp_agent.as_deref())
+        }
+        WorkspaceProviderBinding::Codex(_) => true,
+    }
+}
+
+fn primary_binding_from_config(cfg: &Config) -> Option<(String, WorkspaceProviderBinding)> {
+    if let Some(local) = &cfg.local_llm {
+        return Some((
+            "primary:local_llm".to_owned(),
+            WorkspaceProviderBinding::LocalLlm(local.clone()),
+        ));
+    }
+    if let Some(colab) = &cfg.colab_cli {
+        return Some((
+            "primary:colab_cli".to_owned(),
+            WorkspaceProviderBinding::ColabCli(colab.clone()),
+        ));
+    }
+    if let Some(remote) = &cfg.remote_endpoint {
+        return Some((
+            "primary:remote_endpoint".to_owned(),
+            WorkspaceProviderBinding::RemoteEndpoint(remote.clone()),
+        ));
+    }
+    if let Some(acp) = &cfg.acp_cli {
+        return Some((
+            "primary:acp_cli".to_owned(),
+            WorkspaceProviderBinding::AcpCli(acp.clone()),
+        ));
+    }
+    if let Some(route) = &cfg.auth_route {
+        return Some((
+            "primary:codex".to_owned(),
+            WorkspaceProviderBinding::Codex(route.clone()),
+        ));
+    }
+    if let Some(path) = &cfg.platform_key_file {
+        return Some((
+            "primary:platform_key_file".to_owned(),
+            WorkspaceProviderBinding::PlatformKeyFile { path: path.clone() },
+        ));
+    }
+    if let Some(path) = &cfg.openrouter_key_file {
+        return Some((
+            "primary:openrouter_key_file".to_owned(),
+            WorkspaceProviderBinding::OpenRouterKeyFile { path: path.clone() },
+        ));
+    }
+    if let Some(path) = &cfg.anthropic_key_file {
+        return Some((
+            "primary:anthropic_key_file".to_owned(),
+            WorkspaceProviderBinding::AnthropicKeyFile { path: path.clone() },
+        ));
+    }
+    if let Some(path) = &cfg.gemini_key_file {
+        return Some((
+            "primary:gemini_key_file".to_owned(),
+            WorkspaceProviderBinding::GeminiKeyFile { path: path.clone() },
+        ));
+    }
+    None
+}
+
+fn binding_canonical_identity(binding: &WorkspaceProviderBinding) -> String {
+    match binding {
+        WorkspaceProviderBinding::Codex(_) => "codex".to_owned(),
+        WorkspaceProviderBinding::PlatformKeyFile { .. } => "surface:platform_api".to_owned(),
+        WorkspaceProviderBinding::OpenRouterKeyFile { .. } => "surface:openrouter_api".to_owned(),
+        WorkspaceProviderBinding::AnthropicKeyFile { .. } => {
+            "surface:anthropic_api_key".to_owned()
+        }
+        WorkspaceProviderBinding::GeminiKeyFile { .. } => "surface:gemini_api_credits".to_owned(),
+        WorkspaceProviderBinding::ApiKeyEnv { mode, env, .. } => {
+            if let Some(kind) = access_mode_pool_surface(*mode) {
+                format!("surface:{}", kind.surface_slug())
+            } else {
+                format!("api_env:{}:{}", mode.destination(), env.trim())
+            }
+        }
+        WorkspaceProviderBinding::LocalLlm(local) => {
+            let mut n = local.clone();
+            n.normalize();
+            let ep = crate::local_llm::normalize_loopback_endpoint_base(&n.endpoint_base)
+                .unwrap_or(n.endpoint_base);
+            format!("local_llm:{ep}")
+        }
+        WorkspaceProviderBinding::ColabCli(colab) => {
+            let mut n = colab.clone();
+            n.normalize();
+            let ep = crate::colab_cli::normalize_colab_endpoint_base(&n.endpoint_base)
+                .unwrap_or(n.endpoint_base);
+            format!("colab_cli:{ep}")
+        }
+        WorkspaceProviderBinding::RemoteEndpoint(remote) => {
+            let ep = crate::provider::capability_probe::normalize_remote_endpoint_base(
+                &remote.endpoint_base,
+            )
+            .unwrap_or_else(|_| remote.endpoint_base.trim().to_owned());
+            format!("remote_endpoint:{ep}")
+        }
+        WorkspaceProviderBinding::AcpCli(acp) => {
+            format!("acp:{}", normalize_acp_agent_slug(acp.agent.as_deref()))
+        }
+    }
+}
+
+fn current_settings_privacy_tier(
+    current: &provider::DirectSettings,
+) -> crate::fabric::PrivacyTier {
+    match current.mode {
+        provider::AccessMode::ChatgptOAuth
+        | provider::AccessMode::SiwcOAuth
+        | provider::AccessMode::Acp
+        | provider::AccessMode::OpenCodeApiKey => crate::fabric::PrivacyTier::ConsumerPlan,
+        provider::AccessMode::PlatformApiKey
+        | provider::AccessMode::OpenRouterApiKey
+        | provider::AccessMode::AnthropicApiKey
+        | provider::AccessMode::GeminiApiKey => crate::fabric::PrivacyTier::PaidApiZeroRetention,
+        provider::AccessMode::LocalLlm
+        | provider::AccessMode::ColabCli
+        | provider::AccessMode::RemoteEndpoint => crate::fabric::PrivacyTier::SelfHostedPrivate,
+    }
+}
+
+fn max_subscription_value_tier_rank(tier: crate::fabric::PrivacyTier) -> u8 {
+    match tier {
+        crate::fabric::PrivacyTier::SelfHostedPrivate => 0,
+        crate::fabric::PrivacyTier::ConsumerPlan => 1,
+        crate::fabric::PrivacyTier::PaidApiZeroRetention => 2,
+    }
+}
+
+fn balanced_elastic_pressure(saturation: f64, headroom: f64) -> f64 {
+    let sat = if saturation.is_finite() {
+        saturation.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let hr = if headroom.is_finite() {
+        headroom.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    0.5 * sat + 0.5 * (1.0 - hr)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SurfaceMetrics {
+    unavailable: bool,
+    momentarily_busy: bool,
+    saturation: f64,
+    headroom: f64,
+    spacing_wait_ms: u64,
+}
+
+fn surface_metrics_from_snapshot(
+    kind: crate::fabric::PoolSurfaceKind,
+    snap: Option<&crate::fabric::SurfaceSafetySnapshot>,
+    now_unix: u64,
+) -> SurfaceMetrics {
+    let unavailable = snap.is_some_and(|s| is_surface_snapshot_unavailable(s, now_unix));
+    let snap_busy = snap.is_some_and(|s| is_surface_snapshot_momentarily_busy(s, now_unix));
+    let snap_conc_sat = snap
+        .map(|s| {
+            (s.active_inflight as f64 / s.envelope.max_concurrent_inflight.max(1) as f64)
+                .clamp(0.0, 1.0)
+        })
+        .unwrap_or(0.0);
+    let velocity_pressure = snap
+        .map(|s| {
+            let mut p = 0.0f64;
+            if let Some(lim) = s.envelope.max_requests_per_minute {
+                p = p.max((s.used_last_minute as f64 / lim.max(1) as f64).clamp(0.0, 1.0));
+            }
+            if let Some(lim) = s.envelope.max_requests_per_hour {
+                p = p.max((s.used_last_hour as f64 / lim.max(1) as f64).clamp(0.0, 1.0));
+            }
+            if let Some(lim) = s.envelope.max_requests_per_day {
+                p = p.max((s.used_last_day as f64 / lim.max(1) as f64).clamp(0.0, 1.0));
+            }
+            p
+        })
+        .unwrap_or(0.0);
+    let base_headroom = snap
+        .and_then(|s| s.effective_headroom_at(now_unix))
+        .filter(|h| h.is_finite())
+        .map(|h| h.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let spacing_wait_ms = snap.map(|s| s.spacing_wait_ms).unwrap_or(0);
+
+    let (gate_full, gate_sat) = match kind {
+        crate::fabric::PoolSurfaceKind::LocalLlm => LOCAL_LLM_DISPATCH_GATE
+            .get()
+            .map(|g| {
+                let (in_flight, max_p) = g.semaphore.utilization();
+                let denom = max_p.max(1);
+                (
+                    in_flight >= denom,
+                    (in_flight as f64 / denom as f64).clamp(0.0, 1.0),
+                )
+            })
+            .unwrap_or((false, 0.0)),
+        crate::fabric::PoolSurfaceKind::ColabCu => COLAB_CLI_DISPATCH_GATE
+            .get()
+            .map(|g| {
+                let (in_flight, max_p) = g.semaphore.utilization();
+                let denom = max_p.max(1);
+                (
+                    in_flight >= denom,
+                    (in_flight as f64 / denom as f64).clamp(0.0, 1.0),
+                )
+            })
+            .unwrap_or((false, 0.0)),
+        _ => (false, 0.0),
+    };
+
+    SurfaceMetrics {
+        unavailable,
+        momentarily_busy: !unavailable && (snap_busy || gate_full),
+        saturation: snap_conc_sat.max(gate_sat).max(velocity_pressure),
+        headroom: base_headroom.min((1.0 - velocity_pressure).clamp(0.0, 1.0)),
+        spacing_wait_ms,
+    }
+}
+
+fn acp_surface_disabled_by_enrolled_pools(
+    pools: &[crate::fabric::EnrolledPool],
+    kind: crate::fabric::PoolSurfaceKind,
+) -> bool {
+    let mut found_any = false;
+    for pool in pools {
+        if crate::fabric::parse_surface_kind(&pool.surface) == Some(kind) {
+            found_any = true;
+            if pool.enabled {
+                return false;
+            }
+        }
+    }
+    found_any
+}
+
+fn compare_surface_metrics(a: &SurfaceMetrics, b: &SurfaceMetrics) -> std::cmp::Ordering {
+    balanced_elastic_pressure(a.saturation, a.headroom)
+        .total_cmp(&balanced_elastic_pressure(b.saturation, b.headroom))
+        .then_with(|| a.saturation.total_cmp(&b.saturation))
+        .then_with(|| b.headroom.total_cmp(&a.headroom))
+        .then_with(|| a.spacing_wait_ms.cmp(&b.spacing_wait_ms))
+}
+
+fn acp_auto_surface_metrics(
+    installed_ids: &[&str],
+    pools: &[crate::fabric::EnrolledPool],
+    snapshot_for: &impl Fn(
+        crate::fabric::PoolSurfaceKind,
+    ) -> Option<crate::fabric::SurfaceSafetySnapshot>,
+    now_unix: u64,
+) -> SurfaceMetrics {
+    let mut best_idle: Option<SurfaceMetrics> = None;
+    let mut best_busy: Option<SurfaceMetrics> = None;
+    let mut seen_surfaces = BTreeSet::new();
+
+    for id in installed_ids {
+        let m = match crate::fabric::parse_installed_cli_acp_surface(id) {
+            Some(kind) => {
+                if !seen_surfaces.insert(kind) {
+                    continue;
+                }
+                if acp_surface_disabled_by_enrolled_pools(pools, kind) {
+                    SurfaceMetrics {
+                        unavailable: true,
+                        momentarily_busy: false,
+                        saturation: 1.0,
+                        headroom: 0.0,
+                        spacing_wait_ms: 0,
+                    }
+                } else {
+                    let snap = snapshot_for(kind);
+                    surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix)
+                }
+            }
+            None => SurfaceMetrics {
+                unavailable: false,
+                momentarily_busy: false,
+                saturation: 0.0,
+                headroom: 1.0,
+                spacing_wait_ms: 0,
+            },
+        };
+        if m.unavailable {
+            continue;
+        }
+        if m.momentarily_busy {
+            if best_busy
+                .as_ref()
+                .is_none_or(|prev| compare_surface_metrics(&m, prev).is_lt())
+            {
+                best_busy = Some(m);
+            }
+        } else if best_idle
+            .as_ref()
+            .is_none_or(|prev| compare_surface_metrics(&m, prev).is_lt())
+        {
+            best_idle = Some(m);
+        }
+    }
+
+    if let Some(idle) = best_idle {
+        idle
+    } else if let Some(busy) = best_busy {
+        busy
+    } else {
+        SurfaceMetrics {
+            unavailable: true,
+            momentarily_busy: false,
+            saturation: 1.0,
+            headroom: 0.0,
+            spacing_wait_ms: 0,
+        }
+    }
+}
+
+fn select_elastic_rebind_candidates_with_registry(
+    registry: &crate::fabric::FabricRegistry,
+    cfg: &Config,
+    current: &provider::DirectSettings,
+    now_ms: u64,
+) -> Vec<(String, WorkspaceProviderBinding, String)> {
+    if !cfg.elastic_pool_routing {
+        return Vec::new();
+    }
+    let installed = provider::acp::list_installed_acp_brain_agents();
+    let installed_ids: Vec<&str> = installed.iter().map(|d| d.id.as_str()).collect();
+    select_elastic_rebind_candidates_with_registry_and_installed_acp(
+        registry,
+        cfg,
+        current,
+        now_ms,
+        &installed_ids,
+    )
+}
+
+fn select_elastic_rebind_candidates_with_registry_and_installed_acp(
+    registry: &crate::fabric::FabricRegistry,
+    cfg: &Config,
+    current: &provider::DirectSettings,
+    now_ms: u64,
+    installed_acp_ids: &[&str],
+) -> Vec<(String, WorkspaceProviderBinding, String)> {
+    if !cfg.elastic_pool_routing {
+        return Vec::new();
+    }
+    let strategy = registry.get_routing_strategy().unwrap_or_default();
+    let effective_strict = cfg.confidential_workspace
+        || strategy == crate::fabric::RoutingStrategy::StrictZeroRetention;
+    let now_unix = now_ms / 1000;
+    let pools = registry.list_pools().unwrap_or_default();
+    let safety_map: std::collections::BTreeMap<
+        crate::fabric::PoolSurfaceKind,
+        crate::fabric::SurfaceSafetySnapshot,
+    > = registry
+        .list_surface_safety(now_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.surface, s))
+        .collect();
+
+    let snapshot_for = |kind: crate::fabric::PoolSurfaceKind| {
+        safety_map
+            .get(&kind)
+            .cloned()
+            .or_else(|| registry.surface_safety_snapshot(kind, None, now_ms).ok())
+    };
+
+    let current_tier = current_settings_privacy_tier(current);
+    let (current_metrics, current_slug): (SurfaceMetrics, String) =
+        if current.mode == provider::AccessMode::Acp {
+            let explicit = current
+                .acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                .and_then(crate::fabric::parse_installed_cli_acp_surface);
+            if let Some(kind) = explicit {
+                let m = if acp_surface_disabled_by_enrolled_pools(&pools, kind) {
+                    SurfaceMetrics {
+                        unavailable: true,
+                        momentarily_busy: false,
+                        saturation: 1.0,
+                        headroom: 0.0,
+                        spacing_wait_ms: 0,
+                    }
+                } else {
+                    let snap = snapshot_for(kind);
+                    surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix)
+                };
+                (m, kind.surface_slug().to_owned())
+            } else {
+                let m = acp_auto_surface_metrics(
+                    installed_acp_ids,
+                    &pools,
+                    &snapshot_for,
+                    now_unix,
+                );
+                let slug = if m.unavailable {
+                    "all_acp_surfaces".to_owned()
+                } else {
+                    "acp".to_owned()
+                };
+                (m, slug)
+            }
+        } else if let Some(kind) = resolve_telemetry_surface(current.mode, None, None) {
+            let snap = snapshot_for(kind);
+            (
+                surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix),
+                kind.surface_slug().to_owned(),
+            )
+        } else {
+            (
+                SurfaceMetrics {
+                    unavailable: false,
+                    momentarily_busy: false,
+                    saturation: 0.0,
+                    headroom: 1.0,
+                    spacing_wait_ms: 0,
+                },
+                current.mode.destination().to_owned(),
+            )
+        };
+
+    enum RebindTrigger {
+        MandatoryStrictEviction(String),
+        SpilloverUnavailable(String),
+        SpilloverBusy(String),
+        ProactiveReclaim(String),
+        ProactiveSpread(String),
+    }
+
+    let trigger = if effective_strict && current_tier == crate::fabric::PrivacyTier::ConsumerPlan {
+        Some(RebindTrigger::MandatoryStrictEviction(
+            "elastic_rebind:strict_zero_retention_evict_consumer_plan".to_owned(),
+        ))
+    } else if current_metrics.unavailable {
+        Some(RebindTrigger::SpilloverUnavailable(format!(
+            "elastic_rebind:current_surface_unavailable:{current_slug}"
+        )))
+    } else if current_metrics.momentarily_busy {
+        Some(RebindTrigger::SpilloverBusy(format!(
+            "elastic_rebind:current_surface_busy:{current_slug}"
+        )))
+    } else if strategy == crate::fabric::RoutingStrategy::MaxSubscriptionValue
+        && !effective_strict
+        && current_tier != crate::fabric::PrivacyTier::SelfHostedPrivate
+    {
+        Some(RebindTrigger::ProactiveReclaim(format!(
+            "elastic_rebind:max_subscription_value_reclaim:{current_slug}"
+        )))
+    } else if strategy == crate::fabric::RoutingStrategy::BalancedElastic
+        && (current_metrics.saturation > 0.0 || current_metrics.headroom < 0.50)
+    {
+        Some(RebindTrigger::ProactiveSpread(format!(
+            "elastic_rebind:balanced_elastic_spread:{current_slug}"
+        )))
+    } else {
+        None
+    };
+
+    let Some(trigger) = trigger else {
+        return Vec::new();
+    };
+
+    // Merge candidates in strict precedence:
+    // (1) explicit cfg.provider_bindings,
+    // (2) primary_binding_from_config(cfg),
+    // (3) connection::discover_elastic_bindings_from_fabric(cfg, registry, effective_strict).
+    let mut merged: Vec<(String, WorkspaceProviderBinding)> = Vec::new();
+    let mut seen_keys = BTreeSet::<String>::new();
+    let mut seen_identities = BTreeSet::<String>::new();
+
+    for (key, binding) in &cfg.provider_bindings {
+        seen_keys.insert(key.clone());
+        seen_identities.insert(binding_canonical_identity(binding));
+        merged.push((key.clone(), binding.clone()));
+    }
+    if let Some((key, binding)) = primary_binding_from_config(cfg) {
+        let ident = binding_canonical_identity(&binding);
+        if !seen_keys.contains(&key) && !seen_identities.contains(&ident) {
+            seen_keys.insert(key.clone());
+            seen_identities.insert(ident);
+            merged.push((key, binding));
+        }
+    }
+    for (key, binding) in
+        super::connection::discover_elastic_bindings_from_fabric(cfg, registry, effective_strict)
+    {
+        let ident = binding_canonical_identity(&binding);
+        if !seen_keys.contains(&key) && !seen_identities.contains(&ident) {
+            seen_keys.insert(key.clone());
+            seen_identities.insert(ident);
+            merged.push((key, binding));
+        }
+    }
+
+    struct RankedCandidate {
+        key: String,
+        binding: WorkspaceProviderBinding,
+        tier: crate::fabric::PrivacyTier,
+        momentarily_busy: bool,
+        saturation: f64,
+        headroom: f64,
+        spacing_wait_ms: u64,
+    }
+
+    let current_pressure =
+        balanced_elastic_pressure(current_metrics.saturation, current_metrics.headroom);
+    let current_rank = max_subscription_value_tier_rank(current_tier);
+
+    let mut candidates = Vec::new();
+    for (key, binding) in merged {
+        if effective_strict && !binding.is_confidential_safe() {
+            continue;
+        }
+        if binding_matches_current_settings(&binding, current) {
+            continue;
+        }
+        if binding.validate().is_err() {
+            continue;
+        }
+        let metrics = match &binding {
+            WorkspaceProviderBinding::AcpCli(acp) => {
+                let explicit = acp
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .and_then(crate::fabric::parse_installed_cli_acp_surface);
+                if let Some(kind) = explicit {
+                    if acp_surface_disabled_by_enrolled_pools(&pools, kind) {
+                        continue;
+                    }
+                    let snap = snapshot_for(kind);
+                    surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix)
+                } else {
+                    acp_auto_surface_metrics(
+                        installed_acp_ids,
+                        &pools,
+                        &snapshot_for,
+                        now_unix,
+                    )
+                }
+            }
+            other => {
+                let Some(kind) = binding_surface_kind(other) else {
+                    continue;
+                };
+                let snap = snapshot_for(kind);
+                surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix)
+            }
+        };
+
+        if metrics.unavailable {
+            continue;
+        }
+
+        let tier = binding.privacy_tier();
+        match &trigger {
+            RebindTrigger::MandatoryStrictEviction(_)
+            | RebindTrigger::SpilloverUnavailable(_) => {}
+            RebindTrigger::SpilloverBusy(_) => {
+                // Only spill from a momentarily busy surface to a healthy idle surface.
+                if metrics.momentarily_busy {
+                    continue;
+                }
+                // Under MaxSubscriptionValue, NEVER spill to PaidApiZeroRetention just because
+                // subscription slots are momentarily busy — wait briefly on local ACP pacing.
+                if strategy == crate::fabric::RoutingStrategy::MaxSubscriptionValue
+                    && tier == crate::fabric::PrivacyTier::PaidApiZeroRetention
+                {
+                    continue;
+                }
+            }
+            RebindTrigger::ProactiveReclaim(_) => {
+                if max_subscription_value_tier_rank(tier) >= current_rank
+                    || metrics.momentarily_busy
+                    || metrics.spacing_wait_ms > 0
+                {
+                    continue;
+                }
+            }
+            RebindTrigger::ProactiveSpread(_) => {
+                let cand_pressure =
+                    balanced_elastic_pressure(metrics.saturation, metrics.headroom);
+                if cand_pressure + 0.15 >= current_pressure
+                    || metrics.momentarily_busy
+                    || metrics.spacing_wait_ms > 0
+                {
+                    continue;
+                }
+            }
+        }
+
+        candidates.push(RankedCandidate {
+            key,
+            binding,
+            tier,
+            momentarily_busy: metrics.momentarily_busy,
+            saturation: metrics.saturation,
+            headroom: metrics.headroom,
+            spacing_wait_ms: metrics.spacing_wait_ms,
+        });
+    }
+
+    match strategy {
+        crate::fabric::RoutingStrategy::MaxSubscriptionValue => {
+            candidates.sort_by(|a, b| {
+                max_subscription_value_tier_rank(a.tier)
+                    .cmp(&max_subscription_value_tier_rank(b.tier))
+                    .then_with(|| a.momentarily_busy.cmp(&b.momentarily_busy))
+                    .then_with(|| a.saturation.total_cmp(&b.saturation))
+                    .then_with(|| b.headroom.total_cmp(&a.headroom))
+                    .then_with(|| a.spacing_wait_ms.cmp(&b.spacing_wait_ms))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+        }
+        crate::fabric::RoutingStrategy::BalancedElastic => {
+            candidates.sort_by(|a, b| {
+                a.momentarily_busy
+                    .cmp(&b.momentarily_busy)
+                    .then_with(|| {
+                        balanced_elastic_pressure(a.saturation, a.headroom)
+                            .total_cmp(&balanced_elastic_pressure(b.saturation, b.headroom))
+                    })
+                    .then_with(|| a.saturation.total_cmp(&b.saturation))
+                    .then_with(|| b.headroom.total_cmp(&a.headroom))
+                    .then_with(|| a.spacing_wait_ms.cmp(&b.spacing_wait_ms))
+                    .then_with(|| b.tier.cmp(&a.tier))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+        }
+        crate::fabric::RoutingStrategy::StrictZeroRetention => {
+            candidates.sort_by(|a, b| {
+                b.tier
+                    .cmp(&a.tier)
+                    .then_with(|| a.momentarily_busy.cmp(&b.momentarily_busy))
+                    .then_with(|| a.saturation.total_cmp(&b.saturation))
+                    .then_with(|| b.headroom.total_cmp(&a.headroom))
+                    .then_with(|| a.spacing_wait_ms.cmp(&b.spacing_wait_ms))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+        }
+    }
+
+    let reason = match trigger {
+        RebindTrigger::MandatoryStrictEviction(r)
+        | RebindTrigger::SpilloverUnavailable(r)
+        | RebindTrigger::SpilloverBusy(r)
+        | RebindTrigger::ProactiveReclaim(r)
+        | RebindTrigger::ProactiveSpread(r) => r,
+    };
+
+    candidates
+        .into_iter()
+        .map(|c| (c.key, c.binding, reason.clone()))
+        .collect()
+}
+
+fn select_elastic_rebind_candidates_blocking(
+    cfg: &Config,
+    current: &provider::DirectSettings,
+) -> Vec<(String, WorkspaceProviderBinding, String)> {
+    if !cfg.elastic_pool_routing {
+        return Vec::new();
+    }
+    let Ok(registry) = crate::fabric::FabricRegistry::open_default() else {
+        return Vec::new();
+    };
+    select_elastic_rebind_candidates_with_registry(&registry, cfg, current, now_unix_ms())
+}
+
+async fn maybe_elastic_rebind_before_snapshot(
+    store: &mut AsyncStore,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    current_settings: &provider::DirectSettings,
+) -> Result<Option<provider::DirectSettings>> {
+    if !cfg.elastic_pool_routing {
+        return Ok(None);
+    }
+    let cfg_clone = cfg.clone();
+    let settings_clone = current_settings.clone();
+    let candidates = tokio::task::spawn_blocking(move || {
+        select_elastic_rebind_candidates_blocking(&cfg_clone, &settings_clone)
+    })
+    .await
+    .unwrap_or_default();
+
+    for (binding_key, binding, reason) in candidates {
+        let actor_owned = actor.to_owned();
+        let key_owned = binding_key.clone();
+        let binding_owned = binding.clone();
+        let reason_owned = reason.clone();
+        match store
+            .retry_busy_write(move |s| {
+                super::connection::bind_single_persona_elastic_route(
+                    s,
+                    &actor_owned,
+                    &key_owned,
+                    &binding_owned,
+                    &reason_owned,
+                )
+            })
+            .await
+        {
+            Ok(Some(outcome)) => {
+                emit_runner_jsonl(json!({
+                    "event": "elastic_persona_rebound",
+                    "work": work,
+                    "actor": actor,
+                    "binding_key": outcome.binding_key,
+                    "previous_mode": outcome.previous_mode,
+                    "selected_mode": outcome.selected.mode,
+                    "selected_model": outcome.selected.model,
+                    "selected_configuration_sha256": outcome.configuration_sha256,
+                    "persona_handle": outcome.persona_handle,
+                    "reason": reason,
+                }));
+                return Ok(Some(outcome.selected));
+            }
+            Ok(None) => continue,
+            Err(err) if is_transient_sqlite_busy(&err) => return Err(err),
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn decision(
     store: &mut AsyncStore,
     work: &str,
@@ -6029,6 +10041,8 @@ async fn decision(
     session: Option<&str>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     urgency_tier: u8,
+    wave: u64,
+    completed_turns: u64,
 ) -> Result<bool> {
     let root = store.root.clone();
 
@@ -6054,11 +10068,23 @@ async fn decision(
             })
             .await?
     };
-    let Some((pre_cfg, pre_settings)) = pre_flight else {
+    let Some((mut pre_cfg, mut pre_settings)) = pre_flight else {
         return Ok(false);
     };
 
-    // Step 2: Acquire dispatch slot & ensure Local/Colab backend is ready BEFORE preparing snapshot.
+    // Step 1.5: Pre-snapshot elastic rebind (!probe && cfg.elastic_pool_routing).
+    // Must execute BEFORE `prepare_decision_snapshot_async()` so the snapshot and
+    // any subsequent `assessment/control.rs` `configuration_sha256` match 100%.
+    if pre_cfg.elastic_pool_routing {
+        if let Some(rebound_settings) =
+            maybe_elastic_rebind_before_snapshot(store, work, actor, &pre_cfg, &pre_settings).await?
+        {
+            pre_settings = rebound_settings;
+            pre_cfg = store.retry_busy(|s| config(s)).await?;
+        }
+    }
+
+    // Step 2: Acquire dispatch slot / DirectWire ToS lease BEFORE preparing snapshot.
     let cancel_policy = DispatchWaitCancel::PrePrepare { session };
     let pre_guard = match pre_settings.mode {
         provider::AccessMode::LocalLlm => {
@@ -6070,6 +10096,8 @@ async fn decision(
                 &pre_cfg,
                 &pre_settings,
                 urgency_tier,
+                wave,
+                completed_turns,
                 cancel_policy,
                 shutdown_rx.clone(),
             )
@@ -6097,6 +10125,8 @@ async fn decision(
                 &pre_cfg,
                 &pre_settings,
                 urgency_tier,
+                wave,
+                completed_turns,
                 cancel_policy,
                 shutdown_rx.clone(),
             )
@@ -6133,6 +10163,84 @@ async fn decision(
                 }
             }
         }
+        provider::AccessMode::Acp => {
+            match acquire_acp_cli_guard_base(
+                &root,
+                work,
+                actor,
+                &pre_cfg,
+                &pre_settings,
+                urgency_tier,
+                wave,
+                completed_turns,
+                cancel_policy,
+                shutdown_rx.clone(),
+            )
+            .await
+            {
+                Ok(g) => PreDispatchGuard::Acp(g),
+                Err(err) => {
+                    if err.downcast_ref::<InvocationCanceled>().is_some()
+                        || crate::process_control::signal().is_some()
+                        || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                        || dispatch_wait_canceled_async(&root, work, actor, cancel_policy).await
+                    {
+                        return Ok(false);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        mode if direct_wire_lease_surface(mode).is_some() => {
+            let surface = direct_wire_lease_surface(mode).expect("checked");
+            match acquire_direct_wire_surface_lease(
+                &root,
+                work,
+                actor,
+                None,
+                surface,
+                cancel_policy,
+                shutdown_rx.clone(),
+            )
+            .await
+            {
+                Ok(DirectWireLeaseOutcome::Acquired(Some(g))) => PreDispatchGuard::DirectWire(g),
+                Ok(DirectWireLeaseOutcome::Acquired(None)) => PreDispatchGuard::None,
+                Ok(DirectWireLeaseOutcome::Deferred {
+                    retry_at_unix,
+                    reason,
+                }) => {
+                    if crate::process_control::signal().is_some()
+                        || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                        || dispatch_wait_canceled_async(&root, work, actor, cancel_policy).await
+                    {
+                        return Ok(false);
+                    }
+                    let _ = schedule_direct_wire_pre_dispatch_deferral_async(
+                        store,
+                        work,
+                        actor,
+                        None,
+                        surface,
+                        retry_at_unix,
+                        &reason,
+                        false,
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+                Err(err) => {
+                    if err.downcast_ref::<InvocationCanceled>().is_some()
+                        || crate::process_control::signal().is_some()
+                        || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                        || dispatch_wait_canceled_async(&root, work, actor, cancel_policy).await
+                    {
+                        return Ok(false);
+                    }
+                    return Err(err);
+                }
+            }
+        }
         _ => PreDispatchGuard::None,
     };
 
@@ -6144,7 +10252,7 @@ async fn decision(
     };
 
     // Step 4: Decode persona/config and build ProviderRequest on blocking pool.
-    let (cfg_now, persona, request) = {
+    let (cfg_now, persona, mut request) = {
         let snap = snapshot.clone();
         store
             .retry_busy(move |s| -> Result<_> {
@@ -6176,6 +10284,35 @@ async fn decision(
         PreDispatchGuard::None
     };
 
+    let preferred_slot_id = match &handoff_guard {
+        PreDispatchGuard::ColabCli(g) => {
+            let slot_id = g.slot_id();
+            let cfg_clone = cfg_now.clone();
+            let settings_clone = persona.provider.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_preferred_llama_slot(&cfg_clone, &settings_clone, slot_id)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        PreDispatchGuard::LocalLlm(g) => {
+            let slot_id = g.slot_id();
+            let cfg_clone = cfg_now.clone();
+            let settings_clone = persona.provider.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_preferred_llama_slot(&cfg_clone, &settings_clone, slot_id)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        PreDispatchGuard::Acp(_) | PreDispatchGuard::DirectWire(_) | PreDispatchGuard::None => None,
+    };
+    if preferred_slot_id.is_some() {
+        request.preferred_slot_id = preferred_slot_id;
+    }
+
     let decision_meta = DecisionInvokeMeta {
         anchor: DecisionFreshnessAnchor::from_snapshot(&snapshot),
         ordinary: snapshot.actor == actor
@@ -6184,7 +10321,7 @@ async fn decision(
             && !super::tray::has_context_recovery(&snapshot.data),
     };
 
-    let (output, speed_sample) = match invoke_inner(
+    let (output, speed_sample, held_guard) = match invoke_inner(
         store,
         work,
         actor,
@@ -6194,16 +10331,22 @@ async fn decision(
         false,
         true,
         urgency_tier,
+        wave,
+        completed_turns,
         handoff_guard,
         Some(decision_meta),
     )
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(error) => {
             if error.downcast_ref::<InvocationCanceled>().is_some()
                 || boxed_error_is_provider_cancelled(&error)
             {
+                return Ok(false);
+            }
+            if error.downcast_ref::<DirectWireFailoverRetriable>().is_some() {
+                notify_workspace_wakeup(&root);
                 return Ok(false);
             }
             let (db_stopped, scheduled_rec, pending_ctx_rec) = {
@@ -6273,18 +10416,51 @@ async fn decision(
     };
 
     // Step 5: Adopt response on blocking pool serialized via `WORKSPACE_DB_WRITE_LOCKS`.
+    // Keep `held_guard` alive across `operations::adopt()` (~5-20ms SQLite commit) so no
+    // parked peer steals the VRAM slot before our committed `part.turn` is visible to `drive()`.
+    // Drop `held_guard` immediately after adopt finishes (and BEFORE `effects_with_store()` runs).
     let inv_for_adopt = snapshot.invocation.clone();
     let accepted = store
         .retry_busy_write(move |s| operations::adopt(s, &inv_for_adopt))
         .await;
+    drop(held_guard);
     if let Some(sample) = speed_sample {
         record_measured_speed_fire_and_forget(sample);
     }
     match accepted {
         Ok(value) => {
             let queued_external = value.operations.iter().any(|o| tools::is_external(&o.tool));
+            let observed_id_slot = output
+                .attempt
+                .stream_progress
+                .as_ref()
+                .and_then(|p| {
+                    p.get("observed_id_slot")
+                        .or_else(|| p.get("id_slot"))
+                        .and_then(Value::as_i64)
+                })
+                .or_else(|| {
+                    output
+                        .audit
+                        .preferred_slot_id
+                        .or(preferred_slot_id)
+                        .map(i64::from)
+                });
+            let cache_hit_ratio = output
+                .attempt
+                .stream_progress
+                .as_ref()
+                .and_then(|p| p.get("cache_hit_ratio").and_then(Value::as_f64))
+                .filter(|v| v.is_finite())
+                .or_else(|| match (output.usage.cached_input_tokens, output.usage.input_tokens) {
+                    (Some(cached), Some(input)) if input > 0 => {
+                        let ratio = (cached as f64 / input as f64).clamp(0.0, 1.0);
+                        Some((ratio * 10_000.0).round() / 10_000.0)
+                    }
+                    _ => None,
+                });
             notify_workspace_wakeup(&root);
-            emit_runner_jsonl(json!({
+            let mut accepted_event = json!({
                 "event": "decision_accepted",
                 "actor": actor,
                 "invocation": snapshot.invocation,
@@ -6292,16 +10468,28 @@ async fn decision(
                 "continuation": value.continuation,
                 "operations": value.operations.iter().map(|o| &o.tool).collect::<Vec<_>>(),
                 "usage": output.usage,
-            }));
+            });
+            if let Some(slot) = observed_id_slot {
+                accepted_event["id_slot"] = json!(slot);
+            }
+            if let Some(ratio) = cache_hit_ratio {
+                accepted_event["cache_hit_ratio"] = json!(ratio);
+            }
+            emit_runner_jsonl(accepted_event);
             Ok(queued_external)
         }
         Err(error) if is_transient_sqlite_busy(&error) => Err(error),
         Err(error) => {
-            let concurrent_operator_event = error
-                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
-                .is_some();
-            if concurrent_operator_event {
+            if let Some(cause) = concurrent_refresh_cause(&error) {
                 cancel_responded_invocation_async(store, &snapshot.invocation).await?;
+                emit_runner_jsonl(json!({
+                    "event": "decision_canceled_concurrent_conflict",
+                    "work": work,
+                    "actor": actor,
+                    "invocation": snapshot.invocation,
+                    "cause": cause,
+                    "reason": sanitize_user_facing_error(&error.to_string()),
+                }));
                 notify_workspace_wakeup(&root);
                 return Ok(false);
             }
@@ -6363,11 +10551,17 @@ async fn adopt_orphaned_responded(
         }
         Err(error) if is_transient_sqlite_busy(&error) => Err(error),
         Err(error) => {
-            let concurrent_operator_event = error
-                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
-                .is_some();
-            if concurrent_operator_event {
+            if let Some(cause) = concurrent_refresh_cause(&error) {
                 cancel_responded_invocation_async(store, call_id).await?;
+                emit_runner_jsonl(json!({
+                    "event": "decision_canceled_concurrent_conflict",
+                    "work": work,
+                    "actor": actor,
+                    "invocation": call_id,
+                    "cause": cause,
+                    "reason": sanitize_user_facing_error(&error.to_string()),
+                    "recovered_orphan_responded": true,
+                }));
                 notify_workspace_wakeup(&root);
                 return Ok(false);
             }
@@ -6644,6 +10838,7 @@ async fn assess(
                 output_schema: schema.clone(),
                 invocation_id: call.clone(),
                 max_output_tokens_cap: Some(2_048),
+                preferred_slot_id: None,
             };
             let arm = json!({
                 "blind_label": blind_label,
@@ -7320,7 +11515,7 @@ async fn bundle_project(
     Ok((receipt, Some(ReturnedFile::ProjectZip(capture))))
 }
 
-const WEB_CACHE_TTL_SECONDS: i64 = 900;
+const WEB_CACHE_TTL_SECONDS: i64 = 1800;
 
 #[derive(Clone)]
 enum SingleflightOutcome {
@@ -7409,14 +11604,37 @@ fn should_cache_web_receipt(tool: &str, receipt: &Value) -> bool {
     }
 }
 
+fn stamp_cached_web_receipt(cached: &mut Value, entry: &store::WebCacheEntry, actor: &str) {
+    if let Some(obj) = cached.as_object_mut() {
+        obj.insert("cached".into(), json!(true));
+        obj.insert("cached_from_actor".into(), json!(entry.actor));
+        obj.insert("cached_from_peer".into(), json!(entry.actor != actor));
+        obj.insert("original_observed_at".into(), json!(entry.stored_at));
+        obj.insert(
+            "cache_age_seconds".into(),
+            json!(now().saturating_sub(entry.stored_at)),
+        );
+        if !obj.contains_key("original_elapsed_ms") {
+            if let Some(elapsed) = obj.get("elapsed_ms").cloned() {
+                obj.insert("original_elapsed_ms".into(), elapsed);
+            }
+        }
+        obj.insert("elapsed_ms".into(), json!(0));
+    }
+}
+
 fn lookup_cached_web_receipt(
     db: &rusqlite::Connection,
     work: &str,
+    actor: &str,
     tool: &str,
-    cache_key: &str,
+    cache_keys: &[String],
 ) -> Result<Option<Value>> {
+    if cache_keys.is_empty() {
+        return Ok(None);
+    }
     let min_stored_at = now().saturating_sub(WEB_CACHE_TTL_SECONDS);
-    let Some(entry) = store::get_web_cache(db, work, tool, cache_key, min_stored_at)? else {
+    let Some(entry) = store::get_web_cache_any(db, work, tool, cache_keys, min_stored_at)? else {
         return Ok(None);
     };
     let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
@@ -7425,29 +11643,30 @@ fn lookup_cached_web_receipt(
     if !should_cache_web_receipt(tool, &cached) {
         return Ok(None);
     }
-    if let Some(obj) = cached.as_object_mut() {
-        obj.insert("cached".into(), json!(true));
-        obj.insert("cached_from_actor".into(), json!(entry.actor));
-        obj.insert("original_observed_at".into(), json!(entry.stored_at));
-    }
+    stamp_cached_web_receipt(&mut cached, &entry, actor);
     Ok(Some(cached))
 }
 
 async fn lookup_web_cache_async(
     root: &Path,
     work: &str,
+    actor: &str,
     tool: &str,
-    cache_key: &str,
+    cache_keys: &[String],
 ) -> Result<Option<Value>> {
+    if cache_keys.is_empty() {
+        return Ok(None);
+    }
     const MAX_ATTEMPTS: usize = 8;
     for attempt in 1..=MAX_ATTEMPTS {
         let root_owned = root.to_path_buf();
         let work_owned = work.to_owned();
+        let actor_owned = actor.to_owned();
         let tool_owned = tool.to_owned();
-        let key_owned = cache_key.to_owned();
+        let keys_owned = cache_keys.to_vec();
         let res = tokio::task::spawn_blocking(move || {
             let db = store::open_inspection(&root_owned)?;
-            lookup_cached_web_receipt(&db, &work_owned, &tool_owned, &key_owned)
+            lookup_cached_web_receipt(&db, &work_owned, &actor_owned, &tool_owned, &keys_owned)
         })
         .await
         .map_err(|e| failure(format!("blocking web cache lookup task panicked: {e}")))?;
@@ -7463,12 +11682,14 @@ async fn lookup_web_cache_async(
     unreachable!("MAX_ATTEMPTS >= 1")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_web_cache_entry(
     root: &Path,
     work: &str,
     actor: &str,
     tool: &str,
     cache_key: &str,
+    browse_alias_input: Option<super::web_browse::Browse>,
     receipt: Value,
     file: Option<ReturnedFile>,
 ) -> Result<Value> {
@@ -7493,6 +11714,7 @@ async fn persist_web_cache_entry(
                 returned.retain(db, &mut attempt_receipt)?;
             }
             let receipt_digest = store::put(db, &attempt_receipt)?;
+            let stored_at = now();
             store::put_web_cache(
                 db,
                 &work_owned,
@@ -7500,8 +11722,35 @@ async fn persist_web_cache_entry(
                 &key_owned,
                 &receipt_digest,
                 &actor_owned,
-                now(),
+                stored_at,
             )?;
+            if let Some(browse_input) = browse_alias_input.as_ref() {
+                let requested = attempt_receipt["requested_url"]
+                    .as_str()
+                    .unwrap_or(&browse_input.url);
+                if let Some(final_url) = attempt_receipt["final_url"].as_str() {
+                    let norm_req = super::web_browse::normalize_cache_url(requested);
+                    if let Some(norm_final) = super::web_browse::normalize_cache_url(final_url) {
+                        if norm_req.as_deref() != Some(norm_final.as_str()) {
+                            if let Some(alias_key) =
+                                super::web_browse::cache_key_for_url(&norm_final, browse_input)
+                            {
+                                if alias_key != key_owned {
+                                    store::put_web_cache(
+                                        db,
+                                        &work_owned,
+                                        &tool_owned,
+                                        &alias_key,
+                                        &receipt_digest,
+                                        &actor_owned,
+                                        stored_at,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(attempt_receipt)
         })
         .await
@@ -7525,12 +11774,16 @@ async fn persist_returned_file_for_receipt(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cached_web_effect<F, Fut>(
     root: &Path,
     work: &str,
     actor: &str,
     tool: &str,
-    cache_key: Option<String>,
+    store_key: Option<String>,
+    lookup_keys: Vec<String>,
+    singleflight_key: Option<String>,
+    mut browse_alias_input: Option<super::web_browse::Browse>,
     bypass_read: bool,
     execute: F,
 ) -> Result<(Value, Option<ReturnedFile>)>
@@ -7538,35 +11791,52 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(Value, Option<ReturnedFile>)>>,
 {
-    let Some(key) = cache_key else {
+    if store_key.is_none() && lookup_keys.is_empty() {
         return execute().await;
-    };
+    }
     if bypass_read {
         let (receipt, file) = execute().await?;
         if should_cache_web_receipt(tool, &receipt) {
-            let retained =
-                persist_web_cache_entry(root, work, actor, tool, &key, receipt, file).await?;
-            return Ok((retained, None));
+            if let Some(key) = store_key.as_deref() {
+                let retained = persist_web_cache_entry(
+                    root,
+                    work,
+                    actor,
+                    tool,
+                    key,
+                    browse_alias_input.take(),
+                    receipt,
+                    file,
+                )
+                .await?;
+                return Ok((retained, None));
+            }
         }
         return Ok((receipt, file));
     }
+    let sf_token = singleflight_key
+        .or_else(|| store_key.clone())
+        .or_else(|| lookup_keys.first().cloned())
+        .expect("non-empty cache key");
     let sf_key = (
         root.to_path_buf(),
         work.to_owned(),
         tool.to_owned(),
-        key.clone(),
+        sf_token,
     );
     let mut execute = Some(execute);
     loop {
         if control_stopped_async(root, work, actor).await {
             return Err(failure("Operation interrupted by workspace control"));
         }
-        if let Some(cached) = lookup_web_cache_async(root, work, tool, &key).await? {
+        if let Some(cached) = lookup_web_cache_async(root, work, actor, tool, &lookup_keys).await? {
             return Ok((cached, None));
         }
         match claim_web_singleflight(sf_key.clone()) {
             SingleflightClaim::Leader(leader_guard) => {
-                if let Some(cached) = lookup_web_cache_async(root, work, tool, &key).await? {
+                if let Some(cached) =
+                    lookup_web_cache_async(root, work, actor, tool, &lookup_keys).await?
+                {
                     leader_guard.finish(SingleflightOutcome::Cached);
                     return Ok((cached, None));
                 }
@@ -7574,11 +11844,23 @@ where
                 // Do NOT hold any SQLite connection across 30-90s network/browser I/O.
                 let (receipt, file) = run().await?;
                 if should_cache_web_receipt(tool, &receipt) {
-                    let retained_receipt =
-                        persist_web_cache_entry(root, work, actor, tool, &key, receipt, file)
-                            .await?;
-                    leader_guard.finish(SingleflightOutcome::Cached);
-                    return Ok((retained_receipt, None));
+                    if let Some(key) = store_key.as_deref() {
+                        let retained_receipt = persist_web_cache_entry(
+                            root,
+                            work,
+                            actor,
+                            tool,
+                            key,
+                            browse_alias_input.take(),
+                            receipt,
+                            file,
+                        )
+                        .await?;
+                        leader_guard.finish(SingleflightOutcome::Cached);
+                        return Ok((retained_receipt, None));
+                    }
+                    leader_guard.finish(SingleflightOutcome::Aborted);
+                    return Ok((receipt, file));
                 }
                 if receipt["failure"].as_str() == Some("cancelled") {
                     leader_guard.finish(SingleflightOutcome::Aborted);
@@ -7653,6 +11935,40 @@ async fn working_directory_async(root: &Path) -> Option<PathBuf> {
     .flatten()
 }
 
+fn canonicalize_git_remote_for_match(remote: &str) -> Option<String> {
+    let normalized = super::web_browse::normalize_cache_url(remote)
+        .unwrap_or_else(|| remote.trim().to_owned());
+    let trimmed = normalized.trim_end_matches('/');
+    let without_git = trimmed
+        .strip_suffix(".git")
+        .or_else(|| trimmed.strip_suffix(".GIT"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    (!without_git.is_empty()).then(|| without_git.to_owned())
+}
+
+fn url_matches_git_remote(browsed_url: &str, canonical_remote: &str) -> bool {
+    let Some(norm_browsed) = super::web_browse::normalize_cache_url(browsed_url) else {
+        return false;
+    };
+    let Some(norm_remote) = canonicalize_git_remote_for_match(canonical_remote) else {
+        return false;
+    };
+    let browsed = norm_browsed.trim_end_matches('/');
+    if browsed.eq_ignore_ascii_case(&norm_remote) {
+        return true;
+    }
+    if browsed.len() > norm_remote.len()
+        && browsed
+            .get(..norm_remote.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&norm_remote))
+    {
+        matches!(browsed.as_bytes()[norm_remote.len()], b'/' | b'?' | b'#')
+    } else {
+        false
+    }
+}
+
 async fn fetch_source(
     root: &Path,
     work: &str,
@@ -7663,13 +11979,17 @@ async fn fetch_source(
     let bypass_read = parsed.fresh;
     parsed.fresh = false;
     let key = super::web::cache_key(&parsed);
+    let lookup_keys: Vec<String> = key.clone().into_iter().collect();
     parsed.fresh = bypass_read;
     run_cached_web_effect(
         root,
         work,
         actor,
         "web.fetch",
+        key.clone(),
+        lookup_keys,
         key,
+        None,
         bypass_read,
         || async move {
             let (receipt, body) =
@@ -7690,13 +12010,17 @@ async fn search_web(
     let bypass_read = parsed.fresh;
     parsed.fresh = false;
     let key = super::web_search::cache_key(&parsed);
+    let lookup_keys: Vec<String> = key.clone().into_iter().collect();
     parsed.fresh = bypass_read;
     run_cached_web_effect(
         root,
         work,
         actor,
         "web.search",
+        key.clone(),
+        lookup_keys,
         key,
+        None,
         bypass_read,
         || async move {
             let ws = working_directory_async(root).await;
@@ -7719,16 +12043,23 @@ async fn browse_web(
     let mut parsed: super::web_browse::Browse = serde_json::from_value(input)?;
     let bypass_read = parsed.fresh;
     parsed.fresh = false;
-    let key = super::web_browse::cache_key(&parsed);
+    let store_key = super::web_browse::cache_key(&parsed);
+    let lookup_keys = super::web_browse::lookup_cache_keys(&parsed);
+    let singleflight_key =
+        super::web_browse::singleflight_key(&parsed).or_else(|| store_key.clone());
+    let alias_input = parsed.clone();
+    let projection_input = parsed.clone();
+    let requested_url_for_match = parsed.url.clone();
     parsed.fresh = bypass_read;
-    let query = parsed.query.clone();
-    let link_filter = parsed.link_filter.clone();
     let (mut receipt, file) = run_cached_web_effect(
         root,
         work,
         actor,
         "web.browse",
-        key,
+        store_key,
+        lookup_keys,
+        singleflight_key,
+        Some(alias_input),
         bypass_read,
         || async move {
             let ws = working_directory_async(root).await;
@@ -7748,11 +12079,10 @@ async fn browse_web(
             store
                 .retry_busy(move |s| {
                     let mut projected = base_receipt.clone();
-                    super::web_browse::reproject_cached_receipt(
+                    super::web_browse::reproject_cached_receipt_for_browse(
                         &s.db,
                         &mut projected,
-                        query.as_deref(),
-                        link_filter.as_deref(),
+                        &projection_input,
                     )?;
                     Ok(projected)
                 })
@@ -7768,6 +12098,30 @@ async fn browse_web(
                     "actor": actor,
                     "error": sanitize_user_facing_error(&err.to_string()),
                 }));
+            }
+        }
+    }
+    if let Some(working_dir) = working_directory_async(root).await {
+        let remote_opt = tokio::task::spawn_blocking(move || {
+            context::canonical_git_remote_origin(&working_dir)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(remote) = remote_opt {
+            let final_url = receipt["final_url"].as_str().unwrap_or("");
+            if url_matches_git_remote(&requested_url_for_match, &remote)
+                || (!final_url.is_empty() && url_matches_git_remote(final_url, &remote))
+            {
+                if let Some(obj) = receipt.as_object_mut() {
+                    obj.insert(
+                        "local_checkout_match".into(),
+                        json!({
+                            "remote": remote,
+                            "hint": "Already checked out locally in host_working_directory; prefer workspace.list/workspace.find/workspace.open/command.local.",
+                        }),
+                    );
+                }
             }
         }
     }
@@ -8667,29 +13021,36 @@ fn reconcile_outbox_destination(
             Ok(None)
         }
         "web.fetch" | "web.search" | "web.browse" => {
-            let mut browse_projection: Option<(Option<String>, Option<String>)> = None;
-            let cache_key = match op.tool.as_str() {
+            let mut browse_projection: Option<super::web_browse::Browse> = None;
+            let cache_keys: Vec<String> = match op.tool.as_str() {
                 "web.fetch" => serde_json::from_value::<super::web::Fetch>(op.input.clone())
                     .ok()
-                    .and_then(|p| super::web::cache_key(&p)),
+                    .and_then(|p| super::web::cache_key(&p))
+                    .into_iter()
+                    .collect(),
                 "web.search" => {
                     serde_json::from_value::<super::web_search::Search>(op.input.clone())
                         .ok()
                         .and_then(|p| super::web_search::cache_key(&p))
+                        .into_iter()
+                        .collect()
                 }
                 "web.browse" => {
                     serde_json::from_value::<super::web_browse::Browse>(op.input.clone())
                         .ok()
-                        .and_then(|p| {
-                            browse_projection = Some((p.query.clone(), p.link_filter.clone()));
-                            super::web_browse::cache_key(&p)
+                        .map(|mut p| {
+                            p.fresh = false;
+                            let keys = super::web_browse::lookup_cache_keys(&p);
+                            browse_projection = Some(p);
+                            keys
                         })
+                        .unwrap_or_default()
                 }
-                _ => None,
+                _ => Vec::new(),
             };
-            let Some(key) = cache_key else {
+            if cache_keys.is_empty() {
                 return Ok(None);
-            };
+            }
             let inv_created: i64 = db
                 .query_row(
                     "SELECT created FROM invocations WHERE id=?1",
@@ -8698,7 +13059,7 @@ fn reconcile_outbox_destination(
                 )
                 .optional()?
                 .unwrap_or(0);
-            let Some(entry) = store::get_web_cache(db, work, &op.tool, &key, 0)? else {
+            let Some(entry) = store::get_web_cache_any(db, work, &op.tool, &cache_keys, 0)? else {
                 return Ok(None);
             };
             let Ok(mut cached) = store::object::<Value>(db, &entry.receipt_digest) else {
@@ -8709,12 +13070,11 @@ fn reconcile_outbox_destination(
             }
             let min_ttl = now().saturating_sub(WEB_CACHE_TTL_SECONDS);
             if entry.actor == actor && entry.stored_at >= inv_created {
-                if let Some((query, link_filter)) = browse_projection.as_ref() {
-                    if let Err(err) = super::web_browse::reproject_cached_receipt(
+                if let Some(browse_input) = browse_projection.as_ref() {
+                    if let Err(err) = super::web_browse::reproject_cached_receipt_for_browse(
                         db,
                         &mut cached,
-                        query.as_deref(),
-                        link_filter.as_deref(),
+                        browse_input,
                     ) {
                         if is_transient_sqlite_busy(&err) {
                             return Err(err);
@@ -8733,17 +13093,12 @@ fn reconcile_outbox_destination(
                 }));
             }
             if entry.stored_at >= min_ttl {
-                if let Some(obj) = cached.as_object_mut() {
-                    obj.insert("cached".into(), json!(true));
-                    obj.insert("cached_from_actor".into(), json!(entry.actor));
-                    obj.insert("original_observed_at".into(), json!(entry.stored_at));
-                }
-                if let Some((query, link_filter)) = browse_projection.as_ref() {
-                    if let Err(err) = super::web_browse::reproject_cached_receipt(
+                stamp_cached_web_receipt(&mut cached, &entry, actor);
+                if let Some(browse_input) = browse_projection.as_ref() {
+                    if let Err(err) = super::web_browse::reproject_cached_receipt_for_browse(
                         db,
                         &mut cached,
-                        query.as_deref(),
-                        link_filter.as_deref(),
+                        browse_input,
                     ) {
                         if is_transient_sqlite_busy(&err) {
                             return Err(err);
@@ -9067,7 +13422,7 @@ pub(super) fn recover_orphans(store: &mut Store, _lock: &RunnerLock) -> Result<(
 }
 
 fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()> {
-    let interrupted = store.transaction(|db|{
+    let (interrupted, reconciled_workcells) = store.transaction(|db|{
         let mut interrupted = Vec::new();
         let mut statement=db.prepare("SELECT id,work,actor,state FROM invocations WHERE state IN ('prepared','dispatched','probe_prepared','probe_dispatched') AND (?1 IS NULL OR work=?1) AND (?2 IS NULL OR actor=?2)")?;
         let rows=statement.query_map(params![work,actor],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -9079,32 +13434,49 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
             interrupted.push(call);
         }
         reconcile_dispatched_outbox(db, work, actor, true)?;
-        let _ = super::workcell::reconcile_delegated_tasks(db);
-        Ok(interrupted)
+        let reconciled = super::workcell::reconcile_delegated_tasks_scoped(db, work, actor)?;
+        Ok((interrupted, reconciled))
     })?;
     for call in interrupted {
         super::live::remove(&store.root, &call);
+    }
+    for tid in reconciled_workcells {
+        super::live::remove_workcell(&store.root, &tid);
     }
     // A complete response can be adopted after a crash only against its exact
     // retained authority. It is never silently replayed against a fresh snapshot.
     let mut statement = store
         .db
-        .prepare("SELECT id,snapshot FROM invocations WHERE state='responded' AND (?1 IS NULL OR work=?1) AND (?2 IS NULL OR actor=?2)")?;
+        .prepare("SELECT id,work,actor,snapshot FROM invocations WHERE state='responded' AND (?1 IS NULL OR work=?1) AND (?2 IS NULL OR actor=?2)")?;
     let rows = statement
-        .query_map(params![work,actor], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map(params![work, actor], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(statement);
-    for (call, source) in rows {
+    for (call, inv_work, inv_actor, source) in rows {
         super::live::remove(&store.root, &call);
         if let Err(error) = retry_busy_store(store, |store| operations::adopt(store, &call)) {
             if is_transient_sqlite_busy(&error) {
                 return Err(error);
             }
-            if error
-                .downcast_ref::<super::operations::ConcurrentOperatorEvent>()
-                .is_some()
-            {
+            if let Some(cause) = concurrent_refresh_cause(&error) {
                 cancel_responded_invocation(store, &call)?;
+                emit_runner_jsonl(json!({
+                    "event": "decision_canceled_concurrent_conflict",
+                    "work": inv_work,
+                    "actor": inv_actor,
+                    "invocation": call,
+                    "cause": cause,
+                    "reason": sanitize_user_facing_error(&error.to_string()),
+                    "recovered_on_startup": true,
+                }));
+                notify_workspace_wakeup(&store.root);
                 continue;
             }
             let snapshot: Snapshot = store::object(&store.db, &source)?;
@@ -9169,18 +13541,18 @@ pub async fn run(root: &Path, watch: bool) -> Result<Value> {
 }
 
 pub async fn run_selected(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>)->Result<Value> {
-    drive(root,watch,work,actor,from_activity,None).await
+    drive(root,watch,work,actor,from_activity,None,true).await
 }
 
 /// Keep receiving chosen wake events while a Studio window follows this activity.
 /// Releasing the listener finishes work already admitted and releases the runner lock.
 pub async fn follow_activity(root:&Path,work:&str,finish:&std::sync::atomic::AtomicBool)->Result<Value> {
-    drive(root,true,None,None,Some(work),Some(finish)).await
+    drive(root,true,None,None,Some(work),Some(finish),false).await
 }
 
 /// Schedule every eligible participation, including activities opened after the listener starts.
 pub async fn follow_workspace(root:&Path,finish:&std::sync::atomic::AtomicBool)->Result<Value> {
-    drive(root,true,None,None,None,Some(finish)).await
+    drive(root,true,None,None,None,Some(finish),false).await
 }
 
 fn data_version(db: &rusqlite::Connection) -> Result<i64> {
@@ -9254,6 +13626,474 @@ pub(crate) fn notify_workspace_wakeup(root: &Path) {
     }
 }
 
+fn direct_wire_admission_permits(mode: provider::AccessMode) -> Option<usize> {
+    use crate::fabric::{PoolSurfaceKind, SurfaceSafetyEnvelope};
+    match mode {
+        provider::AccessMode::ChatgptOAuth => {
+            // ToS human-scale cap for ChatGPT OAuth / Codex consumer plans.
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::ChatgptCodexResponses, None);
+            Some((env.max_concurrent_inflight as usize).min(2).max(1))
+        }
+        provider::AccessMode::PlatformApiKey => {
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::PlatformApi, None);
+            Some((env.max_concurrent_inflight as usize).max(1))
+        }
+        provider::AccessMode::OpenRouterApiKey => {
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::OpenRouterApi, None);
+            Some((env.max_concurrent_inflight as usize).max(1))
+        }
+        provider::AccessMode::AnthropicApiKey => {
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::AnthropicApiKey, None);
+            Some((env.max_concurrent_inflight as usize).max(1))
+        }
+        provider::AccessMode::GeminiApiKey => {
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::GeminiApiCredits, None);
+            Some((env.max_concurrent_inflight as usize).max(1))
+        }
+        provider::AccessMode::RemoteEndpoint => {
+            let env = SurfaceSafetyEnvelope::resolve(PoolSurfaceKind::RemoteEndpoint, None);
+            Some((env.max_concurrent_inflight as usize).max(1))
+        }
+        _ => None,
+    }
+}
+
+fn surface_healthy_for_admission(
+    safety_map: &std::collections::BTreeMap<
+        crate::fabric::PoolSurfaceKind,
+        crate::fabric::SurfaceSafetySnapshot,
+    >,
+    kind: crate::fabric::PoolSurfaceKind,
+    now_unix: u64,
+) -> bool {
+    match safety_map.get(&kind) {
+        Some(snap) => {
+            !snap.explicitly_disabled
+                && snap.circuit_breaker.is_none()
+                && snap.health.is_routable_at(now_unix)
+                && !snap
+                    .envelope
+                    .max_requests_per_hour
+                    .is_some_and(|lim| snap.used_last_hour >= lim)
+                && !snap
+                    .envelope
+                    .max_requests_per_day
+                    .is_some_and(|lim| snap.used_last_day >= lim)
+                && !snap
+                    .effective_headroom_at(now_unix)
+                    .is_some_and(|h| h <= 0.01)
+        }
+        None => true,
+    }
+}
+
+fn compute_drive_admission_budget_with_registry(
+    db: &rusqlite::Connection,
+    cfg_scan: &Config,
+    registry: Option<&crate::fabric::FabricRegistry>,
+    now_ms: u64,
+) -> Result<(bool, usize, Vec<(i32, Option<String>)>)> {
+    use crate::fabric::{PoolSurfaceKind, PrivacyTier, RoutingStrategy};
+
+    if cfg_scan.is_multi_surface() {
+        let now_unix = now_ms / 1000;
+        let strategy = registry
+            .and_then(|reg| reg.get_routing_strategy().ok())
+            .unwrap_or_default();
+        let effective_strict =
+            cfg_scan.confidential_workspace || strategy == RoutingStrategy::StrictZeroRetention;
+        let safety_map: std::collections::BTreeMap<
+            PoolSurfaceKind,
+            crate::fabric::SurfaceSafetySnapshot,
+        > = registry
+            .and_then(|reg| reg.list_surface_safety(now_ms).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.surface, s))
+            .collect();
+
+        let mut self_hosted_permits = 0usize;
+        let mut subscription_permits = 0usize;
+        let mut paid_api_permits = 0usize;
+        let mut seen_local_eps = BTreeSet::<String>::new();
+        let mut seen_colab_eps = BTreeSet::<String>::new();
+        let mut seen_remote_eps = BTreeSet::<String>::new();
+        let mut seen_surfaces = BTreeSet::<PoolSurfaceKind>::new();
+        let mut counted_acp = false;
+
+        let mut add_binding = |binding: &WorkspaceProviderBinding| {
+            if effective_strict && !binding.is_confidential_safe() {
+                return;
+            }
+            match binding {
+                WorkspaceProviderBinding::LocalLlm(local) => {
+                    let mut n = local.clone();
+                    n.normalize();
+                    let ep = crate::local_llm::normalize_loopback_endpoint_base(&n.endpoint_base)
+                        .ok();
+                    let key = ep.clone().unwrap_or_else(|| n.endpoint_base.clone());
+                    if seen_local_eps.insert(key)
+                        && surface_healthy_for_admission(
+                            &safety_map,
+                            PoolSurfaceKind::LocalLlm,
+                            now_unix,
+                        )
+                    {
+                        self_hosted_permits = self_hosted_permits
+                            .saturating_add(desired_local_llm_permits(ep.as_deref()));
+                    }
+                }
+                WorkspaceProviderBinding::ColabCli(colab) => {
+                    let mut n = colab.clone();
+                    n.normalize();
+                    let key = crate::colab_cli::normalize_colab_endpoint_base(&n.endpoint_base)
+                        .unwrap_or_else(|_| n.endpoint_base.clone());
+                    if seen_colab_eps.insert(key)
+                        && surface_healthy_for_admission(
+                            &safety_map,
+                            PoolSurfaceKind::ColabCu,
+                            now_unix,
+                        )
+                    {
+                        self_hosted_permits = self_hosted_permits
+                            .saturating_add(desired_colab_cli_permits(Some(colab)));
+                    }
+                }
+                WorkspaceProviderBinding::RemoteEndpoint(remote) => {
+                    let key = crate::provider::capability_probe::normalize_remote_endpoint_base(
+                        &remote.endpoint_base,
+                    )
+                    .unwrap_or_else(|_| remote.endpoint_base.clone());
+                    if seen_remote_eps.insert(key)
+                        && surface_healthy_for_admission(
+                            &safety_map,
+                            PoolSurfaceKind::RemoteEndpoint,
+                            now_unix,
+                        )
+                    {
+                        if let Some(p) =
+                            direct_wire_admission_permits(provider::AccessMode::RemoteEndpoint)
+                        {
+                            self_hosted_permits = self_hosted_permits.saturating_add(p);
+                        }
+                    }
+                }
+                WorkspaceProviderBinding::AcpCli(_) => {
+                    if !counted_acp {
+                        counted_acp = true;
+                        let raw_permits =
+                            healthy_acp_cli_permits_raw(registry, &safety_map, now_ms);
+                        if let Some(g) = ACP_CLI_DISPATCH_GATE.get() {
+                            g.sync_permits(raw_permits.max(1));
+                        }
+                        subscription_permits = subscription_permits.saturating_add(raw_permits);
+                    }
+                }
+                other => {
+                    if let Some(kind) = binding_surface_kind(other) {
+                        if seen_surfaces.insert(kind)
+                            && surface_healthy_for_admission(&safety_map, kind, now_unix)
+                        {
+                            if let Some(p) = direct_wire_admission_permits(other.access_mode()) {
+                                match other.privacy_tier() {
+                                    PrivacyTier::SelfHostedPrivate => {
+                                        self_hosted_permits =
+                                            self_hosted_permits.saturating_add(p);
+                                    }
+                                    PrivacyTier::ConsumerPlan => {
+                                        subscription_permits =
+                                            subscription_permits.saturating_add(p);
+                                    }
+                                    PrivacyTier::PaidApiZeroRetention => {
+                                        paid_api_permits = paid_api_permits.saturating_add(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(local) = &cfg_scan.local_llm {
+            add_binding(&WorkspaceProviderBinding::LocalLlm(local.clone()));
+        }
+        if let Some(colab) = &cfg_scan.colab_cli {
+            add_binding(&WorkspaceProviderBinding::ColabCli(colab.clone()));
+        }
+        if let Some(acp) = &cfg_scan.acp_cli {
+            add_binding(&WorkspaceProviderBinding::AcpCli(acp.clone()));
+        }
+        if let Some(remote) = &cfg_scan.remote_endpoint {
+            add_binding(&WorkspaceProviderBinding::RemoteEndpoint(remote.clone()));
+        }
+        if let Some(route) = &cfg_scan.auth_route {
+            add_binding(&WorkspaceProviderBinding::Codex(route.clone()));
+        }
+        if let Some(path) = &cfg_scan.platform_key_file {
+            add_binding(&WorkspaceProviderBinding::PlatformKeyFile { path: path.clone() });
+        }
+        if let Some(path) = &cfg_scan.openrouter_key_file {
+            add_binding(&WorkspaceProviderBinding::OpenRouterKeyFile { path: path.clone() });
+        }
+        if let Some(path) = &cfg_scan.anthropic_key_file {
+            add_binding(&WorkspaceProviderBinding::AnthropicKeyFile { path: path.clone() });
+        }
+        if let Some(path) = &cfg_scan.gemini_key_file {
+            add_binding(&WorkspaceProviderBinding::GeminiKeyFile { path: path.clone() });
+        }
+        for binding in cfg_scan.provider_bindings.values() {
+            add_binding(binding);
+        }
+        if cfg_scan.elastic_pool_routing {
+            if let Some(reg) = registry {
+                for (_, binding) in super::connection::discover_elastic_bindings_from_fabric(
+                    cfg_scan,
+                    reg,
+                    effective_strict,
+                ) {
+                    add_binding(&binding);
+                }
+            }
+        }
+
+        for rec in store::list(db, "persona")? {
+            let Ok(p) = serde_json::from_value::<Persona>(rec.body) else {
+                continue;
+            };
+            if p.lifecycle == "retired" {
+                continue;
+            }
+            match p.provider.mode {
+                provider::AccessMode::LocalLlm => {
+                    let ep = p
+                        .provider
+                        .endpoint_url
+                        .as_deref()
+                        .and_then(|u| crate::local_llm::normalize_loopback_endpoint_base(u).ok());
+                    let key = ep.clone().unwrap_or_else(|| "local_default".to_owned());
+                    if seen_local_eps.insert(key)
+                        && surface_healthy_for_admission(
+                            &safety_map,
+                            PoolSurfaceKind::LocalLlm,
+                            now_unix,
+                        )
+                    {
+                        self_hosted_permits = self_hosted_permits
+                            .saturating_add(desired_local_llm_permits(ep.as_deref()));
+                    }
+                }
+                provider::AccessMode::ColabCli => {
+                    let key = p
+                        .provider
+                        .endpoint_url
+                        .as_deref()
+                        .and_then(|u| crate::colab_cli::normalize_colab_endpoint_base(u).ok())
+                        .unwrap_or_else(|| "colab_default".to_owned());
+                    if seen_colab_eps.insert(key)
+                        && surface_healthy_for_admission(
+                            &safety_map,
+                            PoolSurfaceKind::ColabCu,
+                            now_unix,
+                        )
+                    {
+                        self_hosted_permits = self_hosted_permits
+                            .saturating_add(desired_colab_cli_permits(None));
+                    }
+                }
+                provider::AccessMode::Acp if !effective_strict => {
+                    if !counted_acp {
+                        counted_acp = true;
+                        let raw_permits =
+                            healthy_acp_cli_permits_raw(registry, &safety_map, now_ms);
+                        if let Some(g) = ACP_CLI_DISPATCH_GATE.get() {
+                            g.sync_permits(raw_permits.max(1));
+                        }
+                        subscription_permits = subscription_permits.saturating_add(raw_permits);
+                    }
+                }
+                mode => {
+                    if let Some(kind) = direct_wire_lease_surface(mode) {
+                        if effective_strict && !kind.privacy_tier().is_confidential_safe() {
+                            continue;
+                        }
+                        let not_seen = if kind == PoolSurfaceKind::RemoteEndpoint {
+                            let key = p
+                                .provider
+                                .endpoint_url
+                                .as_deref()
+                                .and_then(|u| {
+                                    crate::provider::capability_probe::normalize_remote_endpoint_base(
+                                        u,
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_else(|| "remote_default".to_owned());
+                            seen_remote_eps.insert(key)
+                        } else {
+                            seen_surfaces.insert(kind)
+                        };
+                        if not_seen && surface_healthy_for_admission(&safety_map, kind, now_unix) {
+                            if let Some(perm) = direct_wire_admission_permits(mode) {
+                                match kind.privacy_tier() {
+                                    PrivacyTier::SelfHostedPrivate => {
+                                        self_hosted_permits =
+                                            self_hosted_permits.saturating_add(perm);
+                                    }
+                                    PrivacyTier::ConsumerPlan => {
+                                        subscription_permits =
+                                            subscription_permits.saturating_add(perm);
+                                    }
+                                    PrivacyTier::PaidApiZeroRetention => {
+                                        paid_api_permits = paid_api_permits.saturating_add(perm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_permits = if effective_strict {
+            self_hosted_permits.saturating_add(paid_api_permits)
+        } else {
+            self_hosted_permits
+                .saturating_add(subscription_permits)
+                .saturating_add(paid_api_permits)
+        };
+        return Ok((true, total_permits.max(1), Vec::new()));
+    }
+
+    if cfg_scan.colab_cli.is_some() {
+        let permits = desired_colab_cli_permits(cfg_scan.colab_cli.as_ref());
+        let free = COLAB_CLI_DISPATCH_GATE
+            .get()
+            .map(|g| {
+                g.sync_permits(permits);
+                g.semaphore.free_slot_actors()
+            })
+            .unwrap_or_default();
+        return Ok((true, permits, free));
+    }
+    if cfg_scan.local_llm.is_some() {
+        let ep = cfg_scan.local_llm.as_ref().and_then(|l| {
+            let mut n = l.clone();
+            n.normalize();
+            crate::local_llm::normalize_loopback_endpoint_base(&n.endpoint_base).ok()
+        });
+        let permits = desired_local_llm_permits(ep.as_deref());
+        let free = LOCAL_LLM_DISPATCH_GATE
+            .get()
+            .map(|g| {
+                g.sync_permits(permits);
+                g.semaphore.free_slot_actors()
+            })
+            .unwrap_or_default();
+        return Ok((true, permits, free));
+    }
+    if cfg_scan.acp_cli.is_some() {
+        let permits = desired_acp_cli_permits_dynamic();
+        let free = ACP_CLI_DISPATCH_GATE
+            .get()
+            .map(|g| {
+                g.sync_permits(permits);
+                g.semaphore.free_slot_actors()
+            })
+            .unwrap_or_default();
+        return Ok((true, permits, free));
+    }
+    if cfg_scan.auth_route.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::ChatgptOAuth).unwrap_or(2);
+        return Ok((true, permits, Vec::new()));
+    }
+    if cfg_scan.platform_key_file.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::PlatformApiKey).unwrap_or(6);
+        return Ok((true, permits, Vec::new()));
+    }
+    if cfg_scan.openrouter_key_file.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::OpenRouterApiKey).unwrap_or(4);
+        return Ok((true, permits, Vec::new()));
+    }
+    if cfg_scan.anthropic_key_file.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::AnthropicApiKey).unwrap_or(4);
+        return Ok((true, permits, Vec::new()));
+    }
+    if cfg_scan.gemini_key_file.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::GeminiApiKey).unwrap_or(6);
+        return Ok((true, permits, Vec::new()));
+    }
+    if cfg_scan.remote_endpoint.is_some() {
+        let permits =
+            direct_wire_admission_permits(provider::AccessMode::RemoteEndpoint).unwrap_or(6);
+        return Ok((true, permits, Vec::new()));
+    }
+
+    let first_mode = store::list(db, "persona")?
+        .into_iter()
+        .filter_map(|rec| serde_json::from_value::<Persona>(rec.body).ok())
+        .find(|p| p.lifecycle != "retired")
+        .map(|p| p.provider.mode);
+    match first_mode {
+        Some(provider::AccessMode::ColabCli) => {
+            let permits = desired_colab_cli_permits(None);
+            let free = COLAB_CLI_DISPATCH_GATE
+                .get()
+                .map(|g| {
+                    g.sync_permits(permits);
+                    g.semaphore.free_slot_actors()
+                })
+                .unwrap_or_default();
+            Ok((true, permits, free))
+        }
+        Some(provider::AccessMode::LocalLlm) => {
+            let permits = desired_local_llm_permits(None);
+            let free = LOCAL_LLM_DISPATCH_GATE
+                .get()
+                .map(|g| {
+                    g.sync_permits(permits);
+                    g.semaphore.free_slot_actors()
+                })
+                .unwrap_or_default();
+            Ok((true, permits, free))
+        }
+        Some(provider::AccessMode::Acp) => {
+            let permits = desired_acp_cli_permits_dynamic();
+            let free = ACP_CLI_DISPATCH_GATE
+                .get()
+                .map(|g| {
+                    g.sync_permits(permits);
+                    g.semaphore.free_slot_actors()
+                })
+                .unwrap_or_default();
+            Ok((true, permits, free))
+        }
+        Some(mode) => match direct_wire_admission_permits(mode) {
+            Some(permits) => Ok((true, permits, Vec::new())),
+            None => Ok((false, usize::MAX, Vec::new())),
+        },
+        None => Ok((false, usize::MAX, Vec::new())),
+    }
+}
+
+fn compute_drive_admission_budget(
+    db: &rusqlite::Connection,
+    cfg_scan: &Config,
+) -> Result<(bool, usize, Vec<(i32, Option<String>)>)> {
+    let now_ms = now_unix_ms();
+    let registry = if cfg_scan.is_multi_surface() {
+        crate::fabric::FabricRegistry::open_default().ok()
+    } else {
+        None
+    };
+    compute_drive_admission_budget_with_registry(db, cfg_scan, registry.as_ref(), now_ms)
+}
+
 struct BrowserWorkersShutdownGuard;
 
 static ACTIVE_RUNNER_DRIVES: std::sync::atomic::AtomicUsize =
@@ -9274,6 +14114,68 @@ impl Drop for BrowserWorkersShutdownGuard {
     }
 }
 
+struct McpGatewayShutdownGuard {
+    root: Option<PathBuf>,
+}
+
+impl McpGatewayShutdownGuard {
+    /// Ensure a workspace MCP gateway is available for `root`.
+    /// When `shutdown_on_drop` is true (standalone CLI `run` / `run_selected`) and this
+    /// process did not already own an in-process gateway for `root` (e.g. Studio /
+    /// `personas-desktop`), arm an RAII guard that shuts down any in-process gateway
+    /// registered for `root` on exit so its port and `.agents/mcp_gateway.json` are
+    /// cleaned up. If another process owns the gateway, `shutdown_workspace_mcp_gateway`
+    /// is a safe no-op.
+    fn acquire(root: &Path, shutdown_on_drop: bool) -> Self {
+        let already_owned_in_process =
+            super::mcp_gateway::active_workspace_mcp_url(root).is_some();
+        let _ = super::mcp_gateway::ensure_workspace_mcp_gateway(root);
+        let armed_root = if shutdown_on_drop && !already_owned_in_process {
+            Some(root.to_path_buf())
+        } else {
+            None
+        };
+        Self { root: armed_root }
+    }
+}
+
+impl Drop for McpGatewayShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            super::mcp_gateway::shutdown_workspace_mcp_gateway(&root);
+        }
+    }
+}
+
+struct WorkcellShutdownGuard {
+    root: Option<PathBuf>,
+}
+
+impl WorkcellShutdownGuard {
+    fn arm(root: &Path) -> Self {
+        Self {
+            root: Some(root.to_path_buf()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.root = None;
+    }
+}
+
+impl Drop for WorkcellShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            let mut store = Store::open(&root).ok();
+            let _ = super::workcell::shutdown_active_workcells(
+                store.as_mut(),
+                &root,
+                "runner_drive_dropped",
+            );
+        }
+    }
+}
+
 /// Maximum future `wake_at_unix` horizon that a non-watch (`!watch`) run will
 /// wait out before exiting. Short timers (e.g. 15s-300s) execute cleanly;
 /// long-horizon timers (e.g. 24h) exit cleanly with a `runner_deferred_timers` notice.
@@ -9286,12 +14188,17 @@ fn min_timestamp(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
+#[derive(Clone, Debug)]
 struct EligibleWorkItem {
     actor: String,
     work: String,
     ready_for_decision: bool,
     has_pending_outbox: bool,
     urgency_tier: u8,
+    completed_turns: u64,
+    #[allow(dead_code)]
+    accepted: bool,
+    workcell_event: bool,
 }
 
 fn promote_dispatch_waiter(actor: &str, tier: u8) {
@@ -9299,6 +14206,9 @@ fn promote_dispatch_waiter(actor: &str, tier: u8) {
         gate.semaphore.promote_actor(actor, tier);
     }
     if let Some(gate) = COLAB_CLI_DISPATCH_GATE.get() {
+        gate.semaphore.promote_actor(actor, tier);
+    }
+    if let Some(gate) = ACP_CLI_DISPATCH_GATE.get() {
         gate.semaphore.promote_actor(actor, tier);
     }
 }
@@ -9316,6 +14226,9 @@ struct DriveScanData {
     eligible: Vec<EligibleWorkItem>,
     promotions: Vec<(String, u8)>,
     work_closures: std::collections::HashMap<String, Value>,
+    slot_constrained: bool,
+    desired_permits: usize,
+    free_slot_actors: Vec<(i32, Option<String>)>,
 }
 
 enum DriveScanOutcome {
@@ -9325,6 +14238,117 @@ enum DriveScanOutcome {
 
 const KV_COHORT_WAVE_TURNS: u64 = 2;
 
+fn effective_wave_size(slot_constrained: bool, decision_eligible_count: usize, permits: usize) -> u64 {
+    if slot_constrained && decision_eligible_count > permits {
+        KV_COHORT_WAVE_TURNS
+    } else {
+        1
+    }
+}
+
+fn sort_eligible_work_items(
+    eligible: &mut [EligibleWorkItem],
+    ready_since: &std::collections::HashMap<(String, String), u64>,
+    free_slot_actors: &[(i32, Option<String>)],
+    slot_constrained: bool,
+    permits: usize,
+) -> u64 {
+    let decision_eligible_count = eligible.iter().filter(|i| i.ready_for_decision).count();
+    let wave_size = effective_wave_size(slot_constrained, decision_eligible_count, permits);
+    let mut min_ready_turn_by_work: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    for item in eligible.iter() {
+        if !item.ready_for_decision || item.urgency_tier == DISPATCH_TIER_DIRECT_OPERATOR {
+            continue;
+        }
+        min_ready_turn_by_work
+            .entry(item.work.clone())
+            .and_modify(|m| {
+                if item.completed_turns < *m {
+                    *m = item.completed_turns;
+                }
+            })
+            .or_insert(item.completed_turns);
+    }
+    eligible.sort_by_key(|item| {
+        let wave = item.completed_turns / wave_size;
+        let effective_tier = if item.urgency_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
+            let ahead_of_cohort = min_ready_turn_by_work
+                .get(item.work.as_str())
+                .is_some_and(|&min_t| {
+                    wave > (min_t / wave_size)
+                        || item.completed_turns >= min_t.saturating_add(wave_size)
+                });
+            if ahead_of_cohort {
+                DISPATCH_TIER_READY
+            } else {
+                item.urgency_tier
+            }
+        } else {
+            item.urgency_tier
+        };
+        let slot_affinity_hit = wave_size > 1
+            && item.completed_turns % wave_size != 0
+            && free_slot_actors
+                .iter()
+                .any(|(_, last)| last.as_deref() == Some(item.actor.as_str()));
+        let slot_affinity_miss = u8::from(!slot_affinity_hit);
+        let ready_since_order = ready_since
+            .get(&(item.work.clone(), item.actor.clone()))
+            .copied()
+            .unwrap_or(u64::MAX);
+        (
+            effective_tier,
+            wave,
+            slot_affinity_miss,
+            item.completed_turns,
+            u8::from(!item.workcell_event),
+            ready_since_order,
+        )
+    });
+    wave_size
+}
+
+struct InFlightDecisionGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    root: PathBuf,
+    released: bool,
+}
+
+impl InFlightDecisionGuard {
+    fn new(counter: Arc<std::sync::atomic::AtomicUsize>, root: PathBuf) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            counter,
+            root,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            notify_workspace_wakeup(&self.root);
+        }
+    }
+
+    fn release_quiet(mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for InFlightDecisionGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 async fn drive(
     root: &Path,
     watch: bool,
@@ -9332,6 +14356,7 @@ async fn drive(
     actor: Option<&str>,
     from_activity: Option<&str>,
     finish: Option<&std::sync::atomic::AtomicBool>,
+    shutdown_mcp_gateway_on_exit: bool,
 ) -> Result<Value> {
     let mut store = AsyncStore::open(root).await?;
     let _lock = RunnerLock::acquire(&store.root)?;
@@ -9382,20 +14407,18 @@ async fn drive(
     }
     let mut tree = from_activity.map(super::activity_tree::Tree::new);
     let root = store.root.clone();
-    let _ = super::mcp_gateway::ensure_workspace_mcp_gateway(&root);
+    let _mcp_gateway_guard = McpGatewayShutdownGuard::acquire(&root, shutdown_mcp_gateway_on_exit);
+    let mut workcell_shutdown_guard = WorkcellShutdownGuard::arm(&root);
     let (wakeup, _wakeup_guard) = register_workspace_wakeup(root.clone());
     let (finish_tx, finish_rx) = tokio::sync::watch::channel(false);
     let mut busy = std::collections::BTreeMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut task_owners: std::collections::HashMap<tokio::task::Id, (String, String, Value)> =
         std::collections::HashMap::new();
-    let mut served: std::collections::HashMap<
-        String,
-        std::collections::HashMap<String, (u64, u64)>,
-    > = std::collections::HashMap::new();
-    let mut actor_tier1_streak: std::collections::HashMap<String, u8> =
+    let mut ready_since: std::collections::HashMap<(String, String), u64> =
         std::collections::HashMap::new();
-    let mut scheduling_order = 0u64;
+    let mut ready_since_seq = 0u64;
+    let in_flight_decisions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut observed_signal = None;
     let mut finish_requested = false;
     let mut last_checkpoint = std::time::Instant::now();
@@ -9686,8 +14709,16 @@ async fn drive(
                                 Ok(serde_json::from_value(record.body)?)
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        let mut raw_eligible: Vec<(String, String, bool, bool, i64, bool)> =
-                            Vec::new();
+                        let mut raw_eligible: Vec<(
+                            String,
+                            String,
+                            bool,
+                            bool,
+                            i64,
+                            bool,
+                            u64,
+                            bool,
+                        )> = Vec::new();
                         let mut busy_waiting_parts: Vec<(String, String, i64)> = Vec::new();
                         let mut min_cursor: Option<i64> = None;
                         let mut scan_next_wake = None::<i64>;
@@ -9821,9 +14852,9 @@ async fn drive(
                             if !shutting_down && (pending > 0 || ready) {
                                 // Earlier accepted effects can take time and deliver new events.
                                 // Recheck continuation and admission after they settle.
-                                let woken_or_resumed = ready
-                                    && (part.pending_resume.is_some()
-                                        || matches!(part.continuation, Continuation::Wait { .. }));
+                                // Only explicit pending_resume promotes to Tier 1; ordinary woken
+                                // Continuation::Wait (peer messages/timers) competes fairly at Tier 2.
+                                let has_pending_resume = ready && part.pending_resume.is_some();
                                 let max_work_seq =
                                     max_seq_by_work.get(&part.work).copied().unwrap_or(0);
                                 if part.cursor < max_work_seq {
@@ -9838,7 +14869,9 @@ async fn drive(
                                     pending == 0 && ready,
                                     pending > 0,
                                     part.cursor,
-                                    woken_or_resumed,
+                                    has_pending_resume,
+                                    part.turn,
+                                    part.accepted,
                                 ));
                             }
                         }
@@ -9848,10 +14881,16 @@ async fn drive(
                         > = std::collections::HashMap::new();
                         let mut max_broadcast_op_seq: std::collections::HashMap<String, i64> =
                             std::collections::HashMap::new();
+                        let mut max_workcell_direct_seq: std::collections::HashMap<
+                            (String, String),
+                            i64,
+                        > = std::collections::HashMap::new();
+                        let mut max_workcell_broadcast_seq: std::collections::HashMap<String, i64> =
+                            std::collections::HashMap::new();
                         if let Some(min_c) = min_cursor {
                             if let Some(w) = work_filter.as_deref() {
                                 let mut stmt = db.prepare_cached(
-                                    "SELECT target, seq FROM events
+                                    "SELECT kind, target, seq FROM events
                                      WHERE work = ?1
                                        AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed','delegated_consultation','delegated_task_completed')
                                        AND seq > ?2
@@ -9859,9 +14898,29 @@ async fn drive(
                                 )?;
                                 let mut rows = stmt.query(params![w, min_c])?;
                                 while let Some(row) = rows.next()? {
-                                    let target: String = row.get(0)?;
-                                    let seq: i64 = row.get(1)?;
-                                    if target == "*" {
+                                    let kind: String = row.get(0)?;
+                                    let target: String = row.get(1)?;
+                                    let seq: i64 = row.get(2)?;
+                                    if matches!(
+                                        kind.as_str(),
+                                        "delegated_consultation" | "delegated_task_completed"
+                                    ) {
+                                        if target == "*" {
+                                            let entry = max_workcell_broadcast_seq
+                                                .entry(w.to_owned())
+                                                .or_insert(seq);
+                                            if seq > *entry {
+                                                *entry = seq;
+                                            }
+                                        } else {
+                                            let entry = max_workcell_direct_seq
+                                                .entry((w.to_owned(), target))
+                                                .or_insert(seq);
+                                            if seq > *entry {
+                                                *entry = seq;
+                                            }
+                                        }
+                                    } else if target == "*" {
                                         let entry =
                                             max_broadcast_op_seq.entry(w.to_owned()).or_insert(seq);
                                         if seq > *entry {
@@ -9878,7 +14937,7 @@ async fn drive(
                                 }
                             } else {
                                 let mut stmt = db.prepare_cached(
-                                    "SELECT work, target, seq FROM events
+                                    "SELECT work, kind, target, seq FROM events
                                      WHERE invocation IS NULL
                                        AND kind IN ('user_message','explicit_resume','human_request_progress','requirements_amended','user_acceptance','activity_reopened','human_role_changed','delegated_consultation','delegated_task_completed')
                                        AND seq > ?1",
@@ -9886,9 +14945,29 @@ async fn drive(
                                 let mut rows = stmt.query([min_c])?;
                                 while let Some(row) = rows.next()? {
                                     let ev_work: String = row.get(0)?;
-                                    let target: String = row.get(1)?;
-                                    let seq: i64 = row.get(2)?;
-                                    if target == "*" {
+                                    let kind: String = row.get(1)?;
+                                    let target: String = row.get(2)?;
+                                    let seq: i64 = row.get(3)?;
+                                    if matches!(
+                                        kind.as_str(),
+                                        "delegated_consultation" | "delegated_task_completed"
+                                    ) {
+                                        if target == "*" {
+                                            let entry = max_workcell_broadcast_seq
+                                                .entry(ev_work)
+                                                .or_insert(seq);
+                                            if seq > *entry {
+                                                *entry = seq;
+                                            }
+                                        } else {
+                                            let entry = max_workcell_direct_seq
+                                                .entry((ev_work, target))
+                                                .or_insert(seq);
+                                            if seq > *entry {
+                                                *entry = seq;
+                                            }
+                                        }
+                                    } else if target == "*" {
                                         let entry =
                                             max_broadcast_op_seq.entry(ev_work).or_insert(seq);
                                         if seq > *entry {
@@ -9929,19 +15008,26 @@ async fn drive(
                                     ready_for_decision,
                                     has_pending_outbox,
                                     cursor,
-                                    woken_or_resumed,
+                                    has_pending_resume,
+                                    completed_turns,
+                                    accepted,
                                 )| {
                                     let has_direct_op = !max_direct_op_seq.is_empty()
                                         && max_direct_op_seq
                                             .get(&(work.clone(), actor.clone()))
                                             .is_some_and(|&s| s > cursor);
+                                    let has_broadcast_op = max_broadcast_op_seq
+                                        .get(&work)
+                                        .is_some_and(|&s| s > cursor);
+                                    let workcell_event = max_workcell_direct_seq
+                                        .get(&(work.clone(), actor.clone()))
+                                        .is_some_and(|&s| s > cursor)
+                                        || max_workcell_broadcast_seq
+                                            .get(&work)
+                                            .is_some_and(|&s| s > cursor);
                                     let urgency_tier = if has_direct_op {
                                         DISPATCH_TIER_DIRECT_OPERATOR
-                                    } else if woken_or_resumed
-                                        || max_broadcast_op_seq
-                                            .get(&work)
-                                            .is_some_and(|&s| s > cursor)
-                                    {
+                                    } else if has_pending_resume || has_broadcast_op {
                                         DISPATCH_TIER_URGENT_OR_BROADCAST
                                     } else {
                                         DISPATCH_TIER_READY
@@ -9952,10 +15038,23 @@ async fn drive(
                                         ready_for_decision,
                                         has_pending_outbox,
                                         urgency_tier,
+                                        completed_turns,
+                                        accepted,
+                                        workcell_event,
                                     }
                                 },
                             )
                             .collect();
+                        let (slot_constrained, desired_permits, free_slot_actors) = match store::head(
+                            db,
+                            "config",
+                            "runtime",
+                        )?
+                        .and_then(|rec| serde_json::from_value::<Config>(rec.body).ok())
+                        {
+                            Some(cfg_scan) => compute_drive_admission_budget(db, &cfg_scan)?,
+                            None => (false, usize::MAX, Vec::new()),
+                        };
                         let mut work_closures = std::collections::HashMap::<String, Value>::new();
                         for (_, work_id, _, _, _) in &orphan_responded {
                             if !work_closures.contains_key(work_id) {
@@ -9986,6 +15085,9 @@ async fn drive(
                             eligible,
                             promotions,
                             work_closures,
+                            slot_constrained,
+                            desired_permits,
+                            free_slot_actors,
                         }))
                     });
                     Ok((tree_in, outcome))
@@ -10028,55 +15130,38 @@ async fn drive(
                 promote_dispatch_waiter(&actor, tier);
             }
             let mut eligible = scan.eligible;
-            let mut demoted_tier1_actors: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            if !actor_tier1_streak.is_empty() {
-                let mut flags: std::collections::HashMap<&str, (bool, bool)> =
-                    std::collections::HashMap::new();
-                for item in &eligible {
-                    if actor_tier1_streak
-                        .get(item.actor.as_str())
-                        .copied()
-                        .unwrap_or(0)
-                        < 2
-                    {
-                        continue;
-                    }
-                    let entry = flags.entry(item.actor.as_str()).or_insert((false, false));
-                    if item.urgency_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
-                        entry.0 = true;
-                    } else if item.urgency_tier == DISPATCH_TIER_READY {
-                        entry.1 = true;
-                    }
-                }
-                for (actor_name, (has_t1, has_t2)) in flags {
-                    if has_t1 && has_t2 {
-                        demoted_tier1_actors.insert(actor_name.to_owned());
-                    }
+            let active_decision_keys: std::collections::HashSet<(String, String)> = eligible
+                .iter()
+                .filter(|item| item.ready_for_decision)
+                .map(|item| (item.work.clone(), item.actor.clone()))
+                .collect();
+            ready_since.retain(|k, _| active_decision_keys.contains(k));
+            for item in &eligible {
+                if item.ready_for_decision {
+                    ready_since
+                        .entry((item.work.clone(), item.actor.clone()))
+                        .or_insert_with(|| {
+                            ready_since_seq = ready_since_seq.saturating_add(1);
+                            ready_since_seq
+                        });
                 }
             }
-            // Priority-aware KV-locality wave scheduling: incoming direct operator events
-            // (Tier 0) and woken waits / broadcast operator events (Tier 1, with per-actor
-            // anti-starvation against Tier 2) run ahead of ordinary Ready turns (Tier 2),
-            // while keeping an active cohort hot in VRAM within each tier for up to
-            // KV_COHORT_WAVE_TURNS (2) consecutive turns with zero comparator allocations.
-            eligible.sort_by_key(|item| {
-                let effective_tier = if item.urgency_tier == DISPATCH_TIER_URGENT_OR_BROADCAST
-                    && demoted_tier1_actors.contains(item.actor.as_str())
-                {
-                    DISPATCH_TIER_READY + 1
-                } else {
-                    item.urgency_tier
-                };
-                let (turns, last_order) = served
-                    .get(item.actor.as_str())
-                    .and_then(|by_work| by_work.get(item.work.as_str()))
-                    .copied()
-                    .unwrap_or((0, 0));
-                let wave = turns / KV_COHORT_WAVE_TURNS;
-                let mid_wave_priority = u8::from(turns % KV_COHORT_WAVE_TURNS == 0);
-                (effective_tier, wave, mid_wave_priority, last_order)
-            });
+            let wave_size = sort_eligible_work_items(
+                &mut eligible,
+                &ready_since,
+                &scan.free_slot_actors,
+                scan.slot_constrained,
+                scan.desired_permits,
+            );
+            let mut outbox_only_items: Vec<EligibleWorkItem> = Vec::new();
+            let mut decision_items: Vec<EligibleWorkItem> = Vec::new();
+            for item in eligible {
+                if !item.ready_for_decision && item.has_pending_outbox {
+                    outbox_only_items.push(item);
+                } else if item.ready_for_decision {
+                    decision_items.push(item);
+                }
+            }
             if !shutting_down {
                 for (call_id, task_work, task_actor, snapshot_digest, has_pending) in
                     scan.orphan_responded
@@ -10117,18 +15202,22 @@ async fn drive(
                             Ok::<(), super::Error>(())
                         }
                         .await;
-                        (task_actor, task_work, prior_closure, result)
+                        (
+                            task_actor,
+                            task_work,
+                            prior_closure,
+                            result,
+                            None::<InFlightDecisionGuard>,
+                        )
                     });
                     task_owners.insert(handle.id(), owner_entry);
                 }
-                let session = owner.as_ref().map(|o| o.id.as_str());
+                // Always spawn outbox-only items immediately without consuming an LLM decision slot.
                 for EligibleWorkItem {
                     actor: task_actor,
                     work: task_work,
-                    ready_for_decision: ready,
-                    has_pending_outbox: has_pending,
-                    urgency_tier,
-                } in eligible
+                    ..
+                } in outbox_only_items
                 {
                     if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                         let _ = finish_tx.send(true);
@@ -10142,28 +15231,58 @@ async fn drive(
                         .cloned()
                         .unwrap_or(Value::Null);
                     busy.insert(task_actor.clone(), task_work.clone());
-                    match urgency_tier {
-                        DISPATCH_TIER_URGENT_OR_BROADCAST => {
-                            let streak = actor_tier1_streak
-                                .entry(task_actor.clone())
-                                .or_insert(0);
-                            *streak = streak.saturating_add(1);
+                    let owner_entry = (
+                        task_actor.clone(),
+                        task_work.clone(),
+                        prior_closure.clone(),
+                    );
+                    let root = root.clone();
+                    let handle = tasks.spawn(async move {
+                        let result = async {
+                            let mut worker_store = AsyncStore::open(&root).await?;
+                            effects_with_store(&mut worker_store, &task_actor, &task_work).await?;
+                            Ok::<(), super::Error>(())
                         }
-                        DISPATCH_TIER_READY => {
-                            actor_tier1_streak.insert(task_actor.clone(), 0);
-                        }
-                        _ => {}
+                        .await;
+                        (
+                            task_actor,
+                            task_work,
+                            prior_closure,
+                            result,
+                            None::<InFlightDecisionGuard>,
+                        )
+                    });
+                    task_owners.insert(handle.id(), owner_entry);
+                }
+                let session = owner.as_ref().map(|o| o.id.as_str());
+                for EligibleWorkItem {
+                    actor: task_actor,
+                    work: task_work,
+                    has_pending_outbox: has_pending,
+                    urgency_tier,
+                    completed_turns,
+                    ..
+                } in decision_items
+                {
+                    if finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                        let _ = finish_tx.send(true);
+                        break;
                     }
-                    scheduling_order = scheduling_order
-                        .checked_add(1)
-                        .ok_or_else(|| failure("scheduler order overflow"))?;
-                    let served_entry = served
-                        .entry(task_actor.clone())
-                        .or_default()
-                        .entry(task_work.clone())
-                        .or_insert((0, 0));
-                    served_entry.0 = served_entry.0.saturating_add(1);
-                    served_entry.1 = scheduling_order;
+                    if busy.contains_key(&task_actor) {
+                        continue;
+                    }
+                    if scan.slot_constrained
+                        && in_flight_decisions.load(std::sync::atomic::Ordering::Acquire)
+                            >= scan.desired_permits
+                    {
+                        break;
+                    }
+                    ready_since.remove(&(task_work.clone(), task_actor.clone()));
+                    let prior_closure = work_closures
+                        .get(&task_work)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    busy.insert(task_actor.clone(), task_work.clone());
                     let owner_entry = (
                         task_actor.clone(),
                         task_work.clone(),
@@ -10172,30 +15291,38 @@ async fn drive(
                     let root = root.clone();
                     let session = session.map(str::to_owned);
                     let task_shutdown_rx = finish_rx.clone();
+                    let item_wave = completed_turns / wave_size;
+                    let mut decision_guard = Some(InFlightDecisionGuard::new(
+                        Arc::clone(&in_flight_decisions),
+                        root.clone(),
+                    ));
                     let handle = tasks.spawn(async move {
                         let result = async {
                             let mut worker_store = AsyncStore::open(&root).await?;
-                            let queued_external = if ready {
-                                decision(
-                                    &mut worker_store,
-                                    &task_work,
-                                    &task_actor,
-                                    session.as_deref(),
-                                    Some(task_shutdown_rx),
-                                    urgency_tier,
-                                )
-                                .await?
-                            } else {
-                                false
-                            };
+                            let queued_external = decision(
+                                &mut worker_store,
+                                &task_work,
+                                &task_actor,
+                                session.as_deref(),
+                                Some(task_shutdown_rx),
+                                urgency_tier,
+                                item_wave,
+                                completed_turns,
+                            )
+                            .await?;
                             if has_pending || queued_external {
+                                // Free LLM decision admission immediately before running external
+                                // effects so drive() dispatches the next fairest/slot-affine actor.
+                                if let Some(mut g) = decision_guard.take() {
+                                    g.release();
+                                }
                                 effects_with_store(&mut worker_store, &task_actor, &task_work)
                                     .await?;
                             }
                             Ok::<(), super::Error>(())
                         }
                         .await;
-                        (task_actor, task_work, prior_closure, result)
+                        (task_actor, task_work, prior_closure, result, decision_guard)
                     });
                     task_owners.insert(handle.id(), owner_entry);
                 }
@@ -10210,6 +15337,7 @@ async fn drive(
                 let _ = finish_tx.send(true);
             }
             last_data_version = Some(version);
+            let active_workcells = super::workcell::has_active_in_process_workcells(&root);
             let non_watch_wait_wake = min_timestamp(scan_retry_wake, scan_short_timer_wake);
             if tasks.is_empty()
                 && pending_leftover_cleanups.is_empty()
@@ -10217,6 +15345,7 @@ async fn drive(
                 && !shutting_down
                 && !finish_now
                 && !watch
+                && !active_workcells
                 && non_watch_wait_wake.is_none()
             {
                 match store.run(|s| data_version(&s.db)).await {
@@ -10237,7 +15366,7 @@ async fn drive(
             if tasks.is_empty()
                 && pending_leftover_cleanups.is_empty()
                 && ((draining && !watch)
-                    || (!watch && non_watch_wait_wake.is_none())
+                    || (!watch && non_watch_wait_wake.is_none() && !active_workcells)
                     || shutting_down)
             {
                 if !watch && !shutting_down && !draining {
@@ -10284,6 +15413,8 @@ async fn drive(
                     let poll_now = now();
                     if poll_now < prev_poll_unix
                         || !next_wake.is_none_or(|t| poll_now < t)
+                        || (active_workcells
+                            && !super::workcell::has_active_in_process_workcells(&root))
                         || finish
                             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
                         || crate::process_control::signal().is_some()
@@ -10310,12 +15441,16 @@ async fn drive(
             }
         }
         tokio::select! {
+            biased;
             Some(joined)=tasks.join_next_with_id(),if !tasks.is_empty()=>{
                 last_data_version = None;
                 let failed: Option<(String, String, Value, String, bool)> = match joined {
-                    Ok((id, (actor, work, prior_closure, result))) => {
+                    Ok((id, (actor, work, prior_closure, result, decision_guard))) => {
                         task_owners.remove(&id);
                         busy.remove(&actor);
+                        if let Some(guard) = decision_guard {
+                            guard.release_quiet();
+                        }
                         match result {
                             Ok(()) => None,
                             Err(e) => {
@@ -10448,10 +15583,2455 @@ async fn drive(
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{},
         }
     }
+    workcell_shutdown_guard.disarm();
+    let shutdown_reason = if let Some(sig) = observed_signal.or_else(crate::process_control::signal)
+    {
+        format!("signal:{sig}")
+    } else if finish_requested
+        || finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
+        "finish_requested".to_owned()
+    } else {
+        "runner_exit".to_owned()
+    };
+    let root_for_shutdown = root.clone();
+    let reason_for_shutdown = shutdown_reason.clone();
+    let shutdown_count = store
+        .retry_busy_write(move |s| {
+            Ok(super::workcell::shutdown_active_workcells(
+                Some(s),
+                &root_for_shutdown,
+                &reason_for_shutdown,
+            ))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            super::workcell::shutdown_active_workcells(None, &root, &shutdown_reason)
+        });
+    if shutdown_count > 0 {
+        emit_runner_jsonl(json!({
+            "event": "workcells_shutdown_on_exit",
+            "count": shutdown_count,
+            "reason": shutdown_reason,
+        }));
+    }
     store
         .run(|s| {
             let _ = s.checkpoint_truncate();
             s.status()
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diag_with_resets(
+        resets_at_unix: Option<u64>,
+        resets_in_seconds: Option<u64>,
+    ) -> provider::HttpErrorDiagnostic {
+        provider::HttpErrorDiagnostic {
+            body_bytes_observed: 64,
+            body_sha256: "0".repeat(64),
+            body_complete: true,
+            json_observed: true,
+            error_type: Some("insufficient_quota"),
+            error_code: Some("insufficient_quota"),
+            unsupported_parameter: None,
+            message: Some("The usage limit has been reached".to_owned()),
+            message_redacted: false,
+            resets_at_unix,
+            resets_in_seconds,
+            retry_after_ms: None,
+            retry_delay_secs: None,
+        }
+    }
+
+    #[test]
+    fn clock_skewed_past_resets_at_falls_back_to_resets_in_seconds() {
+        let now_u64 = 1_766_670_000u64;
+
+        // Clock-skewed past resets_at_unix must NOT shadow a valid resets_in_seconds.
+        let past_with_duration = diag_with_resets(Some(now_u64 - 300), Some(3_600));
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&past_with_duration), None, None, now_u64),
+            Some(now_u64 + 3_600)
+        );
+
+        // Equal-to-now resets_at_unix also falls back to resets_in_seconds.
+        let equal_with_duration = diag_with_resets(Some(now_u64), Some(900));
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&equal_with_duration), None, None, now_u64),
+            Some(now_u64 + 900)
+        );
+
+        // Future resets_at_unix takes precedence over resets_in_seconds.
+        let future_with_duration = diag_with_resets(Some(now_u64 + 7_200), Some(3_600));
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&future_with_duration), None, None, now_u64),
+            Some(now_u64 + 7_200)
+        );
+
+        // Clock-skewed past resets_at_unix without resets_in_seconds falls back to rate_limit headers.
+        let past_only = diag_with_resets(Some(now_u64 - 60), None);
+        let rate_limit = provider::RateLimitDiagnostic {
+            retry_after_seconds: Some(120),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&past_only), None, Some(&rate_limit), now_u64),
+            Some(now_u64 + 120)
+        );
+
+        // Clock-skewed past resets_at_unix with zero resets_in_seconds returns None.
+        let past_zero = diag_with_resets(Some(now_u64 - 60), Some(0));
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&past_zero), None, None, now_u64),
+            None
+        );
+    }
+
+    #[test]
+    fn wave_fairness_and_slot_affinity_10_personas_on_2_slots_across_44_turns() {
+        const PERSONAS: usize = 10;
+        const SLOTS: usize = 2;
+        const TOTAL_TURNS: usize = 44;
+
+        let work = "w1".to_owned();
+        let mut turns = vec![0u64; PERSONAS];
+        let mut ready_since: std::collections::HashMap<(String, String), u64> =
+            std::collections::HashMap::new();
+        let mut seq = 0u64;
+        for i in 0..PERSONAS {
+            seq += 1;
+            ready_since.insert((work.clone(), format!("p{i}")), seq);
+        }
+
+        // Simulate 2 VRAM slots tracking last_actor and 1-turn-at-a-time completions.
+        let mut slot_last_actor: [Option<String>; SLOTS] = [None, None];
+        let mut slot_busy: [Option<usize>; SLOTS] = [None, None];
+        let mut mid_wave_slot_hits = 0usize;
+        let mut mid_wave_total = 0usize;
+        let mut completed = 0usize;
+        let mut next_finish_slot = 0usize;
+
+        while completed < TOTAL_TURNS {
+            // Fill any currently free slots using the production fair-wave comparator.
+            loop {
+                let Some(free_slot_idx) = slot_busy.iter().position(Option::is_none) else {
+                    break;
+                };
+                if completed + slot_busy.iter().filter(|s| s.is_some()).count() >= TOTAL_TURNS {
+                    break;
+                }
+                let mut eligible: Vec<EligibleWorkItem> = (0..PERSONAS)
+                    .filter(|i| !slot_busy.contains(&Some(*i)))
+                    .map(|i| {
+                        let actor = format!("p{i}");
+                        // Inject realistic woken waits (Tier 2), workcell events on p0/p1,
+                        // and even a broadcast Tier 1 event on p0 when it is ahead so the
+                        // test proves Tier-1 clamping prevents starvation!
+                        let urgency_tier = if i == 0 && turns[i] >= 2 {
+                            DISPATCH_TIER_URGENT_OR_BROADCAST
+                        } else {
+                            DISPATCH_TIER_READY
+                        };
+                        EligibleWorkItem {
+                            actor,
+                            work: work.clone(),
+                            ready_for_decision: true,
+                            has_pending_outbox: false,
+                            urgency_tier,
+                            completed_turns: turns[i],
+                            accepted: turns[i] >= 2,
+                            workcell_event: i < 2,
+                        }
+                    })
+                    .collect();
+
+                let free_slot_actors: Vec<(i32, Option<String>)> = slot_busy
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, occ)| {
+                        occ.is_none()
+                            .then(|| (idx as i32, slot_last_actor[idx].clone()))
+                    })
+                    .collect();
+
+                let wave_size = sort_eligible_work_items(
+                    &mut eligible,
+                    &ready_since,
+                    &free_slot_actors,
+                    true,
+                    SLOTS,
+                );
+                assert_eq!(wave_size, KV_COHORT_WAVE_TURNS);
+
+                let chosen = &eligible[0];
+                let idx: usize = chosen.actor[1..].parse().unwrap();
+                ready_since.remove(&(work.clone(), chosen.actor.clone()));
+
+                // Assign preferred matching free slot if available, else the first free slot.
+                let assigned_slot = free_slot_actors
+                    .iter()
+                    .find(|(_, last)| last.as_deref() == Some(chosen.actor.as_str()))
+                    .map(|(s, _)| *s as usize)
+                    .unwrap_or(free_slot_idx);
+
+                if turns[idx] % KV_COHORT_WAVE_TURNS != 0 {
+                    mid_wave_total += 1;
+                    if slot_last_actor[assigned_slot].as_deref() == Some(chosen.actor.as_str()) {
+                        mid_wave_slot_hits += 1;
+                    }
+                }
+                slot_busy[assigned_slot] = Some(idx);
+            }
+
+            // Complete one in-flight slot (alternating slots to simulate 2 concurrent workers).
+            let finish_slot = if slot_busy[next_finish_slot].is_some() {
+                next_finish_slot
+            } else {
+                slot_busy.iter().position(Option::is_some).unwrap()
+            };
+            next_finish_slot = (finish_slot + 1) % SLOTS;
+
+            let actor_idx = slot_busy[finish_slot].take().unwrap();
+            turns[actor_idx] += 1;
+            completed += 1;
+            let actor_name = format!("p{actor_idx}");
+            slot_last_actor[finish_slot] = Some(actor_name.clone());
+            seq += 1;
+            ready_since.insert((work.clone(), actor_name), seq);
+
+            let min_t = *turns.iter().min().unwrap();
+            let max_t = *turns.iter().max().unwrap();
+            assert!(
+                max_t - min_t <= 2,
+                "turn skew exceeded 2 at turn {completed}: min={min_t}, max={max_t}, turns={turns:?}"
+            );
+            if completed == 20 {
+                assert!(
+                    turns.iter().all(|&t| t == 2),
+                    "all 10 personas must finish Wave 0 (turn 2) by turn 20: {turns:?}"
+                );
+            }
+            if completed == 40 {
+                assert!(
+                    turns.iter().all(|&t| t == 4),
+                    "all 10 personas must finish Wave 1 (turn 4) by turn 40: {turns:?}"
+                );
+            }
+        }
+
+        assert_eq!(turns.iter().sum::<u64>(), TOTAL_TURNS as u64);
+        assert_eq!(
+            mid_wave_slot_hits, mid_wave_total,
+            "every Turn 2 of a 2-turn KV wave must reuse its warm VRAM slot"
+        );
+        assert!(mid_wave_total >= 20);
+    }
+
+    #[tokio::test]
+    async fn priority_semaphore_slot_affinity_and_resize() {
+        let sem = Arc::new(PrioritySemaphore::new(2));
+
+        let p0 = sem.acquire_fair(DISPATCH_TIER_READY, 0, 0, Some("p0")).await;
+        let p1 = sem.acquire_fair(DISPATCH_TIER_READY, 0, 0, Some("p1")).await;
+        assert_eq!(p0.slot_id(), 0);
+        assert_eq!(p1.slot_id(), 1);
+        assert!(sem.free_slot_actors().is_empty());
+
+        // Dropping p0 returns slot 0 and records slot_last_actor[0] = Some("p0").
+        drop(p0);
+        assert_eq!(sem.free_slot_actors(), vec![(0, Some("p0".to_owned()))]);
+
+        // Re-acquiring for p0 immediately reuses slot 0.
+        let p0_turn2 = sem.acquire_fair(DISPATCH_TIER_READY, 0, 1, Some("p0")).await;
+        assert_eq!(p0_turn2.slot_id(), 0);
+
+        // Queue three waiters on saturated 2-slot semaphore:
+        // - p2: wave 1, turn 2
+        // - p3: wave 0, turn 0
+        // - p0: wave 0, turn 1 (matches slot 0 when p0_turn2 drops!)
+        let s_p2 = Arc::clone(&sem);
+        let h_p2 = tokio::spawn(async move {
+            let g = s_p2
+                .acquire_fair(DISPATCH_TIER_READY, 1, 2, Some("p2"))
+                .await;
+            g.slot_id()
+        });
+        let s_p3 = Arc::clone(&sem);
+        let h_p3 = tokio::spawn(async move {
+            let g = s_p3
+                .acquire_fair(DISPATCH_TIER_READY, 0, 0, Some("p3"))
+                .await;
+            g.slot_id()
+        });
+        let (p0_tx, p0_rx) = tokio::sync::oneshot::channel();
+        let release_p0 = Arc::new(tokio::sync::Notify::new());
+        let release_p0_task = Arc::clone(&release_p0);
+        let s_p0 = Arc::clone(&sem);
+        let h_p0 = tokio::spawn(async move {
+            let g = s_p0
+                .acquire_fair(DISPATCH_TIER_READY, 0, 1, Some("p0"))
+                .await;
+            let slot = g.slot_id();
+            let _ = p0_tx.send(slot);
+            release_p0_task.notified().await;
+            slot
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sem.waiter_count() < 3 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for 3 semaphore waiters to register (observed {})",
+                sem.waiter_count()
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Release slot 0 (whose last_actor is p0): wave 0 + slot affinity selects p0 first!
+        drop(p0_turn2);
+        let got_p0 = p0_rx.await.unwrap();
+        assert_eq!(got_p0, 0);
+
+        // Dynamic resize up to 3 exposes slot 2 while slots 0 and 1 are held,
+        // waking remaining wave 0 waiter (p3) into slot 2, then p2 after p3 finishes.
+        sem.resize(3);
+        let got_p3 = h_p3.await.unwrap();
+        assert_eq!(got_p3, 2);
+        let got_p2 = h_p2.await.unwrap();
+        assert_eq!(got_p2, 2);
+        release_p0.notify_one();
+        let _ = h_p0.await.unwrap();
+        drop(p1);
+
+        // Dynamic resize down to 1 leaves only slot 0 free.
+        sem.resize(1);
+        let free_after_shrink = sem.free_slot_actors();
+        assert_eq!(free_after_shrink.len(), 1);
+        assert_eq!(free_after_shrink[0].0, 0);
+    }
+
+    #[test]
+    fn reject_tx_emits_peer_paused_event_on_auto_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-personas-peer-paused-test-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::create(&dir, |db| {
+            let work = Work {
+                id: "w1".into(),
+                kind: ActivityKind::Task,
+                original_need: "test need".into(),
+                from_edition: None,
+                materials: Vec::new(),
+                requester: "operator".into(),
+                phase: "open".into(),
+                last_dissolution: None,
+                amendments: Vec::new(),
+            };
+            store::write(db, "work", "w1", 0, &work, None)?;
+            let persona = Persona {
+                id: "p1".into(),
+                label: "P1".into(),
+                seed: "seed".into(),
+                seed_author: "operator".into(),
+                origin: PersonaOrigin::FreshSeed,
+                model: None,
+                epoch: 0,
+                lifecycle: "pending".into(),
+                provider: provider::DirectSettings::acp("opencode", "default"),
+            };
+            store::write(db, "persona", "p1", 0, &persona, None)?;
+            let part = Participation {
+                persona: "p1".into(),
+                work: "w1".into(),
+                accepted: true,
+                declined: false,
+                departure: None,
+                closed_by_activity: None,
+                continuation: Continuation::Ready {
+                    purpose: "test".into(),
+                },
+                peer_request_cursors: Default::default(),
+                peer_publication_bases: Default::default(),
+                pending_resume: None,
+                cursor: 0,
+                turn: 0,
+                context: Vec::new(),
+                tools: Vec::new(),
+                last_judgment: None,
+                last_evaluation: None,
+                appraisal_use: None,
+            };
+            store::write(db, "participation", "w1/p1", 0, &part, None)?;
+            Ok(())
+        })
+        .expect("create temp store");
+
+        let mut last_outcome = None;
+        for idx in 0..MAX_SAME_REASON_REJECTION_STREAK {
+            let call_id = format!("call-rej-{idx}");
+            let snap: Snapshot = serde_json::from_value(json!({
+                "contract_object": "0".repeat(64),
+                "invocation": call_id,
+                "persona_revision": 1,
+                "participation_revision": 1,
+                "work": "w1",
+                "actor": "p1",
+                "epoch": 0,
+                "model": null,
+                "cursor": 0,
+                "data": {},
+                "supplied_references": [],
+                "tool_names": [],
+                "image_blobs": []
+            }))
+            .expect("valid snapshot");
+            let outcome = store
+                .transaction(|db| {
+                    let snap_digest = store::put(db, &snap)?;
+                    let resp_digest = store::put(db, &json!({"bad": true}))?;
+                    db.execute(
+                        "INSERT INTO invocations VALUES(?1,'w1','p1','responded',?2,?3,NULL,?4,?4)",
+                        params![&snap.invocation, snap_digest, resp_digest, now()],
+                    )?;
+                    reject_tx(db, &snap, "schema validation failed on decision body")
+                })
+                .expect("reject_tx succeeds")
+                .expect("outcome returned");
+            last_outcome = Some(outcome);
+        }
+
+        let final_outcome = last_outcome.unwrap();
+        assert!(final_outcome.auto_paused);
+        assert!(final_outcome.pause_applied);
+
+        let (target, invocation, body_bytes): (String, Option<String>, Vec<u8>) = store
+            .db
+            .query_row(
+                "SELECT e.target, e.invocation, o.bytes
+                 FROM events e JOIN objects o ON o.digest = e.digest
+                 WHERE e.work = 'w1' AND e.actor = 'runtime' AND e.kind = 'peer_paused'
+                 ORDER BY e.seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("peer_paused event must be emitted");
+        assert_eq!(target, "*");
+        assert!(invocation.is_none(), "peer_paused must have invocation = None");
+        let body: Value = serde_json::from_slice(&body_bytes).expect("valid JSON");
+        assert_eq!(body["persona"], "p1");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Auto-paused")),
+            "unexpected peer_paused reason: {body}"
+        );
+        assert!(store::is_room_coordination_kind("peer_paused"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_validate_route_exclusivity_and_route_acp_roundtrip() {
+        let cfg = Config {
+            working_directory: PathBuf::from("/tmp/workspace"),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: Some(WorkspaceAcpConfig {
+                agent: Some("opencode".to_owned()),
+                model: Some("default".to_owned()),
+            }),
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: false,
+            provider_bindings: std::collections::BTreeMap::new(),
+        };
+        assert!(cfg.validate_route_exclusivity().is_ok());
+
+        let serialized = serde_json::to_value(&cfg).expect("serialize Config");
+        let roundtripped: Config = serde_json::from_value(serialized).expect("deserialize Config");
+        assert_eq!(roundtripped.acp_cli, cfg.acp_cli);
+        assert!(roundtripped.validate_route_exclusivity().is_ok());
+
+        match crate::neural::connection::route_from_config(&roundtripped) {
+            Some(crate::neural::connection::Route::Acp { agent, model }) => {
+                assert_eq!(agent.as_deref(), Some("opencode"));
+                assert_eq!(model.as_deref(), Some("default"));
+            }
+            other => panic!("expected Route::Acp, got {other:?}"),
+        }
+
+        let mut conflicting = roundtripped;
+        conflicting.platform_key_file = Some(PathBuf::from("/tmp/openai.key"));
+        assert!(
+            conflicting.validate_route_exclusivity().is_err(),
+            "acp_cli + platform_key_file must violate route exclusivity"
+        );
+    }
+
+    #[test]
+    fn config_multi_surface_bindings_and_confidential_fence() {
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "local".to_owned(),
+            WorkspaceProviderBinding::LocalLlm(crate::local_llm::WorkspaceLocalLlmConfig {
+                endpoint_base: "http://127.0.0.1:18080/v1".to_owned(),
+                hf_repo: None,
+                hf_file: None,
+            }),
+        );
+        bindings.insert(
+            "openai".to_owned(),
+            WorkspaceProviderBinding::PlatformKeyFile {
+                path: PathBuf::from("/tmp/openai.key"),
+            },
+        );
+        bindings.insert(
+            "acp_auto".to_owned(),
+            WorkspaceProviderBinding::AcpCli(WorkspaceAcpConfig {
+                agent: Some("auto".to_owned()),
+                model: Some("default".to_owned()),
+            }),
+        );
+
+        let mut cfg = Config {
+            working_directory: PathBuf::from("/tmp/workspace"),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+        assert!(cfg.validate_route_exclusivity().is_ok());
+
+        let serialized = serde_json::to_value(&cfg).expect("serialize multi-surface Config");
+        let roundtripped: Config =
+            serde_json::from_value(serialized).expect("deserialize multi-surface Config");
+        assert!(roundtripped.elastic_pool_routing);
+        assert_eq!(roundtripped.provider_bindings, cfg.provider_bindings);
+
+        // Confidential workspace MUST forbid ConsumerPlan (AcpCli / Codex) bindings.
+        cfg.confidential_workspace = true;
+        assert!(cfg.validate_route_exclusivity().is_err());
+
+        // Removing AcpCli leaves SelfHostedPrivate + PaidApiZeroRetention -> valid!
+        cfg.provider_bindings.remove("acp_auto");
+        assert!(cfg.validate_route_exclusivity().is_ok());
+
+        // Adding Codex under confidential_workspace MUST also be rejected.
+        cfg.provider_bindings.insert(
+            "codex".to_owned(),
+            WorkspaceProviderBinding::Codex(AuthRoute {
+                codex_executable: PathBuf::from("/usr/bin/codex"),
+                host_home: PathBuf::from("/tmp/home"),
+                codex_home: PathBuf::from("/tmp/home/.codex"),
+            }),
+        );
+        assert!(cfg.validate_route_exclusivity().is_err());
+    }
+
+    #[test]
+    fn quota_reset_honors_retry_after_ms_and_retry_delay_secs_and_live_obs() {
+        let now_u64 = 1_766_670_000u64;
+
+        let mut d_delay = diag_with_resets(None, None);
+        d_delay.retry_delay_secs = Some(45);
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&d_delay), None, None, now_u64),
+            Some(now_u64 + 45)
+        );
+
+        let mut d_ms = diag_with_resets(None, None);
+        d_ms.retry_after_ms = Some(2_500);
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(Some(&d_ms), None, None, now_u64),
+            Some(now_u64 + 3)
+        );
+
+        let rl_ms = provider::RateLimitDiagnostic {
+            retry_after_ms: Some("1201".to_owned()),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(None, None, Some(&rl_ms), now_u64),
+            Some(now_u64 + 2)
+        );
+
+        let rl_rich = provider::RateLimitDiagnostic {
+            limit_input_tokens: Some("100000".to_owned()),
+            remaining_input_tokens: Some("25000".to_owned()),
+            limit_output_tokens: Some("20000".to_owned()),
+            remaining_output_tokens: Some("10000".to_owned()),
+            used_percent_primary: Some(85.0),
+            reset_primary_secs: Some(300),
+            server_clock_skew_secs: Some(-4),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        let obs = build_live_quota_observation(
+            Some(200),
+            Some(&rl_rich),
+            None,
+            None,
+            420,
+            false,
+            None,
+            now_u64,
+        );
+        // Primary used 85% => 0.15 headroom (smaller than 0.25 input & 0.50 output).
+        assert!((obs.headroom.unwrap() - 0.15).abs() < 1e-6);
+        assert_eq!(obs.reset_at_unix, Some(now_u64 + 300));
+        assert_eq!(obs.server_clock_skew_secs, Some(-4));
+        assert_eq!(obs.latency_ms, Some(420.0));
+    }
+
+    fn test_acp_provider_attempt_error(
+        http_status: Option<u16>,
+        progress: Value,
+    ) -> provider::ProviderError {
+        let audit = provider::RequestAudit {
+            invocation_id: "inv-acp-test".to_owned(),
+            prompt_sha256: "0".repeat(64),
+            prompt_bytes: 128,
+            reusable_prefix_bytes: None,
+            stable_user_prefix_bytes: None,
+            user_checkpoint_boundaries: Vec::new(),
+            prompt_cache_key: None,
+            preferred_slot_id: None,
+            input_history: None,
+            schema_sha256: "1".repeat(64),
+            schema_bytes: 64,
+            instructions_sha256: "2".repeat(64),
+            request_sha256: "3".repeat(64),
+            request_bytes: 256,
+            configuration_sha256: "4".repeat(64),
+            transport_profile: provider::AccessMode::Acp.profile().to_owned(),
+            max_output_tokens: None,
+            temperature: None,
+            presence_penalty: None,
+            wire_reasoning_effort: None,
+            enable_thinking: None,
+            server_reasoning_budget: None,
+            account_sha256: None,
+            image_inputs: Vec::new(),
+        };
+        let receipt = provider::AttemptReceipt {
+            audit,
+            intake_expires_at_unix: None,
+            intake_prelaunch_checked_at_unix: None,
+            dispatch_may_have_begun: false,
+            http_status,
+            http_diagnostic: None,
+            rate_limit: None,
+            network_diagnostic: None,
+            stream_bytes_observed: 0,
+            stream_eof: false,
+            event_count: 0,
+            response_completed: false,
+            reported_terminal_status: None,
+            stream_diagnostic: None,
+            stream_error_diagnostic: None,
+            stream_progress: Some(progress),
+            response_id: None,
+            response_id_sha256: None,
+            private_output_items: None,
+            web_search: None,
+            reported_effort: None,
+            previous_reported_effort: None,
+            requested_model: Some("default".to_owned()),
+            reported_model: None,
+            usage: provider::Usage::default(),
+            elapsed_ms: 50,
+            remote_stop_confirmed: false,
+            remote_effects_and_charges_may_remain: false,
+            colab_runtime: None,
+            observed_id_slot: None,
+        };
+        provider::ProviderError::Attempt {
+            failure: provider::Failure::HttpStatus,
+            receipt: Box::new(receipt),
+        }
+    }
+
+    #[test]
+    fn local_acp_concurrency_pacing_429_does_not_emit_quota_exhausted_friction() {
+        use super::super::homeostasis::FrictionKind;
+
+        let pacing_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "antigravity", "status": "concurrency_full", "active": 2, "max": 2 },
+                    { "agent": "opencode", "status": "launch_spacing_wait", "wait_ms": 1500 }
+                ]
+            }),
+        );
+        assert_eq!(provider_failure_friction_kind(&pacing_err), None);
+
+        let degraded_overflow_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "antigravity", "status": "concurrency_full", "active": 2, "max": 2 },
+                    { "agent": "opencode", "status": "skipped_degraded_overflow" }
+                ]
+            }),
+        );
+        assert_eq!(provider_failure_friction_kind(&degraded_overflow_err), None);
+
+        let timeout_busy_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "antigravity", "status": "concurrency_full", "active": 2, "max": 2 },
+                    { "agent": "opencode", "status": "timeout", "detail": "ACP prompt timed out" }
+                ]
+            }),
+        );
+        assert_eq!(
+            provider_failure_friction_kind(&timeout_busy_err),
+            Some(FrictionKind::TransportError)
+        );
+
+        let cooldown_denied_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "attempts": [
+                    {
+                        "agent": "gemini_cli",
+                        "status": "lease_denied",
+                        "detail": "surface 'gemini_cli' in cooldown until 1766700600: rate_limited"
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            provider_failure_friction_kind(&cooldown_denied_err),
+            Some(FrictionKind::QuotaExhausted)
+        );
+
+        let real_429_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "attempts": [
+                    { "agent": "gemini_cli", "status": "rate_limited", "http_status": 429 }
+                ]
+            }),
+        );
+        assert_eq!(
+            provider_failure_friction_kind(&real_429_err),
+            Some(FrictionKind::QuotaExhausted)
+        );
+    }
+
+    fn test_api_key_direct_settings(
+        mode: provider::AccessMode,
+        model: &str,
+        key_env: &str,
+        account_env: &str,
+    ) -> provider::DirectSettings {
+        provider::DirectSettings {
+            mode,
+            model: model.to_owned(),
+            effort: "default".to_owned(),
+            max_output_tokens: (mode == provider::AccessMode::AnthropicApiKey).then_some(8192),
+            endpoint_url: None,
+            custom_headers: Default::default(),
+            acp_agent: None,
+            credentials: provider::CredentialReference::ApiKey {
+                key_env: provider::SecretReference {
+                    env: key_env.to_owned(),
+                },
+                account_env: provider::SecretReference {
+                    env: account_env.to_owned(),
+                },
+            },
+            evidence: provider::CapabilityEvidence {
+                mode,
+                model: model.to_owned(),
+                efforts: Default::default(),
+                account_env: provider::AccountBindingReference::Environment(
+                    provider::SecretReference {
+                        env: account_env.to_owned(),
+                    },
+                ),
+                account_sha256: "a".repeat(64),
+                transport_profile: mode.profile().to_owned(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        }
+    }
+
+    fn test_codex_direct_settings() -> provider::DirectSettings {
+        provider::DirectSettings {
+            mode: provider::AccessMode::ChatgptOAuth,
+            model: "gpt-5.4".to_owned(),
+            effort: "medium".to_owned(),
+            max_output_tokens: None,
+            endpoint_url: None,
+            custom_headers: Default::default(),
+            acp_agent: None,
+            credentials: provider::CredentialReference::EphemeralAuthOnly {
+                grant: provider::OAuthGrant::TraditionalChatgpt,
+                expires_at_unix: 1_900_000_000,
+            },
+            evidence: provider::CapabilityEvidence {
+                mode: provider::AccessMode::ChatgptOAuth,
+                model: "gpt-5.4".to_owned(),
+                efforts: Default::default(),
+                account_env: provider::AccountBindingReference::EphemeralAuthOnly {
+                    ephemeral_auth_only: true,
+                },
+                account_sha256: "b".repeat(64),
+                transport_profile: provider::AccessMode::ChatgptOAuth.profile().to_owned(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        }
+    }
+
+    fn disable_acp_surfaces_in_registry(registry: &crate::fabric::FabricRegistry) {
+        for slug in [
+            "opencode",
+            "antigravity",
+            "gemini_cli",
+            "claude_subscription",
+            "codex_acp",
+        ] {
+            let _ = registry.set_surface_enabled(slug, false);
+        }
+    }
+
+    fn seed_test_pool_with_headroom(
+        registry: &crate::fabric::FabricRegistry,
+        kind: crate::fabric::PoolSurfaceKind,
+        account_key: &str,
+        endpoint: Option<&str>,
+        headroom: f64,
+        now_unix: u64,
+    ) -> crate::fabric::QuotaPoolId {
+        let pool_id =
+            crate::fabric::QuotaPoolId::new(kind.vendor_slug(), kind.surface_slug(), account_key);
+        let pool = crate::fabric::EnrolledPool {
+            pool_id: pool_id.clone(),
+            vendor: kind.vendor_slug().to_owned(),
+            surface: kind.surface_slug().to_owned(),
+            role: crate::fabric::ConstitutionalRole::DirectWire,
+            label: format!("Test {}", kind.surface_slug()),
+            account_hint: account_key.to_owned(),
+            endpoint: endpoint.map(ToOwned::to_owned),
+            default_model: None,
+            plan_slug: Some(kind.privacy_tier().as_str().to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: now_unix,
+        };
+        registry.upsert_pool(&pool).expect("upsert test pool");
+        let win = crate::fabric::QuotaWindow {
+            pool_id: pool_id.clone(),
+            window_name: kind.surface_slug().to_owned(),
+            headroom,
+            remaining_units: None,
+            total_units: None,
+            reset_at_unix: None,
+            server_clock_skew_secs: 0,
+            health: crate::fabric::PoolHealthState::Healthy,
+            queue_depth: 0,
+            ewma_latency_ms: 500.0,
+            marginal_usd: 0.0,
+            updated_unix: now_unix,
+        };
+        registry
+            .upsert_quota_window(&win)
+            .expect("upsert test quota window");
+        pool_id
+    }
+
+    #[test]
+    fn elastic_routing_max_subscription_value_order_and_proactive_reclaim() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        disable_acp_surfaces_in_registry(&registry);
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+
+        let now_ms = 1_766_700_000_000u64;
+        let now_unix = now_ms / 1000;
+
+        let local_ep = "http://127.0.0.1:18080/v1";
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            "local1",
+            Some(local_ep),
+            0.0,
+            now_unix,
+        );
+        let codex_pool = seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            "codex1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            1.0,
+            now_unix,
+        );
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "codex".to_owned(),
+            WorkspaceProviderBinding::Codex(AuthRoute {
+                codex_executable: PathBuf::from("/usr/bin/codex"),
+                host_home: PathBuf::from("/tmp/home"),
+                codex_home: PathBuf::from("/tmp/home/.codex"),
+            }),
+        );
+        bindings.insert(
+            "openai_env".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::PlatformApiKey,
+                env: "AI_PERSONAS_TEST_OPENAI_KEY".to_owned(),
+                model: None,
+            },
+        );
+
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: Some(crate::local_llm::WorkspaceLocalLlmConfig {
+                endpoint_base: local_ep.to_owned(),
+                hf_repo: None,
+                hf_file: None,
+            }),
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+
+        // 1. Stressed LocalLlm spills to ConsumerPlan (Codex) BEFORE PaidAPI (openai_env).
+        let current_local =
+            provider::DirectSettings::local_llm(local_ep, "qwen2.5:7b", "default")
+                .expect("local settings");
+        let spill =
+            select_elastic_rebind_candidates_with_registry(&registry, &cfg, &current_local, now_ms);
+        let spill_keys: Vec<&str> = spill.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(spill_keys, vec!["codex", "openai_env"]);
+
+        // 2. Persona on PaidAPI proactively reclaims back to ConsumerPlan when spacing_wait_ms == 0.
+        let current_paid = test_api_key_direct_settings(
+            provider::AccessMode::PlatformApiKey,
+            "gpt-5.4",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+        );
+        let reclaim_sub =
+            select_elastic_rebind_candidates_with_registry(&registry, &cfg, &current_paid, now_ms);
+        let reclaim_sub_keys: Vec<&str> = reclaim_sub.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(reclaim_sub_keys, vec!["codex"]);
+
+        // 3. When LocalLlm recovers, PaidAPI reclaims to primary LocalLlm FIRST, then Codex;
+        //    Codex reclaims strictly to primary LocalLlm (never PaidAPI).
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            "local1",
+            Some(local_ep),
+            1.0,
+            now_unix,
+        );
+        let reclaim_all =
+            select_elastic_rebind_candidates_with_registry(&registry, &cfg, &current_paid, now_ms);
+        let reclaim_all_keys: Vec<&str> = reclaim_all.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(reclaim_all_keys, vec!["primary:local_llm", "codex"]);
+
+        let current_codex = test_codex_direct_settings();
+        let reclaim_from_codex =
+            select_elastic_rebind_candidates_with_registry(&registry, &cfg, &current_codex, now_ms);
+        let reclaim_from_codex_keys: Vec<&str> =
+            reclaim_from_codex.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(reclaim_from_codex_keys, vec!["primary:local_llm"]);
+
+        // 4. Recent Codex launch (spacing_wait_ms > 0) suppresses proactive reclaim from PaidAPI.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::LocalLlm,
+            "local1",
+            Some(local_ep),
+            0.0,
+            now_unix,
+        );
+        registry
+            .db
+            .execute(
+                "INSERT INTO surface_usage_events(surface, pool_id, lane_kind, outcome, launched_unix_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    crate::fabric::PoolSurfaceKind::ChatgptCodexResponses.surface_slug(),
+                    codex_pool.as_str(),
+                    crate::fabric::SurfaceLaneKind::BrainDirectWire.as_str(),
+                    "launched",
+                    i64::try_from(now_ms - 200).unwrap(),
+                ],
+            )
+            .expect("insert recent launch");
+        let blocked_reclaim =
+            select_elastic_rebind_candidates_with_registry(&registry, &cfg, &current_paid, now_ms);
+        assert!(
+            blocked_reclaim.is_empty(),
+            "spacing_wait_ms > 0 must block proactive reclaim: {blocked_reclaim:?}"
+        );
+    }
+
+    #[test]
+    fn elastic_routing_balanced_elastic_spread_and_hysteresis() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        disable_acp_surfaces_in_registry(&registry);
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::BalancedElastic)
+            .expect("set BalancedElastic");
+
+        let now_ms = 1_766_700_100_000u64;
+        let now_unix = now_ms / 1000;
+
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            0.20,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::AnthropicApiKey,
+            "anth1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::GeminiApiCredits,
+            "gem1",
+            None,
+            0.80,
+            now_unix,
+        );
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "openai".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::PlatformApiKey,
+                env: "AI_PERSONAS_TEST_OPENAI_KEY".to_owned(),
+                model: None,
+            },
+        );
+        bindings.insert(
+            "anthropic".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::AnthropicApiKey,
+                env: "AI_PERSONAS_TEST_ANTHROPIC_KEY".to_owned(),
+                model: None,
+            },
+        );
+        bindings.insert(
+            "gemini".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::GeminiApiKey,
+                env: "AI_PERSONAS_TEST_GEMINI_KEY".to_owned(),
+                model: None,
+            },
+        );
+
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+
+        let current_openai = test_api_key_direct_settings(
+            provider::AccessMode::PlatformApiKey,
+            "gpt-5.4",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+        );
+
+        // Low headroom (0.20 -> pressure 0.40) spreads to lowest-pressure surfaces first.
+        let spread = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_openai,
+            now_ms,
+        );
+        let spread_keys: Vec<&str> = spread.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(spread_keys, vec!["anthropic", "gemini"]);
+
+        // Hysteresis (+0.15) suppresses churn when pressure delta is small:
+        // current hr=0.45 -> pressure=0.275; candidates hr=0.70 -> pressure=0.15; 0.15 + 0.15 >= 0.275.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            0.45,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::AnthropicApiKey,
+            "anth1",
+            None,
+            0.70,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::GeminiApiCredits,
+            "gem1",
+            None,
+            0.70,
+            now_unix,
+        );
+        let no_churn = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_openai,
+            now_ms,
+        );
+        assert!(
+            no_churn.is_empty(),
+            "BalancedElastic hysteresis must prevent churn: {no_churn:?}"
+        );
+
+        // Idle high-headroom current surface (>= 0.50, sat == 0.0) stays put even vs 1.0 candidate.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            0.80,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::AnthropicApiKey,
+            "anth1",
+            None,
+            1.0,
+            now_unix,
+        );
+        let idle_stay = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_openai,
+            now_ms,
+        );
+        assert!(idle_stay.is_empty());
+    }
+
+    #[test]
+    fn elastic_routing_strict_zero_retention_excludes_consumer_plan_and_evicts() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        disable_acp_surfaces_in_registry(&registry);
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::StrictZeroRetention)
+            .expect("set StrictZeroRetention");
+
+        let now_ms = 1_766_700_200_000u64;
+        let now_unix = now_ms / 1000;
+        let remote_ep = "https://192.0.2.20:8443/v1";
+
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::RemoteEndpoint,
+            "remote1",
+            Some(remote_ep),
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            "codex1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            1.0,
+            now_unix,
+        );
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "codex".to_owned(),
+            WorkspaceProviderBinding::Codex(AuthRoute {
+                codex_executable: PathBuf::from("/usr/bin/codex"),
+                host_home: PathBuf::from("/tmp/home"),
+                codex_home: PathBuf::from("/tmp/home/.codex"),
+            }),
+        );
+        bindings.insert(
+            "acp_opencode".to_owned(),
+            WorkspaceProviderBinding::AcpCli(WorkspaceAcpConfig {
+                agent: Some("opencode".to_owned()),
+                model: Some("default".to_owned()),
+            }),
+        );
+        bindings.insert(
+            "openai".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::PlatformApiKey,
+                env: "AI_PERSONAS_TEST_OPENAI_KEY".to_owned(),
+                model: None,
+            },
+        );
+        bindings.insert(
+            "remote".to_owned(),
+            WorkspaceProviderBinding::RemoteEndpoint(WorkspaceRemoteEndpointConfig {
+                endpoint_base: remote_ep.to_owned(),
+                key_file: None,
+                api_key_env: None,
+                custom_headers: Default::default(),
+            }),
+        );
+
+        // confidential_workspace is FALSE, yet StrictZeroRetention MUST enforce strict exclusion!
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+
+        // Priority 1: unstressed ConsumerPlan (Codex) is immediately evicted to SelfHosted -> PaidAPI.
+        let current_codex = test_codex_direct_settings();
+        let evicted = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_codex,
+            now_ms,
+        );
+        let evicted_keys: Vec<&str> = evicted.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(evicted_keys, vec!["remote", "openai"]);
+
+        // Priority 2: stressed RemoteEndpoint spills ONLY to PaidAPI (never ConsumerPlan).
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::RemoteEndpoint,
+            "remote1",
+            Some(remote_ep),
+            0.0,
+            now_unix,
+        );
+        let current_remote = provider::DirectSettings::remote_endpoint(
+            remote_ep,
+            "llama-3",
+            "default",
+            None,
+            None,
+            Default::default(),
+        )
+        .expect("remote settings");
+        let spill = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_remote,
+            now_ms,
+        );
+        let spill_keys: Vec<&str> = spill.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(spill_keys, vec!["openai"]);
+
+        // Admission budget under StrictZeroRetention excludes ConsumerPlan even when confidential_workspace == false.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::RemoteEndpoint,
+            "remote1",
+            Some(remote_ep),
+            1.0,
+            now_unix,
+        );
+        let ws_dir = tmp.path().join("ws");
+        let store = Store::create(&ws_dir, |db| {
+            store::write(db, "config", "runtime", 0, &cfg, None)?;
+            Ok(())
+        })
+        .expect("create test store");
+        let remote_p = direct_wire_admission_permits(provider::AccessMode::RemoteEndpoint).unwrap();
+        let codex_p = direct_wire_admission_permits(provider::AccessMode::ChatgptOAuth).unwrap();
+        let openai_p = direct_wire_admission_permits(provider::AccessMode::PlatformApiKey).unwrap();
+        let (strict_constrained, strict_permits, _) =
+            compute_drive_admission_budget_with_registry(&store.db, &cfg, Some(&registry), now_ms)
+                .expect("strict admission budget");
+        assert!(strict_constrained);
+        assert_eq!(strict_permits, remote_p + openai_p);
+
+        // Under MaxSubscriptionValue, subscription permits (codex) are included.
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("switch to MaxSubscriptionValue");
+        let (_, msv_permits, _) =
+            compute_drive_admission_budget_with_registry(&store.db, &cfg, Some(&registry), now_ms)
+                .expect("msv admission budget");
+        assert_eq!(msv_permits, remote_p + codex_p + openai_p);
+
+        // Headroom <= 0.01 rejects PlatformApi from admission budget.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai1",
+            None,
+            0.01,
+            now_unix,
+        );
+        let (_, degraded_permits, _) =
+            compute_drive_admission_budget_with_registry(&store.db, &cfg, Some(&registry), now_ms)
+                .expect("degraded admission budget");
+        assert_eq!(degraded_permits, remote_p + codex_p);
+    }
+
+    #[tokio::test]
+    async fn api_key_env_binding_validation_matching_resolve_and_semaphore_utilization() {
+        let valid_binding = WorkspaceProviderBinding::ApiKeyEnv {
+            mode: provider::AccessMode::PlatformApiKey,
+            env: "OPENAI_API_KEY".to_owned(),
+            model: Some("gpt-5.4".to_owned()),
+        };
+        assert_eq!(
+            valid_binding.access_mode(),
+            provider::AccessMode::PlatformApiKey
+        );
+        assert_eq!(
+            valid_binding.privacy_tier(),
+            crate::fabric::PrivacyTier::PaidApiZeroRetention
+        );
+        assert!(valid_binding.is_confidential_safe());
+        assert!(valid_binding.validate().is_ok());
+        assert_eq!(
+            binding_surface_kind(&valid_binding),
+            Some(crate::fabric::PoolSurfaceKind::PlatformApi)
+        );
+        let roundtrip: WorkspaceProviderBinding =
+            serde_json::from_value(serde_json::to_value(&valid_binding).unwrap()).unwrap();
+        assert_eq!(roundtrip, valid_binding);
+
+        let invalid_empty = WorkspaceProviderBinding::ApiKeyEnv {
+            mode: provider::AccessMode::PlatformApiKey,
+            env: "   ".to_owned(),
+            model: None,
+        };
+        assert!(invalid_empty.validate().is_err());
+
+        let invalid_mode = WorkspaceProviderBinding::ApiKeyEnv {
+            mode: provider::AccessMode::ChatgptOAuth,
+            env: "OPENAI_API_KEY".to_owned(),
+            model: None,
+        };
+        assert!(invalid_mode.validate().is_err());
+
+        // platform_key::uses_key_file_binding + binding_matches_current_settings separation.
+        let env_settings = test_api_key_direct_settings(
+            provider::AccessMode::PlatformApiKey,
+            "gpt-5.4",
+            "OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+        );
+        let file_settings = test_api_key_direct_settings(
+            provider::AccessMode::PlatformApiKey,
+            "gpt-5.4",
+            "PERSONAS_OPENAI_API_KEY",
+            "PERSONAS_OPENAI_BINDING",
+        );
+        assert!(!crate::neural::platform_key::uses_key_file_binding(
+            &env_settings
+        ));
+        assert!(crate::neural::platform_key::uses_key_file_binding(
+            &file_settings
+        ));
+        assert!(binding_matches_current_settings(
+            &valid_binding,
+            &env_settings
+        ));
+        assert!(!binding_matches_current_settings(
+            &valid_binding,
+            &file_settings
+        ));
+        let file_binding = WorkspaceProviderBinding::PlatformKeyFile {
+            path: PathBuf::from("/tmp/openai.key"),
+        };
+        assert!(binding_matches_current_settings(
+            &file_binding,
+            &file_settings
+        ));
+        assert!(!binding_matches_current_settings(
+            &file_binding,
+            &env_settings
+        ));
+
+        // AcpCli normalized agent slug matching.
+        let acp_gemini_hyphen = WorkspaceProviderBinding::AcpCli(WorkspaceAcpConfig {
+            agent: Some("gemini-cli".to_owned()),
+            model: None,
+        });
+        let acp_opencode = WorkspaceProviderBinding::AcpCli(WorkspaceAcpConfig {
+            agent: Some("opencode".to_owned()),
+            model: None,
+        });
+        let acp_auto = WorkspaceProviderBinding::AcpCli(WorkspaceAcpConfig {
+            agent: None,
+            model: None,
+        });
+        let cur_gemini = provider::DirectSettings::acp("gemini_cli", "default");
+        let cur_auto = provider::DirectSettings::acp("auto", "default");
+        assert!(binding_matches_current_settings(
+            &acp_gemini_hyphen,
+            &cur_gemini
+        ));
+        assert!(!binding_matches_current_settings(
+            &acp_opencode,
+            &cur_gemini
+        ));
+        assert!(!binding_matches_current_settings(&acp_auto, &cur_gemini));
+        assert!(binding_matches_current_settings(&acp_auto, &cur_auto));
+
+        // Multi-surface resolve_* must return None on explicit endpoint/agent mismatch.
+        let mut cfg = Config {
+            working_directory: PathBuf::from("/tmp/ws"),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: Some(crate::local_llm::WorkspaceLocalLlmConfig {
+                endpoint_base: "http://127.0.0.1:18080/v1".to_owned(),
+                hf_repo: None,
+                hf_file: None,
+            }),
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: std::collections::BTreeMap::new(),
+        };
+        let matched_local =
+            provider::DirectSettings::local_llm("http://127.0.0.1:18080/v1", "m", "default")
+                .unwrap();
+        let mismatched_local =
+            provider::DirectSettings::local_llm("http://127.0.0.1:18099/v1", "m", "default")
+                .unwrap();
+        assert!(cfg.resolve_local_llm(&matched_local).is_some());
+        assert!(cfg.resolve_local_llm(&mismatched_local).is_none());
+
+        cfg.local_llm = None;
+        cfg.acp_cli = Some(WorkspaceAcpConfig {
+            agent: Some("opencode".to_owned()),
+            model: None,
+        });
+        let matched_acp = provider::DirectSettings::acp("opencode", "default");
+        let mismatched_acp = provider::DirectSettings::acp("claude", "default");
+        assert!(cfg.resolve_acp_cli(&matched_acp).is_some());
+        assert!(cfg.resolve_acp_cli(&mismatched_acp).is_none());
+
+        // PrioritySemaphore::utilization tracking.
+        let sem = PrioritySemaphore::new(2);
+        assert_eq!(sem.utilization(), (0, 2));
+        let p1 = sem.acquire_fair(0, 0, 0, Some("a")).await;
+        assert_eq!(sem.utilization(), (1, 2));
+        let p2 = sem.acquire_fair(0, 0, 0, Some("b")).await;
+        assert_eq!(sem.utilization(), (2, 2));
+        drop(p1);
+        assert_eq!(sem.utilization(), (1, 2));
+        drop(p2);
+        assert_eq!(sem.utilization(), (0, 2));
+    }
+
+    fn seed_active_surface_leases(
+        registry: &crate::fabric::FabricRegistry,
+        kind: crate::fabric::PoolSurfaceKind,
+        count: usize,
+        now_ms: u64,
+    ) {
+        let pid = i64::from(std::process::id());
+        let acquired = i64::try_from(now_ms.saturating_sub(1_000)).unwrap();
+        let expires = i64::try_from(now_ms.saturating_add(60_000)).unwrap();
+        for idx in 0..count {
+            registry
+                .db
+                .execute(
+                    "INSERT INTO surface_leases(
+                        lease_id, surface, pool_id, lane_kind, owner_pid, owner_label,
+                        acquired_unix_ms, heartbeat_unix_ms, expires_unix_ms
+                     ) VALUES(?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        format!("test-lease-{}-{idx}", kind.surface_slug()),
+                        kind.surface_slug(),
+                        crate::fabric::SurfaceLaneKind::BrainAcp.as_str(),
+                        pid,
+                        format!("test-persona-{idx}"),
+                        acquired,
+                        acquired,
+                        expires,
+                    ],
+                )
+                .expect("insert active test surface lease");
+        }
+    }
+
+    #[test]
+    fn elastic_routing_acp_busy_vs_exhausted_across_strategies() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        let now_ms = 1_766_700_500_000u64;
+        let now_unix = now_ms / 1000;
+
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenCode,
+            "oc1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            "agy1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenRouterApi,
+            "or1",
+            None,
+            1.0,
+            now_unix,
+        );
+
+        // Fill all CLI ACP surfaces to 2/2 active inflight (healthy, momentarily busy).
+        seed_active_surface_leases(&registry, crate::fabric::PoolSurfaceKind::OpenCode, 2, now_ms);
+        seed_active_surface_leases(
+            &registry,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            2,
+            now_ms,
+        );
+
+        let oc_snap = registry
+            .surface_safety_snapshot(crate::fabric::PoolSurfaceKind::OpenCode, None, now_ms)
+            .expect("opencode snapshot");
+        assert!(!is_surface_snapshot_unavailable(&oc_snap, now_unix));
+        assert!(is_surface_snapshot_momentarily_busy(&oc_snap, now_unix));
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "openrouter".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::OpenRouterApiKey,
+                env: "AI_PERSONAS_TEST_OPENROUTER_KEY".to_owned(),
+                model: None,
+            },
+        );
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: Some(WorkspaceAcpConfig {
+                agent: Some("auto".to_owned()),
+                model: Some("default".to_owned()),
+            }),
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+        let current_acp = provider::DirectSettings::acp("auto", "default");
+        let installed = ["opencode", "antigravity"];
+
+        // 1. MaxSubscriptionValue with all CLI ACPs 2/2 busy (SpilloverBusy) MUST NOT spill to PaidApiZeroRetention.
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+        let busy_msv = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed,
+        );
+        assert!(
+            busy_msv.is_empty(),
+            "MaxSubscriptionValue must not spill from 2/2 busy ACP to PaidApiZeroRetention: {busy_msv:?}"
+        );
+
+        // 2. BalancedElastic with all CLI ACPs 2/2 busy STILL spills to healthy PaidApiZeroRetention.
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::BalancedElastic)
+            .expect("set BalancedElastic");
+        let busy_balanced = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed,
+        );
+        let busy_balanced_keys: Vec<&str> =
+            busy_balanced.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(busy_balanced_keys, vec!["openrouter"]);
+
+        // 3. MaxSubscriptionValue with all CLI ACPs genuinely exhausted (SpilloverUnavailable)
+        //    DOES allow fallback to healthy PaidApiZeroRetention.
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenCode,
+            "oc1",
+            None,
+            0.0,
+            now_unix,
+        );
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            "agy1",
+            None,
+            0.0,
+            now_unix,
+        );
+        let exhausted_oc = registry
+            .surface_safety_snapshot(crate::fabric::PoolSurfaceKind::OpenCode, None, now_ms)
+            .expect("exhausted opencode snapshot");
+        assert!(is_surface_snapshot_unavailable(&exhausted_oc, now_unix));
+        assert!(!is_surface_snapshot_momentarily_busy(&exhausted_oc, now_unix));
+
+        let unavail_msv = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed,
+        );
+        let unavail_msv_keys: Vec<&str> =
+            unavail_msv.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(unavail_msv_keys, vec!["openrouter"]);
+
+        // 4. When a healthy-but-busy ConsumerPlan (Codex 2/2) exists alongside PaidApiZeroRetention,
+        //    MaxSubscriptionValue + SpilloverUnavailable ranks ConsumerPlan AHEAD of PaidApiZeroRetention.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            "codex1",
+            None,
+            1.0,
+            now_unix,
+        );
+        seed_active_surface_leases(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            2,
+            now_ms,
+        );
+        let mut cfg_with_codex = cfg.clone();
+        cfg_with_codex.provider_bindings.insert(
+            "codex".to_owned(),
+            WorkspaceProviderBinding::Codex(AuthRoute {
+                codex_executable: PathBuf::from("/usr/bin/codex"),
+                host_home: PathBuf::from("/tmp/home"),
+                codex_home: PathBuf::from("/tmp/home/.codex"),
+            }),
+        );
+        let unavail_ranked = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg_with_codex,
+            &current_acp,
+            now_ms,
+            &installed,
+        );
+        let unavail_ranked_keys: Vec<&str> =
+            unavail_ranked.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(unavail_ranked_keys, vec!["codex", "openrouter"]);
+    }
+
+    fn seed_surface_launches(
+        registry: &crate::fabric::FabricRegistry,
+        kind: crate::fabric::PoolSurfaceKind,
+        timestamps_ms: &[u64],
+    ) {
+        for &ts_ms in timestamps_ms {
+            registry
+                .db
+                .execute(
+                    "INSERT INTO surface_usage_events(surface, pool_id, lane_kind, outcome, launched_unix_ms)
+                     VALUES(?1, NULL, ?2, ?3, ?4)",
+                    params![
+                        kind.surface_slug(),
+                        crate::fabric::SurfaceLaneKind::BrainAcp.as_str(),
+                        "launched",
+                        i64::try_from(ts_ms).unwrap(),
+                    ],
+                )
+                .expect("insert test surface launch");
+        }
+    }
+
+    #[test]
+    fn elastic_routing_acp_local_velocity_cap_is_busy_not_unavailable() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        let now_ms = 1_766_700_600_000u64;
+        let now_unix = now_ms / 1000;
+
+        for (kind, key) in [
+            (crate::fabric::PoolSurfaceKind::OpenCode, "oc1"),
+            (crate::fabric::PoolSurfaceKind::Antigravity, "agy1"),
+            (crate::fabric::PoolSurfaceKind::GeminiCli, "gem1"),
+            (crate::fabric::PoolSurfaceKind::ClaudeSubscription, "claude1"),
+            (crate::fabric::PoolSurfaceKind::OpenRouterApi, "or1"),
+        ] {
+            seed_test_pool_with_headroom(&registry, kind, key, None, 1.0, now_unix);
+        }
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "openrouter".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::OpenRouterApiKey,
+                env: "AI_PERSONAS_TEST_OPENROUTER_KEY".to_owned(),
+                model: None,
+            },
+        );
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: Some(WorkspaceAcpConfig {
+                agent: Some("auto".to_owned()),
+                model: Some("default".to_owned()),
+            }),
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+        let current_acp = provider::DirectSettings::acp("auto", "default");
+        let current_openrouter = test_api_key_direct_settings(
+            provider::AccessMode::OpenRouterApiKey,
+            "openrouter/auto",
+            "AI_PERSONAS_TEST_OPENROUTER_KEY",
+            "AI_PERSONAS_TEST_OPENROUTER_KEY",
+        );
+
+        // 1. 6/min local velocity cap on opencode + antigravity (spacing_wait_ms == 0, inflight == 0).
+        let minute_launches: Vec<u64> = (0..6).map(|i| now_ms - 5_000 - i * 5_000).collect();
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenCode,
+            &minute_launches,
+        );
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            &minute_launches,
+        );
+        let oc_min_snap = registry
+            .surface_safety_snapshot(crate::fabric::PoolSurfaceKind::OpenCode, None, now_ms)
+            .expect("opencode 6/min snapshot");
+        assert_eq!(oc_min_snap.used_last_minute, 6);
+        assert_eq!(oc_min_snap.spacing_wait_ms, 0);
+        assert_eq!(oc_min_snap.active_inflight, 0);
+        assert!(is_surface_snapshot_locally_velocity_paced(&oc_min_snap));
+        assert!(!is_surface_snapshot_unavailable(&oc_min_snap, now_unix));
+        assert!(is_surface_snapshot_momentarily_busy(
+            &oc_min_snap,
+            now_unix
+        ));
+
+        let installed_min = ["opencode", "antigravity"];
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+        let min_msv = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed_min,
+        );
+        assert!(
+            min_msv.is_empty(),
+            "MaxSubscriptionValue must not spill from 6/min locally paced ACP to openrouter: {min_msv:?}"
+        );
+
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::BalancedElastic)
+            .expect("set BalancedElastic");
+        let min_balanced = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed_min,
+        );
+        let min_balanced_keys: Vec<&str> =
+            min_balanced.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(min_balanced_keys, vec!["openrouter"]);
+
+        let safety_map_min: std::collections::BTreeMap<_, _> = registry
+            .list_surface_safety(now_ms)
+            .expect("list safety map")
+            .into_iter()
+            .map(|s| (s.surface, s))
+            .collect();
+        assert_eq!(
+            healthy_acp_cli_permits_raw_for_installed(
+                Some(&registry),
+                &safety_map_min,
+                now_ms,
+                &installed_min,
+            ),
+            0,
+            "6/min velocity-capped ACP harnesses must stay blocked from inflating concurrency permits"
+        );
+
+        // 2. 60/hr local velocity cap on gemini_cli + claude_subscription using CLI aliases
+        //    ("gemini", "claude-code") so parse_installed_cli_acp_surface mapping is also verified.
+        let hour_launches: Vec<u64> = (0..60).map(|i| now_ms - 120_000 - i * 30_000).collect();
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::GeminiCli,
+            &hour_launches,
+        );
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ClaudeSubscription,
+            &hour_launches,
+        );
+        let gem_hr_snap = registry
+            .surface_safety_snapshot(crate::fabric::PoolSurfaceKind::GeminiCli, None, now_ms)
+            .expect("gemini_cli 60/hr snapshot");
+        assert_eq!(gem_hr_snap.used_last_minute, 0);
+        assert_eq!(gem_hr_snap.used_last_hour, 60);
+        assert!(is_surface_snapshot_locally_velocity_paced(&gem_hr_snap));
+        assert!(!is_surface_snapshot_unavailable(&gem_hr_snap, now_unix));
+        assert!(is_surface_snapshot_momentarily_busy(
+            &gem_hr_snap,
+            now_unix
+        ));
+
+        let installed_hr = ["gemini", "claude-code"];
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+        let hr_msv = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed_hr,
+        );
+        assert!(
+            hr_msv.is_empty(),
+            "MaxSubscriptionValue must not spill from 60/hr locally paced ACP to openrouter: {hr_msv:?}"
+        );
+
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::BalancedElastic)
+            .expect("set BalancedElastic");
+        let hr_balanced = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed_hr,
+        );
+        let hr_balanced_keys: Vec<&str> = hr_balanced.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(hr_balanced_keys, vec!["openrouter"]);
+
+        let safety_map_hr: std::collections::BTreeMap<_, _> = registry
+            .list_surface_safety(now_ms)
+            .expect("list safety map")
+            .into_iter()
+            .map(|s| (s.surface, s))
+            .collect();
+        assert_eq!(
+            healthy_acp_cli_permits_raw_for_installed(
+                Some(&registry),
+                &safety_map_hr,
+                now_ms,
+                &installed_hr,
+            ),
+            0,
+            "60/hr velocity-capped ACP harnesses must stay blocked from inflating concurrency permits"
+        );
+
+        // 3. When openrouter becomes unavailable (e.g. billing/headroom 0), locally paced acp(auto)
+        //    remains eligible as a fallback target instead of forcing a workspace pause.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenRouterApi,
+            "or1",
+            None,
+            0.0,
+            now_unix,
+        );
+        let pools = registry.list_pools().expect("list pools");
+        let snapshot_for = |kind: crate::fabric::PoolSurfaceKind| {
+            safety_map_hr
+                .get(&kind)
+                .cloned()
+                .or_else(|| registry.surface_safety_snapshot(kind, None, now_ms).ok())
+        };
+        let auto_metrics = acp_auto_surface_metrics(&installed_hr, &pools, &snapshot_for, now_unix);
+        assert!(!auto_metrics.unavailable);
+        assert!(auto_metrics.momentarily_busy);
+
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+        let return_to_acp = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_openrouter,
+            now_ms,
+            &installed_hr,
+        );
+        let return_keys: Vec<&str> = return_to_acp.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(return_keys, vec!["primary:acp_cli"]);
+
+        // 4. 300/day daily cap IS unavailable (NOT momentarily_busy), permits stay 0, and
+        //    MaxSubscriptionValue DOES spill to healthy openrouter.
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenRouterApi,
+            "or1",
+            None,
+            1.0,
+            now_unix,
+        );
+        registry
+            .db
+            .execute(
+                "DELETE FROM surface_usage_events WHERE surface IN ('opencode', 'antigravity')",
+                [],
+            )
+            .expect("clear opencode/antigravity usage events");
+        let day_launches: Vec<u64> = (0..300)
+            .map(|i| now_ms - 7_200_000 - i * 60_000)
+            .collect();
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::OpenCode,
+            &day_launches,
+        );
+        seed_surface_launches(
+            &registry,
+            crate::fabric::PoolSurfaceKind::Antigravity,
+            &day_launches,
+        );
+        let oc_day_snap = registry
+            .surface_safety_snapshot(crate::fabric::PoolSurfaceKind::OpenCode, None, now_ms)
+            .expect("opencode 300/day snapshot");
+        assert_eq!(oc_day_snap.used_last_minute, 0);
+        assert_eq!(oc_day_snap.used_last_hour, 0);
+        assert_eq!(oc_day_snap.used_last_day, 300);
+        assert!(!is_surface_snapshot_locally_velocity_paced(&oc_day_snap));
+        assert!(is_surface_snapshot_unavailable(&oc_day_snap, now_unix));
+        assert!(!is_surface_snapshot_momentarily_busy(
+            &oc_day_snap,
+            now_unix
+        ));
+
+        let day_msv = select_elastic_rebind_candidates_with_registry_and_installed_acp(
+            &registry,
+            &cfg,
+            &current_acp,
+            now_ms,
+            &installed_min,
+        );
+        let day_msv_keys: Vec<&str> = day_msv.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(day_msv_keys, vec!["openrouter"]);
+
+        let safety_map_day: std::collections::BTreeMap<_, _> = registry
+            .list_surface_safety(now_ms)
+            .expect("list safety map")
+            .into_iter()
+            .map(|s| (s.surface, s))
+            .collect();
+        assert_eq!(
+            healthy_acp_cli_permits_raw_for_installed(
+                Some(&registry),
+                &safety_map_day,
+                now_ms,
+                &installed_min,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn local_acp_velocity_cap_excluded_suppresses_friction_while_all_upstream_exhausted_emits_quota_exhausted()
+    {
+        use super::super::homeostasis::FrictionKind;
+
+        let excluded_velocity_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "earliest_retry_unix": 1_766_701_800u64,
+                "excluded": [
+                    { "agent": "opencode", "reason": "velocity_capped", "window": "hour", "retry_after_unix": 1_766_701_800u64 },
+                    { "agent": "antigravity", "reason": "velocity_capped", "window": "minute", "retry_after_unix": 1_766_702_400u64 }
+                ]
+            }),
+        );
+        assert_eq!(provider_failure_friction_kind(&excluded_velocity_err), None);
+
+        let runtime_velocity_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "earliest_retry_unix": 1_766_701_800u64,
+                "attempts": [
+                    {
+                        "agent": "opencode",
+                        "status": "velocity_budget_exhausted",
+                        "window": "hour",
+                        "used": 60,
+                        "limit": 60,
+                        "retry_after_ms": 1_800_000u64
+                    }
+                ]
+            }),
+        );
+        assert_eq!(provider_failure_friction_kind(&runtime_velocity_err), None);
+
+        let all_upstream_exhausted_err = test_acp_provider_attempt_error(
+            Some(429),
+            json!({
+                "wire": "acp_stdio",
+                "earliest_retry_unix": 1_766_701_800u64,
+                "excluded": [
+                    { "agent": "opencode", "reason": "cooling_or_unroutable", "retry_after_unix": 1_766_701_800u64 },
+                    {
+                        "agent": "antigravity",
+                        "reason": "circuit_open",
+                        "requires_manual_reset": false,
+                        "detail": "upstream 429 rate limited",
+                        "retry_after_unix": 1_766_702_400u64
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            provider_failure_friction_kind(&all_upstream_exhausted_err),
+            Some(FrictionKind::QuotaExhausted)
+        );
+    }
+
+    #[test]
+    fn expired_exhausted_zero_headroom_is_available_and_allows_proactive_reclaim() {
+        let _env_guard = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = crate::fabric::FabricRegistry::open(&tmp.path().join("fabric.sqlite"))
+            .expect("open temp fabric registry");
+        disable_acp_surfaces_in_registry(&registry);
+        registry
+            .set_routing_strategy(crate::fabric::RoutingStrategy::MaxSubscriptionValue)
+            .expect("set MaxSubscriptionValue");
+
+        let now_ms = 1_766_700_800_000u64;
+        let now_unix = now_ms / 1000;
+        let past_reset = now_unix - 120;
+
+        let codex_pool = seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            "codex_expired",
+            None,
+            0.0,
+            past_reset - 60,
+        );
+        registry
+            .upsert_quota_window(&crate::fabric::QuotaWindow {
+                pool_id: codex_pool,
+                window_name: crate::fabric::PoolSurfaceKind::ChatgptCodexResponses
+                    .surface_slug()
+                    .to_owned(),
+                headroom: 0.0,
+                remaining_units: Some(0.0),
+                total_units: Some(100.0),
+                reset_at_unix: Some(past_reset),
+                server_clock_skew_secs: 0,
+                health: crate::fabric::PoolHealthState::Exhausted {
+                    reset_at_unix: past_reset,
+                },
+                queue_depth: 0,
+                ewma_latency_ms: 500.0,
+                marginal_usd: 0.0,
+                updated_unix: past_reset - 60,
+            })
+            .expect("upsert expired exhausted codex window");
+
+        seed_test_pool_with_headroom(
+            &registry,
+            crate::fabric::PoolSurfaceKind::PlatformApi,
+            "openai_paid",
+            None,
+            1.0,
+            now_unix,
+        );
+
+        let codex_snap = registry
+            .surface_safety_snapshot(
+                crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+                None,
+                now_ms,
+            )
+            .expect("codex snapshot");
+        let mut stale_snap = codex_snap.clone();
+        stale_snap.health = crate::fabric::PoolHealthState::Exhausted {
+            reset_at_unix: past_reset,
+        };
+        stale_snap.headroom = Some(0.0);
+        stale_snap.reset_at_unix = Some(past_reset);
+        assert!(
+            !is_surface_snapshot_unavailable(&stale_snap, now_unix),
+            "expired Exhausted window with headroom=0.0 must NOT be unavailable: {stale_snap:?}"
+        );
+        let stale_metrics = surface_metrics_from_snapshot(
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            Some(&stale_snap),
+            now_unix,
+        );
+        assert!(!stale_metrics.unavailable);
+        assert!(
+            (stale_metrics.headroom - 0.25).abs() < 1e-6,
+            "expired Exhausted window lifts 0.0 headroom to 0.25, got {}",
+            stale_metrics.headroom
+        );
+
+        let mut safety_map = std::collections::BTreeMap::new();
+        safety_map.insert(
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            stale_snap,
+        );
+        assert!(surface_healthy_for_admission(
+            &safety_map,
+            crate::fabric::PoolSurfaceKind::ChatgptCodexResponses,
+            now_unix,
+        ));
+
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert(
+            "codex".to_owned(),
+            WorkspaceProviderBinding::Codex(AuthRoute {
+                codex_executable: PathBuf::from("/usr/bin/codex"),
+                host_home: PathBuf::from("/tmp/home"),
+                codex_home: PathBuf::from("/tmp/home/.codex"),
+            }),
+        );
+        bindings.insert(
+            "openai_env".to_owned(),
+            WorkspaceProviderBinding::ApiKeyEnv {
+                mode: provider::AccessMode::PlatformApiKey,
+                env: "AI_PERSONAS_TEST_OPENAI_KEY".to_owned(),
+                model: None,
+            },
+        );
+        let cfg = Config {
+            working_directory: tmp.path().to_path_buf(),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: true,
+            provider_bindings: bindings,
+        };
+        let current_paid = test_api_key_direct_settings(
+            provider::AccessMode::PlatformApiKey,
+            "gpt-5.4",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+            "AI_PERSONAS_TEST_OPENAI_KEY",
+        );
+        let reclaimed = select_elastic_rebind_candidates_with_registry(
+            &registry,
+            &cfg,
+            &current_paid,
+            now_ms,
+        );
+        let reclaimed_keys: Vec<&str> = reclaimed.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(reclaimed_keys, vec!["codex"]);
+        assert!(
+            reclaimed[0].2.contains("max_subscription_value_reclaim"),
+            "expected ProactiveReclaim reason, got {:?}",
+            reclaimed[0].2
+        );
+    }
+
+    #[test]
+    fn build_live_quota_observation_extracts_reset_headers_and_clamps_subms_latency() {
+        let now_u64 = 1_766_670_000u64;
+
+        // 1. OpenAI `reset_requests = "1m2.5s"` with 0 remaining and `elapsed_ms == 0`
+        //    must populate `reset_at_unix = now + 63` and `latency_ms >= 1.0`.
+        let rl_openai = provider::RateLimitDiagnostic {
+            limit_requests: Some("60".to_owned()),
+            remaining_requests: Some("0".to_owned()),
+            reset_requests: Some("1m2.5s".to_owned()),
+            limit_tokens: Some("100000".to_owned()),
+            remaining_tokens: Some("80000".to_owned()),
+            reset_tokens: Some("4s".to_owned()),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        let obs_openai = build_live_quota_observation(
+            Some(200),
+            Some(&rl_openai),
+            None,
+            None,
+            0,
+            false,
+            None,
+            now_u64,
+        );
+        assert_eq!(obs_openai.headroom, Some(0.0));
+        assert_eq!(obs_openai.reset_at_unix, Some(now_u64 + 63));
+        assert!(
+            obs_openai.latency_ms.is_some_and(|ms| ms >= 1.0),
+            "expected latency_ms >= 1.0 on elapsed_ms == 0, got {:?}",
+            obs_openai.latency_ms
+        );
+
+        // 2. Codex tie-break: equal primary & secondary utilization picks the longer reset.
+        let rl_codex_tie = provider::RateLimitDiagnostic {
+            used_percent_primary: Some(100.0),
+            reset_primary_secs: Some(300),
+            used_percent_secondary: Some(100.0),
+            reset_secondary_secs: Some(86_400),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        let obs_codex = build_live_quota_observation(
+            Some(200),
+            Some(&rl_codex_tie),
+            None,
+            None,
+            0,
+            false,
+            None,
+            now_u64,
+        );
+        assert_eq!(obs_codex.reset_at_unix, Some(now_u64 + 86_400));
+        assert_eq!(obs_codex.latency_ms, Some(1.0));
+
+        // 3. `retry_after_ms` with "ms" suffix and fractional `retry_after` with "s" suffix.
+        let rl_ms_suffix = provider::RateLimitDiagnostic {
+            retry_after_ms: Some("1500ms".to_owned()),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(None, None, Some(&rl_ms_suffix), now_u64),
+            Some(now_u64 + 2)
+        );
+        let obs_ms = build_live_quota_observation(
+            Some(429),
+            Some(&rl_ms_suffix),
+            None,
+            None,
+            10,
+            false,
+            None,
+            now_u64,
+        );
+        assert_eq!(obs_ms.retry_after_secs, Some(2));
+
+        let rl_float_s = provider::RateLimitDiagnostic {
+            retry_after: Some("2.5s".to_owned()),
+            ..provider::RateLimitDiagnostic::default()
+        };
+        assert_eq!(
+            extract_quota_reset_unix_from_parts(None, None, Some(&rl_float_s), now_u64),
+            Some(now_u64 + 3)
+        );
+        let obs_float_s = build_live_quota_observation(
+            Some(429),
+            Some(&rl_float_s),
+            None,
+            None,
+            10,
+            false,
+            None,
+            now_u64,
+        );
+        assert_eq!(obs_float_s.retry_after_secs, Some(3));
+    }
+
+    #[test]
+    fn connect_enforces_confidential_workspace_guard_single_and_multi_surface() {
+        let cfg_single = Config {
+            working_directory: PathBuf::from("/tmp/ws"),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: true,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: false,
+            provider_bindings: std::collections::BTreeMap::new(),
+        };
+        assert!(!cfg_single.is_multi_surface());
+
+        for settings in [
+            test_codex_direct_settings(),
+            provider::DirectSettings::acp("opencode", "default"),
+            test_api_key_direct_settings(
+                provider::AccessMode::OpenCodeApiKey,
+                "gpt-5.4",
+                "OPENCODE_API_KEY",
+                "OPENCODE_API_KEY",
+            ),
+            provider::DirectSettings {
+                mode: provider::AccessMode::SiwcOAuth,
+                ..test_codex_direct_settings()
+            },
+        ] {
+            let err = connect(settings, &cfg_single)
+                .err()
+                .expect("confidential single-surface workspace must reject consumer-plan mode");
+            assert!(
+                err.to_string()
+                    .contains("Confidential workspace forbids consumer-plan provider dispatch"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }

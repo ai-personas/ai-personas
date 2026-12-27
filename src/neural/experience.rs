@@ -429,9 +429,41 @@ pub(super) fn check_reply(
         Some(actor) => reply_recipient(&original, actor) == Some(to),
     };
     if original.work != work || !reciprocal {
-        return Err(failure(
-            "Reply to an exchange you received from this recipient in the same activity",
-        ));
+        const BASE_ERROR: &str =
+            "Reply to an exchange you received from this recipient in the same activity";
+        if original.work == work {
+            if let Some(actor) = sender {
+                match reply_recipient(&original, actor) {
+                    Some(peer) if peer != "user" => {
+                        if to == "user" {
+                            return Err(failure(format!(
+                                "{BASE_ERROR} ({reference} was authored by peer persona {peer:?}, not \"user\"; use peer.message(to: {peer:?}, reply_to: {reference:?}) to reply to peers, and reserve top-level reply + reply_to for the user's exchange or set reply_to: null)."
+                            )));
+                        }
+                        return Err(failure(format!(
+                            "{BASE_ERROR} ({reference} was authored by peer persona {peer:?}, not {to:?}; use peer.message(to: {peer:?}, reply_to: {reference:?}) to reply to {peer:?}, or omit reply_to when messaging {to:?})."
+                        )));
+                    }
+                    Some("user") => {
+                        return Err(failure(format!(
+                            "{BASE_ERROR} ({reference} is a user exchange, not from {to:?}; reserve top-level reply + reply_to for the user's exchange, and use peer.message without that reply_to when messaging peers)."
+                        )));
+                    }
+                    None if original.invocation.is_some()
+                        && original.actor != actor
+                        && original.actor != "user"
+                        && original.actor != to =>
+                    {
+                        return Err(failure(format!(
+                            "{BASE_ERROR} ({reference} was authored by peer persona {:?}, not {to:?}; use peer.message to reply to peers, and reserve top-level reply + reply_to for the user's exchange or set reply_to: null).",
+                            original.actor
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return Err(failure(BASE_ERROR));
     }
     Ok(())
 }
@@ -713,4 +745,119 @@ pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Res
     }
     result["record"] = event;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_reply_preserves_prefix_and_adds_peer_vs_user_channel_guidance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut user_seq = 0i64;
+        let mut peer_msg_seq = 0i64;
+        let mut peer_reply_seq = 0i64;
+        let mut other_work_seq = 0i64;
+        let store = store::Store::create(dir.path(), |tx| {
+            // Invite alice so peer replies to "user" in w1 are visible in alice's scope.
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "invitation",
+                &json!({"contribution": "collaborate"}),
+                None,
+            )?;
+            user_seq = store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "user_message",
+                &json!({"text": "Please review the plan"}),
+                None,
+            )?;
+            peer_msg_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "alice",
+                "message",
+                &json!({"to": "alice", "text": "Here is my draft"}),
+                Some("call-bob-1"),
+            )?;
+            peer_reply_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "user",
+                "reply",
+                &json!({"text": "Progress update to user"}),
+                Some("call-bob-2"),
+            )?;
+            other_work_seq = store::event(
+                tx,
+                "w2",
+                "dev",
+                "alice",
+                "user_message",
+                &json!({"text": "Different activity message"}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create experience test store");
+
+        let user_ref = format!("experience:event-{user_seq}@1");
+        let peer_msg_ref = format!("experience:event-{peer_msg_seq}@1");
+        let peer_reply_ref = format!("experience:event-{peer_reply_seq}@1");
+        let other_work_ref = format!("experience:event-{other_work_seq}@1");
+        let expected_prefix =
+            "Reply to an exchange you received from this recipient in the same activity";
+
+        // Valid reciprocal replies succeed.
+        check_reply(&store.db, "w1", Some("alice"), "user", &user_ref)
+            .expect("user reply to user_message");
+        check_reply(&store.db, "w1", Some("alice"), "bob", &peer_msg_ref)
+            .expect("peer reply to peer message");
+
+        // Top-level reply_to pointing at a peer's message keeps exact prefix + peer-vs-user guidance.
+        let err = check_reply(&store.db, "w1", Some("alice"), "user", &peer_msg_ref)
+            .expect_err("replying to peer message via user channel must fail")
+            .to_string();
+        assert!(err.starts_with(expected_prefix), "got: {err}");
+        assert!(err.contains("\"bob\""), "got: {err}");
+        assert!(err.contains("peer.message"), "got: {err}");
+        assert!(err.contains("top-level reply"), "got: {err}");
+
+        // Top-level reply_to pointing at a peer's reply to user also gets peer-vs-user guidance.
+        let err = check_reply(&store.db, "w1", Some("alice"), "user", &peer_reply_ref)
+            .expect_err("replying to peer user-reply via user channel must fail")
+            .to_string();
+        assert!(err.starts_with(expected_prefix), "got: {err}");
+        assert!(err.contains("\"bob\""), "got: {err}");
+        assert!(err.contains("peer.message"), "got: {err}");
+        assert!(err.contains("top-level reply"), "got: {err}");
+
+        // peer.message reply_to pointing at a user exchange also gets channel guidance.
+        let err = check_reply(&store.db, "w1", Some("alice"), "bob", &user_ref)
+            .expect_err("peer.message reply_to pointing at user_message must fail")
+            .to_string();
+        assert!(err.starts_with(expected_prefix), "got: {err}");
+        assert!(err.contains("top-level reply"), "got: {err}");
+        assert!(err.contains("peer.message"), "got: {err}");
+
+        // Cross-activity mismatch keeps exact base message.
+        let err = check_reply(&store.db, "w1", Some("alice"), "user", &other_work_ref)
+            .expect_err("cross-activity reply must fail")
+            .to_string();
+        assert_eq!(err, expected_prefix);
+
+        // Operator-side (sender = None) mismatch keeps exact base message.
+        let err = check_reply(&store.db, "w1", None, "alice", &peer_reply_ref)
+            .expect_err("operator reply to wrong persona must fail")
+            .to_string();
+        assert_eq!(err, expected_prefix);
+    }
 }

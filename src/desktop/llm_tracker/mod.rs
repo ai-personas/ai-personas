@@ -71,7 +71,7 @@ fn request_tracker_repaint(local_ctx: &Arc<Mutex<Option<egui::Context>>>) {
                 .and_then(|guard| guard.clone())
         });
     if let Some(ctx) = ctx {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        crate::desktop::design::request_data_repaint(&ctx);
     }
 }
 
@@ -195,6 +195,9 @@ pub struct TopBarSummary {
     /// True only when `active_quota_alert` originates from a paid/billed API account
     /// (never open-weight Local/Colab runs or $0 free-tier caps).
     pub quota_alert_is_paid_api: bool,
+    /// True only when the active top-bar quota alert originates from OpenRouter
+    /// free-tier / quota handling (never ACP, Codex, Anthropic, Google, or Colab).
+    pub active_quota_is_openrouter_free: bool,
     /// True when live Google Colab Compute Units balance is genuinely critically low (`< 10 CU`).
     pub colab_low_cu_alert: bool,
     /// Merged non-overlapping wall-clock estimate of Google Colab CU burned in scope.
@@ -205,6 +208,10 @@ pub struct TopBarSummary {
     pub colab_live_balance_cu: Option<f64>,
     pub free_reqs_today: Option<(u64, u64, bool)>,
     pub calls: u64,
+    /// Active `fabric.sqlite` circuit-breaker & cooldown counts for hover tooltip attribution.
+    pub fabric_breaker_count: usize,
+    pub fabric_cooldown_count: usize,
+    pub fabric_alert_surfaces: Vec<String>,
 }
 
 impl TopBarSummary {
@@ -257,6 +264,7 @@ enum LocalCmd {
         plan_store: AccountPlanStore,
         openrouter_quotas: Vec<OpenRouterKeyQuota>,
         colab_live: Option<ColabLiveSnapshot>,
+        fabric_sync: store::FabricSafetySyncSnapshot,
     },
     SaveConfig(EconomicsConfig),
     SavePlanStore(AccountPlanStore),
@@ -277,12 +285,14 @@ enum NetCmd {
         auth_mode: String,
         account_hashes: Vec<String>,
     },
+    FetchAgyUsage,
 }
 
 enum WorkerEvent {
     HardwareDetected(hardware::LocalHardwareProfile),
     WorkspacesLoaded(Vec<Arc<WorkspaceTelemetry>>),
     SingleWorkspaceLoaded(Arc<WorkspaceTelemetry>),
+    FabricSafetyLoaded(store::FabricSafetySyncSnapshot),
     ScanUnchanged { full: bool },
     RollupComputed {
         gen: u64,
@@ -296,7 +306,219 @@ enum WorkerEvent {
     QuotaLoaded(Vec<OpenRouterKeyQuota>),
     CodexAccountLoaded(Vec<CodexAccountInfo>),
     ColabAccountLoaded(Option<ColabLiveSnapshot>),
+    AgyUsageLoaded {
+        installed: bool,
+        updated: bool,
+    },
     VitalsSampled(hardware::LiveVitalsSnapshot),
+}
+
+fn fabric_sqlite_stamp() -> Option<(PathBuf, u64, u64, u64, u64)> {
+    let db = ai_personas::fabric::default_fabric_registry_path()?;
+    if !db.is_file() {
+        return None;
+    }
+    let meta_stamp = |p: &Path| -> (u64, u64) {
+        let Ok(m) = std::fs::metadata(p) else {
+            return (0, 0);
+        };
+        let len = m.len();
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| {
+                d.as_secs()
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(u64::from(d.subsec_nanos()))
+            })
+            .unwrap_or(0);
+        (len, mtime)
+    };
+    let (db_len, db_mtime) = meta_stamp(&db);
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
+    let (wal_len, wal_mtime) = meta_stamp(&wal);
+    Some((db, db_len, db_mtime, wal_len, wal_mtime))
+}
+
+/// Stamp-check `~/.local/share/ai-personas/fabric.sqlite` (+ `-wal`) and the in-memory
+/// browser bridge generation so unchanged polls remain strictly 0 Hz idle.
+fn poll_fabric_safety_snapshot(
+    last_fabric_stamp: &mut Option<(u64, u64, u64, u64)>,
+    last_bridge_gen: &mut u64,
+    force_emit: bool,
+) -> Option<store::FabricSafetySyncSnapshot> {
+    let cur_bridge_gen = ai_personas::neural::mcp_gateway::browser_bridge_generation();
+    let fabric_info = fabric_sqlite_stamp();
+    let cur_fabric_stamp = fabric_info.as_ref().map(|&(_, a, b, c, d)| (a, b, c, d));
+    let fabric_changed = force_emit
+        || cur_fabric_stamp != *last_fabric_stamp
+        || cur_bridge_gen != *last_bridge_gen;
+    if !fabric_changed {
+        return None;
+    }
+    *last_fabric_stamp = cur_fabric_stamp;
+    *last_bridge_gen = cur_bridge_gen;
+
+    let mut snap = store::FabricSafetySyncSnapshot::default();
+    if let Some((path, ..)) = fabric_info.as_ref() {
+        if let Ok(reg) = ai_personas::fabric::FabricRegistry::open(path) {
+            let now_ms = ai_personas::fabric::now_unix_ms();
+            let now_s = now_unix();
+            snap.surfaces = reg.list_surface_safety(now_ms).unwrap_or_default();
+            snap.routing_strategy = reg
+                .get_routing_strategy()
+                .ok()
+                .map(|s| s.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let detected_plan = reg
+                .get_detected_browser_plan()
+                .ok()
+                .flatten()
+                .map(|tier| tier.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let configured_preset = reg
+                .get_browser_budget_preset()
+                .ok()
+                .map(|preset| preset.as_str().trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let browser_budget = reg.browser_budget_snapshot(now_s).ok();
+            let budget_json = browser_budget
+                .as_ref()
+                .and_then(|b| serde_json::to_value(b).ok());
+            snap.browser_plan_tier = detected_plan.or_else(|| {
+                budget_json
+                    .as_ref()
+                    .and_then(|v| v.get("plan_tier"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+            let effective_preset = budget_json
+                .as_ref()
+                .and_then(|v| v.get("effective_preset"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            snap.browser_budget_preset = match (configured_preset, effective_preset) {
+                (Some(cfg), Some(eff))
+                    if cfg.eq_ignore_ascii_case("auto") && !eff.eq_ignore_ascii_case("auto") =>
+                {
+                    Some(eff)
+                }
+                (Some(cfg), _) => Some(cfg),
+                (None, eff) => eff,
+            };
+            snap.browser_budget = browser_budget;
+            snap.enrolled_subscriptions = reg
+                .list_pools()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|pool| {
+                    let surface = ai_personas::fabric::PoolSurfaceKind::from_slug(&pool.surface)?;
+                    if !store::is_subscription_surface(surface) {
+                        return None;
+                    }
+                    let label = if pool.label.trim().is_empty() {
+                        store::fabric_surface_display_name(surface).to_owned()
+                    } else {
+                        pool.label.trim().to_owned()
+                    };
+                    Some(store::EnrolledSubscriptionSummary {
+                        surface,
+                        surface_slug: surface.surface_slug().to_owned(),
+                        vendor: pool.vendor,
+                        label,
+                        account_hint: pool.account_hint,
+                        plan_slug: pool.plan_slug,
+                        monthly_list_usd: pool
+                            .monthly_list_usd
+                            .filter(|v| v.is_finite() && *v > 0.0),
+                        included_units: pool
+                            .included_units
+                            .filter(|v| v.is_finite() && *v > 0.0),
+                        default_model: pool.default_model,
+                        enabled: pool.enabled,
+                    })
+                })
+                .collect();
+        }
+    }
+    let bridge = ai_personas::neural::mcp_gateway::any_browser_bridge_status();
+    snap.browser_bridge = (bridge.connected || bridge.circuit_breaker_until_unix > 0)
+        .then_some(bridge);
+    Some(snap)
+}
+
+fn sync_openrouter_quotas_to_fabric(quotas: &[OpenRouterKeyQuota]) {
+    if quotas.is_empty() {
+        return;
+    }
+    let Ok(reg) = ai_personas::fabric::FabricRegistry::open_default() else {
+        return;
+    };
+    let now_u = now_unix();
+    for q in quotas {
+        let acct_sha = q.matched_account_hashes.first().map(String::as_str);
+        let (headroom, remaining_units, total_units, is_hard_quota) = if q.is_free_tier {
+            (
+                Some(1.0),
+                q.free_daily_cap.map(|c| c as f64),
+                q.free_daily_cap.map(|c| c as f64),
+                false,
+            )
+        } else if let (Some(rem), Some(lim)) = (q.limit_remaining_usd, q.limit_usd) {
+            let h = if lim > 0.0 {
+                (rem / lim).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (
+                Some(h),
+                Some(rem.max(0.0)),
+                Some(lim.max(0.0)),
+                rem <= 0.0 && lim > 0.0,
+            )
+        } else {
+            (Some(1.0), q.limit_remaining_usd, q.limit_usd, false)
+        };
+        if !is_hard_quota {
+            // Never let a passive OpenRouter key/balance probe clear an active
+            // live 402/429 exhaustion, cooldown, or circuit breaker persisted in
+            // `fabric.sqlite` (e.g. free-tier key with 50 free reqs/day but $0
+            // balance for paid models). Only a real successful inference turn or
+            // explicit operator reset / window expiry clears active limits.
+            let now_ms = now_u.saturating_mul(1000);
+            if let Ok(snap) = reg.surface_safety_snapshot(
+                ai_personas::fabric::PoolSurfaceKind::OpenRouterApi,
+                None,
+                now_ms,
+            ) {
+                if !snap.health.is_routable_at(now_u) || snap.circuit_breaker.is_some() {
+                    continue;
+                }
+            }
+        }
+        let obs = ai_personas::fabric::LiveQuotaObservation {
+            http_status: Some(200),
+            headroom,
+            remaining_units,
+            total_units,
+            is_hard_quota,
+            ..Default::default()
+        };
+        let _ = reg.apply_live_quota_observation(
+            ai_personas::fabric::PoolSurfaceKind::OpenRouterApi,
+            None,
+            acct_sha,
+            &obs,
+            now_u,
+        );
+    }
 }
 
 fn spawn_local_worker(
@@ -309,6 +531,8 @@ fn spawn_local_worker(
         .spawn(move || {
             let mut scan_cache = TelemetryCache::default();
             let mut prev_cpu: Option<(u64, u64)> = None;
+            let mut last_fabric_stamp: Option<(u64, u64, u64, u64)> = None;
+            let mut last_bridge_gen: u64 = u64::MAX;
             let mut queue: VecDeque<LocalCmd> = VecDeque::new();
 
             loop {
@@ -399,21 +623,33 @@ fn spawn_local_worker(
                         force_emit,
                         extra_workspace,
                     } => {
+                        if let Some(sync) = poll_fabric_safety_snapshot(
+                            &mut last_fabric_stamp,
+                            &mut last_bridge_gen,
+                            force_emit,
+                        ) {
+                            if ev_tx.send(WorkerEvent::FabricSafetyLoaded(sync)).is_ok() {
+                                request_tracker_repaint(&repaint_ctx);
+                            }
+                        }
+
                         if !full {
                             if let Some(active) = extra_workspace.as_deref() {
-                                let ev = match scan_cache.load_single(active, force_emit) {
+                                match scan_cache.load_single(active, force_emit) {
                                     Some(ws) => {
-                                        let sent =
-                                            ev_tx.send(WorkerEvent::SingleWorkspaceLoaded(ws));
-                                        if sent.is_ok() {
+                                        if ev_tx
+                                            .send(WorkerEvent::SingleWorkspaceLoaded(ws))
+                                            .is_ok()
+                                        {
                                             request_tracker_repaint(&repaint_ctx);
                                         }
-                                        continue;
                                     }
-                                    None => WorkerEvent::ScanUnchanged { full: false },
-                                };
-                                if ev_tx.send(ev).is_ok() {
-                                    request_tracker_repaint(&repaint_ctx);
+                                    None => {
+                                        // Do NOT wake UI when nothing changed (strict 0 Hz idle).
+                                        let _ = ev_tx.send(WorkerEvent::ScanUnchanged {
+                                            full: false,
+                                        });
+                                    }
                                 }
                                 continue;
                             }
@@ -425,12 +661,8 @@ fn spawn_local_worker(
                                 }
                             }
                             None => {
-                                if ev_tx
-                                    .send(WorkerEvent::ScanUnchanged { full: true })
-                                    .is_ok()
-                                {
-                                    request_tracker_repaint(&repaint_ctx);
-                                }
+                                // Do NOT wake UI when nothing changed (strict 0 Hz idle).
+                                let _ = ev_tx.send(WorkerEvent::ScanUnchanged { full: true });
                             }
                         }
                     }
@@ -449,49 +681,21 @@ fn spawn_local_worker(
                         plan_store,
                         openrouter_quotas,
                         colab_live,
+                        fabric_sync,
                     } => {
                         let mut resolved_scope = None;
                         if !console_open {
                             let (rollup, workspace_summary, global_summary) =
-                                if let Some(ws) = &current_workspace {
-                                    let ws_rollup = compute_rollup_normalized(
-                                        &workspaces,
-                                        &TrackerScope::Workspace(ws.clone()),
-                                        TimeWindow::AllTime,
-                                        None,
-                                        None,
-                                        &catalog,
-                                        &config,
-                                        &plan_store,
-                                        &openrouter_quotas,
-                                        colab_live.as_ref(),
-                                    );
-                                    let summary = summary_from_rollup(&ws_rollup);
-                                    let keep = scope == TrackerScope::Workspace(ws.clone())
-                                        && window == TimeWindow::AllTime
-                                        && filter_account.is_none()
-                                        && filter_day_utc.is_none();
-                                    (keep.then(|| Arc::new(ws_rollup)), Some(summary), None)
-                                } else {
-                                    let gl_rollup = compute_rollup_normalized(
-                                        &workspaces,
-                                        &TrackerScope::Global,
-                                        TimeWindow::AllTime,
-                                        None,
-                                        None,
-                                        &catalog,
-                                        &config,
-                                        &plan_store,
-                                        &openrouter_quotas,
-                                        colab_live.as_ref(),
-                                    );
-                                    let summary = summary_from_rollup(&gl_rollup);
-                                    let keep = scope == TrackerScope::Global
-                                        && window == TimeWindow::AllTime
-                                        && filter_account.is_none()
-                                        && filter_day_utc.is_none();
-                                    (keep.then(|| Arc::new(gl_rollup)), None, Some(summary))
-                                };
+                                compute_closed_console_summary(
+                                    &workspaces,
+                                    current_workspace.as_ref(),
+                                    &catalog,
+                                    &config,
+                                    &plan_store,
+                                    &openrouter_quotas,
+                                    colab_live.as_ref(),
+                                    &fabric_sync,
+                                );
                             if ev_tx
                                 .send(WorkerEvent::RollupComputed {
                                     gen,
@@ -539,6 +743,7 @@ fn spawn_local_worker(
                             &plan_store,
                             &openrouter_quotas,
                             colab_live.as_ref(),
+                            &fabric_sync,
                         ));
 
                         let mut workspace_summary = None;
@@ -562,6 +767,7 @@ fn spawn_local_worker(
                                     &plan_store,
                                     &openrouter_quotas,
                                     colab_live.as_ref(),
+                                    &fabric_sync,
                                 );
                                 workspace_summary = Some(summary_from_rollup(&ws_rollup));
                             }
@@ -590,6 +796,7 @@ fn spawn_local_worker(
                                 &plan_store,
                                 &openrouter_quotas,
                                 colab_live.as_ref(),
+                                &fabric_sync,
                             );
                             global_summary = Some(summary_from_rollup(&gl_rollup));
                         }
@@ -650,6 +857,8 @@ fn spawn_net_worker(
                 ai_personas::colab_cli::cli_bridge::ColabUsageInfo,
             )> = None;
             let mut colab_usage_error_streak: u32 = 0;
+            let mut agy_installed_cached: Option<bool> = None;
+            let mut last_agy_state: Option<(Option<u64>, Option<u64>)> = None;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     NetCmd::FetchPricing => {
@@ -678,6 +887,7 @@ fn spawn_net_worker(
                                 out.push(q);
                             }
                         }
+                        sync_openrouter_quotas_to_fabric(&out);
                         let has_fresh = !out.is_empty();
                         if ev_tx.send(WorkerEvent::QuotaLoaded(out)).is_ok() && has_fresh {
                             request_tracker_repaint(&repaint_ctx);
@@ -883,11 +1093,107 @@ fn spawn_net_worker(
                         if state_changed {
                             last_colab_state = next_state;
                         }
+                        if let Some(ref s) = snap {
+                            if s.connected {
+                                if let Some(bal) = s
+                                    .balance_compute_units
+                                    .filter(|b| b.is_finite() && *b >= 0.0)
+                                {
+                                    let acct = s.email.as_deref().unwrap_or("default");
+                                    let _ = ai_personas::fabric::sync_colab_cu_to_fabric_registry(
+                                        acct,
+                                        bal,
+                                        s.consumption_rate_hourly,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
                         let has_fresh = snap.as_ref().is_some_and(|s| s.connected);
                         if ev_tx.send(WorkerEvent::ColabAccountLoaded(snap)).is_ok()
                             && (has_fresh || state_changed)
                         {
                             request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                    NetCmd::FetchAgyUsage => {
+                        let installed = *agy_installed_cached.get_or_insert_with(|| {
+                            ai_personas::protocol::acp::scan_installed_acp_agents()
+                                .into_iter()
+                                .any(|a| a.id == "antigravity" && a.installed)
+                        });
+                        if !installed {
+                            let _ = ev_tx.send(WorkerEvent::AgyUsageLoaded {
+                                installed: false,
+                                updated: false,
+                            });
+                            continue;
+                        }
+                        match ai_personas::protocol::acp::probe_antigravity_usage_zero_token() {
+                            Ok(snap) => {
+                                let headroom = snap
+                                    .remaining_fraction
+                                    .filter(|f| f.is_finite())
+                                    .map(|f| f.clamp(0.0, 1.0));
+                                let next_agy = (
+                                    headroom.map(|h| (h * 10_000.0).round() as u64),
+                                    snap.reset_at_unix,
+                                );
+                                let updated = last_agy_state != Some(next_agy);
+                                last_agy_state = Some(next_agy);
+                                if let Ok(reg) =
+                                    ai_personas::fabric::FabricRegistry::open_default()
+                                {
+                                    let agy_hard_quota = headroom.is_some_and(|h| h <= 0.0);
+                                    let now_u = now_unix();
+                                    let preserve_active_limit = !agy_hard_quota
+                                        && reg
+                                            .surface_safety_snapshot(
+                                                ai_personas::fabric::PoolSurfaceKind::Antigravity,
+                                                None,
+                                                now_u.saturating_mul(1000),
+                                            )
+                                            .ok()
+                                            .is_some_and(|s| {
+                                                !s.health.is_routable_at(now_u)
+                                                    || s.circuit_breaker.is_some()
+                                            });
+                                    if !preserve_active_limit {
+                                        let obs = ai_personas::fabric::LiveQuotaObservation {
+                                            http_status: Some(200),
+                                            headroom,
+                                            remaining_units: headroom.map(|h| h * 100.0),
+                                            total_units: headroom.map(|_| 100.0),
+                                            reset_at_unix: snap.reset_at_unix,
+                                            is_hard_quota: agy_hard_quota,
+                                            ..Default::default()
+                                        };
+                                        let _ = reg.apply_live_quota_observation(
+                                            ai_personas::fabric::PoolSurfaceKind::Antigravity,
+                                            None,
+                                            None,
+                                            &obs,
+                                            now_u,
+                                        );
+                                    }
+                                }
+                                if ev_tx
+                                    .send(WorkerEvent::AgyUsageLoaded {
+                                        installed: true,
+                                        updated,
+                                    })
+                                    .is_ok()
+                                    && updated
+                                {
+                                    request_tracker_repaint(&repaint_ctx);
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ev_tx.send(WorkerEvent::AgyUsageLoaded {
+                                    installed: true,
+                                    updated: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -919,6 +1225,9 @@ pub struct TrackerController {
     pub openrouter_quotas: Vec<OpenRouterKeyQuota>,
     /// Live Google Colab CLI auth & Compute Units snapshot (probed ONLY when a scanned workspace uses Colab CLI).
     pub colab_live: Option<ColabLiveSnapshot>,
+    /// Consolidated live `fabric.sqlite` safety, Browser ACP budget, routing strategy, and enrolled
+    /// subscription pool snapshot (loaded strictly on stamp / bridge generation change).
+    pub fabric_sync: store::FabricSafetySyncSnapshot,
     pub workspaces: Vec<Arc<WorkspaceTelemetry>>,
     pub rollup: Option<Arc<TrackerRollup>>,
     /// Monotonic sequence bumped whenever `rollup` changes (keys `CallFilterCache`).
@@ -967,6 +1276,8 @@ pub struct TrackerController {
     quota_in_flight: bool,
     codex_account_in_flight: bool,
     colab_account_in_flight: bool,
+    agy_usage_in_flight: bool,
+    agy_available: bool,
     colab_probe_started: Option<Instant>,
     vitals_in_flight: bool,
     last_scan: Option<Instant>,
@@ -975,6 +1286,7 @@ pub struct TrackerController {
     last_quota_fetch: Option<Instant>,
     last_codex_fetch: Option<Instant>,
     last_colab_fetch: Option<Instant>,
+    last_agy_fetch: Option<Instant>,
     last_vitals_sample: Option<Instant>,
     quota_attempted_once: bool,
     codex_attempted_once: bool,
@@ -1058,6 +1370,7 @@ impl TrackerController {
             plan_store,
             openrouter_quotas: Vec::new(),
             colab_live: None,
+            fabric_sync: store::FabricSafetySyncSnapshot::default(),
             workspaces: Vec::new(),
             rollup: None,
             rollup_seq: 0,
@@ -1100,6 +1413,8 @@ impl TrackerController {
             quota_in_flight: false,
             codex_account_in_flight: false,
             colab_account_in_flight: false,
+            agy_usage_in_flight: false,
+            agy_available: true,
             colab_probe_started: None,
             vitals_in_flight: false,
             last_scan: None,
@@ -1108,6 +1423,7 @@ impl TrackerController {
             last_quota_fetch: None,
             last_codex_fetch: None,
             last_colab_fetch: None,
+            last_agy_fetch: None,
             last_vitals_sample: None,
             quota_attempted_once: false,
             codex_attempted_once: false,
@@ -1198,6 +1514,8 @@ impl TrackerController {
         self.last_quota_fetch = None;
         self.last_codex_fetch = None;
         self.last_colab_fetch = None;
+        self.last_agy_fetch = None;
+        self.agy_available = true;
         self.needs_full_scan = true;
         self.force_emit_next_scan = true;
         if !self.scan_in_flight {
@@ -1214,6 +1532,7 @@ impl TrackerController {
             self.colab_attempted_once = true;
             self.trigger_colab_account_fetch();
         }
+        self.trigger_agy_usage_fetch();
     }
 
     pub fn refresh_live_plans(&mut self) {
@@ -1309,6 +1628,11 @@ impl TrackerController {
         let left_audit_tab = active_console && self.was_on_audit;
         self.was_console_open = console_open;
         self.was_on_audit = on_audit_tab;
+        if !console_open {
+            // Release full `Arc<TrackerRollup>` (`recent_calls`, `flow`, `series`) while the
+            // Observatory console is closed so steady-state UI RSS stays low.
+            self.rollup = None;
+        }
         if (console_just_opened && !on_audit_tab) || left_audit_tab {
             self.needs_full_scan = true;
             if !self.has_full_scan {
@@ -1406,13 +1730,18 @@ impl TrackerController {
                     self.dirty_rollup = true;
                     changed = true;
                 }
+                WorkerEvent::FabricSafetyLoaded(sync) => {
+                    self.fabric_sync = sync;
+                    self.dirty_rollup = true;
+                    changed = true;
+                }
                 WorkerEvent::ScanUnchanged { full } => {
                     self.scan_in_flight = false;
                     self.has_active_scan = true;
                     if full {
                         self.has_full_scan = true;
                     }
-                    if self.rollup.is_none() {
+                    if active_console && self.rollup.is_none() {
                         self.dirty_rollup = true;
                     }
                 }
@@ -1432,8 +1761,10 @@ impl TrackerController {
                             self.scope = s;
                         }
                         if let Some(r) = rollup {
-                            self.rollup = Some(r);
-                            self.rollup_seq = self.rollup_seq.wrapping_add(1).max(1);
+                            if console_open {
+                                self.rollup = Some(r);
+                                self.rollup_seq = self.rollup_seq.wrapping_add(1).max(1);
+                            }
                         }
                         if let Some(ws) = workspace_summary {
                             self.workspace_summary = ws;
@@ -1506,6 +1837,7 @@ impl TrackerController {
                             .local_cmd_tx
                             .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
                         self.openrouter_quotas = quotas;
+                        self.last_scan = None;
                         self.dirty_rollup = true;
                         changed = true;
                     }
@@ -1698,7 +2030,21 @@ impl TrackerController {
                                 .local_cmd_tx
                                 .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
                         }
+                        if snap.connected && snap.balance_compute_units.is_some() {
+                            self.last_scan = None;
+                        }
                         self.colab_live = Some(snap);
+                        self.dirty_rollup = true;
+                        changed = true;
+                    }
+                }
+                WorkerEvent::AgyUsageLoaded { installed, updated } => {
+                    self.agy_usage_in_flight = false;
+                    self.last_agy_fetch = Some(Instant::now());
+                    if !installed {
+                        self.agy_available = false;
+                    } else if updated {
+                        self.last_scan = None;
                         self.dirty_rollup = true;
                         changed = true;
                     }
@@ -1743,7 +2089,11 @@ impl TrackerController {
         let want_full_scan = !need_active_first
             && (active_console || self.current_workspace.is_none() || self.needs_full_scan);
         let interval = if live_activity && !on_audit_tab {
-            POLL_INTERVAL_ACTIVE
+            if crate::desktop::design::is_software_gl() && !console_open {
+                POLL_INTERVAL_IDLE
+            } else {
+                POLL_INTERVAL_ACTIVE
+            }
         } else if on_audit_tab || self.current_workspace.is_none() {
             POLL_INTERVAL_LIBRARY_IDLE
         } else {
@@ -1826,6 +2176,17 @@ impl TrackerController {
             }
         }
 
+        // Zero-token Antigravity (`agy usage --json`) quota sync on a 90s TTL strictly when
+        // `agy` is installed and the Usage console is open — zero subprocess spawn otherwise.
+        if active_console && self.agy_available && !self.agy_usage_in_flight {
+            let agy_due = self
+                .last_agy_fetch
+                .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
+            if agy_due {
+                self.trigger_agy_usage_fetch();
+            }
+        }
+
         // Poll live host vitals at 0.5 Hz ONLY while the console is open on the Local Rig tab.
         // Strictly 0 Hz when console is closed or another tab is active.
         let local_rig_visible = console_open
@@ -1876,6 +2237,7 @@ impl TrackerController {
             plan_store: self.plan_store.clone(),
             openrouter_quotas: self.openrouter_quotas.clone(),
             colab_live: self.colab_live.clone(),
+            fabric_sync: self.fabric_sync.clone(),
         });
     }
 
@@ -1942,6 +2304,15 @@ impl TrackerController {
             auth_mode,
             account_hashes,
         });
+    }
+
+    fn trigger_agy_usage_fetch(&mut self) {
+        if !self.agy_available || self.agy_usage_in_flight {
+            return;
+        }
+        self.agy_usage_in_flight = true;
+        self.last_agy_fetch = Some(Instant::now());
+        let _ = self.net_cmd_tx.send(NetCmd::FetchAgyUsage);
     }
 }
 
@@ -2366,6 +2737,59 @@ fn normalize_unknown_usage_counts(
     }
 }
 
+/// Compute ONLY the lightweight `TopBarSummary` while the Observatory console is closed,
+/// immediately dropping the full `TrackerRollup` (`recent_calls`, `flow`, `series`) so the UI
+/// thread never retains it in steady-state RSS.
+#[allow(clippy::too_many_arguments)]
+fn compute_closed_console_summary(
+    workspaces: &[Arc<WorkspaceTelemetry>],
+    current_workspace: Option<&PathBuf>,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
+    openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
+    fabric_sync: &store::FabricSafetySyncSnapshot,
+) -> (
+    Option<Arc<TrackerRollup>>,
+    Option<TopBarSummary>,
+    Option<TopBarSummary>,
+) {
+    if let Some(ws) = current_workspace {
+        let ws_rollup = compute_rollup_normalized(
+            workspaces,
+            &TrackerScope::Workspace(ws.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            catalog,
+            config,
+            plan_store,
+            openrouter_quotas,
+            colab_live,
+            fabric_sync,
+        );
+        let summary = summary_from_rollup(&ws_rollup);
+        (None, Some(summary), None)
+    } else {
+        let gl_rollup = compute_rollup_normalized(
+            workspaces,
+            &TrackerScope::Global,
+            TimeWindow::AllTime,
+            None,
+            None,
+            catalog,
+            config,
+            plan_store,
+            openrouter_quotas,
+            colab_live,
+            fabric_sync,
+        );
+        let summary = summary_from_rollup(&gl_rollup);
+        (None, None, Some(summary))
+    }
+}
+
 /// Compute `compute_rollup` and normalize unknown usage counts (excluding failed/canceled
 /// 0-token calls) plus Colab CU burn using merged non-overlapping wall-clock intervals per
 /// VM/endpoint and contiguous-session observed balance deltas.
@@ -2381,6 +2805,7 @@ fn compute_rollup_normalized(
     plan_store: &AccountPlanStore,
     openrouter_quotas: &[OpenRouterKeyQuota],
     colab_live: Option<&ColabLiveSnapshot>,
+    fabric_sync: &store::FabricSafetySyncSnapshot,
 ) -> TrackerRollup {
     let mut rollup = compute_rollup(
         workspaces,
@@ -2405,6 +2830,7 @@ fn compute_rollup_normalized(
         config,
     );
     normalize_colab_rollup(&mut rollup, workspaces, config, colab_live);
+    store::merge_fabric_safety_into_rollup(&mut rollup, fabric_sync, now_unix());
     rollup
 }
 
@@ -2806,7 +3232,61 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
     let show_openrouter_free = is_global
         || r.accounts
             .iter()
-            .any(|a| a.provider_label.to_ascii_lowercase().contains("openrouter"));
+            .any(|a| a.provider_label.to_ascii_lowercase().contains("openrouter"))
+        || active_alert.is_some_and(|a| a.is_openrouter);
+    let free_reqs_today = show_openrouter_free
+        .then_some(r.openrouter_free.as_ref())
+        .flatten()
+        .map(|f| {
+            (
+                f.requests_today_utc,
+                f.daily_cap,
+                f.daily_limit_hit_today,
+            )
+        });
+    let active_quota_is_openrouter_free = active_alert.is_some_and(|a| {
+        a.is_openrouter && (a.is_daily_free_limit || free_reqs_today.is_some())
+    });
+    let mut fabric_breaker_count = 0usize;
+    let mut fabric_cooldown_count = 0usize;
+    let mut fabric_alert_surfaces = Vec::new();
+    for snap in &r.fabric_surfaces {
+        let breaker_active = snap
+            .circuit_breaker
+            .as_ref()
+            .is_some_and(|cb| cb.requires_manual_reset || cb.reset_at_unix > now)
+            || matches!(
+                &snap.health,
+                ai_personas::fabric::PoolHealthState::CircuitOpen {
+                    reset_at_unix,
+                    requires_manual_reset,
+                    ..
+                } if *requires_manual_reset || *reset_at_unix > now
+            );
+        if breaker_active {
+            fabric_breaker_count += 1;
+            fabric_alert_surfaces.push(store::fabric_surface_display_name(snap.surface).to_owned());
+        } else {
+            let cooldown_active = match &snap.health {
+                ai_personas::fabric::PoolHealthState::Cooldown {
+                    reset_at_unix,
+                    reason,
+                } => *reset_at_unix > now && !store::is_local_pacing_cooldown_reason(reason),
+                ai_personas::fabric::PoolHealthState::Exhausted { reset_at_unix } => {
+                    *reset_at_unix > now
+                }
+                ai_personas::fabric::PoolHealthState::RateLimited { retry_after_unix } => {
+                    *retry_after_unix > now
+                }
+                _ => false,
+            };
+            if cooldown_active {
+                fabric_cooldown_count += 1;
+                fabric_alert_surfaces
+                    .push(store::fabric_surface_display_name(snap.surface).to_owned());
+            }
+        }
+    }
     TopBarSummary {
         has_data: r.total.calls > 0,
         total_tokens: r.total.total_tokens,
@@ -2827,20 +3307,587 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
         active_quota_alert: active_alert.map(|a| a.message.clone()),
         active_quota_provider: active_alert.map(|a| a.account_display.clone()),
         quota_alert_is_paid_api,
+        active_quota_is_openrouter_free,
         colab_low_cu_alert,
         colab_estimated_cu_burned: colab_est_cu,
         colab_observed_cu_delta: topbar_colab_cu,
         colab_live_balance_cu: r.colab_summary.live_balance_cu,
-        free_reqs_today: show_openrouter_free
-            .then_some(r.openrouter_free.as_ref())
-            .flatten()
-            .map(|f| {
-                (
-                    f.requests_today_utc,
-                    f.daily_cap,
-                    f.daily_limit_hit_today,
-                )
-            }),
+        free_reqs_today,
         calls: r.total.calls,
+        fabric_breaker_count,
+        fabric_cooldown_count,
+        fabric_alert_surfaces,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_minimal_workspace_db(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("create workspace directory");
+        let conn =
+            rusqlite::Connection::open(dir.join("neural.sqlite")).expect("open workspace sqlite");
+        conn.execute_batch(
+            "CREATE TABLE objects (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+             CREATE TABLE heads (kind TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL);
+             CREATE TABLE invocations (
+                 id TEXT PRIMARY KEY,
+                 work TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 created INTEGER NOT NULL,
+                 updated INTEGER NOT NULL,
+                 receipt TEXT
+             );
+             INSERT INTO invocations (id, work, actor, state, created, updated, receipt)
+             VALUES ('inv-1', 'work-1', 'ada', 'accepted', 1700000000, 1700000010, NULL);",
+        )
+        .expect("seed minimal telemetry tables");
+    }
+
+    #[test]
+    fn workspace_display_label_uses_parent_folder_when_path_ends_in_state() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let state_dir = tmp.path().join("field-lean-10p-live-run2").join("state");
+        seed_minimal_workspace_db(&state_dir);
+
+        let mut cache = TelemetryCache::default();
+        let ws = cache
+            .load_single(&state_dir, true)
+            .expect("load workspace ending in state");
+        assert_eq!(ws.name, "field-lean-10p-live-run2");
+        assert_ne!(ws.name, "state");
+        assert_eq!(ws.calls.len(), 1);
+        assert_eq!(ws.calls[0].workspace_name, "field-lean-10p-live-run2");
+
+        // Rollup workspace rows must preserve the parent folder display name.
+        let rollup = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Global,
+            TimeWindow::AllTime,
+            None,
+            None,
+            &PricingCatalogCache::default(),
+            &EconomicsConfig::default(),
+            &AccountPlanStore::default(),
+            &[],
+            None,
+            &store::FabricSafetySyncSnapshot::default(),
+        );
+        assert_eq!(rollup.workspaces.len(), 1);
+        assert_eq!(rollup.workspaces[0].name, "field-lean-10p-live-run2");
+
+        // Case-insensitive `STATE` leaf also resolves to the parent folder name.
+        let upper_state_dir = tmp.path().join("field-lean-case-run").join("STATE");
+        seed_minimal_workspace_db(&upper_state_dir);
+        let ws_upper = cache
+            .load_single(&upper_state_dir, true)
+            .expect("load workspace ending in STATE");
+        assert_eq!(ws_upper.name, "field-lean-case-run");
+        assert_eq!(ws_upper.calls[0].workspace_name, "field-lean-case-run");
+    }
+
+    #[test]
+    fn workspace_display_label_preserves_normal_paths_and_non_state_leaves() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let mut cache = TelemetryCache::default();
+
+        // Standard top-level workspace folder keeps its leaf name.
+        let normal_dir = tmp.path().join("alpha-studio");
+        seed_minimal_workspace_db(&normal_dir);
+        let ws_normal = cache
+            .load_single(&normal_dir, true)
+            .expect("load normal workspace");
+        assert_eq!(ws_normal.name, "alpha-studio");
+        assert_eq!(ws_normal.calls[0].workspace_name, "alpha-studio");
+
+        // Unchanged re-scan emits `None` (strict 0 Hz idle).
+        assert!(cache.load_single(&normal_dir, false).is_none());
+
+        // Nested normal folder keeps its leaf name rather than parent.
+        let nested_dir = tmp.path().join("runs").join("beta-workspace");
+        seed_minimal_workspace_db(&nested_dir);
+        let ws_nested = cache
+            .load_single(&nested_dir, true)
+            .expect("load nested workspace");
+        assert_eq!(ws_nested.name, "beta-workspace");
+        assert_eq!(ws_nested.calls[0].workspace_name, "beta-workspace");
+
+        // A folder merely starting with `state` (not exact leaf `state`) is kept intact.
+        let non_state_leaf = tmp.path().join("outer").join("state-archive");
+        seed_minimal_workspace_db(&non_state_leaf);
+        let ws_non_state = cache
+            .load_single(&non_state_leaf, true)
+            .expect("load state-archive workspace");
+        assert_eq!(ws_non_state.name, "state-archive");
+        assert_eq!(ws_non_state.calls[0].workspace_name, "state-archive");
+    }
+
+    fn seed_workspace_with_receipts(dir: &Path, rows: &[(&str, &str, i64, serde_json::Value)]) {
+        std::fs::create_dir_all(dir).expect("create workspace directory");
+        let conn =
+            rusqlite::Connection::open(dir.join("neural.sqlite")).expect("open workspace sqlite");
+        conn.execute_batch(
+            "CREATE TABLE objects (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+             CREATE TABLE heads (kind TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL);
+             CREATE TABLE invocations (
+                 id TEXT PRIMARY KEY,
+                 work TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 created INTEGER NOT NULL,
+                 updated INTEGER NOT NULL,
+                 receipt TEXT
+             );",
+        )
+        .expect("create telemetry tables");
+        for (inv_id, state, ts, receipt) in rows {
+            let bytes = serde_json::to_vec(receipt).expect("serialize receipt");
+            let digest = ai_personas::store::sha256_bytes(&bytes);
+            conn.execute(
+                "INSERT OR REPLACE INTO objects (digest, bytes) VALUES (?1, ?2)",
+                rusqlite::params![digest, bytes],
+            )
+            .expect("insert receipt object");
+            conn.execute(
+                "INSERT INTO invocations (id, work, actor, state, created, updated, receipt)
+                 VALUES (?1, 'work-1', 'ada', ?2, ?3, ?3, ?4)",
+                rusqlite::params![inv_id, state, ts, digest],
+            )
+            .expect("insert invocation row");
+        }
+    }
+
+    fn workspace_rollup_and_summary(dir: &Path) -> (TrackerRollup, TopBarSummary) {
+        let mut cache = TelemetryCache::default();
+        let ws = cache.load_single(dir, true).expect("load seeded workspace");
+        let rollup = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(ws.dir.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &PricingCatalogCache::default(),
+            &EconomicsConfig::default(),
+            &AccountPlanStore::default(),
+            &[],
+            None,
+            &store::FabricSafetySyncSnapshot::default(),
+        );
+        let summary = summary_from_rollup(&rollup);
+        (rollup, summary)
+    }
+
+    #[test]
+    fn local_acp_pacing_429_is_excluded_from_topbar_quota_alert() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_dir = tmp.path().join("acp-pacing-ws");
+        let now = now_unix() as i64;
+        seed_workspace_with_receipts(
+            &ws_dir,
+            &[(
+                "inv-acp-pacing",
+                "provider_failed",
+                now,
+                serde_json::json!({
+                    "audit": {
+                        "transport_profile": "acp_stdio_v1",
+                        "account_sha256": "acp-pacing-acct"
+                    },
+                    "requested_model": "acp/auto",
+                    "http_status": 429,
+                    "stream_progress": {
+                        "wire": "acp_stdio",
+                        "error": "ACP surface `antigravity` concurrency full (2/2)",
+                        "attempts": [
+                            {
+                                "agent": "antigravity",
+                                "status": "concurrency_full",
+                                "outcome": "concurrency_full",
+                                "active": 2,
+                                "max": 2
+                            },
+                            {
+                                "agent": "opencode",
+                                "status": "skipped_degraded_overflow",
+                                "outcome": "skipped_degraded_overflow"
+                            }
+                        ]
+                    }
+                }),
+            )],
+        );
+
+        let (rollup, summary) = workspace_rollup_and_summary(&ws_dir);
+        assert!(rollup.quota_alerts.is_empty());
+        assert!(summary.active_quota_alert.is_none());
+        assert!(summary.active_quota_provider.is_none());
+        assert!(!summary.active_quota_is_openrouter_free);
+        assert!(!summary.has_actionable_quota_alert(false));
+    }
+
+    #[test]
+    fn genuine_acp_429_does_not_leak_openrouter_free_flag_onto_topbar() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_dir = tmp.path().join("acp-real-429-ws");
+        let now = now_unix() as i64;
+        seed_workspace_with_receipts(
+            &ws_dir,
+            &[
+                (
+                    "inv-or-ok",
+                    "accepted",
+                    now - 120,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "openrouter_chat_v1",
+                            "account_sha256": "or-acct-prev"
+                        },
+                        "reported_model": "qwen/qwen3-coder:free",
+                        "http_status": 200,
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                    }),
+                ),
+                (
+                    "inv-acp-cooldown",
+                    "provider_failed",
+                    now,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "acp_stdio_v1",
+                            "account_sha256": "acp-acct-real"
+                        },
+                        "requested_model": "acp/auto",
+                        "http_status": 429,
+                        "stream_progress": {
+                            "wire": "acp_stdio",
+                            "error": "surface 'gemini_cli' in cooldown until 1800000000: upstream HTTP 429",
+                            "attempts": [
+                                {
+                                    "agent": "gemini_cli",
+                                    "status": "lease_denied",
+                                    "outcome": "lease_denied",
+                                    "detail": "surface 'gemini_cli' in cooldown until 1800000000: upstream HTTP 429"
+                                },
+                                {
+                                    "agent": "opencode",
+                                    "status": "skipped_degraded_overflow",
+                                    "outcome": "skipped_degraded_overflow"
+                                }
+                            ]
+                        }
+                    }),
+                ),
+            ],
+        );
+
+        let (rollup, summary) = workspace_rollup_and_summary(&ws_dir);
+        assert_eq!(rollup.quota_alerts.len(), 1);
+        assert!(!rollup.quota_alerts[0].is_openrouter);
+        assert!(summary.active_quota_alert.is_some());
+        assert!(summary
+            .active_quota_provider
+            .as_deref()
+            .is_some_and(|p| p.contains("ACP · Gemini CLI")));
+        assert!(summary.free_reqs_today.is_some());
+        assert!(!summary.active_quota_is_openrouter_free);
+    }
+
+    #[test]
+    fn openrouter_429_and_402_alerts_set_active_quota_is_openrouter_free() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let now = now_unix() as i64;
+
+        let ws_429 = tmp.path().join("or-429-ws");
+        seed_workspace_with_receipts(
+            &ws_429,
+            &[(
+                "inv-or-429",
+                "provider_failed",
+                now,
+                serde_json::json!({
+                    "audit": {
+                        "transport_profile": "openrouter_chat_v1",
+                        "account_sha256": "or-acct-429"
+                    },
+                    "requested_model": "qwen/qwen3-coder:free",
+                    "http_status": 429,
+                    "http_diagnostic": {
+                        "message": "Rate limit exceeded: free-models-per-day."
+                    }
+                }),
+            )],
+        );
+        let (rollup_429, summary_429) = workspace_rollup_and_summary(&ws_429);
+        assert_eq!(rollup_429.quota_alerts.len(), 1);
+        assert!(rollup_429.quota_alerts[0].is_openrouter);
+        assert!(summary_429.active_quota_alert.is_some());
+        assert!(summary_429.active_quota_is_openrouter_free);
+
+        let ws_402 = tmp.path().join("or-402-ws");
+        seed_workspace_with_receipts(
+            &ws_402,
+            &[(
+                "inv-or-402",
+                "provider_failed",
+                now,
+                serde_json::json!({
+                    "audit": {
+                        "transport_profile": "openrouter_chat_v1",
+                        "account_sha256": "or-acct-402"
+                    },
+                    "requested_model": "anthropic/claude-sonnet-4",
+                    "http_status": 402,
+                    "http_diagnostic": {
+                        "message": "Insufficient credits on OpenRouter account."
+                    }
+                }),
+            )],
+        );
+        let (rollup_402, summary_402) = workspace_rollup_and_summary(&ws_402);
+        assert_eq!(rollup_402.quota_alerts.len(), 1);
+        assert!(rollup_402.quota_alerts[0].is_openrouter);
+        assert!(summary_402.active_quota_alert.is_some());
+        assert!(summary_402.active_quota_is_openrouter_free);
+    }
+
+    #[test]
+    fn local_velocity_cap_does_not_trigger_topbar_alert_while_gemini_cli_exhaustion_does() {
+        use ai_personas::fabric::{
+            PoolHealthState, PoolSurfaceKind, SurfaceSafetyEnvelope, SurfaceSafetySnapshot,
+        };
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_dir = tmp.path().join("acp-vel-vs-exhaust-ws");
+        let now = now_unix();
+        seed_workspace_with_receipts(
+            &ws_dir,
+            &[(
+                "inv-vel-cap",
+                "provider_failed",
+                now as i64,
+                serde_json::json!({
+                    "audit": {
+                        "transport_profile": "acp_stdio_v1",
+                        "account_sha256": "acp-vel-acct"
+                    },
+                    "requested_model": "acp/auto",
+                    "http_status": 429,
+                    "elapsed_ms": 1,
+                    "stream_progress": {
+                        "wire": "acp_stdio",
+                        "requested_agent": "auto",
+                        "retry_after_seconds": 120,
+                        "error": "All installed ACP harnesses are cooling down or at velocity capacity; retrying after 120s.",
+                        "excluded": [
+                            { "agent": "antigravity", "reason": "velocity_capped", "retry_after_unix": now + 120 }
+                        ]
+                    }
+                }),
+            )],
+        );
+
+        let mut cache = TelemetryCache::default();
+        let ws = cache
+            .load_single(&ws_dir, true)
+            .expect("load seeded workspace");
+        let mk_snap = |surface: PoolSurfaceKind, health: PoolHealthState| SurfaceSafetySnapshot {
+            surface,
+            surface_slug: surface.surface_slug().to_owned(),
+            envelope: SurfaceSafetyEnvelope::default_for(surface),
+            active_inflight: 0,
+            used_last_minute: 0,
+            used_last_hour: 10,
+            used_last_day: 10,
+            last_launch_unix_ms: None,
+            spacing_wait_ms: 0,
+            health,
+            headroom: None,
+            remaining_units: None,
+            total_units: None,
+            reset_at_unix: Some(now + 600),
+            circuit_breaker: None,
+            explicitly_disabled: false,
+            next_velocity_slot_unix_ms: None,
+            velocity_capped_window: None,
+        };
+
+        let pacing_only_sync = store::FabricSafetySyncSnapshot {
+            surfaces: vec![mk_snap(
+                PoolSurfaceKind::Antigravity,
+                PoolHealthState::Cooldown {
+                    reset_at_unix: now + 300,
+                    reason: "local velocity cap reached".to_owned(),
+                },
+            )],
+            ..Default::default()
+        };
+        let pacing_rollup = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(ws.dir.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &PricingCatalogCache::default(),
+            &EconomicsConfig::default(),
+            &AccountPlanStore::default(),
+            &[],
+            None,
+            &pacing_only_sync,
+        );
+        let pacing_summary = summary_from_rollup(&pacing_rollup);
+        assert!(pacing_rollup.quota_alerts.is_empty());
+        assert!(pacing_summary.active_quota_alert.is_none());
+        assert_eq!(pacing_summary.fabric_cooldown_count, 0);
+        assert!(pacing_summary.fabric_alert_surfaces.is_empty());
+        assert!(!pacing_summary.has_actionable_quota_alert(false));
+
+        let gemini_exhaust_sync = store::FabricSafetySyncSnapshot {
+            surfaces: vec![
+                mk_snap(
+                    PoolSurfaceKind::Antigravity,
+                    PoolHealthState::Cooldown {
+                        reset_at_unix: now + 300,
+                        reason: "local pacing backoff".to_owned(),
+                    },
+                ),
+                mk_snap(
+                    PoolSurfaceKind::GeminiCli,
+                    PoolHealthState::Exhausted {
+                        reset_at_unix: now + 3600,
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+        let exhaust_rollup = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(ws.dir.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &PricingCatalogCache::default(),
+            &EconomicsConfig::default(),
+            &AccountPlanStore::default(),
+            &[],
+            None,
+            &gemini_exhaust_sync,
+        );
+        let exhaust_summary = summary_from_rollup(&exhaust_rollup);
+        assert_eq!(exhaust_rollup.quota_alerts.len(), 1);
+        assert!(exhaust_summary.active_quota_alert.is_some());
+        assert_eq!(
+            exhaust_summary.active_quota_provider.as_deref(),
+            Some("Gemini CLI")
+        );
+        assert_eq!(exhaust_summary.fabric_cooldown_count, 1);
+        assert_eq!(
+            exhaust_summary.fabric_alert_surfaces,
+            vec!["Gemini CLI".to_owned()]
+        );
+        assert!(exhaust_summary.has_actionable_quota_alert(false));
+    }
+
+    #[test]
+    fn closed_console_rollup_returns_none_with_identical_summary() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_dir = tmp.path().join("closed-console-ws");
+        let now = now_unix() as i64;
+        seed_workspace_with_receipts(
+            &ws_dir,
+            &[(
+                "inv-ok-1",
+                "accepted",
+                now,
+                serde_json::json!({
+                    "audit": {
+                        "transport_profile": "openai_responses_v1",
+                        "account_sha256": "acct-closed-1"
+                    },
+                    "reported_model": "gpt-5.4-mini",
+                    "http_status": 200,
+                    "usage": { "input_tokens": 1200, "cached_input_tokens": 600, "output_tokens": 300 }
+                }),
+            )],
+        );
+
+        let mut cache = TelemetryCache::default();
+        let ws = cache
+            .load_single(&ws_dir, true)
+            .expect("load seeded workspace");
+        let catalog = PricingCatalogCache::default();
+        let config = EconomicsConfig::default();
+        let plan_store = AccountPlanStore::default();
+        let fabric_sync = store::FabricSafetySyncSnapshot::default();
+
+        let open_ws = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(ws.dir.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            None,
+            &fabric_sync,
+        );
+        let expected_ws = summary_from_rollup(&open_ws);
+        let (closed_rollup, closed_ws, closed_gl) = compute_closed_console_summary(
+            std::slice::from_ref(&ws),
+            Some(&ws.dir),
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            None,
+            &fabric_sync,
+        );
+        assert!(closed_rollup.is_none());
+        assert!(closed_gl.is_none());
+        let closed_ws = closed_ws.expect("workspace summary when closed");
+        assert_eq!(closed_ws.has_data, expected_ws.has_data);
+        assert_eq!(closed_ws.calls, expected_ws.calls);
+        assert_eq!(closed_ws.total_tokens, expected_ws.total_tokens);
+        assert_eq!(closed_ws.actual_usd, expected_ws.actual_usd);
+        assert_eq!(closed_ws.market_equiv_usd, expected_ws.market_equiv_usd);
+        assert_eq!(closed_ws.active_quota_alert, expected_ws.active_quota_alert);
+        assert_eq!(
+            closed_ws.fabric_cooldown_count,
+            expected_ws.fabric_cooldown_count
+        );
+
+        let open_gl = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Global,
+            TimeWindow::AllTime,
+            None,
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            None,
+            &fabric_sync,
+        );
+        let expected_gl = summary_from_rollup(&open_gl);
+        let (closed_gl_rollup, closed_gl_ws, closed_gl_sum) = compute_closed_console_summary(
+            std::slice::from_ref(&ws),
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            None,
+            &fabric_sync,
+        );
+        assert!(closed_gl_rollup.is_none());
+        assert!(closed_gl_ws.is_none());
+        let closed_gl_sum = closed_gl_sum.expect("global summary when closed");
+        assert_eq!(closed_gl_sum.calls, expected_gl.calls);
+        assert_eq!(closed_gl_sum.total_tokens, expected_gl.total_tokens);
+        assert_eq!(closed_gl_sum.actual_usd, expected_gl.actual_usd);
     }
 }

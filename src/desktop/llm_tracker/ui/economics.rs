@@ -1574,9 +1574,7 @@ fn show_econ_overview_pillar(
     if two_col {
         let target_h = left_h.max(right_h).ceil();
         if (target_h - stored_infra_h).abs() > 1.0 {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(infra_row_h_id, target_h));
-            ui.ctx().request_repaint();
+            let _ = design::update_layout_height_bounded(ui.ctx(), infra_row_h_id, target_h);
         }
     }
 }

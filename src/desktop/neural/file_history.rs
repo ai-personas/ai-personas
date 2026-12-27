@@ -46,8 +46,8 @@ pub(super) fn open_readonly(root: &Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     db.execute_batch(
-        "PRAGMA cache_size=-16384;
-         PRAGMA mmap_size=2147418112;",
+        "PRAGMA cache_size=-2048;
+         PRAGMA mmap_size=0;",
     )
     .map_err(|e| e.to_string())?;
     let format: String = db

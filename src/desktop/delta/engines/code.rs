@@ -10,7 +10,7 @@ use crate::desktop::renderers::probe::FileProbe;
 use std::collections::HashSet;
 
 pub(super) const CAP_CODE: u64 = 4 * 1024 * 1024;
-const MYERS_MAX_D: usize = 2048;
+const MYERS_MAX_D: usize = 512;
 const CODE_HUNK_CONTEXT: usize = 2;
 const CODE_MAX_HUNK_LINES: usize = 180;
 const CODE_MAX_LINE_CHARS: usize = 240;
@@ -192,7 +192,7 @@ fn compute_edit_script(a: &[&str], b: &[&str]) -> Vec<EditOp> {
             }
         }
     } else {
-        // Fallback when edit distance exceeds D_max = 2048: O(N + M) replacement block.
+        // Fallback when edit distance exceeds D_max = 512: O(N + M) replacement block.
         for i in 0..mid_a.len() {
             ops.push(EditOp::Delete(prefix + i));
         }

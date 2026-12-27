@@ -3,7 +3,9 @@
 use super::super::super::widgets;
 use super::super::{
     clock,
-    model::{clip, DeliveryNode, Entry, Node, PersonaNow, WorkNode},
+    model::{
+        clip, primary_report_artifact_index, DeliveryNode, Entry, Node, PersonaNow, WorkNode,
+    },
     stream, Action, Actions, Focus, Tool, View,
 };
 use super::{
@@ -357,25 +359,25 @@ fn paint_scroll_bottom_fade_and_footer(
             (0.72_f32, 158),
             (1.00_f32, 255),
         ];
-        let mut mesh = egui::Mesh::default();
-        for &(t, a) in &stops {
-            let y = fade_top + (fade_bot - fade_top) * t;
-            let col = Color32::from_rgba_unmultiplied(r, g, b, a);
-            mesh.colored_vertex(pos2(scroll_rect.left(), y), col);
-            mesh.colored_vertex(pos2(scroll_rect.right(), y), col);
-        }
-        for band in 0..3u32 {
-            let i0 = band * 2;
-            let i1 = i0 + 1;
-            let i2 = i0 + 2;
-            let i3 = i0 + 3;
-            mesh.add_triangle(i0, i1, i3);
-            mesh.add_triangle(i0, i3, i2);
-        }
         let fade_painter = ui
             .painter()
             .with_clip_rect(ui.clip_rect().intersect(scroll_rect));
-        fade_painter.add(Shape::mesh(mesh));
+        design::paint_pooled_mesh(&fade_painter, 8, 6, |mesh| {
+            for &(t, a) in &stops {
+                let y = fade_top + (fade_bot - fade_top) * t;
+                let col = Color32::from_rgba_unmultiplied(r, g, b, a);
+                mesh.colored_vertex(pos2(scroll_rect.left(), y), col);
+                mesh.colored_vertex(pos2(scroll_rect.right(), y), col);
+            }
+            for band in 0..3u32 {
+                let i0 = band * 2;
+                let i1 = i0 + 1;
+                let i2 = i0 + 2;
+                let i3 = i0 + 3;
+                mesh.add_triangle(i0, i1, i3);
+                mesh.add_triangle(i0, i3, i2);
+            }
+        });
     }
 
     // 2. Dedicated non-overlapping `20px` bottom footer strip strictly below `scroll_rect`
@@ -662,14 +664,17 @@ pub(super) fn paint_deliveries_column<'a>(
         let list_top_y = ui.cursor().min.y;
         let total_del_h = del_max_h
             .unwrap_or_else(|| (col_rect.bottom() - list_top_y).max(48.0_f32));
-        let del_overflow_key = ui.id().with((
-            "stage-deliveries-content-h",
+        let del_overflow_key = ui.id().with("stage-deliveries-content-h");
+        let del_overflow_stamp = (
             total_del_h.round() as i32,
             ordered_indices.len(),
             has_mixed_tea,
-        ));
+        );
         let est_del_h = (ordered_indices.len() as f32) * (card_metrics.card_h + 8.0_f32) + 4.0_f32;
-        let prev_del_h = ui.ctx().data(|d| d.get_temp::<f32>(del_overflow_key));
+        let prev_del_h = ui
+            .ctx()
+            .data(|d| d.get_temp::<((i32, usize, bool), f32)>(del_overflow_key))
+            .and_then(|(stamp, val)| (stamp == del_overflow_stamp).then_some(val));
         let reserve_del_footer = prev_del_h.unwrap_or(est_del_h) > total_del_h + 2.0_f32;
         let scroll_h = if reserve_del_footer {
             (total_del_h - SCROLL_FOOTER_H).max(48.0_f32)
@@ -726,6 +731,7 @@ pub(super) fn paint_deliveries_column<'a>(
                                             has_focus,
                                             hovered_node,
                                             focus,
+                                            actions,
                                             next_hovered,
                                             p,
                                             dark,
@@ -750,10 +756,14 @@ pub(super) fn paint_deliveries_column<'a>(
                 })
                 .inner;
 
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(del_overflow_key, scroll_out.content_size.y));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    del_overflow_key,
+                    (del_overflow_stamp, scroll_out.content_size.y),
+                );
+            });
             if (scroll_out.content_size.y > total_del_h + 2.0_f32) != reserve_del_footer {
-                ui.ctx().request_repaint();
+                super::request_bounded_overflow_repaint(ui.ctx(), del_overflow_key);
             }
 
             let can_scroll_down =
@@ -916,6 +926,7 @@ fn paint_delivery_card(
     has_focus: bool,
     hovered_node: Option<&Node>,
     focus: &mut Focus,
+    actions: &mut Actions,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
@@ -1189,7 +1200,7 @@ fn paint_delivery_card(
                 if allow_tooltips {
                     let headline = revision_headline(rev, delta.as_deref());
                     let tip = format!(
-                        "{} · {}\n{}\nClick to inspect delivery · Double-click to expand diff",
+                        "{} · {}\n{}\nClick to open Delivery Reader · Double-click to expand diff",
                         rev.short_name(),
                         rev.rev_badge(),
                         headline,
@@ -1210,6 +1221,10 @@ fn paint_delivery_card(
                 *focus = Focus::Delivery(d.reference.clone());
                 delta_view.selected_rev_id = Some(rev_id);
                 delta_view.follow_live = false;
+                actions.push(Action::OpenDeliveryReader {
+                    reference: d.reference.clone(),
+                    artifact: None,
+                });
                 thumb_acted = true;
             }
         }
@@ -1239,7 +1254,7 @@ fn paint_delivery_card(
                 };
                 tip.push_str(&format!("\nFiles: {}{suffix}", names.join(", ")));
             }
-            tip.push_str("\nClick to inspect summary & preview files");
+            tip.push_str("\nClick to open Delivery Reader");
             resp.on_hover_text(tip)
         } else {
             resp
@@ -1247,13 +1262,24 @@ fn paint_delivery_card(
 
         if resp.hovered() || thumb_hovered || peer_hovered || scope_hovered {
             *next_hovered = Some(Node::Delivery(d.reference.clone()));
+            let hover_prefetch_id = egui::Id::new("stage-delivery-hover-prefetch");
+            let hover_stamp = (d.reference.clone(), view.model.records_generation);
+            let already_prefetched = ui
+                .ctx()
+                .data(|data| data.get_temp::<(String, u64)>(hover_prefetch_id))
+                .is_some_and(|prev| prev == hover_stamp);
+            if !already_prefetched {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(hover_prefetch_id, hover_stamp));
+                actions.push(Action::PrefetchDelivery(d.reference.clone()));
+            }
         }
         if !thumb_acted && (resp.clicked() || peer_clicked) {
-            if selected {
-                *focus = Focus::None;
-            } else {
-                *focus = Focus::Delivery(d.reference.clone());
-            }
+            *focus = Focus::Delivery(d.reference.clone());
+            actions.push(Action::OpenDeliveryReader {
+                reference: d.reference.clone(),
+                artifact: None,
+            });
         }
     });
 
@@ -1752,7 +1778,7 @@ fn paint_live_composing_table_card<'a>(
                 });
             let clean_preview = outward_preview
                 .map(|raw| {
-                    stream::sanitize_single_line_preview(&stream::strip_workspace_prefixes(
+                    stream::sanitize_multiline_live_preview(&stream::strip_workspace_prefixes(
                         raw, view.root,
                     ))
                 })
@@ -1760,12 +1786,12 @@ fn paint_live_composing_table_card<'a>(
             if let Some(clean) = clean_preview {
                 let body_col = p.text.lerp_to_gamma(p.muted, 0.16_f32);
                 let mut job = egui::text::LayoutJob::simple(
-                    social_excerpt(&clean, if compact { 120 } else { 180 }),
+                    social_excerpt(&clean, if compact { 260 } else { 380 }),
                     FontId::proportional(11.3_f32),
                     body_col,
                     inner_w,
                 );
-                job.wrap.max_rows = 2;
+                job.wrap.max_rows = 4;
                 job.wrap.overflow_character = Some('…');
                 let g = ui.painter().layout_job(job);
                 let (r, _) = ui.allocate_exact_size(vec2(inner_w, g.size().y), Sense::hover());
@@ -1932,15 +1958,18 @@ fn paint_mixed_evening_tea_section<'a>(
     let mut hidden_below = 0usize;
     let tea_scroll_top = ui.cursor().min.y;
     let total_tea_h = (col_rect.bottom() - tea_scroll_top).max(48.0_f32);
-    let tea_overflow_key = ui.id().with((
-        "stage-mixed-tea-content-h",
+    let tea_overflow_key = ui.id().with("stage-mixed-tea-content-h");
+    let tea_overflow_stamp = (
         total_tea_h.round() as i32,
         live_speakers.len(),
         exchanges.len(),
-    ));
+    );
     let est_tea_h =
         (live_speakers.len() as f32) * 76.0_f32 + (exchanges.len() as f32) * 62.0_f32 + 12.0_f32;
-    let prev_tea_h = ui.ctx().data(|d| d.get_temp::<f32>(tea_overflow_key));
+    let prev_tea_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<((i32, usize, usize), f32)>(tea_overflow_key))
+        .and_then(|(stamp, val)| (stamp == tea_overflow_stamp).then_some(val));
     let reserve_tea_footer = prev_tea_h.unwrap_or(est_tea_h) > total_tea_h + 2.0_f32;
     let scroll_max_h = if reserve_tea_footer {
         (total_tea_h - SCROLL_FOOTER_H).max(48.0_f32)
@@ -2034,10 +2063,14 @@ fn paint_mixed_evening_tea_section<'a>(
                     });
             });
 
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(tea_overflow_key, scroll_out.content_size.y));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                tea_overflow_key,
+                (tea_overflow_stamp, scroll_out.content_size.y),
+            );
+        });
         if (scroll_out.content_size.y > total_tea_h + 2.0_f32) != reserve_tea_footer {
-            ui.ctx().request_repaint();
+            super::request_bounded_overflow_repaint(ui.ctx(), tea_overflow_key);
         }
 
         let can_scroll_down =
@@ -2146,15 +2179,18 @@ fn paint_social_room_exchanges_column<'a>(
     let mut hidden_below = 0usize;
     let social_scroll_top = ui.cursor().min.y;
     let total_social_h = (col_rect.bottom() - social_scroll_top).max(48.0_f32);
-    let social_overflow_key = ui.id().with((
-        "stage-social-content-h",
+    let social_overflow_key = ui.id().with("stage-social-content-h");
+    let social_overflow_stamp = (
         total_social_h.round() as i32,
         live_speakers.len(),
         exchanges.len(),
-    ));
+    );
     let est_social_h =
         (live_speakers.len() as f32) * 82.0_f32 + (exchanges.len() as f32) * 78.0_f32 + 18.0_f32;
-    let prev_social_h = ui.ctx().data(|d| d.get_temp::<f32>(social_overflow_key));
+    let prev_social_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<((i32, usize, usize), f32)>(social_overflow_key))
+        .and_then(|(stamp, val)| (stamp == social_overflow_stamp).then_some(val));
     let reserve_social_footer = prev_social_h.unwrap_or(est_social_h) > total_social_h + 2.0_f32;
     let scroll_max_h = if reserve_social_footer {
         (total_social_h - SCROLL_FOOTER_H).max(48.0_f32)
@@ -2250,10 +2286,14 @@ fn paint_social_room_exchanges_column<'a>(
                     });
             });
 
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(social_overflow_key, scroll_out.content_size.y));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                social_overflow_key,
+                (social_overflow_stamp, scroll_out.content_size.y),
+            );
+        });
         if (scroll_out.content_size.y > total_social_h + 2.0_f32) != reserve_social_footer {
-            ui.ctx().request_repaint();
+            super::request_bounded_overflow_repaint(ui.ctx(), social_overflow_key);
         }
 
         let can_scroll_down =
@@ -3463,30 +3503,6 @@ fn format_delivery_peer_tooltip(view: &View, d: &DeliveryNode) -> String {
     tip
 }
 
-/// Pick the primary user-facing deliverable artifact so cards lead with the core package,
-/// report, schematic, or visual rather than an auxiliary `.log`/`.tmp` file.
-fn primary_artifact_index(d: &DeliveryNode) -> usize {
-    if d.artifacts.len() <= 1 {
-        return 0;
-    }
-    let rank = |badge: &str, name: &str| -> u8 {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".log") || lower.ends_with(".tmp") || lower.ends_with(".bak") {
-            return 9;
-        }
-        match badge {
-            "ZIP" | "PDF" | "PCB" | "SCH" | "3D" | "IMG" | "SVG" | "HTML" => 0,
-            "MD" | "DOC" | "XLSX" | "CSV" | "JSON" | "PY" | "RS" => 1,
-            _ => 2,
-        }
-    };
-    d.artifacts
-        .iter()
-        .enumerate()
-        .min_by_key(|(idx, a)| (rank(a.badge, &a.name), *idx))
-        .map_or(0, |(idx, _)| idx)
-}
-
 fn paint_delivery_artifacts_row(
     ui: &Ui,
     d: &DeliveryNode,
@@ -3502,7 +3518,7 @@ fn paint_delivery_artifacts_row(
     let cy = footer_rect.center().y;
     let painter = ui.painter().with_clip_rect(footer_clip);
 
-    let Some(primary) = d.artifacts.get(primary_artifact_index(d)) else {
+    let Some(primary) = d.artifacts.get(primary_report_artifact_index(&d.artifacts)) else {
         // Record-only delivery: quiet label + right-aligned issue timestamp
         let rec_galley = WidgetText::from(RichText::new("Record only").size(10.5_f32).color(p.muted))
             .into_galley(

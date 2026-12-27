@@ -177,6 +177,7 @@ struct ExpandedCache {
     key: CacheKey,
     counts: FilterCounts,
     scoped_total: usize,
+    raw_count: usize,
     truncated: bool,
     rows: Vec<TimelineRow>,
     row_bucket: Vec<u16>,
@@ -189,6 +190,7 @@ struct ExpandedCache {
 struct HeaderStatsCacheKey {
     timeline_generation: u64,
     timeline_len: usize,
+    first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
     scope_work: Option<String>,
     quiet: bool,
@@ -202,6 +204,7 @@ impl HeaderStatsCacheKey {
         &self,
         timeline_generation: u64,
         timeline_len: usize,
+        first_event_seq: Option<i64>,
         last_event_seq: Option<i64>,
         scope_work: Option<&str>,
         quiet: bool,
@@ -210,8 +213,22 @@ impl HeaderStatsCacheKey {
     ) -> bool {
         self.timeline_generation == timeline_generation
             && self.timeline_len == timeline_len
+            && self.first_event_seq == first_event_seq
             && self.last_event_seq == last_event_seq
             && self.scope_work.as_deref() == scope_work
+            && self.quiet == quiet
+            && self.follow_focus == follow_focus
+            && self.focus_node.as_ref() == focus_node
+    }
+
+    fn matches_scope(
+        &self,
+        scope_work: Option<&str>,
+        quiet: bool,
+        follow_focus: bool,
+        focus_node: Option<&Node>,
+    ) -> bool {
+        self.scope_work.as_deref() == scope_work
             && self.quiet == quiet
             && self.follow_focus == follow_focus
             && self.focus_node.as_ref() == focus_node
@@ -222,6 +239,8 @@ struct HeaderStatsCache {
     key: HeaderStatsCacheKey,
     event_count: usize,
     error_count: usize,
+    raw_count: usize,
+    truncated: bool,
 }
 
 #[derive(Default)]
@@ -421,7 +440,7 @@ fn collect_scoped_collapsed_rows(
     quiet: bool,
     follow_focus: bool,
     focus_node: Option<&Node>,
-) -> (Vec<TimelineRow>, usize, bool) {
+) -> (Vec<TimelineRow>, usize, usize, bool) {
     let raw_cap = MAX_ROWS.saturating_add(256);
     let mut raw: Vec<usize> = Vec::with_capacity(model.timeline.len().min(raw_cap));
     let mut truncated = false;
@@ -441,13 +460,14 @@ fn collect_scoped_collapsed_rows(
         }
         raw.push(idx);
     }
+    let raw_count = raw.len();
     let mut collapsed = collapse_timeline_rows(&model.timeline, &raw);
     if collapsed.len() > MAX_ROWS {
         collapsed.truncate(MAX_ROWS);
         truncated = true;
     }
     let total = collapsed.len();
-    (collapsed, total, truncated)
+    (collapsed, total, raw_count, truncated)
 }
 
 impl State {
@@ -491,7 +511,7 @@ impl State {
             }
         }
 
-        let (all_collapsed, scoped_total, truncated) = collect_scoped_collapsed_rows(
+        let (all_collapsed, scoped_total, raw_count, truncated) = collect_scoped_collapsed_rows(
             model,
             scope_work,
             self.quiet,
@@ -533,6 +553,7 @@ impl State {
             },
             counts,
             scoped_total,
+            raw_count,
             truncated,
             rows,
             row_bucket,
@@ -716,11 +737,25 @@ fn is_error_entry(e: &Entry) -> bool {
         || is_error_pause_control(e)
 }
 
-/// Fast O(1)-cached `(event_count, error_count)` readout for the Live Dock header & Raw Log tab.
+fn is_collapsible_header_entry(e: &Entry) -> bool {
+    e.kind == "runner_failure"
+        || (e.kind == "control_changed" && (e.actor == "runtime" || e.actor.is_empty()))
+        || is_human_broadcast_candidate(e)
+}
+
+/// Fast O(1)-cached & O(Δ)-incremental `(event_count, error_count)` readout for the Live Dock header & Raw Log tab.
 pub(crate) fn raw_log_header_stats(view: &View, state: &mut State) -> (usize, usize) {
-    let model = view.model;
+    raw_log_header_stats_for_model(view.model, view.scope_work, state)
+}
+
+fn raw_log_header_stats_for_model(
+    model: &StageModel,
+    scope_work: Option<&str>,
+    state: &mut State,
+) -> (usize, usize) {
     let timeline_generation = model.timeline_generation;
     let timeline_len = model.timeline.len();
+    let first_event_seq = model.timeline.first().map(|e| e.seq);
     let last_event_seq = model.timeline.last().map(|e| e.seq);
     let focus_node = if state.follow_focus {
         state.pinned_focus.as_ref()
@@ -731,32 +766,130 @@ pub(crate) fn raw_log_header_stats(view: &View, state: &mut State) -> (usize, us
     if let Some(cache) = state.cache.as_ref() {
         if cache.key.timeline_generation == timeline_generation
             && cache.key.timeline_len == timeline_len
-            && cache.key.scope_work.as_deref() == view.scope_work
+            && cache.key.scope_work.as_deref() == scope_work
             && cache.key.quiet == state.quiet
             && cache.key.follow_focus == state.follow_focus
             && cache.key.focus_node.as_ref() == focus_node
         {
-            return (cache.counts.all, cache.counts.errors);
+            let event_count = cache.counts.all;
+            let error_count = cache.counts.errors;
+            let need_seed = !state.header_stats_cache.as_ref().is_some_and(|c| {
+                c.key.matches(
+                    timeline_generation,
+                    timeline_len,
+                    first_event_seq,
+                    last_event_seq,
+                    scope_work,
+                    state.quiet,
+                    state.follow_focus,
+                    focus_node,
+                )
+            });
+            if need_seed {
+                state.header_stats_cache = Some(HeaderStatsCache {
+                    key: HeaderStatsCacheKey {
+                        timeline_generation,
+                        timeline_len,
+                        first_event_seq,
+                        last_event_seq,
+                        scope_work: scope_work.map(str::to_owned),
+                        quiet: state.quiet,
+                        follow_focus: state.follow_focus,
+                        focus_node: focus_node.cloned(),
+                    },
+                    event_count,
+                    error_count,
+                    raw_count: cache.raw_count,
+                    truncated: cache.truncated,
+                });
+            }
+            return (event_count, error_count);
         }
     }
 
-    if let Some(cached) = state.header_stats_cache.as_ref() {
+    if let Some(cached) = state.header_stats_cache.as_mut() {
         if cached.key.matches(
             timeline_generation,
             timeline_len,
+            first_event_seq,
             last_event_seq,
-            view.scope_work,
+            scope_work,
             state.quiet,
             state.follow_focus,
             focus_node,
         ) {
             return (cached.event_count, cached.error_count);
         }
+
+        // Incremental O(Δ) fast-path for append-only timeline bumps: inspect only
+        // the newly appended tail instead of re-scanning and re-collapsing all 1,000+ rows.
+        let prev_len = cached.key.timeline_len;
+        let delivery_focus_safe = !state.follow_focus
+            || !matches!(focus_node, Some(Node::Delivery(_)))
+            || timeline_generation == cached.key.timeline_generation.wrapping_add(1);
+        let append_only = cached.key.matches_scope(
+            scope_work,
+            state.quiet,
+            state.follow_focus,
+            focus_node,
+        ) && delivery_focus_safe
+            && timeline_len > prev_len
+            && (prev_len == 0
+                || (first_event_seq == cached.key.first_event_seq
+                    && model.timeline.get(prev_len - 1).map(|e| e.seq)
+                        == cached.key.last_event_seq));
+        if append_only {
+            let raw_cap = MAX_ROWS.saturating_add(256);
+            let mut added_events = 0usize;
+            let mut added_errors = 0usize;
+            let mut saw_collapsible = false;
+            for idx in prev_len..timeline_len {
+                let Some(e) = model.timeline.get(idx) else {
+                    saw_collapsible = true;
+                    break;
+                };
+                if !scope_work.is_none_or(|w| e.work == w) {
+                    continue;
+                }
+                if !state.quiet && e.is_quiet() {
+                    continue;
+                }
+                if state.follow_focus && !focus_node.is_none_or(|n| e.touches(n)) {
+                    continue;
+                }
+                if is_collapsible_header_entry(e) {
+                    saw_collapsible = true;
+                    break;
+                }
+                added_events += 1;
+                if is_error_entry(e) {
+                    added_errors += 1;
+                }
+            }
+            let can_apply_delta = if added_events == 0 && !saw_collapsible {
+                true
+            } else {
+                !saw_collapsible
+                    && !cached.truncated
+                    && cached.event_count.saturating_add(added_events) <= MAX_ROWS
+                    && cached.raw_count.saturating_add(added_events) <= raw_cap
+            };
+            if can_apply_delta {
+                cached.event_count += added_events;
+                cached.error_count += added_errors;
+                cached.raw_count += added_events;
+                cached.key.timeline_generation = timeline_generation;
+                cached.key.timeline_len = timeline_len;
+                cached.key.first_event_seq = first_event_seq;
+                cached.key.last_event_seq = last_event_seq;
+                return (cached.event_count, cached.error_count);
+            }
+        }
     }
 
-    let (collapsed, _, _) = collect_scoped_collapsed_rows(
+    let (collapsed, _, raw_count, truncated) = collect_scoped_collapsed_rows(
         model,
-        view.scope_work,
+        scope_work,
         state.quiet,
         state.follow_focus,
         focus_node,
@@ -776,14 +909,17 @@ pub(crate) fn raw_log_header_stats(view: &View, state: &mut State) -> (usize, us
         key: HeaderStatsCacheKey {
             timeline_generation,
             timeline_len,
+            first_event_seq,
             last_event_seq,
-            scope_work: view.scope_work.map(str::to_owned),
+            scope_work: scope_work.map(str::to_owned),
             quiet: state.quiet,
             follow_focus: state.follow_focus,
             focus_node: focus_node.cloned(),
         },
         event_count,
         error_count: errors,
+        raw_count,
+        truncated,
     });
     (event_count, errors)
 }
@@ -1241,16 +1377,17 @@ fn show_expanded_body(
                         pos2(vp.right(), vp.bottom() + 1.0_f32),
                     );
                     let solid = Color32::from_rgb(p.panel.r(), p.panel.g(), p.panel.b());
-                    let mut mesh = egui::Mesh::default();
-                    mesh.colored_vertex(fade_r.left_top(), Color32::TRANSPARENT);
-                    mesh.colored_vertex(fade_r.right_top(), Color32::TRANSPARENT);
-                    mesh.colored_vertex(fade_r.right_bottom(), solid);
-                    mesh.colored_vertex(fade_r.left_bottom(), solid);
-                    mesh.add_triangle(0, 1, 2);
-                    mesh.add_triangle(0, 2, 3);
-                    ui.painter()
-                        .with_clip_rect(ui.clip_rect().intersect(vp.expand(1.0_f32)))
-                        .add(Shape::mesh(mesh));
+                    let fade_painter = ui
+                        .painter()
+                        .with_clip_rect(ui.clip_rect().intersect(vp.expand(1.0_f32)));
+                    design::paint_pooled_mesh(&fade_painter, 4, 2, |mesh| {
+                        mesh.colored_vertex(fade_r.left_top(), Color32::TRANSPARENT);
+                        mesh.colored_vertex(fade_r.right_top(), Color32::TRANSPARENT);
+                        mesh.colored_vertex(fade_r.right_bottom(), solid);
+                        mesh.colored_vertex(fade_r.left_bottom(), solid);
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(0, 2, 3);
+                    });
                 }
             });
         }
@@ -1263,7 +1400,10 @@ fn show_expanded_body(
         ui.ctx().request_repaint();
     }
     if next_visible_range != prev_visible_range {
-        ui.ctx().request_repaint();
+        super::drawer::request_bounded_convergence_repaint(
+            ui.ctx(),
+            egui::Id::new("stage-timeline-visible-range-conv"),
+        );
     }
     state.visible_row_range = next_visible_range;
     state.scrub_seq = next_scrub_seq;
@@ -3121,5 +3261,160 @@ fn actor_color(view: &View, actor: &str, p: theme::Palette) -> Color32 {
         p.muted
     } else {
         view.color(actor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::neural::data::Snapshot;
+    use crate::desktop::neural::stage::model::Builder;
+    use ai_personas::neural::live::RunnerObservation;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn full_header_stats(model: &StageModel, scope_work: Option<&str>, state: &State) -> (usize, usize) {
+        let focus_node = if state.follow_focus {
+            state.pinned_focus.as_ref()
+        } else {
+            None
+        };
+        let (collapsed, _, _, _) = collect_scoped_collapsed_rows(
+            model,
+            scope_work,
+            state.quiet,
+            state.follow_focus,
+            focus_node,
+        );
+        let errors = collapsed
+            .iter()
+            .filter(|r| {
+                model
+                    .timeline
+                    .get(r.timeline_idx)
+                    .is_some_and(|e| is_error_entry(e))
+            })
+            .count();
+        (collapsed.len(), errors)
+    }
+
+    #[test]
+    fn raw_log_header_stats_incremental_matches_full_scan() {
+        let mut builder = Builder::default();
+        let mut state = State::default();
+        let streams = BTreeMap::new();
+
+        let snap1 = Snapshot {
+            events: vec![
+                json!({
+                    "event": 10,
+                    "created": 1_700_000_010,
+                    "kind": "message",
+                    "work": "w1",
+                    "actor": "ada",
+                    "target": "solis",
+                    "body": { "text": "hello" }
+                }),
+                json!({
+                    "event": 11,
+                    "created": 1_700_000_011,
+                    "kind": "provider_failure",
+                    "work": "w1",
+                    "actor": "ada",
+                    "target": "ada",
+                    "body": { "error": "timeout" }
+                }),
+            ],
+            ..Default::default()
+        };
+        let m1 = builder.build(Some(&snap1), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(
+            raw_log_header_stats_for_model(&m1, Some("w1"), &mut state),
+            full_header_stats(&m1, Some("w1"), &state)
+        );
+        assert_eq!(raw_log_header_stats_for_model(&m1, Some("w1"), &mut state), (2, 1));
+
+        // Append normal in-scope event + out-of-scope event (hits incremental fast-path).
+        let snap2 = Snapshot {
+            events: vec![
+                json!({
+                    "event": 12,
+                    "created": 1_700_000_012,
+                    "kind": "message",
+                    "work": "w1",
+                    "actor": "solis",
+                    "target": "ada",
+                    "body": { "text": "reply" }
+                }),
+                json!({
+                    "event": 13,
+                    "created": 1_700_000_013,
+                    "kind": "message",
+                    "work": "w2",
+                    "actor": "solis",
+                    "target": "ada",
+                    "body": { "text": "other work" }
+                }),
+            ],
+            ..Default::default()
+        };
+        let m2 = builder.build(Some(&snap2), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(
+            raw_log_header_stats_for_model(&m2, Some("w1"), &mut state),
+            full_header_stats(&m2, Some("w1"), &state)
+        );
+        assert_eq!(raw_log_header_stats_for_model(&m2, Some("w1"), &mut state), (3, 1));
+
+        // Append collapsible runner_failure + runtime control_changed pair (falls back cleanly).
+        let snap3 = Snapshot {
+            events: vec![
+                json!({
+                    "event": 14,
+                    "created": 1_700_000_020,
+                    "kind": "runner_failure",
+                    "work": "w1",
+                    "actor": "runtime",
+                    "target": "ada",
+                    "body": { "error": "quota" }
+                }),
+                json!({
+                    "event": 15,
+                    "created": 1_700_000_021,
+                    "kind": "control_changed",
+                    "work": "w1",
+                    "actor": "runtime",
+                    "target": "ada",
+                    "body": { "reason": "paused after failure" }
+                }),
+            ],
+            ..Default::default()
+        };
+        let m3 = builder.build(Some(&snap3), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(
+            raw_log_header_stats_for_model(&m3, Some("w1"), &mut state),
+            full_header_stats(&m3, Some("w1"), &state)
+        );
+        assert_eq!(raw_log_header_stats_for_model(&m3, Some("w1"), &mut state), (4, 2));
+
+        // Prepend older historical backfill event (falls back cleanly because first_event_seq changes).
+        let snap4 = Snapshot {
+            is_backfill_only: true,
+            older_events: vec![json!({
+                "event": 5,
+                "created": 1_700_000_005,
+                "kind": "message",
+                "work": "w1",
+                "actor": "ada",
+                "target": "solis",
+                "body": { "text": "older history" }
+            })],
+            ..Default::default()
+        };
+        let m4 = builder.build(Some(&snap4), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(
+            raw_log_header_stats_for_model(&m4, Some("w1"), &mut state),
+            full_header_stats(&m4, Some("w1"), &state)
+        );
+        assert_eq!(raw_log_header_stats_for_model(&m4, Some("w1"), &mut state), (5, 2));
     }
 }

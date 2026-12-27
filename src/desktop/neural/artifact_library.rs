@@ -2183,12 +2183,15 @@ impl App {
                         },
                     );
                     let measured_h = search.response.rect.height();
-                    if measured_h.is_finite()
-                        && measured_h > 0.0_f32
-                        && (measured_h - search_row_h).abs() > 0.5_f32
-                    {
-                        ui.data_mut(|d| d.insert_temp(search_row_h_id, measured_h));
-                        ui.ctx().request_repaint();
+                    if measured_h.is_finite() && measured_h > 0.0_f32 {
+                        let target_h = measured_h.max(24.0_f32);
+                        if (target_h - search_row_h).abs() > 1.0_f32 {
+                            let _ = design::update_layout_height_bounded(
+                                ui.ctx(),
+                                search_row_h_id,
+                                target_h,
+                            );
+                        }
                     }
                     search.inner
                 })

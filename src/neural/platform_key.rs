@@ -270,6 +270,7 @@ pub(super) fn settings_for_mode(
             .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
         endpoint_url: None,
         custom_headers: Default::default(),
+        acp_agent: None,
         mode,
         model: model.into(),
         effort: effort.into(),
@@ -320,6 +321,7 @@ pub(super) fn settings_for_remote_endpoint(
         max_output_tokens: None,
         endpoint_url: Some(normalized_base),
         custom_headers,
+        acp_agent: None,
         mode: AccessMode::RemoteEndpoint,
         model: trimmed_model.into(),
         effort: effective_effort.into(),
@@ -346,4 +348,14 @@ pub(super) fn settings_for_remote_endpoint(
 
 pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provider::DirectSettings> {
     settings_for_mode(AccessMode::PlatformApiKey, path, model, effort)
+}
+
+pub(crate) fn uses_key_file_binding(settings: &provider::DirectSettings) -> bool {
+    let Ok((key_name, _, _, _, _)) = mode_constants(settings.mode) else {
+        return false;
+    };
+    matches!(
+        &settings.credentials,
+        CredentialReference::ApiKey { key_env, .. } if key_env.env == key_name
+    )
 }

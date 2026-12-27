@@ -1,10 +1,11 @@
 //! Living Embodiment Homeostasis Monitor (`src/neural/homeostasis.rs`).
 
 use crate::persona_model::{FeatureContract, ModelPackage};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 pub const FRICTION_EVENT_KIND: &str = "homeostasis.friction";
 pub const FRICTION_EVENT_MEDIA: &str = "application/vnd.ai-personas.friction+json";
@@ -17,6 +18,8 @@ pub enum FrictionKind {
     QuotaExhausted,
     TransportError,
     UnsupportedCapability,
+    DecisionRejectionStreak,
+    WorkcellFailure,
 }
 
 impl FrictionKind {
@@ -25,6 +28,8 @@ impl FrictionKind {
             Self::QuotaExhausted => "quota_exhausted",
             Self::TransportError => "transport_error",
             Self::UnsupportedCapability => "unsupported_capability",
+            Self::DecisionRejectionStreak => "decision_rejection_streak",
+            Self::WorkcellFailure => "workcell_failure",
         }
     }
 }
@@ -55,12 +60,24 @@ impl FrictionSignal {
     }
 }
 
+fn default_decision_rejection_streak_limit() -> usize {
+    3
+}
+
+fn default_workcell_failure_limit() -> usize {
+    3
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeostasisThresholds {
     pub window_secs: i64,
     pub quota_exhausted_limit: usize,
     pub transport_error_limit: usize,
     pub unsupported_capability_limit: usize,
+    #[serde(default = "default_decision_rejection_streak_limit")]
+    pub decision_rejection_streak_limit: usize,
+    #[serde(default = "default_workcell_failure_limit")]
+    pub workcell_failure_limit: usize,
 }
 
 impl Default for HomeostasisThresholds {
@@ -68,8 +85,10 @@ impl Default for HomeostasisThresholds {
         Self {
             window_secs: 3_600,
             quota_exhausted_limit: 3,
-            transport_error_limit: 5,
+            transport_error_limit: 3,
             unsupported_capability_limit: 2,
+            decision_rejection_streak_limit: default_decision_rejection_streak_limit(),
+            workcell_failure_limit: default_workcell_failure_limit(),
         }
     }
 }
@@ -80,6 +99,8 @@ impl HomeostasisThresholds {
             FrictionKind::QuotaExhausted => self.quota_exhausted_limit,
             FrictionKind::TransportError => self.transport_error_limit,
             FrictionKind::UnsupportedCapability => self.unsupported_capability_limit,
+            FrictionKind::DecisionRejectionStreak => self.decision_rejection_streak_limit,
+            FrictionKind::WorkcellFailure => self.workcell_failure_limit,
         }
     }
 }
@@ -264,9 +285,22 @@ impl HomeostasisMonitor {
                 "propose_capability_adapter_rfc:{}:{}",
                 breach.organ, breach.code
             ),
+            FrictionKind::DecisionRejectionStreak => format!(
+                "audit_decision_schema_and_prompt_contract:{}:{}",
+                breach.organ, breach.code
+            ),
+            FrictionKind::WorkcellFailure => format!(
+                "failover_and_harden_workcell_surface:{}:{}",
+                breach.organ, breach.code
+            ),
         };
 
-        let rfc_id = format!("rfc-{}-{}", &breach.fingerprint[..12], now_unix);
+        let fp_prefix = breach.fingerprint.get(..12).unwrap_or(&breach.fingerprint);
+        let contract_prefix = contract_digest.get(..12).unwrap_or(&contract_digest);
+        let model_prefix = model_numerical_digest
+            .get(..12)
+            .unwrap_or(&model_numerical_digest);
+        let rfc_id = format!("rfc-{fp_prefix}-{now_unix}");
         let rationale = format!(
             "Detected {}/{} {} events on organ '{}' (code '{}') for actor '{}' within {}s window. Numerical 18->12 FeatureContract ({}) and ModelPackage ({}) remain invariant.",
             breach.count,
@@ -276,8 +310,8 @@ impl HomeostasisMonitor {
             breach.code,
             breach.actor,
             self.thresholds.window_secs,
-            &contract_digest[..12],
-            &model_numerical_digest[..12],
+            contract_prefix,
+            model_prefix,
         );
 
         Ok(EvolutionProposal {
@@ -366,7 +400,10 @@ pub fn list_proposals(
             .map_err(|e| format!("query list_proposals failed: {e}"))?;
         for row in rows {
             let bytes = row.map_err(|e| e.to_string())?;
-            proposals.push(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+            let Ok(proposal) = serde_json::from_slice::<EvolutionProposal>(&bytes) else {
+                continue;
+            };
+            proposals.push(proposal);
         }
     } else {
         let mut stmt = conn
@@ -380,20 +417,19 @@ pub fn list_proposals(
             .map_err(|e| format!("query list_proposals failed: {e}"))?;
         for row in rows {
             let bytes = row.map_err(|e| e.to_string())?;
-            proposals.push(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?);
+            let Ok(proposal) = serde_json::from_slice::<EvolutionProposal>(&bytes) else {
+                continue;
+            };
+            proposals.push(proposal);
         }
     }
     Ok(proposals)
 }
 
-/// Hydrate a `ForgeCircuitBreaker` from persisted `"homeostasis.proposal"` events
-/// so the 3 PRs/24h cap and 1 retry/fingerprint/24h cooldown survive restarts.
-pub fn hydrate_circuit_breaker(
-    conn: &Connection,
-    work: Option<&str>,
+fn build_circuit_breaker_from_proposals(
+    proposals: &[EvolutionProposal],
     failed_fingerprints: &[(&str, u64)],
-) -> Result<crate::neural::evolution::ForgeCircuitBreaker, String> {
-    let proposals = list_proposals(conn, work)?;
+) -> crate::neural::evolution::ForgeCircuitBreaker {
     let mut breaker = crate::neural::evolution::ForgeCircuitBreaker::default();
     for p in proposals {
         if let Ok(ts) = u64::try_from(p.created_unix) {
@@ -407,5 +443,350 @@ pub fn hydrate_circuit_breaker(
             .or_default()
             .push(failed_unix);
     }
-    Ok(breaker)
+    breaker
+}
+
+/// Hydrate a `ForgeCircuitBreaker` from persisted `"homeostasis.proposal"` events
+/// so the 3 PRs/24h cap and 1 retry/fingerprint/24h cooldown survive restarts.
+pub fn hydrate_circuit_breaker(
+    conn: &Connection,
+    work: Option<&str>,
+    failed_fingerprints: &[(&str, u64)],
+) -> Result<crate::neural::evolution::ForgeCircuitBreaker, String> {
+    let proposals = list_proposals(conn, work)?;
+    Ok(build_circuit_breaker_from_proposals(
+        &proposals,
+        failed_fingerprints,
+    ))
+}
+
+static LIVE_HOMEOSTASIS_MONITOR: OnceLock<Mutex<HomeostasisMonitor>> = OnceLock::new();
+static HOMEOSTASIS_PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn live_homeostasis_monitor() -> HomeostasisMonitor {
+    let lock = LIVE_HOMEOSTASIS_MONITOR.get_or_init(|| Mutex::new(HomeostasisMonitor::default()));
+    lock.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn load_model_for_homeostasis(
+    db: &Connection,
+    actor: &str,
+    contract: &FeatureContract,
+) -> Result<ModelPackage, String> {
+    if !actor.trim().is_empty() && actor != "runtime" {
+        if let Ok(Some(persona_bytes)) = db
+            .query_row(
+                "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind = 'persona' AND h.id = ?1",
+                params![actor],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        {
+            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&persona_bytes) {
+                if let Some(raw_model) = body
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let digest = raw_model.strip_prefix("object:").unwrap_or(raw_model);
+                    if let Ok(Some(pkg_bytes)) = db
+                        .query_row(
+                            "SELECT bytes FROM objects WHERE digest = ?1",
+                            params![digest],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()
+                    {
+                        if let Ok(pkg) = serde_json::from_slice::<ModelPackage>(&pkg_bytes) {
+                            if pkg.validate(contract).is_ok() {
+                                return Ok(pkg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let owner = if actor.trim().is_empty() {
+        "runtime".to_owned()
+    } else {
+        actor.trim().to_owned()
+    };
+    Ok(ModelPackage {
+        version: 1,
+        persona: owner,
+        contract: contract.digest()?,
+        predecessor: None,
+        hidden_units: 0,
+        parameters: Vec::new(),
+        intent: "runtime homeostasis baseline contract anchor".to_owned(),
+        evidence: Vec::new(),
+    })
+}
+
+/// Thread-safe, panic-free live friction recording entrypoint for `runner.rs` and `workcell.rs`.
+/// Records the `FrictionSignal`, evaluates thresholds via the process-wide `HomeostasisMonitor`,
+/// deduplicates against 24h persisted proposals & `ForgeCircuitBreaker`, and persists an
+/// `EvolutionProposal` cleanly on threshold breach.
+pub fn record_runtime_friction(
+    db: &Connection,
+    kind: FrictionKind,
+    pool_or_surface: &str,
+    actor: Option<&str>,
+    work: Option<&str>,
+    summary: &str,
+) {
+    let monitor = live_homeostasis_monitor();
+    let now_unix = crate::neural::now().max(1);
+    let actor_id = actor
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("runtime");
+    let work_id = work
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("runtime");
+    let organ_id = {
+        let trimmed = pool_or_surface.trim();
+        if trimmed.is_empty() {
+            "unknown"
+        } else {
+            trimmed
+        }
+    };
+    let raw_summary = summary.trim();
+    let detail = if raw_summary.is_empty() {
+        kind.as_str().to_owned()
+    } else {
+        let clipped: String = raw_summary.chars().take(1024).collect();
+        if raw_summary.chars().count() > 1024 {
+            format!("{clipped}…")
+        } else {
+            clipped
+        }
+    };
+
+    let signal = FrictionSignal {
+        work: work_id.to_owned(),
+        actor: actor_id.to_owned(),
+        target: "homeostasis_monitor".to_owned(),
+        kind,
+        organ: organ_id.to_owned(),
+        code: kind.as_str().to_owned(),
+        detail,
+        occurred_unix: now_unix,
+    };
+    if monitor.record_signal(db, &signal).is_err() {
+        return;
+    }
+
+    let _persist_guard = HOMEOSTASIS_PERSIST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let Ok(breaches) = monitor.evaluate_friction(db, actor_id, now_unix) else {
+        return;
+    };
+    if breaches.is_empty() {
+        return;
+    }
+
+    let contract = FeatureContract::standard();
+    let Ok(model) = load_model_for_homeostasis(db, actor_id, &contract) else {
+        return;
+    };
+    let Ok(mut existing_proposals) = list_proposals(db, None) else {
+        return;
+    };
+    let mut breaker = build_circuit_breaker_from_proposals(&existing_proposals, &[]);
+    let now_u64 = u64::try_from(now_unix).unwrap_or(0);
+    let signal_fp = signal.fingerprint();
+
+    for breach in breaches {
+        if breach.fingerprint != signal_fp {
+            continue;
+        }
+        let already_proposed_24h = existing_proposals.iter().any(|p| {
+            p.fingerprint == breach.fingerprint
+                && now_unix.saturating_sub(p.created_unix) < 86_400
+        });
+        if already_proposed_24h {
+            continue;
+        }
+        if breaker.can_attempt(&breach.fingerprint, now_u64).is_err() {
+            continue;
+        }
+        if let Ok(proposal) = monitor.synthesize_proposal(&contract, &model, &breach, now_unix) {
+            if persist_proposal(db, work_id, &proposal).is_ok() {
+                breaker.pr_timestamps_unix.push(now_u64);
+                existing_proposals.push(proposal);
+            }
+        }
+    }
+}
+
+/// Convenience entrypoint for `workcell.rs` when a delegated workcell reaches terminal `failed` status.
+pub fn record_workcell_friction(
+    db: &Connection,
+    surface: &str,
+    actor: &str,
+    work: &str,
+    summary: &str,
+) {
+    record_runtime_friction(
+        db,
+        FrictionKind::WorkcellFailure,
+        surface,
+        Some(actor),
+        Some(work),
+        summary,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_minimal_friction_db() -> Connection {
+        let db = Connection::open_in_memory().expect("open in-memory sqlite");
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE events(
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 work TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 digest TEXT NOT NULL REFERENCES objects(digest),
+                 invocation TEXT,
+                 created INTEGER NOT NULL
+             );",
+        )
+        .expect("create tables");
+        db
+    }
+
+    #[test]
+    fn friction_kind_serde_is_backwards_compatible_and_supports_new_variants() {
+        let cases = [
+            (FrictionKind::QuotaExhausted, "\"quota_exhausted\""),
+            (FrictionKind::TransportError, "\"transport_error\""),
+            (FrictionKind::UnsupportedCapability, "\"unsupported_capability\""),
+            (
+                FrictionKind::DecisionRejectionStreak,
+                "\"decision_rejection_streak\"",
+            ),
+            (FrictionKind::WorkcellFailure, "\"workcell_failure\""),
+        ];
+        for (kind, expected_json) in cases {
+            let ser = serde_json::to_string(&kind).expect("serialize FrictionKind");
+            assert_eq!(ser, expected_json);
+            let de: FrictionKind =
+                serde_json::from_str(expected_json).expect("deserialize FrictionKind");
+            assert_eq!(de, kind);
+        }
+
+        // Old HomeostasisThresholds JSON without new fields must still deserialize cleanly.
+        let legacy_json = r#"{"window_secs":3600,"quota_exhausted_limit":3,"transport_error_limit":5,"unsupported_capability_limit":2}"#;
+        let parsed: HomeostasisThresholds =
+            serde_json::from_str(legacy_json).expect("deserialize legacy HomeostasisThresholds");
+        assert_eq!(parsed.decision_rejection_streak_limit, 3);
+        assert_eq!(parsed.workcell_failure_limit, 3);
+    }
+
+    #[test]
+    fn record_runtime_friction_persists_proposal_on_threshold_and_deduplicates() {
+        let db = setup_minimal_friction_db();
+
+        // First 2 failures stay below threshold (3).
+        record_runtime_friction(
+            &db,
+            FrictionKind::WorkcellFailure,
+            "antigravity",
+            Some("maya"),
+            Some("w_homeo"),
+            "ACP workcell exited without final output (attempt 1)",
+        );
+        record_runtime_friction(
+            &db,
+            FrictionKind::WorkcellFailure,
+            "antigravity",
+            Some("maya"),
+            Some("w_homeo"),
+            "ACP workcell exited without final output (attempt 2)",
+        );
+        assert!(
+            list_proposals(&db, Some("w_homeo"))
+                .expect("list_proposals")
+                .is_empty(),
+            "below threshold must not persist proposal"
+        );
+
+        // 3rd failure breaches threshold -> persists exactly 1 proposal.
+        record_runtime_friction(
+            &db,
+            FrictionKind::WorkcellFailure,
+            "antigravity",
+            Some("maya"),
+            Some("w_homeo"),
+            "ACP workcell exited without final output (attempt 3)",
+        );
+        let after_three = list_proposals(&db, Some("w_homeo")).expect("list_proposals");
+        assert_eq!(after_three.len(), 1);
+        assert_eq!(after_three[0].trigger_kind, FrictionKind::WorkcellFailure);
+        assert_eq!(after_three[0].source_organ, "antigravity");
+        assert_eq!(after_three[0].actor, "maya");
+        assert_eq!(after_three[0].input_axes, 18);
+        assert_eq!(after_three[0].output_axes, 12);
+        assert!(after_three[0].organ_switch_invariant);
+
+        // 4th and 5th repeat signals for same fingerprint must be deduplicated within 24h.
+        record_runtime_friction(
+            &db,
+            FrictionKind::WorkcellFailure,
+            "antigravity",
+            Some("maya"),
+            Some("w_homeo"),
+            "ACP workcell exited without final output (attempt 4)",
+        );
+        record_runtime_friction(
+            &db,
+            FrictionKind::WorkcellFailure,
+            "antigravity",
+            Some("maya"),
+            Some("w_homeo"),
+            "ACP workcell exited without final output (attempt 5)",
+        );
+        let after_five = list_proposals(&db, Some("w_homeo")).expect("list_proposals");
+        assert_eq!(
+            after_five.len(),
+            1,
+            "repeat friction signals within 24h must not spam duplicate proposals"
+        );
+
+        // A distinct friction kind (DecisionRejectionStreak) breaches independently.
+        for i in 1..=3 {
+            record_runtime_friction(
+                &db,
+                FrictionKind::DecisionRejectionStreak,
+                "openai:chatgpt:abc",
+                Some("maya"),
+                Some("w_homeo"),
+                &format!("decision rejected #{i}"),
+            );
+        }
+        let all_proposals = list_proposals(&db, Some("w_homeo")).expect("list_proposals");
+        assert_eq!(all_proposals.len(), 2);
+        assert_eq!(
+            all_proposals[1].trigger_kind,
+            FrictionKind::DecisionRejectionStreak
+        );
+    }
 }

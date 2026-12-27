@@ -35,13 +35,13 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText,
     Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
 /// Paint the Always-Live Real-Time Streaming & Visual Delta Dock.
 ///
 /// - When `in_central_panel == false`:
 ///   - `DockSize::Ticker`: renders a sleek `34px` bottom ticker panel.
-///   - `DockSize::Docked`: renders a resizable bottom dock (`default_height 218px`).
+///   - `DockSize::Docked`: renders a resizable bottom dock (`default_height 330px`).
 ///   - `DockSize::Expanded`: returns immediately so the caller renders in `CentralPanel`.
 /// - When `in_central_panel == true`: renders directly as a full Stage `CentralPanel`
 ///   takeover (zero popup/scrim).
@@ -124,8 +124,8 @@ pub(crate) fn show_live_dock(
         DockSize::Docked => {
             let panel_resp = egui::TopBottomPanel::bottom("stage-live-dock-panel")
                 .resizable(true)
-                .default_height(218.0_f32)
-                .height_range(176.0_f32..=460.0_f32)
+                .default_height(330.0_f32)
+                .height_range(200.0_f32..=620.0_f32)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
@@ -236,6 +236,27 @@ fn scoped_persona_revision_count(
 }
 
 const LATEST_CHANGES_COLLAPSED_ID: &str = "stage-dock-latest-changes-collapsed";
+const LATEST_CHANGES_NOOP_CACHE_ID: &str = "stage-dock-latest-changes-noop-cache";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LatestChangesNoopCache {
+    ledger_gen: u64,
+    revisions_len: usize,
+    scope_work: Option<String>,
+    all_changes_noop: bool,
+}
+
+#[inline]
+fn resolve_latest_change_card<'a>(
+    ledger: &'a FileRevisionLedger,
+    entry: CachedLatestChangeEntry,
+) -> Option<LatestChangeCard<'a>> {
+    ledger.revision_by_id(entry.rev_id).map(|rev| LatestChangeCard {
+        rev,
+        paired_rev_id: entry.paired_rev_id,
+        source_tag: entry.source_tag,
+    })
+}
 
 fn latest_changes_collapsed_override(ctx: &egui::Context) -> Option<bool> {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new(LATEST_CHANGES_COLLAPSED_ID)))
@@ -418,9 +439,6 @@ fn show_ticker_bar(
     let time = if state.is_animating(view.model, ui.input(|i| i.time)) {
         ui.input(|i| i.time)
     } else {
-        if any_live {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
         0.0_f64
     };
     let rev_count = scoped_revision_count(view, ledger);
@@ -1021,9 +1039,6 @@ fn show_live_dock_body(
     let time = if state.is_animating(model, ui.input(|i| i.time)) {
         ui.input(|i| i.time)
     } else {
-        if any_live {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
         0.0_f64
     };
     let scoped_rev_count = scoped_revision_count(view, ledger);
@@ -2605,58 +2620,93 @@ fn show_mode_live_and_changes(
     let _ = scoped_rev_count;
     let shared_pause = compute_shared_pause(&visible);
     let shared_pause_reason = shared_pause.map(|(r, _)| r);
-    let (latest_cards, _merged_pairs): (Vec<LatestChangeCard<'_>>, usize) = {
-        let cache_hit = state.latest_changes_cache.as_ref().is_some_and(|c| {
-            c.ledger_gen == ledger.generation
-                && c.revisions_len == ledger.revisions.len()
-                && c.scope_work.as_deref() == view.scope_work
+    let noop_cache_id = egui::Id::new(LATEST_CHANGES_NOOP_CACHE_ID);
+    let cache_hit = state.latest_changes_cache.as_ref().is_some_and(|c| {
+        c.ledger_gen == ledger.generation
+            && c.revisions_len == ledger.revisions.len()
+            && c.scope_work.as_deref() == view.scope_work
+    });
+    let all_changes_noop = if !cache_hit {
+        let raw_latest_revs: Vec<&FileRevision> = match view.scope_work {
+            Some(wid) => ledger.latest_for_work(wid, usize::MAX),
+            None => ledger.latest_revisions(usize::MAX),
+        };
+        let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, usize::MAX);
+        let all_noop = !cards.is_empty() && cards.iter().all(|c| is_noop_metadata_change(c.rev));
+        let entries = cards
+            .iter()
+            .map(|card| CachedLatestChangeEntry {
+                rev_id: card.rev.id,
+                paired_rev_id: card.paired_rev_id,
+                source_tag: card.source_tag,
+            })
+            .collect();
+        state.latest_changes_cache = Some(LatestChangesCache {
+            ledger_gen: ledger.generation,
+            revisions_len: ledger.revisions.len(),
+            scope_work: view.scope_work.map(str::to_owned),
+            entries,
+            merged_pairs,
         });
-        if !cache_hit {
-            let raw_latest_revs: Vec<&FileRevision> = match view.scope_work {
-                Some(wid) => ledger.latest_for_work(wid, usize::MAX),
-                None => ledger.latest_revisions(usize::MAX),
-            };
-            let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, usize::MAX);
-            let entries = cards
-                .iter()
-                .map(|card| CachedLatestChangeEntry {
-                    rev_id: card.rev.id,
-                    paired_rev_id: card.paired_rev_id,
-                    source_tag: card.source_tag,
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                noop_cache_id,
+                LatestChangesNoopCache {
+                    ledger_gen: ledger.generation,
+                    revisions_len: ledger.revisions.len(),
+                    scope_work: view.scope_work.map(str::to_owned),
+                    all_changes_noop: all_noop,
+                },
+            );
+        });
+        all_noop
+    } else {
+        let cached_noop = ui.ctx().data(|d| {
+            d.get_temp::<LatestChangesNoopCache>(noop_cache_id)
+                .filter(|c| {
+                    c.ledger_gen == ledger.generation
+                        && c.revisions_len == ledger.revisions.len()
+                        && c.scope_work.as_deref() == view.scope_work
                 })
-                .collect();
-            state.latest_changes_cache = Some(LatestChangesCache {
-                ledger_gen: ledger.generation,
-                revisions_len: ledger.revisions.len(),
-                scope_work: view.scope_work.map(str::to_owned),
-                entries,
-                merged_pairs,
-            });
-            (cards, merged_pairs)
+                .map(|c| c.all_changes_noop)
+        });
+        if let Some(v) = cached_noop {
+            v
         } else {
-            let cache = state
+            let entries = &state
                 .latest_changes_cache
                 .as_ref()
-                .expect("latest_changes_cache verified above");
-            let cards = cache
-                .entries
-                .iter()
-                .filter_map(|e| {
-                    ledger.revision_by_id(e.rev_id).map(|rev| LatestChangeCard {
-                        rev,
-                        paired_rev_id: e.paired_rev_id,
-                        source_tag: e.source_tag,
-                    })
-                })
-                .collect();
-            (cards, cache.merged_pairs)
+                .expect("latest_changes_cache verified above")
+                .entries;
+            let all_noop = !entries.is_empty()
+                && entries.iter().all(|e| {
+                    ledger
+                        .revision_by_id(e.rev_id)
+                        .is_none_or(is_noop_metadata_change)
+                });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    noop_cache_id,
+                    LatestChangesNoopCache {
+                        ledger_gen: ledger.generation,
+                        revisions_len: ledger.revisions.len(),
+                        scope_work: view.scope_work.map(str::to_owned),
+                        all_changes_noop: all_noop,
+                    },
+                );
+            });
+            all_noop
         }
     };
+    let (latest_entries, _merged_pairs): (&[CachedLatestChangeEntry], usize) = state
+        .latest_changes_cache
+        .as_ref()
+        .map_or((&[], 0), |c| (c.entries.as_slice(), c.merged_pairs));
     // Exact count invariant: `visible + hidden_left + hidden_right == latest_changes_count`.
-    let latest_changes_count = latest_cards.len();
+    let latest_changes_count = latest_entries.len();
     let active_selected_rev = selected_rev_id.or(state.selected_delta_rev);
 
-    if visible.is_empty() && latest_cards.is_empty() {
+    if visible.is_empty() && latest_entries.is_empty() {
         ui.label(
             RichText::new("No personas or visual file changes in this workspace scope yet.")
                 .size(12.0_f32)
@@ -2672,15 +2722,13 @@ fn show_mode_live_and_changes(
         ui.available_height().max(1.0_f32)
     };
     let live_n = visible.iter().filter(|pr| pr.state.is_live()).count();
-    let use_split = avail_w >= 960.0_f32 && !latest_cards.is_empty() && !visible.is_empty();
+    let use_split = avail_w >= 960.0_f32 && !latest_entries.is_empty() && !visible.is_empty();
     let mut card_interactions: Vec<(String, MindCardInteraction)> = Vec::new();
 
     if use_split {
         let sep_w = 11.0_f32;
         let collapsed_rail_w = 34.0_f32;
         let usable_split_w = (avail_w - sep_w).max(520.0_f32);
-        let all_changes_noop = !latest_cards.is_empty()
-            && latest_cards.iter().all(|c| is_noop_metadata_change(c.rev));
         // Priority for readable living minds (`min_card_w = 220px`): auto-tuck `CHANGES` to its
         // sleek rail when all diffs are `0 B` metadata no-ops OR when split width is too tight.
         let four_minds_min_w = 4.0_f32 * 220.0_f32 + 3.0_f32 * 8.0_f32 + 4.0_f32; // 908px
@@ -3012,7 +3060,7 @@ fn show_mode_live_and_changes(
                         } else {
                             let card_h = (pane_scroll_h - 1.0_f32).max(80.0_f32).min(pane_scroll_h);
                             let card_w = minds_win.card_w;
-                            let card_expanded = in_central_panel && card_h >= 196.0_f32;
+                            let card_expanded = card_h >= 210.0_f32;
                             let strip_rect = Rect::from_min_size(
                                 ui.cursor().min,
                                 vec2(left_w, pane_scroll_h),
@@ -3213,7 +3261,7 @@ fn show_mode_live_and_changes(
                                 .ctx()
                                 .data(|d| d.get_temp::<usize>(changes_win_id).unwrap_or(0));
                             let changes_win = solve_whole_card_window(WholeCardWindowSpec {
-                                total: latest_cards.len(),
+                                total: latest_entries.len(),
                                 avail_w: right_w,
                                 desired_start: changes_saved_start,
                                 anchor_to_end: false,
@@ -3388,7 +3436,7 @@ fn show_mode_live_and_changes(
                                     / cols.max(1) as f32)
                                     .max(180.0_f32);
                                 let card_h = 176.0_f32;
-                                let total_rows = latest_cards.len().div_ceil(cols.max(1));
+                                let total_rows = latest_entries.len().div_ceil(cols.max(1));
                                 ui.scope(|ui| {
                                     ui.spacing_mut().item_spacing.y = 8.0_f32;
                                     egui::ScrollArea::vertical()
@@ -3399,27 +3447,33 @@ fn show_mode_live_and_changes(
                                             for row_idx in row_range {
                                                 let start = row_idx.saturating_mul(cols.max(1));
                                                 let end =
-                                                    (start + cols.max(1)).min(latest_cards.len());
+                                                    (start + cols.max(1)).min(latest_entries.len());
                                                 if start >= end {
                                                     continue;
                                                 }
                                                 ui.horizontal_top(|ui| {
                                                     ui.spacing_mut().item_spacing.x = gap_x;
-                                                    for card in &latest_cards[start..end] {
-                                                        paint_latest_change_card(
-                                                            ui,
-                                                            view,
-                                                            card,
-                                                            delta_service,
-                                                            card.is_selected(active_selected_rev),
-                                                            card_w,
-                                                            card_h,
-                                                            now_unix,
-                                                            focus,
-                                                            output,
-                                                            p,
-                                                            dark,
-                                                        );
+                                                    for &entry in &latest_entries[start..end] {
+                                                        if let Some(card) =
+                                                            resolve_latest_change_card(ledger, entry)
+                                                        {
+                                                            paint_latest_change_card(
+                                                                ui,
+                                                                view,
+                                                                &card,
+                                                                delta_service,
+                                                                card.is_selected(
+                                                                    active_selected_rev,
+                                                                ),
+                                                                card_w,
+                                                                card_h,
+                                                                now_unix,
+                                                                focus,
+                                                                output,
+                                                                p,
+                                                                dark,
+                                                            );
+                                                        }
                                                     }
                                                 });
                                             }
@@ -3431,7 +3485,7 @@ fn show_mode_live_and_changes(
                                 let vis_end = changes_win
                                     .start_idx
                                     .saturating_add(changes_win.visible_count)
-                                    .min(latest_cards.len());
+                                    .min(latest_entries.len());
                                 let strip_rect = Rect::from_min_size(
                                     ui.cursor().min,
                                     vec2(right_w, pane_scroll_h),
@@ -3445,28 +3499,32 @@ fn show_mode_live_and_changes(
                                         ui.set_max_height(pane_scroll_h);
                                         ui.spacing_mut().item_spacing.x = 0.0_f32;
                                         ui.add_space(changes_edge_pad);
-                                        for (slot_i, card) in
-                                            latest_cards[changes_win.start_idx..vis_end]
+                                        for (slot_i, &entry) in
+                                            latest_entries[changes_win.start_idx..vis_end]
                                                 .iter()
                                                 .enumerate()
                                         {
                                             if slot_i > 0 {
                                                 ui.add_space(changes_gap);
                                             }
-                                            paint_latest_change_card(
-                                                ui,
-                                                view,
-                                                card,
-                                                delta_service,
-                                                card.is_selected(active_selected_rev),
-                                                card_w,
-                                                card_h,
-                                                now_unix,
-                                                focus,
-                                                output,
-                                                p,
-                                                dark,
-                                            );
+                                            if let Some(card) =
+                                                resolve_latest_change_card(ledger, entry)
+                                            {
+                                                paint_latest_change_card(
+                                                    ui,
+                                                    view,
+                                                    &card,
+                                                    delta_service,
+                                                    card.is_selected(active_selected_rev),
+                                                    card_w,
+                                                    card_h,
+                                                    now_unix,
+                                                    focus,
+                                                    output,
+                                                    p,
+                                                    dark,
+                                                );
+                                            }
                                         }
                                     },
                                 );
@@ -3530,7 +3588,7 @@ fn show_mode_live_and_changes(
             1
         };
         let row_count = visible.len().div_ceil(cols.max(1)).max(1);
-        let card_h = if latest_cards.is_empty() {
+        let card_h = if latest_entries.is_empty() {
             expanded_mind_card_height(avail_h, row_count)
         } else {
             expanded_mind_card_height((avail_h - 216.0_f32).max(320.0_f32), row_count)
@@ -3655,7 +3713,7 @@ fn show_mode_live_and_changes(
                     });
                 }
 
-                if !latest_cards.is_empty() {
+                if !latest_entries.is_empty() {
                     if !visible.is_empty() {
                         ui.add_space(4.0_f32);
                     }
@@ -3667,7 +3725,7 @@ fn show_mode_live_and_changes(
                         .extra_letter_spacing(0.8_f32)
                         .color(p.ink_on(p.amber, bg)),
                     );
-                    let total_delta_rows = latest_cards.len().div_ceil(delta_cols.max(1));
+                    let total_delta_rows = latest_entries.len().div_ceil(delta_cols.max(1));
                     let delta_grid_h = ((total_delta_rows as f32) * (delta_card_h + 8.0_f32))
                         .min(scroll_h.max(200.0_f32));
                     ui.scope(|ui| {
@@ -3680,27 +3738,31 @@ fn show_mode_live_and_changes(
                                 for row_idx in row_range {
                                     let start = row_idx.saturating_mul(delta_cols.max(1));
                                     let end =
-                                        (start + delta_cols.max(1)).min(latest_cards.len());
+                                        (start + delta_cols.max(1)).min(latest_entries.len());
                                     if start >= end {
                                         continue;
                                     }
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = gap_x;
-                                        for card in &latest_cards[start..end] {
-                                            paint_latest_change_card(
-                                                ui,
-                                                view,
-                                                card,
-                                                delta_service,
-                                                card.is_selected(active_selected_rev),
-                                                delta_card_w,
-                                                delta_card_h,
-                                                now_unix,
-                                                focus,
-                                                output,
-                                                p,
-                                                dark,
-                                            );
+                                        for &entry in &latest_entries[start..end] {
+                                            if let Some(card) =
+                                                resolve_latest_change_card(ledger, entry)
+                                            {
+                                                paint_latest_change_card(
+                                                    ui,
+                                                    view,
+                                                    &card,
+                                                    delta_service,
+                                                    card.is_selected(active_selected_rev),
+                                                    delta_card_w,
+                                                    delta_card_h,
+                                                    now_unix,
+                                                    focus,
+                                                    output,
+                                                    p,
+                                                    dark,
+                                                );
+                                            }
                                         }
                                     });
                                 }
@@ -3724,8 +3786,8 @@ fn show_mode_live_and_changes(
     // Unified horizontal gallery (Docked mode when avail_w < 960px or only one side has items)
     let card_gap = 8.0_f32;
     let edge_pad = 2.0_f32;
-    let total_cards = visible.len().saturating_add(latest_cards.len());
-    let single_max = if latest_cards.is_empty() {
+    let total_cards = visible.len().saturating_add(latest_entries.len());
+    let single_max = if latest_entries.is_empty() {
         560.0_f32
     } else {
         404.0_f32
@@ -3773,7 +3835,7 @@ fn show_mode_live_and_changes(
         };
         let hdr_title = if visible.is_empty() {
             format!("LATEST CHANGES · {latest_changes_count}")
-        } else if latest_cards.is_empty() {
+        } else if latest_entries.is_empty() {
             if any_live {
                 format!("LIVE MINDS · {}", visible.len())
             } else {
@@ -3894,7 +3956,7 @@ fn show_mode_live_and_changes(
                         shared_pause_reason,
                         card_w,
                         card_h,
-                        false,
+                        card_h >= 210.0_f32,
                         time,
                         now_unix,
                         focus,
@@ -3902,21 +3964,23 @@ fn show_mode_live_and_changes(
                         dark,
                     );
                     card_interactions.push((person.id.clone(), inter));
-                } else if let Some(card) = latest_cards.get(item_idx - visible.len()) {
-                    paint_latest_change_card(
-                        ui,
-                        view,
-                        card,
-                        delta_service,
-                        card.is_selected(active_selected_rev),
-                        card_w,
-                        card_h,
-                        now_unix,
-                        focus,
-                        output,
-                        p,
-                        dark,
-                    );
+                } else if let Some(&entry) = latest_entries.get(item_idx - visible.len()) {
+                    if let Some(card) = resolve_latest_change_card(ledger, entry) {
+                        paint_latest_change_card(
+                            ui,
+                            view,
+                            &card,
+                            delta_service,
+                            card.is_selected(active_selected_rev),
+                            card_w,
+                            card_h,
+                            now_unix,
+                            focus,
+                            output,
+                            p,
+                            dark,
+                        );
+                    }
                 }
             }
         },
@@ -4128,19 +4192,19 @@ fn paint_edge_fade(ui: &Ui, viewport: Rect, bg: Color32, is_left: bool, max_fade
             solid_bg,
         )
     };
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), left_col);
-    mesh.colored_vertex(fade_rect.right_top(), right_col);
-    mesh.colored_vertex(fade_rect.right_bottom(), right_col);
-    mesh.colored_vertex(fade_rect.left_bottom(), left_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
     let extended_clip = Rect::from_min_max(
         pos2(viewport.left() - margin, viewport.top() - margin),
         pos2(viewport.right() + margin, viewport.bottom() + margin),
     );
     let painter = ui.painter().with_clip_rect(extended_clip.intersect(ui.clip_rect()));
-    painter.add(egui::Shape::mesh(mesh));
+    design::paint_pooled_mesh(&painter, 4, 2, |mesh| {
+        mesh.colored_vertex(fade_rect.left_top(), left_col);
+        mesh.colored_vertex(fade_rect.right_top(), right_col);
+        mesh.colored_vertex(fade_rect.right_bottom(), right_col);
+        mesh.colored_vertex(fade_rect.left_bottom(), left_col);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+    });
     painter.rect_filled(cap_rect, CornerRadius::ZERO, solid_bg);
 }
 
@@ -4254,14 +4318,14 @@ fn paint_overflow_nudge_pill(
             painter.rect_filled(solid_r, CornerRadius::ZERO, solid_bg);
         }
         if fade_r.is_finite() && fade_r.is_positive() && fade_r.width() >= 2.0_f32 {
-            let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(fade_r.left_top(), l_col);
-            mesh.colored_vertex(fade_r.right_top(), r_col);
-            mesh.colored_vertex(fade_r.right_bottom(), r_col);
-            mesh.colored_vertex(fade_r.left_bottom(), l_col);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            painter.add(egui::Shape::mesh(mesh));
+            design::paint_pooled_mesh(&painter, 4, 2, |mesh| {
+                mesh.colored_vertex(fade_r.left_top(), l_col);
+                mesh.colored_vertex(fade_r.right_top(), r_col);
+                mesh.colored_vertex(fade_r.right_bottom(), r_col);
+                mesh.colored_vertex(fade_r.left_bottom(), l_col);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+            });
         }
     } else {
         // Opaque backdrop cushion around floating pill so underlying card text never collides with borders.

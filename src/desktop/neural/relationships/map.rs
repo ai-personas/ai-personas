@@ -1736,20 +1736,25 @@ fn paint_account_ring(
     }
 }
 
-fn is_recent_timestamp(created: i64, window_secs: i64) -> bool {
-    if created <= 0 {
-        return false;
+const RECENT_RELAY_WINDOW_SECS: f64 = 15.0_f64;
+const HOVER_TRANSITION_SECS: f64 = 1.6_f64;
+
+fn recent_decay_remaining_secs(created: i64, now_secs: f64, window_secs: f64) -> Option<f64> {
+    if created <= 0 || !now_secs.is_finite() || !window_secs.is_finite() || window_secs <= 0.0_f64
+    {
+        return None;
     }
-    let Ok(now_dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-        return false;
-    };
     let created_secs = if created > 1_000_000_000_000 {
-        created / 1000
+        (created as f64) / 1000.0_f64
     } else {
-        created
+        created as f64
     };
-    let age = (now_dur.as_secs() as i64).saturating_sub(created_secs);
-    (0..=window_secs).contains(&age)
+    let age = now_secs - created_secs;
+    if (0.0_f64..window_secs).contains(&age) {
+        Some(window_secs - age)
+    } else {
+        None
+    }
 }
 
 fn orbital_angles_deg(count: usize) -> &'static [f32] {
@@ -1963,6 +1968,7 @@ fn paint_warning_diamond(painter: &egui::Painter, center: egui::Pos2, radius: f3
     painter.circle_filled(center, 1.4_f32, amber);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_signal_beads(
     painter: &egui::Painter,
     ctrl: [egui::Pos2; 4],
@@ -1972,7 +1978,12 @@ fn paint_signal_beads(
     phase_seed: f32,
     color: Color32,
     dark: bool,
+    intensity: f32,
 ) {
+    let intensity = intensity.clamp(0.0_f32, 1.0_f32);
+    if intensity <= 0.01_f32 {
+        return;
+    }
     let bead_count: usize = if volume >= 8 {
         3
     } else if volume >= 3 {
@@ -1990,7 +2001,7 @@ fn paint_signal_beads(
     for k in 0..bead_count {
         let raw_t = (base_phase + (k as f32) / (bead_count as f32)).rem_euclid(1.0_f32);
         let t = if forward { raw_t } else { 1.0_f32 - raw_t };
-        let fade = (t * (1.0_f32 - t) * 4.0_f32).clamp(0.25_f32, 1.0_f32);
+        let fade = (t * (1.0_f32 - t) * 4.0_f32).clamp(0.25_f32, 1.0_f32) * intensity;
         let pos = cubic_bezier_point(ctrl, t);
         painter.circle_filled(
             pos,
@@ -2139,7 +2150,13 @@ fn graph(
         in_count: u64,
         problem_count: u32,
         has_recent: bool,
+        recent_remaining: Option<f64>,
     }
+
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64());
 
     let lane_offset_deg = if contacts.len() >= 6 {
         24.5_f32
@@ -2200,8 +2217,21 @@ fn graph(
             let in_count = contact.received;
             let problem_count = out_edge.map_or(0, |e| e.problem_count)
                 + in_edge.map_or(0, |e| e.problem_count);
-            let has_recent = out_edge.is_some_and(|e| is_recent_timestamp(e.latest_created, 15))
-                || in_edge.is_some_and(|e| is_recent_timestamp(e.latest_created, 15));
+            let out_rem = out_edge.and_then(|e| {
+                now_unix_secs.and_then(|now| {
+                    recent_decay_remaining_secs(e.latest_created, now, RECENT_RELAY_WINDOW_SECS)
+                })
+            });
+            let in_rem = in_edge.and_then(|e| {
+                now_unix_secs.and_then(|now| {
+                    recent_decay_remaining_secs(e.latest_created, now, RECENT_RELAY_WINDOW_SECS)
+                })
+            });
+            let recent_remaining = match (out_rem, in_rem) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let has_recent = recent_remaining.is_some();
 
             let out_ctrl = make_dual_lane_ctrl(
                 center,
@@ -2246,6 +2276,7 @@ fn graph(
                 in_count,
                 problem_count,
                 has_recent,
+                recent_remaining,
             }
         })
         .collect();
@@ -2337,13 +2368,51 @@ fn graph(
     let hover_idx = node_hovered.or(ribbon_hovered);
     let focused_idx = hover_idx.or(if docked { selected_idx } else { None });
 
-    // Strict 0.0 Hz idle CPU: ONLY schedule calm animation repaint when actively hovered
-    // OR has a live/recent (<15s) relay.
-    let any_animated = hover_idx.is_some() || slots.iter().any(|s| s.has_recent);
+    // Strict 0.0 Hz idle CPU: NEVER repaint continuously for a stationary pointer hovering
+    // over the relationship map. Only animate during a bounded hover-entry transition OR
+    // while a slot's `has_recent` (<15s) relay is genuinely within its decay window.
+    let now_ui = ui.input(|i| i.time);
+    let hover_target_id: Option<egui::Id> = hover_idx.map(|idx| {
+        ui.id()
+            .with(("orbital-contact-node", idx, &contacts[idx].person.id))
+    });
+    let hover_state_id = ui.id().with(("orbital-hover-transition", owner));
+    let (prev_target, prev_start) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(Option<egui::Id>, f64)>(hover_state_id))
+        .unwrap_or((None, f64::NEG_INFINITY));
+    let hover_start = if hover_target_id != prev_target {
+        let start = if hover_target_id.is_some() && now_ui.is_finite() {
+            now_ui
+        } else {
+            f64::NEG_INFINITY
+        };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(hover_state_id, (hover_target_id, start)));
+        start
+    } else {
+        prev_start
+    };
+    let hover_elapsed =
+        if hover_target_id.is_some() && now_ui.is_finite() && hover_start.is_finite() {
+            now_ui - hover_start
+        } else {
+            f64::INFINITY
+        };
+    let hover_transition_active =
+        hover_target_id.is_some() && (0.0_f64..HOVER_TRANSITION_SECS).contains(&hover_elapsed);
+    let hover_intensity = if hover_transition_active {
+        ((HOVER_TRANSITION_SECS - hover_elapsed) / 0.35_f64).clamp(0.0_f64, 1.0_f64) as f32
+    } else {
+        0.0_f32
+    };
+
+    let has_any_recent = slots.iter().any(|s| s.has_recent);
+    let any_animated = hover_transition_active || has_any_recent;
     let anim_time = if any_animated {
         ui.ctx()
             .request_repaint_after(design::calm_animation_interval(45));
-        ui.input(|i| i.time)
+        now_ui
     } else {
         0.0_f64
     };
@@ -2452,7 +2521,17 @@ fn graph(
         } else {
             0.86_f32
         };
-        let animate_this = (hover_idx == Some(n)) || slot.has_recent;
+        let recent_intensity = slot
+            .recent_remaining
+            .map_or(0.0_f32, |rem| (rem / 1.5_f64).clamp(0.0_f64, 1.0_f64) as f32);
+        let bead_intensity = (if hover_transition_active && hover_idx == Some(n) {
+            hover_intensity
+        } else {
+            0.0_f32
+        })
+        .max(recent_intensity);
+        let animate_this = ((hover_transition_active && hover_idx == Some(n)) || slot.has_recent)
+            && bead_intensity > 0.01_f32;
 
         if slot.out_count == 0 && slot.in_count == 0 {
             if contact.shared > 0 {
@@ -2540,7 +2619,7 @@ fn graph(
             painter.circle_filled(ctrl[0], pip_r, hue.gamma_multiply(alpha_scale));
             painter.circle_filled(ctrl[3], pip_r, hue.gamma_multiply(alpha_scale));
 
-            // Directional luminous signal beads ONLY when hovered/focused or recent (<15s)
+            // Directional luminous signal beads ONLY during active hover transition or recent (<15s) decay window
             if animate_this {
                 paint_signal_beads(
                     &painter,
@@ -2551,6 +2630,7 @@ fn graph(
                     (n as f32) * 0.19_f32 + seed_offset,
                     hue,
                     dark,
+                    bead_intensity,
                 );
             }
         };

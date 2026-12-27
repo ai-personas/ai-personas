@@ -1,6 +1,7 @@
 //! Classify the saved read result, not the resource as it exists today.
 use super::store::Record;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -93,14 +94,18 @@ fn same_body(a: &Value, b: &Value) -> bool {
 /// the exact same `object:<sha256>` is already supplied in full in
 /// `selected_resources` or via `asset.read`/`persona.read` in the same turn.
 pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Option<&Record>) {
-    let has_reads = events.iter().any(|e| {
-        e["kind"] == "tool_result"
-            && matches!(
-                e["body"]["tool"].as_str(),
-                Some("asset.read" | "persona.read")
-            )
-            && e["supplied_result"]["reference"].is_string()
-    });
+    let read_count = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "tool_result"
+                && matches!(
+                    e["body"]["tool"].as_str(),
+                    Some("asset.read" | "persona.read")
+                )
+                && e["supplied_result"]["reference"].is_string()
+        })
+        .count();
+    let has_reads = read_count > 0;
     let has_excerpts = events.iter().any(|e| {
         e["kind"] == "tool_result"
             && (e["supplied_result"]["text_excerpt"].is_string()
@@ -111,25 +116,22 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
         return;
     }
 
-    let mut sources: BTreeMap<&str, Vec<(&Value, String)>> = BTreeMap::new();
+    let mut sources: BTreeMap<String, Vec<(Cow<'_, Value>, String)>> = BTreeMap::new();
     let mut full_object_pointers: BTreeMap<String, String> = BTreeMap::new();
-    let brief = work
-        .filter(|w| w.body.is_object())
-        .map(|w| (w.reference.handle(), &w.body));
-    if let Some((reference, body)) = &brief {
+    if let Some(w) = work.filter(|w| w.body.is_object()) {
         sources
-            .entry(reference)
+            .entry(w.reference.handle())
             .or_default()
-            .push((body, "/work/record".into()));
+            .push((Cow::Borrowed(&w.body), "/work/record".into()));
     }
     for (i, view) in selected.iter().enumerate() {
         if let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) {
             let reference = view["reference"].as_str().expect("read reference");
             let pointer = format!("/tray_3_chosen_pages/selected_resources/{i}/{field}");
             sources
-                .entry(reference)
+                .entry(reference.to_owned())
                 .or_default()
-                .push((&view[field], pointer.clone()));
+                .push((Cow::Borrowed(&view[field]), pointer.clone()));
             if reference.starts_with("object:") {
                 full_object_pointers
                     .entry(reference.to_owned())
@@ -161,7 +163,7 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
                 .get(reference.as_str())
                 .and_then(|rows| {
                     rows.iter()
-                        .find(|(other, _)| same_body(other, &view[field]))
+                        .find(|(other, _)| same_body(other.as_ref(), &view[field]))
                 })
                 .map(|(_, pointer)| pointer.clone());
             if let Some(pointer) = dedup_pointer {
@@ -174,10 +176,19 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
                 if reference.starts_with("object:") {
                     full_object_pointers.entry(reference).or_insert(pointer);
                 }
-            } else if reference.starts_with("object:") {
-                full_object_pointers.entry(reference).or_insert_with(|| {
-                    format!("/tray_2_commission/new_events/{ev_idx}/supplied_result/{field}")
-                });
+            } else {
+                let pointer =
+                    format!("/tray_2_commission/new_events/{ev_idx}/supplied_result/{field}");
+                if read_count > 1 {
+                    let body_owned = view[field].clone();
+                    sources
+                        .entry(reference.clone())
+                        .or_default()
+                        .push((Cow::Owned(body_owned), pointer.clone()));
+                }
+                if reference.starts_with("object:") {
+                    full_object_pointers.entry(reference).or_insert(pointer);
+                }
             }
         }
     }

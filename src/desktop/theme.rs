@@ -10,8 +10,30 @@ use std::{
     },
 };
 
-static THEME_EPOCH: AtomicU64 = AtomicU64::new(1);
+pub(crate) static THEME_EPOCH: AtomicU64 = AtomicU64::new(1);
 static THEME_CHANGED_PASS: AtomicU64 = AtomicU64::new(0);
+static FONT_ATLAS_RESET_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Rebuild `egui`'s font atlas cleanly from the currently installed font definitions
+/// and bump `THEME_EPOCH` / `THEME_CHANGED_PASS` so cached galleys drop stale UVs.
+pub(crate) fn reset_fonts_cleanly(ctx: &egui::Context) {
+    let reset_gen = FONT_ATLAS_RESET_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut defs = ctx.fonts_mut(|f| f.definitions().clone());
+    defs.families.retain(|family, _| {
+        !matches!(
+            family,
+            egui::FontFamily::Name(name) if name.starts_with("studio/atlas-reset-")
+        )
+    });
+    defs.families.insert(
+        egui::FontFamily::Name(format!("studio/atlas-reset-{reset_gen}").into()),
+        Vec::new(),
+    );
+    ctx.set_fonts(defs);
+    THEME_EPOCH.fetch_add(1, Ordering::Relaxed);
+    THEME_CHANGED_PASS.store(ctx.cumulative_pass_nr(), Ordering::Relaxed);
+    ctx.request_repaint();
+}
 
 /// Monotonic cache key for `Arc<egui::Galley>` caches.
 /// Changes on DPI (`pixels_per_point`), zoom factor, dark/light mode, and across the
@@ -755,19 +777,18 @@ impl Palette {
             .lerp_to_gamma(ink, if self.dark { 0.42_f32 } else { 0.56_f32 })
     }
 
-    /// Resting card / folio elevation shadow (subtle ambient lift on hardware GL in Dark mode,
-    /// flat on software GL for fast llvmpipe, warm tactile lift on Sunlit Vellum Light).
+    /// Resting card / folio elevation shadow (flat on software GL for fast llvmpipe in both
+    /// themes; subtle ambient lift on hardware GL).
     pub fn shadow(&self) -> egui::Shadow {
+        if crate::desktop::design::is_software_gl() {
+            return egui::Shadow::NONE;
+        }
         if self.dark {
-            if crate::desktop::design::is_software_gl() {
-                egui::Shadow::NONE
-            } else {
-                egui::Shadow {
-                    offset: [0, 3],
-                    blur: 10,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(4, 5, 10, 88),
-                }
+            egui::Shadow {
+                offset: [0, 3],
+                blur: 10,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(4, 5, 10, 88),
             }
         } else {
             egui::Shadow {
@@ -1049,10 +1070,14 @@ pub fn install_fonts(ctx: &egui::Context) {
             .insert(name.into(), egui::FontData::from_static(bytes).into());
     }
 
-    let has_system_cjk = if let Some(cjk_bytes) = probe_system_cjk_fallback() {
+    static SYSTEM_CJK_FALLBACK_STATIC: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    let has_system_cjk = if let Some(cjk_bytes) = *SYSTEM_CJK_FALLBACK_STATIC.get_or_init(|| {
+        probe_system_cjk_fallback()
+            .map(|cjk_bytes| &*Box::leak(cjk_bytes.into_boxed_slice()))
+    }) {
         fonts.font_data.insert(
             "System CJK Fallback".into(),
-            egui::FontData::from_owned(cjk_bytes).into(),
+            egui::FontData::from_static(cjk_bytes).into(),
         );
         true
     } else {
@@ -1114,7 +1139,11 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         ctx.request_repaint();
     }
     let p = Palette::new(dark);
+    let sw_gl = crate::desktop::design::is_software_gl();
     let mut style = egui::Style::default();
+    if sw_gl {
+        style.animation_time = 0.0;
+    }
     style.visuals = if dark {
         egui::Visuals::dark()
     } else {
@@ -1173,7 +1202,6 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     } else {
         Color32::from_rgb(98, 92, 82)
     };
-    let sw_gl = crate::desktop::design::is_software_gl();
     v.panel_fill = p.panel;
     v.window_fill = p.panel;
     v.extreme_bg_color = p.field;
@@ -1236,6 +1264,19 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = true;
     ctx.set_style(style);
+    if sw_gl {
+        let disable_feathering = ctx.pixels_per_point() >= 1.5
+            || crate::desktop::design::framebuffer_pixels() >= 4_000_000;
+        ctx.tessellation_options_mut(|opts| {
+            opts.bezier_tolerance = 0.75;
+            opts.round_text_to_pixels = true;
+            opts.round_rects_to_pixels = true;
+            opts.round_line_segments_to_pixels = true;
+            if disable_feathering {
+                opts.feathering = false;
+            }
+        });
+    }
     ctx.set_zoom_factor(if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 });
 }
 

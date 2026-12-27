@@ -12,7 +12,7 @@ use serde_json::json;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use url::Url;
 
@@ -405,7 +405,6 @@ fn is_running_in_container() -> bool {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn browser_launch_args_multi(
     bin: &std::path::Path,
     urls: &[String],
@@ -692,7 +691,112 @@ fn find_chromium_browser_binary() -> Option<PathBuf> {
     None
 }
 
-fn acp_chrome_profile_dir() -> PathBuf {
+fn expand_tilde_path(raw: &Path) -> PathBuf {
+    if let Some(s) = raw.to_str() {
+        if s == "~" {
+            if let Some(home) = crate::platform::home_dir() {
+                return home;
+            }
+        } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+            if let Some(home) = crate::platform::home_dir() {
+                return home.join(rest);
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn resolve_path_best_effort(path: &Path) -> PathBuf {
+    let expanded = expand_tilde_path(path);
+    let anchored = if expanded.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&expanded))
+            .unwrap_or(expanded)
+    } else {
+        expanded
+    };
+    let mut current = normalize_path_lexically(&anchored);
+    for _ in 0..8 {
+        if let Ok(canon) = crate::platform::canonicalize(&current) {
+            return normalize_path_lexically(&canon);
+        }
+        if let Ok(target) = std::fs::read_link(&current) {
+            let next = if target.is_absolute() {
+                target
+            } else if let Some(parent) = current.parent() {
+                parent.join(target)
+            } else {
+                target
+            };
+            current = normalize_path_lexically(&next);
+            continue;
+        }
+        break;
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = current.as_path();
+    while let Some(name) = cursor.file_name() {
+        if let Ok(canon) = crate::platform::canonicalize(cursor) {
+            let mut rebuilt = normalize_path_lexically(&canon);
+            for part in tail.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            return normalize_path_lexically(&rebuilt);
+        }
+        tail.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) if parent != cursor => cursor = parent,
+            _ => break,
+        }
+    }
+    if let Ok(canon) = crate::platform::canonicalize(cursor) {
+        let mut rebuilt = normalize_path_lexically(&canon);
+        for part in tail.into_iter().rev() {
+            rebuilt.push(part);
+        }
+        return normalize_path_lexically(&rebuilt);
+    }
+    current
+}
+
+fn paths_match_os(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) {
+            return sa.eq_ignore_ascii_case(sb);
+        }
+    }
+    false
+}
+
+/// Default isolated ACP Chrome/Chromium `--user-data-dir` (always distinct from OS default
+/// Chrome profile directories so Chrome 136–159 accepts `--remote-debugging-port`).
+pub fn default_acp_chrome_profile_dir() -> PathBuf {
     if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(xdg_data);
         if p.is_absolute() {
@@ -718,17 +822,157 @@ fn acp_chrome_profile_dir() -> PathBuf {
         .join("chrome-acp-profile")
 }
 
-fn spawn_cdp_load_unpacked_extension_helper(ext_dir: &std::path::Path) {
-    let Some(python_bin) = find_in_path(&["python3", "python"]) else {
+fn os_default_chrome_user_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let linux_names = [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "chromium-browser",
+    ];
+    if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg_cfg);
+        if base.is_absolute() {
+            for name in linux_names {
+                dirs.push(base.join(name));
+            }
+        }
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        let dot_config = home.join(".config");
+        for name in linux_names {
+            dirs.push(dot_config.join(name));
+        }
+        let mac_base = home.join("Library").join("Application Support");
+        dirs.push(mac_base.join("Google").join("Chrome"));
+        dirs.push(mac_base.join("Google").join("Chrome Beta"));
+        dirs.push(mac_base.join("Google").join("Chrome Dev"));
+        dirs.push(mac_base.join("Google").join("Chrome Canary"));
+        dirs.push(mac_base.join("Chromium"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local_app_data);
+        dirs.push(base.join("Google").join("Chrome").join("User Data"));
+        dirs.push(base.join("Google").join("Chrome Beta").join("User Data"));
+        dirs.push(base.join("Google").join("Chrome Dev").join("User Data"));
+        dirs.push(base.join("Google").join("Chrome SxS").join("User Data"));
+        dirs.push(base.join("Chromium").join("User Data"));
+    }
+    dirs
+}
+
+/// Returns `true` if `candidate` resolves (lexically or after symlink/canonicalization) to
+/// an OS default Chrome/Chromium user-data directory that Chrome 136–159 rejects for
+/// `--remote-debugging-port`.
+pub fn is_default_chrome_user_data_dir(candidate: &Path) -> bool {
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    let expanded = expand_tilde_path(candidate);
+    let cand_lex = normalize_path_lexically(&expanded);
+    let cand_resolved = resolve_path_best_effort(&expanded);
+    for default_dir in os_default_chrome_user_data_dirs() {
+        let def_lex = normalize_path_lexically(&default_dir);
+        let def_resolved = resolve_path_best_effort(&default_dir);
+        if paths_match_os(&cand_lex, &def_lex)
+            || paths_match_os(&cand_resolved, &def_resolved)
+            || paths_match_os(&cand_resolved, &def_lex)
+            || paths_match_os(&cand_lex, &def_resolved)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn acp_chrome_profile_dir_checked_from(env_raw: Option<&str>) -> (PathBuf, Option<PathBuf>) {
+    if let Some(trimmed) = env_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let env_dir = expand_tilde_path(Path::new(trimmed));
+        if is_default_chrome_user_data_dir(&env_dir) {
+            return (default_acp_chrome_profile_dir(), Some(env_dir));
+        }
+        return (env_dir, None);
+    }
+    (default_acp_chrome_profile_dir(), None)
+}
+
+/// Resolve the ACP Chrome `--user-data-dir`, guarding against OS default Chrome profile
+/// directories rejected by Chrome 136–159. When `AI_PERSONAS_CHROME_USER_DATA_DIR` points
+/// to a default profile directory, falls back to `default_acp_chrome_profile_dir()` and
+/// returns `Some(redirected_default_dir)` as the second tuple element.
+pub fn acp_chrome_profile_dir_checked() -> (PathBuf, Option<PathBuf>) {
+    acp_chrome_profile_dir_checked_from(
+        std::env::var("AI_PERSONAS_CHROME_USER_DATA_DIR")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub fn acp_chrome_profile_dir() -> PathBuf {
+    acp_chrome_profile_dir_checked().0
+}
+
+fn extract_loopback_cdp_port(raw_url: &str) -> Option<u16> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed)
+        .or_else(|_| Url::parse(&format!("http://{trimmed}")))
+        .ok()?;
+    let host = parsed.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    parsed.port().filter(|&p| p > 0)
+}
+
+fn resolve_cdp_port_from(raw_url: Option<&str>) -> u16 {
+    raw_url.and_then(extract_loopback_cdp_port).unwrap_or(9222)
+}
+
+/// Resolve the loopback CDP port from `AI_PERSONAS_CHROME_CDP_URL` when configured,
+/// defaulting to `9222`.
+pub fn resolve_cdp_port() -> u16 {
+    resolve_cdp_port_from(std::env::var("AI_PERSONAS_CHROME_CDP_URL").ok().as_deref())
+}
+
+fn spawn_cdp_load_unpacked_extension_helper(
+    ext_dir: &std::path::Path,
+    cdp_http_url: &str,
+    ws_fallback_url: Option<&str>,
+) {
+    let python_bin = std::env::var("AI_PERSONAS_PYTHON_BIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| find_in_path(&["python3", "python"]));
+    let Some(python_bin) = python_bin else {
         return;
     };
     const HELPER_PY: &str = r#"import base64, json, os, socket, struct, sys, time, urllib.parse, urllib.request
 ext_dir = sys.argv[1]
-deadline = time.time() + 6.0
+cdp_http_url = (sys.argv[2] if len(sys.argv) > 2 and sys.argv[2].strip() else "http://127.0.0.1:9222").rstrip("/")
+ws_fallback_url = sys.argv[3].strip() if len(sys.argv) > 3 and sys.argv[3].strip() else None
+default_cdp_port = urllib.parse.urlparse(cdp_http_url).port or 9222
+expected_name = ""
+try:
+    with open(os.path.join(ext_dir, "manifest.json"), "r", encoding="utf-8") as mf:
+        expected_name = str(json.load(mf).get("name") or "").strip().lower()
+except Exception:
+    expected_name = ""
+
+deadline = time.time() + 15.0
 ws_url = None
 while time.time() < deadline:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=0.6) as resp:
+        with urllib.request.urlopen(f"{cdp_http_url}/json/version", timeout=0.6) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 ws_url = data.get("webSocketDebuggerUrl")
@@ -736,19 +980,23 @@ while time.time() < deadline:
                     break
     except Exception:
         pass
+    if ws_fallback_url:
+        ws_url = ws_fallback_url
+        break
     time.sleep(0.25)
 if not ws_url:
     sys.exit(0)
-def load_via_raw_ws(url, path_to_ext):
-    u = urllib.parse.urlparse(url)
-    host = u.hostname or "127.0.0.1"
-    port = u.port or 9222
-    req_path = u.path or "/"
-    if u.query:
-        req_path += "?" + u.query
-    s = socket.create_connection((host, port), timeout=2.0)
-    try:
-        s.settimeout(2.0)
+
+class RawCdpWs:
+    def __init__(self, url):
+        u = urllib.parse.urlparse(url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or default_cdp_port
+        req_path = u.path or "/"
+        if u.query:
+            req_path += "?" + u.query
+        self.sock = socket.create_connection((host, port), timeout=3.0)
+        self.sock.settimeout(3.0)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         req = (
             f"GET {req_path} HTTP/1.1\r\n"
@@ -758,61 +1006,642 @@ def load_via_raw_ws(url, path_to_ext):
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
-        s.sendall(req)
+        self.sock.sendall(req)
         buf = b""
         while b"\r\n\r\n" not in buf:
-            chunk = s.recv(4096)
+            chunk = self.sock.recv(4096)
             if not chunk:
-                return False
+                raise RuntimeError("EOF during WS handshake")
             buf += chunk
-        if b"101" not in buf.split(b"\r\n", 1)[0]:
-            return False
-        payload = json.dumps({
-            "id": 1,
-            "method": "Extensions.loadUnpacked",
-            "params": {"path": path_to_ext},
-        }).encode("utf-8")
+        hdr, rest = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in hdr.split(b"\r\n", 1)[0]:
+            raise RuntimeError("WS upgrade rejected")
+        self.buf = bytearray(rest)
+        self.next_id = 0
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise RuntimeError("EOF reading WS frame")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def _send_frame(self, opcode, payload):
         mask = os.urandom(4)
         n = len(payload)
+        first = 0x80 | (opcode & 0x0F)
         if n < 126:
-            hdr = bytes([0x81, 0x80 | n])
+            hdr = bytes([first, 0x80 | n])
         elif n < 65536:
-            hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+            hdr = struct.pack("!BBH", first, 0x80 | 126, n)
         else:
-            hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+            hdr = struct.pack("!BBQ", first, 0x80 | 127, n)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        s.sendall(hdr + mask + masked)
+        self.sock.sendall(hdr + mask + masked)
+
+    def _recv_message(self):
+        chunks = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = (b0 & 0x80) != 0
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask_key = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length else b""
+            if mask_key is not None:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                return None
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def call(self, method, params=None, session_id=None, timeout=3.0):
+        self.next_id += 1
+        cmd_id = self.next_id
+        msg = {"id": cmd_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        if session_id:
+            msg["sessionId"] = session_id
+        self.sock.settimeout(max(0.1, timeout))
         try:
-            s.recv(4096)
+            self._send_frame(0x1, json.dumps(msg).encode("utf-8"))
+        except (socket.timeout, TimeoutError):
+            return {"error": {"message": "cdp call timeout"}}
+        end = time.time() + timeout
+        while time.time() < end:
+            remaining = end - time.time()
+            if remaining <= 0:
+                break
+            self.sock.settimeout(max(0.05, remaining))
+            try:
+                raw = self._recv_message()
+            except (socket.timeout, TimeoutError):
+                break
+            if raw is None:
+                return {"error": {"message": "websocket closed"}}
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            if data.get("id") == cmd_id:
+                return data
+        return {"error": {"message": "cdp call timeout"}}
+
+    def close(self):
+        try:
+            self.sock.close()
         except Exception:
             pass
-        return True
+
+def reload_existing_bridge_sw(cdp):
+    targets_resp = cdp.call("Target.getTargets")
+    if targets_resp.get("error"):
+        return False
+    infos = (targets_resp.get("result") or {}).get("targetInfos") or []
+    for info in infos:
+        ttype = str(info.get("type") or "")
+        url = str(info.get("url") or "")
+        title = str(info.get("title") or "").lower()
+        target_id = info.get("targetId")
+        if not target_id or ttype not in ("service_worker", "background_page"):
+            continue
+        if not url.startswith("chrome-extension://"):
+            continue
+        if "background.js" not in url and "gemini" not in title and "ai-personas" not in title:
+            continue
+        attach = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        if attach.get("error"):
+            continue
+        session_id = (attach.get("result") or {}).get("sessionId")
+        if not session_id:
+            continue
+        try:
+            ident = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "(() => { try {"
+                        " const m = chrome && chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest() : null;"
+                        " return JSON.stringify({ name: (m && m.name) || '', version: (m && m.version) || '', bridge: (typeof BRIDGE_HEADER_VALUE !== 'undefined' ? BRIDGE_HEADER_VALUE : '') });"
+                        "} catch (e) { return ''; } })()"
+                    ),
+                    "returnByValue": True,
+                },
+                session_id=session_id,
+            )
+            if ident.get("error"):
+                continue
+            val = (((ident.get("result") or {}).get("result") or {}).get("value")) or ""
+            meta = {}
+            try:
+                meta = json.loads(val) if isinstance(val, str) and val else {}
+            except Exception:
+                meta = {}
+            ext_name = str(meta.get("name") or "").strip().lower()
+            bridge_val = str(meta.get("bridge") or "").strip().lower()
+            is_match = (
+                (expected_name and ext_name == expected_name)
+                or ("gemini acp bridge" in ext_name)
+                or (bridge_val == "gemini-acp-v1")
+            )
+            if not is_match:
+                continue
+            rel = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "(() => { setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 25); return 'reloading'; })()",
+                    "returnByValue": True,
+                },
+                session_id=session_id,
+            )
+            if not rel.get("error"):
+                return True
+        finally:
+            try:
+                cdp.call("Target.detachFromTarget", {"sessionId": session_id}, timeout=1.0)
+            except Exception:
+                pass
+    return False
+
+def load_or_reload_via_raw_ws(url, path_to_ext):
+    cdp = RawCdpWs(url)
+    try:
+        if reload_existing_bridge_sw(cdp):
+            return True
+        resp = cdp.call("Extensions.loadUnpacked", {"path": path_to_ext}, timeout=5.0)
+        return not resp.get("error")
     finally:
-        s.close()
+        cdp.close()
+
 ok = False
 try:
-    ok = load_via_raw_ws(ws_url, ext_dir)
+    ok = load_or_reload_via_raw_ws(ws_url, ext_dir)
 except Exception:
     ok = False
 if not ok:
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp("http://127.0.0.1:9222")
+            browser = pw.chromium.connect_over_cdp(ws_fallback_url or cdp_http_url)
             cdp = browser.new_browser_cdp_session()
             cdp.send("Extensions.loadUnpacked", {"path": ext_dir})
     except Exception:
         pass
 "#;
     let mut cmd = Command::new(&python_bin);
-    cmd.arg("-c").arg(HELPER_PY).arg(ext_dir);
+    cmd.arg("-c").arg(HELPER_PY).arg(ext_dir).arg(cdp_http_url);
+    if let Some(ws_url) = ws_fallback_url.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(ws_url);
+    }
     let _ = spawn_detached(&mut cmd);
 }
 
+fn decode_http_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let crlf = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(chunk_len)?;
+        if end > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        let next_pos = pos.checked_add(2)?;
+        if raw.get(pos..next_pos) != Some(b"\r\n".as_slice()) {
+            return None;
+        }
+        pos = next_pos;
+    }
+    Some(out)
+}
+
+fn cdp_loopback_http_request(
+    cdp_port: u16,
+    method: &str,
+    path_and_query: &str,
+    timeout: std::time::Duration,
+) -> Option<(u16, String)> {
+    use std::io::{Read as _, Write as _};
+    const MAX_HDR_BYTES: usize = 64 * 1024;
+    const MAX_BODY_BYTES: usize = 512 * 1024;
+
+    let addr = std::net::SocketAddr::from(([127u8, 0, 0, 1], cdp_port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let extra_hdr = if method == "PUT" {
+        "Content-Length: 0\r\n"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n{extra_hdr}\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let hdr_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= MAX_HDR_BYTES {
+            return None;
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let hdr_str = std::str::from_utf8(&raw[..hdr_end]).ok()?;
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines.next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let mut body = raw.split_off(hdr_end + 4);
+    let target_len = content_length.map(|n| n.min(MAX_BODY_BYTES));
+    while body.len() < MAX_BODY_BYTES {
+        if target_len.is_some_and(|want| body.len() >= want) {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_BODY_BYTES - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(want) = target_len {
+        body.truncate(want);
+    }
+    if is_chunked {
+        if let Some(decoded) = decode_http_chunked_body(&body) {
+            body = decoded;
+        }
+    }
+    Some((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn has_matching_gemini_tab(targets: &[serde_json::Value], gateway_port: u16) -> bool {
+    let default_pool = (18090..=18099).contains(&gateway_port);
+    let port_marker = format!("ap_port={gateway_port}");
+    targets.iter().any(|info| {
+        let is_page = info
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t == "page");
+        if !is_page {
+            return false;
+        }
+        let Some(tab_url) = info.get("url").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Ok(parsed) = Url::parse(tab_url) else {
+            return false;
+        };
+        let is_gemini = parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("gemini.google.com"));
+        if !is_gemini {
+            return false;
+        }
+        if default_pool {
+            true
+        } else {
+            parsed
+                .fragment()
+                .is_some_and(|frag| frag.split('&').any(|kv| kv == port_marker.as_str()))
+        }
+    })
+}
+
+fn cdp_ws_send_frame(
+    stream: &mut std::net::TcpStream,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut mask = [0u8; 4];
+    getrandom::fill(&mut mask).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | (opcode & 0x0F));
+    let n = payload.len();
+    if n < 126 {
+        frame.push(0x80 | (n as u8));
+    } else if n < 65536 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i & 3]);
+    }
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+fn cdp_ws_read_exact(
+    stream: &mut std::net::TcpStream,
+    buf: &mut Vec<u8>,
+    n: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut tmp = [0u8; 4096];
+    while buf.len() < n {
+        let read = stream.read(&mut tmp).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..read]);
+    }
+    Some(buf.drain(..n).collect())
+}
+
+fn cdp_ws_recv_text_message(
+    stream: &mut std::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+    let mut chunks = Vec::new();
+    loop {
+        let hdr = cdp_ws_read_exact(stream, buf, 2)?;
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+        let length = match len_code {
+            126 => {
+                let ext = cdp_ws_read_exact(stream, buf, 2)?;
+                u16::from_be_bytes([ext[0], ext[1]]) as usize
+            }
+            127 => {
+                let ext = cdp_ws_read_exact(stream, buf, 8)?;
+                let raw_len = u64::from_be_bytes([
+                    ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                ]);
+                usize::try_from(raw_len).ok()?
+            }
+            n => n as usize,
+        };
+        if length > MAX_FRAME_BYTES || chunks.len().saturating_add(length) > MAX_FRAME_BYTES {
+            return None;
+        }
+        let mask_key = if masked {
+            Some(cdp_ws_read_exact(stream, buf, 4)?)
+        } else {
+            None
+        };
+        let mut payload = if length > 0 {
+            cdp_ws_read_exact(stream, buf, length)?
+        } else {
+            Vec::new()
+        };
+        if let Some(mk) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mk[i & 3];
+            }
+        }
+        match opcode {
+            0x8 => return None,
+            0x9 => {
+                let _ = cdp_ws_send_frame(stream, 0xA, &payload);
+                continue;
+            }
+            0xA => continue,
+            _ => {
+                chunks.extend_from_slice(&payload);
+                if fin {
+                    return Some(String::from_utf8_lossy(&chunks).into_owned());
+                }
+            }
+        }
+    }
+}
+
+fn cdp_ws_create_target_background(
+    ws_url: &str,
+    target_url: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    use base64::Engine as _;
+    use std::io::{Read as _, Write as _};
+
+    let Ok(parsed) = Url::parse(ws_url) else {
+        return false;
+    };
+    if parsed.scheme() != "ws" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if !(bare_host == "127.0.0.1"
+        || bare_host == "::1"
+        || bare_host.eq_ignore_ascii_case("localhost"))
+    {
+        return false;
+    }
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or_else(resolve_cdp_port);
+    let addr = if bare_host == "::1" {
+        std::net::SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))
+    } else {
+        std::net::SocketAddr::from(([127u8, 0, 0, 1], port))
+    };
+    let host_hdr = if bare_host == "::1" {
+        format!("[::1]:{port}")
+    } else {
+        format!("{bare_host}:{port}")
+    };
+    let mut req_path = parsed.path().to_owned();
+    if req_path.is_empty() {
+        req_path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        req_path.push('?');
+        req_path.push_str(q);
+    }
+
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut key_bytes = [0u8; 16];
+    if getrandom::fill(&mut key_bytes).is_err() {
+        return false;
+    }
+    let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+    let req = format!(
+        "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let hdr_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= 16 * 1024 {
+            return false;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let Ok(hdr_str) = std::str::from_utf8(&raw[..hdr_end]) else {
+        return false;
+    };
+    let Some(status_line) = hdr_str.split("\r\n").next() else {
+        return false;
+    };
+    if !status_line.contains(" 101") {
+        return false;
+    }
+
+    let mut buf = raw.split_off(hdr_end + 4);
+    let payload = json!({
+        "id": 1,
+        "method": "Target.createTarget",
+        "params": {
+            "url": target_url,
+            "background": true,
+        }
+    })
+    .to_string();
+    if cdp_ws_send_frame(&mut stream, 0x1, payload.as_bytes()).is_err() {
+        return false;
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let Some(msg) = cdp_ws_recv_text_message(&mut stream, &mut buf) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) else {
+            continue;
+        };
+        if val.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
+            return val.get("error").is_none();
+        }
+    }
+    false
+}
+
+fn ensure_cdp_gemini_tab_open_at(cdp_port: u16, url: &str, gateway_port: u16) -> bool {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
+        return false;
+    }
+    let timeout = std::time::Duration::from_millis(400);
+    if let Some((200, body)) = cdp_loopback_http_request(cdp_port, "GET", "/json/list", timeout) {
+        if let Ok(targets) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+            if has_matching_gemini_tab(&targets, gateway_port) {
+                return false;
+            }
+        }
+    }
+    if let Some((200, body)) = cdp_loopback_http_request(cdp_port, "GET", "/json/version", timeout)
+    {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(ws_url) = val
+                .get("webSocketDebuggerUrl")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if cdp_ws_create_target_background(ws_url, trimmed_url, timeout) {
+                    return true;
+                }
+            }
+        }
+    }
+    let safe_query = trimmed_url.replace(['\r', '\n'], "").replace(' ', "%20");
+    matches!(
+        cdp_loopback_http_request(cdp_port, "PUT", &format!("/json/new?{safe_query}"), timeout),
+        Some((200..=299, _))
+    )
+}
+
+fn ensure_cdp_gemini_tab_open(cdp_port: Option<u16>, url: &str, gateway_port: u16) -> bool {
+    ensure_cdp_gemini_tab_open_at(cdp_port.unwrap_or_else(resolve_cdp_port), url, gateway_port)
+}
+
+fn read_bounded_stderr(path: &Path, max_bytes: usize) -> String {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_owned()
+}
+
 /// Launch a dedicated, sanctioned ACP-ready Chrome/Chromium window using an isolated
-/// `<state_or_home>/.local/share/ai-personas/chrome-acp-profile` directory (never touching
-/// `~/.config/google-chrome`), enabling CDP on `127.0.0.1:9222` and auto-loading the MV3
-/// `gemini-acp-bridge` extension via CDP `Extensions.loadUnpacked` when available.
+/// non-default `--user-data-dir` (defaulting to `<XDG_DATA_HOME|~/.local/share>/ai-personas/chrome-acp-profile`,
+/// never touching OS default Chrome profile directories rejected by Chrome 136–159),
+/// enabling CDP on the resolved loopback port (`resolve_cdp_port()`) and auto-loading the
+/// MV3 `gemini-acp-bridge` extension via CDP `Extensions.loadUnpacked` when available.
 pub fn launch_acp_ready_chrome(
     workspace_root: Option<&std::path::Path>,
     gateway_port: u16,
@@ -820,6 +1649,33 @@ pub fn launch_acp_ready_chrome(
     let url = format!(
         "{GEMINI_TASKS_URL}#ap_mode=task&ap_surface=gemini_web_tasks&ap_port={gateway_port}"
     );
+    if let Some(live_cdp_url) = super::workcell::detect_live_chrome_cdp_url() {
+        let browser = super::mcp_gateway::probe_chrome_cdp_version(&live_cdp_url)
+            .unwrap_or_else(|| "Chrome DevTools".to_owned());
+        let live_port = extract_loopback_cdp_port(&live_cdp_url).unwrap_or_else(resolve_cdp_port);
+        let cdp_http_url = format!("http://127.0.0.1:{live_port}");
+        let ws_fallback = live_cdp_url
+            .starts_with("ws://")
+            .then_some(live_cdp_url.as_str());
+        if let Some(ext_dir) = resolve_browser_acp_extension_dir(workspace_root) {
+            spawn_cdp_load_unpacked_extension_helper(&ext_dir, &cdp_http_url, ws_fallback);
+        }
+        if !ensure_cdp_gemini_tab_open(Some(live_port), &url, gateway_port) {
+            if let Some(ws_url) = ws_fallback {
+                let _ = cdp_ws_create_target_background(
+                    ws_url,
+                    &url,
+                    std::time::Duration::from_millis(400),
+                );
+            }
+        }
+        let launcher = format!("cdp-reuse ({browser} @ {live_cdp_url})");
+        return if is_running_in_container() {
+            Ok(BrowserLaunchOutcome::ContainerBrowserLaunched { url, launcher })
+        } else {
+            Ok(BrowserLaunchOutcome::SystemBrowserLaunched { url, launcher })
+        };
+    }
     #[cfg(target_os = "linux")]
     {
         sync_linux_custom_cas_to_nssdb();
@@ -848,7 +1704,7 @@ pub fn launch_acp_ready_chrome(
     let bin = find_chromium_browser_binary().ok_or_else(|| {
         "no Chrome or Chromium binary found in PATH or standard installation paths".to_owned()
     })?;
-    let profile_dir = acp_chrome_profile_dir();
+    let (profile_dir, redirected_from_default) = acp_chrome_profile_dir_checked();
     crate::platform::create_private_dir_all(&profile_dir).map_err(|e| {
         format!(
             "failed to create dedicated ACP Chrome profile directory '{}': {e}",
@@ -856,10 +1712,12 @@ pub fn launch_acp_ready_chrome(
         )
     })?;
 
+    let cdp_port = resolve_cdp_port();
+    let cdp_http_url = format!("http://127.0.0.1:{cdp_port}");
     let in_container = is_running_in_container();
     let mut args = vec![
         format!("--user-data-dir={}", profile_dir.display()),
-        "--remote-debugging-port=9222".to_owned(),
+        format!("--remote-debugging-port={cdp_port}"),
         "--enable-unsafe-extension-debugging".to_owned(),
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
@@ -871,17 +1729,128 @@ pub fn launch_acp_ready_chrome(
     }
     args.push(url.clone());
 
-    let launcher = bin
+    let bin_name = bin
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("chrome")
         .to_owned();
+    let stderr_file = tempfile::Builder::new()
+        .prefix("ai-personas-chrome-stderr-")
+        .suffix(".log")
+        .tempfile()
+        .ok();
+    let stderr_stdio = stderr_file
+        .as_ref()
+        .and_then(|f| f.as_file().try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
     let mut cmd = Command::new(&bin);
-    cmd.args(&args);
-    spawn_detached(&mut cmd)?;
+    configure_no_window(&mut cmd);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn ACP Chrome launcher '{bin_name}': {e}"))?;
+
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    let mut cdp_ready = false;
+    let mut exited_status: Option<std::process::ExitStatus> = None;
+    while std::time::Instant::now() < ready_deadline {
+        if matches!(
+            cdp_loopback_http_request(
+                cdp_port,
+                "GET",
+                "/json/version",
+                std::time::Duration::from_millis(200),
+            ),
+            Some((200, _))
+        ) {
+            cdp_ready = true;
+            break;
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            exited_status = Some(st);
+            if matches!(
+                cdp_loopback_http_request(
+                    cdp_port,
+                    "GET",
+                    "/json/version",
+                    std::time::Duration::from_millis(200),
+                ),
+                Some((200, _))
+            ) {
+                cdp_ready = true;
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    if !cdp_ready {
+        let stderr_text = stderr_file
+            .as_ref()
+            .map(|f| read_bounded_stderr(f.path(), 8192))
+            .unwrap_or_default();
+        let stderr_low = stderr_text.to_ascii_lowercase();
+        let redirect_note = redirected_from_default
+            .as_ref()
+            .map(|orig| {
+                format!(
+                    " (redirected from OS default Chrome directory '{}' to '{}')",
+                    orig.display(),
+                    profile_dir.display()
+                )
+            })
+            .unwrap_or_default();
+        if stderr_low.contains("non-default data directory")
+            || stderr_low.contains("requires a non-default")
+        {
+            return Err(format!(
+                "{bin_name} rejected --remote-debugging-port={cdp_port} because Chrome 136+ requires a non-default --user-data-dir (attempted '{}'{redirect_note}). Unset AI_PERSONAS_CHROME_USER_DATA_DIR or point it to an isolated directory such as '{}'.",
+                profile_dir.display(),
+                default_acp_chrome_profile_dir().display()
+            ));
+        }
+        if stderr_low.contains("existing browser session")
+            || stderr_low.contains("opening in existing")
+            || stderr_low.contains("created new window in existing")
+        {
+            return Err(format!(
+                "{bin_name} handed off to an already-running browser window using profile '{}' without CDP enabled on {cdp_http_url}{redirect_note}. Close that Chrome window first, set AI_PERSONAS_CHROME_USER_DATA_DIR to a fresh directory, or connect the Chrome MV3 ACP extension.",
+                profile_dir.display()
+            ));
+        }
+        let exit_note = exited_status
+            .map(|st| format!(" (process exited with {st})"))
+            .unwrap_or_default();
+        let excerpt = if stderr_text.is_empty() {
+            String::new()
+        } else {
+            let clipped: String = stderr_text.chars().take(400).collect();
+            format!(" Stderr: {clipped}")
+        };
+        return Err(format!(
+            "{bin_name} did not bind Chrome DevTools CDP at {cdp_http_url}/json/version within 2.5s using profile '{}'{exit_note}{redirect_note}.{excerpt}",
+            profile_dir.display(),
+        ));
+    }
 
     if let Some(ext_dir) = resolve_browser_acp_extension_dir(workspace_root) {
-        spawn_cdp_load_unpacked_extension_helper(&ext_dir);
+        spawn_cdp_load_unpacked_extension_helper(&ext_dir, &cdp_http_url, None);
+    }
+
+    let mut launcher = format!(
+        "{bin_name} (cdp:{cdp_port}, profile:{})",
+        profile_dir.display()
+    );
+    if let Some(ref orig_default) = redirected_from_default {
+        launcher.push_str(&format!(
+            "; redirected from default profile {}",
+            orig_default.display()
+        ));
     }
 
     if in_container {
@@ -1277,4 +2246,110 @@ pub fn ingest_inbound_envelope(
         }
         workcell::complete_task_via_mcp(tx, &envelope.task_id, lease_token, summary, &artifacts)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_default_chrome_user_data_dir_detects_default_trailing_slash_symlink_and_allows_non_default()
+    {
+        let Some(home) = crate::platform::home_dir() else {
+            return;
+        };
+        let default_linux = home.join(".config").join("google-chrome");
+        assert!(is_default_chrome_user_data_dir(&default_linux));
+        assert!(is_default_chrome_user_data_dir(&home.join(".config").join("chromium")));
+        assert!(is_default_chrome_user_data_dir(
+            &home.join("Library").join("Application Support").join("Google").join("Chrome")
+        ));
+
+        // Trailing slash and lexical `..` traversal resolving to default profile dir.
+        let with_trailing = PathBuf::from(format!("{}/", default_linux.display()));
+        assert!(is_default_chrome_user_data_dir(&with_trailing));
+        let with_parent_hop = home
+            .join(".config")
+            .join("other-dir")
+            .join("..")
+            .join("google-chrome");
+        assert!(is_default_chrome_user_data_dir(&with_parent_hop));
+
+        // Non-default profile paths must be allowed.
+        let acp_default = default_acp_chrome_profile_dir();
+        assert!(!is_default_chrome_user_data_dir(&acp_default));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let custom_dir = tmp.path().join("custom-acp-chrome");
+        std::fs::create_dir_all(&custom_dir).expect("create custom_dir");
+        assert!(!is_default_chrome_user_data_dir(&custom_dir));
+
+        // Symlink pointing to the OS default Chrome user-data-dir must be detected.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("chrome-default-link");
+            std::os::unix::fs::symlink(&default_linux, &link_path).expect("symlink");
+            assert!(is_default_chrome_user_data_dir(&link_path));
+        }
+    }
+
+    #[test]
+    fn acp_chrome_profile_dir_checked_redirects_default_and_preserves_custom_paths() {
+        let fallback = default_acp_chrome_profile_dir();
+
+        // Unset env var uses the isolated default profile without redirection.
+        let (dir, redirected) = acp_chrome_profile_dir_checked_from(None);
+        assert_eq!(dir, fallback);
+        assert!(redirected.is_none());
+
+        // Custom non-default path is accepted as-is (with `~/` expansion).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let custom = tmp.path().join("my-acp-profile");
+        let (dir, redirected) =
+            acp_chrome_profile_dir_checked_from(Some(&custom.to_string_lossy()));
+        assert_eq!(dir, custom);
+        assert!(redirected.is_none());
+
+        if let Some(home) = crate::platform::home_dir() {
+            let (expanded, redirected) =
+                acp_chrome_profile_dir_checked_from(Some("~/custom-acp-browser-profile"));
+            assert_eq!(expanded, home.join("custom-acp-browser-profile"));
+            assert!(redirected.is_none());
+
+            // Default Chrome profile directory via `~/` or absolute path is redirected safely.
+            let default_linux = home.join(".config").join("google-chrome");
+            let (dir, redirected) =
+                acp_chrome_profile_dir_checked_from(Some("~/.config/google-chrome/"));
+            assert_eq!(dir, fallback);
+            assert_eq!(redirected, Some(home.join(".config").join("google-chrome")));
+
+            let (dir_abs, redirected_abs) =
+                acp_chrome_profile_dir_checked_from(Some(&default_linux.to_string_lossy()));
+            assert_eq!(dir_abs, fallback);
+            assert_eq!(redirected_abs, Some(default_linux.clone()));
+
+            #[cfg(unix)]
+            {
+                let link_path = tmp.path().join("default-chrome-symlink");
+                std::os::unix::fs::symlink(&default_linux, &link_path).expect("symlink");
+                let (dir_link, redirected_link) =
+                    acp_chrome_profile_dir_checked_from(Some(&link_path.to_string_lossy()));
+                assert_eq!(dir_link, fallback);
+                assert_eq!(redirected_link, Some(link_path));
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_cdp_port_from_parses_loopback_urls_and_defaults_to_9222() {
+        assert_eq!(resolve_cdp_port_from(None), 9222);
+        assert_eq!(resolve_cdp_port_from(Some("")), 9222);
+        assert_eq!(resolve_cdp_port_from(Some("http://127.0.0.1:9333")), 9333);
+        assert_eq!(
+            resolve_cdp_port_from(Some("ws://localhost:9444/devtools/browser/abc")),
+            9444
+        );
+        assert_eq!(resolve_cdp_port_from(Some("http://[::1]:9555")), 9555);
+        assert_eq!(resolve_cdp_port_from(Some("http://127.0.0.1")), 9222);
+        assert_eq!(resolve_cdp_port_from(Some("http://example.com:9666")), 9222);
+    }
 }

@@ -4,8 +4,8 @@
 //! Architecture & performance guarantees:
 //! - Single dedicated worker thread owns a persistent read-only SQLite connection
 //!   (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `busy_timeout = 2500ms`,
-//!   `PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-12000;
-//!    PRAGMA mmap_size=2147418112;`).
+//!   `PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048;
+//!    PRAGMA mmap_size=0;`).
 //! - Strict 0.0 Hz idle: blocks on `cmd_rx.recv()` when quiescent — zero timer polling.
 //! - WAL-safe RAII `ReadTxGuard`: transactions are opened per batch and committed before
 //!   returning to idle so WAL checkpoints are never blocked.
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_SUMMARY_OBJECT_BYTES: i64 = 262_144;
 const MAX_RESPONSE_SUMMARY_BYTES: i64 = 524_288;
@@ -50,6 +50,14 @@ const INITIAL_PARTICIPATIONS_LIMIT: usize = 400;
 const INITIAL_ASSETS_LIMIT: usize = 400;
 const INITIAL_DELIVERIES_LIMIT: usize = 160;
 const INITIAL_REVIEWS_LIMIT: usize = 120;
+
+const MAX_INCREMENTAL_EVENTS: usize = 500;
+const MAX_INCREMENTAL_TURNS: usize = 250;
+const MAX_INCREMENTAL_COMMANDS: usize = 200;
+const MAX_WORKCELL_TASKS: usize = 64;
+const MAX_PRODUCER_ENTRIES: usize = 512;
+const SHRINK_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHRINK_PERIODIC_INTERVAL: Duration = Duration::from_secs(60);
 
 const RECENT_PER_PERSONA_CAP: usize = 20;
 const HEADLINE_MAX_CHARS: usize = 240;
@@ -275,10 +283,30 @@ fn worker_loop(
     let _alive_guard = AliveGuard(alive);
 
     let mut engine = FlowEngine::new(root, Arc::clone(&shutdown_flag), interrupt_slot);
+    let mut last_shrink = Instant::now();
 
     while !shutdown_flag.load(Ordering::Acquire) {
-        let Ok(first_cmd) = cmd_rx.recv() else {
-            break;
+        if engine.needs_shrink() && last_shrink.elapsed() >= SHRINK_PERIODIC_INTERVAL {
+            engine.shrink_memory();
+            last_shrink = Instant::now();
+        }
+        let first_cmd = if engine.needs_shrink() {
+            match cmd_rx.recv_timeout(SHRINK_IDLE_TIMEOUT) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !shutdown_flag.load(Ordering::Acquire) {
+                        engine.shrink_memory();
+                        last_shrink = Instant::now();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(cmd) = cmd_rx.recv() else {
+                break;
+            };
+            cmd
         };
         let mut need_nudge = false;
         let mut load_older_limit: Option<usize> = None;
@@ -334,7 +362,7 @@ fn worker_loop(
             {
                 return;
             }
-            ctx.request_repaint();
+            crate::desktop::design::request_data_repaint(&ctx);
         }
 
         if shutdown_flag.load(Ordering::Acquire) {
@@ -348,7 +376,7 @@ fn worker_loop(
                 if out_tx.send(WorkerOutput::Ledger(ledger)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
+                crate::desktop::design::request_data_repaint(&ctx);
             }
         }
 
@@ -363,8 +391,13 @@ fn worker_loop(
                 if out_tx.send(WorkerOutput::Ledger(ledger)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
+                crate::desktop::design::request_data_repaint(&ctx);
             }
+        }
+
+        if engine.needs_shrink() && last_shrink.elapsed() >= SHRINK_PERIODIC_INTERVAL {
+            engine.shrink_memory();
+            last_shrink = Instant::now();
         }
     }
 }
@@ -378,8 +411,8 @@ fn open_ro_connection(root: &Path) -> rusqlite::Result<Connection> {
     let conn = open_readonly_db(&db_path)?;
     conn.busy_timeout(Duration::from_millis(2500))?;
     conn.execute_batch(
-        "PRAGMA cache_size = -12000;
-         PRAGMA mmap_size = 2147418112;",
+        "PRAGMA cache_size = -2048;
+         PRAGMA mmap_size = 0;",
     )?;
     Ok(conn)
 }
@@ -2167,6 +2200,9 @@ struct FlowEngine {
     reviews_by_handle: HashMap<String, PackageReviewMeta>,
     review_versions: BTreeMap<i64, PackageReviewMeta>,
     workcell_tasks: HashMap<String, WorkcellTaskMeta>,
+    workcell_task_clock: u64,
+    workcell_task_seen: HashMap<String, u64>,
+    needs_shrink: bool,
 
     portable_excerpt_cache: HashMap<String, (String, bool)>,
     portable_excerpt_order: VecDeque<String>,
@@ -2221,6 +2257,9 @@ impl FlowEngine {
             reviews_by_handle: HashMap::new(),
             review_versions: BTreeMap::new(),
             workcell_tasks: HashMap::new(),
+            workcell_task_clock: 0,
+            workcell_task_seen: HashMap::new(),
+            needs_shrink: false,
             portable_excerpt_cache: HashMap::new(),
             portable_excerpt_order: VecDeque::new(),
             installation_name_cache: HashMap::new(),
@@ -2270,6 +2309,182 @@ impl FlowEngine {
         self.clear_interrupt_handle();
         self.conn = None;
         self.last_data_version = None;
+        self.needs_shrink = false;
+    }
+
+    fn needs_shrink(&self) -> bool {
+        self.needs_shrink && self.conn.is_some()
+    }
+
+    fn shrink_memory(&mut self) {
+        if let Some(conn) = self.conn.as_ref() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        self.needs_shrink = false;
+    }
+
+    fn touch_workcell_task(&mut self, task_id: &str) {
+        self.workcell_task_clock = self.workcell_task_clock.wrapping_add(1);
+        let tick = self.workcell_task_clock;
+        self.workcell_task_seen.insert(task_id.to_owned(), tick);
+    }
+
+    /// Enforce bounded sliding-window caps after incremental updates so long-running
+    /// sessions never grow FlowEngine's in-memory maps unboundedly.
+    fn enforce_sliding_window_caps(&mut self) {
+        // 1. Keep newest 500 events in `events_by_seq`.
+        if self.events_by_seq.len() > MAX_INCREMENTAL_EVENTS {
+            while self.events_by_seq.len() > MAX_INCREMENTAL_EVENTS {
+                self.events_by_seq.pop_first();
+            }
+            self.has_older_events = true;
+            self.min_event_seq = self.events_by_seq.keys().next().copied();
+        }
+
+        // 2. Keep newest 250 turns in `turns_by_inv` (ordered by `(updated, created, inv_id)`).
+        if self.turns_by_inv.len() > MAX_INCREMENTAL_TURNS {
+            let mut ranked: Vec<(i64, i64, String)> = self
+                .turns_by_inv
+                .iter()
+                .map(|(inv_id, turn)| (turn.updated, turn.created, inv_id.clone()))
+                .collect();
+            ranked.sort_unstable();
+            let drop_count = self.turns_by_inv.len().saturating_sub(MAX_INCREMENTAL_TURNS);
+            for (_, _, inv_id) in ranked.into_iter().take(drop_count) {
+                self.turns_by_inv.remove(&inv_id);
+            }
+            self.has_older_turns = true;
+            self.min_turn_updated = self.turns_by_inv.values().map(|t| t.updated).min();
+        }
+
+        // 3. Keep newest 200 commands in `commands_by_rowid` and prune orphaned seq links.
+        if self.commands_by_rowid.len() > MAX_INCREMENTAL_COMMANDS {
+            while self.commands_by_rowid.len() > MAX_INCREMENTAL_COMMANDS {
+                if let Some((_, evicted)) = self.commands_by_rowid.pop_first() {
+                    if let (Some(inv), Some(op)) = (evicted.invocation_id, evicted.operation_id) {
+                        self.cmd_seq_by_inv_op.remove(&(inv, op));
+                    }
+                }
+            }
+            self.has_older_cmds = true;
+            self.min_cmd_rowid = self.commands_by_rowid.keys().next().copied();
+            if self.cmd_seq_by_inv.len() > MAX_INCREMENTAL_COMMANDS {
+                let live_cmd_invs: HashSet<&str> = self
+                    .commands_by_rowid
+                    .values()
+                    .filter_map(|cmd| cmd.invocation_id.as_deref())
+                    .collect();
+                self.cmd_seq_by_inv
+                    .retain(|inv, _| live_cmd_invs.contains(inv.as_str()));
+            }
+        }
+
+        // 4. Keep newest 64 workcell tasks in `workcell_tasks`.
+        if self.workcell_tasks.len() > MAX_WORKCELL_TASKS {
+            for ev in self.events_by_seq.values() {
+                if let Some(tid) = ev.workcell_task_id.as_deref() {
+                    if self.workcell_tasks.contains_key(tid) {
+                        self.workcell_task_clock = self.workcell_task_clock.wrapping_add(1);
+                        self.workcell_task_seen
+                            .insert(tid.to_owned(), self.workcell_task_clock);
+                    }
+                }
+            }
+            let mut ranked: Vec<(u64, String)> = self
+                .workcell_tasks
+                .keys()
+                .map(|tid| {
+                    (
+                        self.workcell_task_seen.get(tid).copied().unwrap_or(0),
+                        tid.clone(),
+                    )
+                })
+                .collect();
+            ranked.sort_unstable();
+            let drop_count = self.workcell_tasks.len().saturating_sub(MAX_WORKCELL_TASKS);
+            for (_, tid) in ranked.into_iter().take(drop_count) {
+                self.workcell_tasks.remove(&tid);
+                self.workcell_task_seen.remove(&tid);
+            }
+        }
+
+        // 5. Prune stale entries in `asset_producers` / `object_producers` when > 512.
+        if self.asset_producers.len() > MAX_PRODUCER_ENTRIES
+            || self.object_producers.len() > MAX_PRODUCER_ENTRIES
+        {
+            fn mark_ref<'a>(
+                r: &'a str,
+                live_assets: &mut HashSet<&'a str>,
+                live_objects: &mut HashSet<&'a str>,
+            ) {
+                if r.starts_with("asset:") {
+                    live_assets.insert(r);
+                    live_assets.insert(strip_rev_suffix(r));
+                } else if r.starts_with("object:") {
+                    live_objects.insert(strip_object_prefix(r));
+                }
+            }
+
+            let mut live_assets: HashSet<&str> = HashSet::new();
+            let mut live_objects: HashSet<&str> = HashSet::new();
+
+            for cmd in self.commands_by_rowid.values() {
+                for supplied in &cmd.files_supplied {
+                    if let Some(r) = supplied.reference.as_deref() {
+                        mark_ref(r, &mut live_assets, &mut live_objects);
+                    }
+                    if let Some(hex) = supplied.object_hex.as_deref() {
+                        live_objects.insert(strip_object_prefix(hex));
+                    }
+                }
+            }
+            for ev in self.events_by_seq.values() {
+                if let Some(r) = ev.reference.as_deref() {
+                    mark_ref(r, &mut live_assets, &mut live_objects);
+                }
+                for r in &ev.references {
+                    mark_ref(r.as_str(), &mut live_assets, &mut live_objects);
+                }
+                for art in &ev.delivery_artifacts {
+                    mark_ref(art.as_str(), &mut live_assets, &mut live_objects);
+                }
+            }
+            for del in self.delivery_versions.values() {
+                for art in &del.artifacts {
+                    mark_ref(art.as_str(), &mut live_assets, &mut live_objects);
+                }
+            }
+            for rev in self.review_versions.values() {
+                for art in &rev.subject_artifacts {
+                    mark_ref(art.as_str(), &mut live_assets, &mut live_objects);
+                }
+            }
+
+            if self.asset_producers.len() > MAX_PRODUCER_ENTRIES {
+                self.asset_producers
+                    .retain(|k, _| live_assets.contains(k.as_str()));
+                if self.asset_producers.len() > MAX_PRODUCER_ENTRIES {
+                    let excess = self.asset_producers.len() - MAX_PRODUCER_ENTRIES;
+                    let mut keys: Vec<String> = self.asset_producers.keys().cloned().collect();
+                    keys.sort_unstable();
+                    for k in keys.into_iter().take(excess) {
+                        self.asset_producers.remove(&k);
+                    }
+                }
+            }
+            if self.object_producers.len() > MAX_PRODUCER_ENTRIES {
+                self.object_producers
+                    .retain(|k, _| live_objects.contains(k.as_str()));
+                if self.object_producers.len() > MAX_PRODUCER_ENTRIES {
+                    let excess = self.object_producers.len() - MAX_PRODUCER_ENTRIES;
+                    let mut keys: Vec<String> = self.object_producers.keys().cloned().collect();
+                    keys.sort_unstable();
+                    for k in keys.into_iter().take(excess) {
+                        self.object_producers.remove(&k);
+                    }
+                }
+            }
+        }
     }
 
     fn refresh(&mut self) -> Option<Arc<FlowLedger>> {
@@ -2298,6 +2513,7 @@ impl FlowEngine {
             Ok(changed) => {
                 self.conn = Some(conn);
                 self.last_data_version = Some(data_version);
+                self.needs_shrink = true;
                 if changed {
                     Some(self.publish())
                 } else {
@@ -2308,6 +2524,7 @@ impl FlowEngine {
                 // Drop connection on unexpected error so next nudge reconnects cleanly.
                 self.clear_interrupt_handle();
                 self.last_data_version = None;
+                self.needs_shrink = false;
                 None
             }
         }
@@ -2338,6 +2555,7 @@ impl FlowEngine {
 
         let changed = if !self.initialized {
             self.load_initial(conn)?;
+            self.enforce_sliding_window_caps();
             self.max_version_rowid = cur_max_ver;
             self.max_event_seq = cur_max_evt;
             self.max_accepted_updated = cur_max_acc_upd;
@@ -2372,6 +2590,8 @@ impl FlowEngine {
             if self.refresh_live_outbox(conn)? {
                 any_changed = true;
             }
+
+            self.enforce_sliding_window_caps();
 
             self.max_version_rowid = self.max_version_rowid.max(cur_max_ver);
             self.max_event_seq = self.max_event_seq.max(cur_max_evt);
@@ -2439,15 +2659,18 @@ impl FlowEngine {
         match res {
             Ok(true) => {
                 self.conn = Some(conn);
+                self.needs_shrink = true;
                 Some(self.publish())
             }
             Ok(false) => {
                 self.conn = Some(conn);
+                self.needs_shrink = true;
                 None
             }
             Err(_) => {
                 self.clear_interrupt_handle();
                 self.last_data_version = None;
+                self.needs_shrink = false;
                 None
             }
         }
@@ -4068,16 +4291,16 @@ impl FlowEngine {
             "SELECT task_id, surface, effective_model, effective_model_name
              FROM delegated_tasks
              ORDER BY updated DESC
-             LIMIT 400"
+             LIMIT 64"
         } else {
             "SELECT task_id, surface, NULL, NULL
              FROM delegated_tasks
              ORDER BY updated DESC
-             LIMIT 400"
+             LIMIT 64"
         };
         let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query([])?;
-        let mut changed = false;
+        let mut fetched: Vec<(String, WorkcellTaskMeta)> = Vec::new();
         while let Some(row) = rows.next()? {
             let task_id: String = row.get(0)?;
             let surface: Option<String> = row.get(1)?;
@@ -4088,6 +4311,15 @@ impl FlowEngine {
                 effective_model: non_empty_trimmed(eff_model.as_deref()),
                 effective_model_name: non_empty_trimmed(eff_model_name.as_deref()),
             };
+            fetched.push((task_id, meta));
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut changed = false;
+        // Iterate oldest -> newest among the top 64 so newest tasks receive the highest clock tick.
+        for (task_id, meta) in fetched.into_iter().rev() {
+            self.touch_workcell_task(&task_id);
             if self.workcell_tasks.get(&task_id) != Some(&meta) {
                 self.workcell_tasks.insert(task_id, meta);
                 changed = true;
@@ -4098,10 +4330,15 @@ impl FlowEngine {
 
     fn lookup_workcell_task(&mut self, conn: &Connection, task_id: &str) {
         let tid = task_id.trim();
-        if tid.is_empty() || self.workcell_tasks.contains_key(tid) {
+        if tid.is_empty() {
+            return;
+        }
+        if self.workcell_tasks.contains_key(tid) {
+            self.touch_workcell_task(tid);
             return;
         }
         if let Some(meta) = query_workcell_task_meta(conn, tid) {
+            self.touch_workcell_task(tid);
             self.workcell_tasks.insert(tid.to_owned(), meta);
         }
     }
@@ -6220,11 +6457,13 @@ impl FlowEngine {
         match result {
             Ok(detail) => {
                 self.conn = Some(conn);
+                self.needs_shrink = true;
                 detail
             }
             Err(_) => {
                 self.clear_interrupt_handle();
                 self.last_data_version = None;
+                self.needs_shrink = false;
                 empty_detail(key, "Unable to load record from SQLite.")
             }
         }

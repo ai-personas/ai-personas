@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const DETAIL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const DETAIL_CACHE_MAX_ENTRIES: usize = 128;
+const DETAIL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DETAIL_CACHE_MAX_ENTRIES: usize = 32;
 const DETAIL_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Normalized destination of a flow relay.

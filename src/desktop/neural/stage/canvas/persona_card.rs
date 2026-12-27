@@ -27,7 +27,12 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2,
     Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 const SIGIL_SIZE: f32 = 40.0_f32;
 const SIGIL_COMPACT_SIZE: f32 = 34.0_f32;
@@ -349,17 +354,14 @@ pub(super) fn paint_personas_column<'a>(
         "stage-personas-nudge"
     });
 
-    // Oscillation-free non-overlapping overflow footer reservation keyed on `col_rect.height()` & count:
+    // Oscillation-free non-overlapping overflow footer reservation under a single stable `egui::Id`:
     // compares scrollable content height (independent of footer height) against `col_rect.height()`.
-    let overflow_mem_id = ui.id().with((
-        "stage-personas-content-h",
-        in_delta_rail,
-        col_rect.height().round() as i32,
-        sorted_personas.len(),
-    ));
+    let overflow_mem_id = ui.id().with(("stage-personas-content-h", in_delta_rail));
+    let overflow_stamp = (col_rect.height().round() as i32, sorted_personas.len());
     let prev_content_h = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(overflow_mem_id));
+        .data(|d| d.get_temp::<((i32, usize), f32)>(overflow_mem_id))
+        .and_then(|(stamp, val)| (stamp == overflow_stamp).then_some(val));
     let reserve_footer =
         !in_delta_rail && prev_content_h.is_some_and(|ch| ch > col_rect.height() + 2.0_f32);
     let scroll_max_h = if reserve_footer {
@@ -410,29 +412,101 @@ pub(super) fn paint_personas_column<'a>(
                         }
                     }
 
-                    let card_rect = paint_persona_card(
-                        ui,
-                        view,
-                        stream,
-                        ledger,
-                        delta_service,
-                        delta_view,
-                        person,
-                        card_w,
-                        tight_vertical,
-                        hide_idle_telemetry,
-                        active_lit,
-                        has_focus,
-                        hovered_node,
-                        time,
-                        animating,
+                    let card_h_id = ui.id().with((
+                        "stage-persona-card-h",
                         in_delta_rail,
-                        focus,
-                        actions,
-                        next_hovered,
-                        p,
-                        dark,
+                        person.id.as_str(),
+                    ));
+                    let mut layout_hasher = DefaultHasher::new();
+                    in_delta_rail.hash(&mut layout_hasher);
+                    tight_vertical.hash(&mut layout_hasher);
+                    hide_idle_telemetry.hash(&mut layout_hasher);
+                    view.scope_work.hash(&mut layout_hasher);
+                    std::mem::discriminant(&person.state).hash(&mut layout_hasher);
+                    person
+                        .live_kind
+                        .as_ref()
+                        .map(std::mem::discriminant)
+                        .hash(&mut layout_hasher);
+                    person.live_draft.is_some().hash(&mut layout_hasher);
+                    person.live_reasoning.is_some().hash(&mut layout_hasher);
+                    person.live_reply.is_some().hash(&mut layout_hasher);
+                    person.live_peer_text.is_some().hash(&mut layout_hasher);
+                    person.live_peer_target.is_some().hash(&mut layout_hasher);
+                    person.draft.is_some().hash(&mut layout_hasher);
+                    person.tool.is_some().hash(&mut layout_hasher);
+                    person.active_workcell.is_some().hash(&mut layout_hasher);
+                    person.recent_workcell.is_some().hash(&mut layout_hasher);
+                    person
+                        .last_rejection_reason
+                        .is_some()
+                        .hash(&mut layout_hasher);
+                    (ledger.persona_revision_count(&person.id) > 0).hash(&mut layout_hasher);
+                    let eff_work = view.scope_work.or(person.work.as_deref());
+                    if !in_delta_rail {
+                        view.flow
+                            .persona_for_scope(&person.id, eff_work)
+                            .map(|fp| (fp.live_command.is_some(), fp.last_command.is_some()))
+                            .hash(&mut layout_hasher);
+                        view.flow
+                            .hottest_peer_handoff_for(eff_work)
+                            .is_some_and(|h| h.to == person.id)
+                            .hash(&mut layout_hasher);
+                    }
+                    person.work.is_none().hash(&mut layout_hasher);
+                    (person.epoch > 0).hash(&mut layout_hasher);
+                    (person.consecutive_rejections >= 2).hash(&mut layout_hasher);
+                    let layout_sig = layout_hasher.finish();
+
+                    let h_key = (
+                        card_w.round() as i32,
+                        layout_sig,
+                        view.model.records_generation,
                     );
+                    let cached_h = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<((i32, u64, u64), f32)>(card_h_id))
+                        .and_then(|(k, h)| {
+                            (k == h_key && h.is_finite() && h > 0.0_f32).then_some(h)
+                        });
+                    let culled_rect = cached_h.and_then(|h| {
+                        let pr = Rect::from_min_size(ui.cursor().min, vec2(card_w, h));
+                        (!pr.intersects(scroll_clip_rect.expand(48.0_f32)))
+                            .then(|| ui.allocate_space(pr.size()).1)
+                    });
+                    let card_rect = match culled_rect {
+                        Some(r) => r,
+                        None => {
+                            let r = paint_persona_card(
+                                ui,
+                                view,
+                                stream,
+                                ledger,
+                                delta_service,
+                                delta_view,
+                                person,
+                                card_w,
+                                tight_vertical,
+                                hide_idle_telemetry,
+                                active_lit,
+                                has_focus,
+                                hovered_node,
+                                time,
+                                animating,
+                                in_delta_rail,
+                                focus,
+                                actions,
+                                next_hovered,
+                                p,
+                                dark,
+                            );
+                            if r.height().is_finite() && r.height() > 0.0_f32 {
+                                ui.ctx()
+                                    .data_mut(|d| d.insert_temp(card_h_id, (h_key, r.height())));
+                            }
+                            r
+                        }
+                    };
                     if card_rect.top() < scroll_clip_rect.top() - 6.0_f32 {
                         hidden_above += 1;
                     }
@@ -467,12 +541,12 @@ pub(super) fn paint_personas_column<'a>(
         (hidden_above, hidden_below, hidden_below_names)
     });
 
+    let measured_h = scroll_out.content_size.y;
+    let needs_footer = !in_delta_rail && measured_h > col_rect.height() + 2.0_f32;
     ui.ctx()
-        .data_mut(|d| d.insert_temp(overflow_mem_id, scroll_out.content_size.y));
-    if !in_delta_rail
-        && (scroll_out.content_size.y > col_rect.height() + 2.0_f32) != reserve_footer
-    {
-        ui.ctx().request_repaint();
+        .data_mut(|d| d.insert_temp(overflow_mem_id, (overflow_stamp, measured_h)));
+    if !in_delta_rail && needs_footer != reserve_footer {
+        super::request_bounded_overflow_repaint(ui.ctx(), overflow_mem_id);
     }
 
     let (hidden_above, hidden_below, hidden_below_names) = scroll_out.inner;
@@ -539,16 +613,17 @@ fn paint_col_edge_fade(ui: &Ui, clip_rect: Rect, is_top: bool, canvas_bg: Color3
     } else {
         (Color32::TRANSPARENT, solid)
     };
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), top_col);
-    mesh.colored_vertex(fade_rect.right_top(), top_col);
-    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
-    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    ui.painter()
-        .with_clip_rect(ui.clip_rect().intersect(clip_rect))
-        .add(egui::Shape::mesh(mesh));
+    let fade_painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(clip_rect));
+    design::paint_pooled_mesh(&fade_painter, 4, 2, |mesh| {
+        mesh.colored_vertex(fade_rect.left_top(), top_col);
+        mesh.colored_vertex(fade_rect.right_top(), top_col);
+        mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+        mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,12 +852,77 @@ fn clip_words(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Bottom-anchored tail on clean word boundaries so streaming live wells never show `...dail ▍`.
+/// Strip raw `Tools: snake.case` & `Working:`/`Note:`/`Model:` prefixes and humanize snake/dot tokens
+/// into crisp multiline studio prose without dropping lines after line 1.
+fn humanize_multiline_live_prose(raw: &str, root: &std::path::Path) -> String {
+    let stripped = stream::strip_workspace_prefixes(raw, root);
+    let sanitized = stream::sanitize_multiline_live_preview(&stripped);
+    let mut s = sanitized.trim();
+    for prefix in [
+        "Tools:",
+        "Tool:",
+        "Thinking:",
+        "Working:",
+        "Note:",
+        "Model:",
+        "Context:",
+        "Continuation:",
+        "Maintenance:",
+        "Status:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    if !s.contains('\n') {
+        if let Some(mapped) = humanize_tool_token(s) {
+            return match s.split_once(" · ") {
+                Some((_, target)) if !target.trim().is_empty() => {
+                    format!("{mapped} · {}", shorten_tool_target(target))
+                }
+                _ => mapped.to_owned(),
+            };
+        }
+    }
+    if !s.contains('.') && !s.contains('_') {
+        return s.to_owned();
+    }
+    s.replace("persona.initialize", "Forging 18→12 compass E1")
+        .replace("peer.respond", "Weighing invitation")
+        .replace("result.deliver", "Delivering package")
+        .replace("peer_review", "Peer review")
+        .replace("development.update", "2nd Heartbeat update")
+        .replace("model.patch", "Refining compass")
+        .replace("workspace.write", "Writing file")
+        .replace("workspace.edit", "Editing file")
+        .replace("command.run", "Running check")
+}
+
+/// Bottom-anchored multiline tail on clean word/line boundaries so streaming live wells
+/// preserve wrapped paragraphs and never slice mid-word (`...dail ▍`).
 fn tail_clean_words(raw: &str, root: &std::path::Path, max_chars: usize) -> String {
-    let clean = humanize_studio_prose(raw, root);
+    let pre_limit = max_chars.saturating_mul(2).max(512);
+    let (raw_window, pre_truncated) = if raw.len() > pre_limit {
+        match raw.char_indices().rev().nth(pre_limit.saturating_sub(1)) {
+            Some((start_byte, _)) if start_byte > 0 => (&raw[start_byte..], true),
+            _ => (raw, false),
+        }
+    } else {
+        (raw, false)
+    };
+    let clean = humanize_multiline_live_prose(raw_window, root);
     let trimmed = clean.trim();
     let count = trimmed.chars().count();
     if count <= max_chars {
+        if pre_truncated && !trimmed.is_empty() && !trimmed.starts_with('…') {
+            let aligned = trimmed
+                .split_once(char::is_whitespace)
+                .map_or(trimmed, |(_, rest)| rest.trim_start());
+            return format!("…{aligned}");
+        }
         return trimmed.to_owned();
     }
     let keep = max_chars.saturating_sub(2).max(12);
@@ -791,8 +931,14 @@ fn tail_clean_words(raw: &str, root: &std::path::Path, max_chars: usize) -> Stri
         .nth(count.saturating_sub(keep))
         .map_or(0, |(i, _)| i);
     let tail = &trimmed[start..];
-    let aligned = if start > 0 && !trimmed[..start].ends_with(' ') {
-        tail.split_once(' ').map_or(tail, |(_, rest)| rest.trim_start())
+    let prev_is_ws = start > 0
+        && trimmed[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+    let aligned = if start > 0 && !prev_is_ws {
+        tail.split_once(char::is_whitespace)
+            .map_or(tail, |(_, rest)| rest.trim_start())
     } else {
         tail.trim_start()
     };
@@ -852,7 +998,7 @@ fn humanize_studio_prose(raw: &str, root: &std::path::Path) -> String {
         };
     }
     let replaced = s
-        .replace("persona.initialize", "Forging 18→12 compass M0")
+        .replace("persona.initialize", "Forging 18→12 compass E1")
         .replace("peer.respond", "Weighing invitation")
         .replace("result.deliver", "Delivering package")
         .replace("peer_review", "Peer review")
@@ -929,11 +1075,11 @@ fn human_state_label(
     compact: bool,
 ) -> &'static str {
     if is_birth_sanctum {
-        return if compact { "Birth" } else { "Birth · M0" };
+        return if compact { "Birth" } else { "Birth · E1" };
     }
     if let Some(posture) = live_posture {
         return match posture {
-            LivePostureKind::BirthSanctum => if compact { "Birth" } else { "Birth · M0" },
+            LivePostureKind::BirthSanctum => if compact { "Birth" } else { "Birth · E1" },
             LivePostureKind::SteppingIn => "Stepping in",
             LivePostureKind::ToolActing => "Acting",
             LivePostureKind::AddressingPeer => "To Peer",
@@ -1392,7 +1538,7 @@ fn paint_persona_card(
         .and_then(|fp| fp.last_passed_to.as_ref())
         .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }));
 
-    // Suppress docked room handoff callout strips during Birth Sanctum (until M0 is adopted!)
+    // Suppress docked room handoff callout strips during Birth Sanctum (until E1 is adopted!)
     let docked_handoff = (!in_delta_rail && !is_birth_sanctum && person.epoch > 0)
         .then(|| view.flow.hottest_peer_handoff_for(effective_work))
         .flatten()
@@ -1746,17 +1892,6 @@ fn paint_persona_card(
                 let elapsed_short = is_live_in_card
                     .then(|| format_concise_elapsed(person.call_started_at, now_unix))
                     .flatten();
-                if is_live_in_card && !animating && elapsed_short.is_some() {
-                    static LAST_ELAPSED_REPAINT_PASS: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(u64::MAX);
-                    let pass = ui.ctx().cumulative_pass_nr();
-                    if LAST_ELAPSED_REPAINT_PASS
-                        .swap(pass, std::sync::atomic::Ordering::Relaxed)
-                        != pass
-                    {
-                        ui.ctx().request_repaint_after(Duration::from_secs(1));
-                    }
-                }
 
                 let sigil_focus = if !is_live_in_card {
                     design::SigilFocus::Calm
@@ -1806,7 +1941,7 @@ fn paint_persona_card(
                             ui.spacing_mut().item_spacing.y =
                                 if tight_vertical { 2.0_f32 } else { 3.5_f32 };
 
-                            // Row 1: Editorial Instrument Serif Name · M{n} Epoch · optional `↻ N` · Status Pill · optional rejection pill · `8t · 7s`
+                            // Row 1: Editorial Instrument Serif Name · E{n} Epoch · optional `↻ N` · Status Pill · optional rejection pill · `8t · 7s`
                             let display_turn = if in_social_room && !person_primary_in_scope {
                                 0
                             } else {
@@ -1887,7 +2022,7 @@ fn paint_persona_card(
                                 let doing_clean = if is_birth_sanctum {
                                     let raw = humanize_studio_prose(&person.doing, view.root);
                                     if raw.is_empty() || raw.eq_ignore_ascii_case("Initializing character") {
-                                        "Forging 18→12 compass M0…".to_owned()
+                                        "Forging 18→12 compass E1…".to_owned()
                                     } else {
                                         raw
                                     }
@@ -2663,16 +2798,16 @@ fn paint_horological_medallion(
             0.060_f32
         };
         let aura_r = sigil_sz * 0.85_f32 + if is_live { 3.5_f32 * breath } else { 0.0_f32 };
-        let mut mesh = egui::Mesh::default();
-        super::append_radial_pool(
-            &mut mesh,
-            center,
-            aura_r,
-            aura_r,
-            aura_hue.gamma_multiply(base_alpha),
-            16,
-        );
-        painter.add(egui::Shape::mesh(mesh));
+        design::paint_pooled_mesh(painter, 18, 16, |mesh| {
+            super::append_radial_pool(
+                mesh,
+                center,
+                aura_r,
+                aura_r,
+                aura_hue.gamma_multiply(base_alpha),
+                16,
+            );
+        });
     } else if soft_gl && (is_live || selected) {
         painter.circle_stroke(
             center,
@@ -2743,8 +2878,214 @@ fn paint_horological_medallion(
     outer_rect
 }
 
-/// 2-line word-wrapped live well with zero mid-word slicing (`...dail ▍`) and 4 unmistakable
-/// live cognitive postures (ThinkingSelf, AddressingPeer, Speaking, SteppingIn / BirthSanctum).
+const LIVE_UTTERANCE_MAX_ROWS: usize = 7;
+const MAX_LIVE_UTTERANCE_GALLEY_CACHE: usize = 16;
+const MAX_LIVE_UTTERANCE_GALLEY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LiveUtteranceGalleyKey {
+    text_hash: u64,
+    width_px_bucket: u32,
+    font_size_tenths: u16,
+    italic: bool,
+    dark: bool,
+    galley_epoch: u64,
+}
+
+fn estimate_live_utterance_galley_bytes(galley: &egui::Galley) -> usize {
+    galley
+        .num_vertices
+        .saturating_mul(20)
+        .saturating_add(galley.num_indices.saturating_mul(4))
+        .saturating_add(galley.job.text.len().saturating_mul(80))
+}
+
+#[derive(Default)]
+struct LiveUtteranceGalleyCache {
+    last_env: Option<(u64, [usize; 2])>,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<LiveUtteranceGalleyKey, (Arc<egui::Galley>, usize, u64)>,
+}
+
+impl LiveUtteranceGalleyCache {
+    fn sync_env(&mut self, epoch: u64, atlas_size: [usize; 2]) {
+        let env = Some((epoch, atlas_size));
+        if self.last_env != env {
+            self.last_env = env;
+            self.entries.clear();
+            self.total_bytes = 0;
+        }
+    }
+
+    fn get(&mut self, key: &LiveUtteranceGalleyKey) -> Option<Arc<egui::Galley>> {
+        let (galley, _, stamp) = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        *stamp = self.clock;
+        Some(Arc::clone(galley))
+    }
+
+    fn insert(&mut self, key: LiveUtteranceGalleyKey, galley: Arc<egui::Galley>) {
+        let bytes = estimate_live_utterance_galley_bytes(&galley);
+        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        if bytes > MAX_LIVE_UTTERANCE_GALLEY_BYTES {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_LIVE_UTTERANCE_GALLEY_CACHE
+                || self.total_bytes.saturating_add(bytes) > MAX_LIVE_UTTERANCE_GALLEY_BYTES)
+        {
+            let Some(evicted) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, stamp))| *stamp)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.entries.remove(&evicted) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, (galley, bytes, self.clock));
+    }
+}
+
+thread_local! {
+    static LIVE_UTTERANCE_GALLEY_CACHE: RefCell<LiveUtteranceGalleyCache> =
+        RefCell::new(LiveUtteranceGalleyCache::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_cached_live_utterance_galley(
+    ui: &Ui,
+    prefix: Option<(&str, Color32)>,
+    body: &str,
+    font_size: f32,
+    italic: bool,
+    text_col: Color32,
+    wrap_w: f32,
+    dark: bool,
+) -> Arc<egui::Galley> {
+    let width_px_bucket = wrap_w.max(1.0_f32).floor() as u32;
+    let bucketed_w = width_px_bucket as f32;
+    let font_size_tenths =
+        (font_size * 10.0_f32).round().clamp(1.0_f32, f32::from(u16::MAX)) as u16;
+    let galley_epoch = theme::galley_epoch(ui.ctx());
+    let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
+    let text_hash = {
+        let mut h = DefaultHasher::new();
+        if let Some((pfx, pfx_col)) = prefix {
+            1u8.hash(&mut h);
+            pfx.hash(&mut h);
+            pfx_col.to_array().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        body.hash(&mut h);
+        text_col.to_array().hash(&mut h);
+        atlas_size.hash(&mut h);
+        h.finish()
+    };
+    let key = LiveUtteranceGalleyKey {
+        text_hash,
+        width_px_bucket,
+        font_size_tenths,
+        italic,
+        dark,
+        galley_epoch,
+    };
+    if let Some(hit) = LIVE_UTTERANCE_GALLEY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.sync_env(galley_epoch, atlas_size);
+        cache.get(&key)
+    }) {
+        return hit;
+    }
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = bucketed_w;
+    job.wrap.max_rows = LIVE_UTTERANCE_MAX_ROWS;
+    job.wrap.overflow_character = Some('…');
+    if let Some((pfx, pfx_col)) = prefix {
+        job.append(
+            pfx,
+            0.0_f32,
+            egui::TextFormat {
+                font_id: FontId::new(11.6_f32, theme::font_semibold()),
+                color: pfx_col,
+                ..Default::default()
+            },
+        );
+    }
+    let body_font = if italic {
+        design::display_italic_font_for(body, font_size)
+    } else {
+        FontId::proportional(font_size)
+    };
+    job.append(
+        body,
+        0.0_f32,
+        egui::TextFormat {
+            font_id: body_font,
+            color: text_col,
+            ..Default::default()
+        },
+    );
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    LIVE_UTTERANCE_GALLEY_CACHE.with(|c| c.borrow_mut().insert(key, Arc::clone(&galley)));
+    galley
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_live_utterance_caret(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_pos: Pos2,
+    text_max_w: f32,
+    font_size: f32,
+    caret_w: f32,
+    caret_gap: f32,
+    caret_col: Color32,
+) {
+    let caret_rect = if let Some(last_row) = galley.rows.last() {
+        let row_r = last_row.rect().translate(galley_pos.to_vec2());
+        let caret_h = (row_r.height() * 0.78_f32).clamp(9.0_f32, font_size.max(10.0_f32));
+        let cx = (row_r.right() + caret_gap).min(galley_pos.x + text_max_w - caret_w);
+        let cy = row_r.center().y - caret_h * 0.5_f32;
+        Rect::from_min_size(pos2(cx, cy), vec2(caret_w, caret_h))
+    } else {
+        let caret_h = (font_size * 0.9_f32).clamp(9.0_f32, 14.0_f32);
+        Rect::from_min_size(galley_pos, vec2(caret_w, caret_h))
+    };
+    painter.rect_filled(caret_rect, CornerRadius::same(1), caret_col);
+}
+
+fn live_utterance_well_height(utterance: &LiveUtterance<'_>, tight_vertical: bool) -> f32 {
+    let is_italic_well = matches!(
+        utterance,
+        LiveUtterance::ThinkingSelf { .. } | LiveUtterance::BirthSanctum { .. }
+    );
+    if tight_vertical {
+        if is_italic_well {
+            112.0_f32
+        } else {
+            104.0_f32
+        }
+    } else if is_italic_well {
+        148.0_f32
+    } else {
+        138.0_f32
+    }
+}
+
+/// Multi-line word-wrapped live well (`104–148px`, up to 7 wrapped lines) with zero mid-word
+/// slicing (`...dail ▍`) and 4 unmistakable live cognitive postures
+/// (ThinkingSelf, AddressingPeer, Speaking, SteppingIn / BirthSanctum).
 #[allow(clippy::too_many_arguments)]
 fn paint_live_utterance_well(
     ui: &mut Ui,
@@ -2760,21 +3101,7 @@ fn paint_live_utterance_well(
     dark: bool,
 ) {
     let w = max_w.max(60.0_f32);
-    let is_italic_well = matches!(
-        utterance,
-        LiveUtterance::ThinkingSelf { .. } | LiveUtterance::BirthSanctum { .. }
-    );
-    let h = if tight_vertical {
-        if is_italic_well {
-            35.0_f32
-        } else {
-            32.0_f32
-        }
-    } else if is_italic_well {
-        42.0_f32
-    } else {
-        40.0_f32
-    };
+    let h = live_utterance_well_height(utterance, tight_vertical);
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -2787,7 +3114,14 @@ fn paint_live_utterance_well(
     };
     let clip = ui.clip_rect().intersect(rect);
     let painter = ui.painter().with_clip_rect(clip);
-    let italic_sz = if tight_vertical { 12.5_f32 } else { 14.5_f32 };
+    let italic_sz = if tight_vertical { 12.5_f32 } else { 14.0_f32 };
+    let well_y_for = |galley_h: f32, pad_y: f32| -> f32 {
+        if galley_h + pad_y * 2.0_f32 >= rect.height() {
+            rect.top() + pad_y
+        } else {
+            (rect.center().y - galley_h * 0.5_f32).max(rect.top() + pad_y)
+        }
+    };
 
     match utterance {
         LiveUtterance::ThinkingSelf { text } => {
@@ -2828,45 +3162,41 @@ fn paint_live_utterance_well(
                 let wx0 = rect.right() - wave_w - 6.0_f32;
                 let cy = rect.top() + 11.0_f32;
                 let phase = if animating { (time * 3.2_f64) as f32 } else { 0.0_f32 };
-                let mut pts = Vec::with_capacity(7);
-                for i in 0..7usize {
+                let mut pts = [Pos2::ZERO; 7];
+                for (i, slot) in pts.iter_mut().enumerate() {
                     let frac = i as f32 / 6.0_f32;
                     let win = (frac * std::f32::consts::PI).sin();
                     let y = cy + (phase + i as f32 * 0.95_f32).sin() * (3.2_f32 * win);
-                    pts.push(pos2(wx0 + frac * wave_w, y));
+                    *slot = pos2(wx0 + frac * wave_w, y);
                 }
-                painter.add(egui::Shape::line(
-                    pts,
-                    Stroke::new(
-                        1.15_f32,
-                        spine_col.gamma_multiply(0.50_f32 + 0.35_f32 * breath),
-                    ),
-                ));
+                let wave_stroke = Stroke::new(
+                    1.15_f32,
+                    spine_col.gamma_multiply(0.50_f32 + 0.35_f32 * breath),
+                );
+                for seg in pts.windows(2) {
+                    painter.line_segment([seg[0], seg[1]], wave_stroke);
+                }
             }
 
             let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - right_reserve - text_x).max(24.0_f32);
-            let char_budget = (((text_max_w / 6.2_f32).floor() as usize).clamp(20, 74)) * 2;
+            let char_budget = (((text_max_w / 6.2_f32).floor() as usize).clamp(20, 74)) * 7;
             let snippet = tail_clean_words(text, root, char_budget);
             let text_col = p
                 .text
                 .lerp_to_gamma(p.purple, if dark { 0.22_f32 } else { 0.16_f32 })
                 .gamma_multiply(if dark { 0.88_f32 } else { 0.90_f32 });
-            let font_id = design::display_italic_font_for(&snippet, italic_sz);
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = text_max_w;
-            job.wrap.max_rows = 2;
-            job.append(
+            let galley = layout_cached_live_utterance_galley(
+                ui,
+                None,
                 &snippet,
-                0.0_f32,
-                egui::TextFormat {
-                    font_id,
-                    color: text_col,
-                    ..Default::default()
-                },
+                italic_sz,
+                true,
+                text_col,
+                text_max_w,
+                dark,
             );
-            let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.0_f32);
+            let gy = well_y_for(galley.size().y, 5.0_f32);
             painter.galley(pos2(text_x, gy), galley, text_col);
         }
         LiveUtterance::BirthSanctum { text } => {
@@ -2886,27 +3216,23 @@ fn paint_live_utterance_well(
             );
             let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
-            let char_budget = (((text_max_w / 6.3_f32).floor() as usize).clamp(20, 72)) * 2;
+            let char_budget = (((text_max_w / 6.3_f32).floor() as usize).clamp(20, 72)) * 7;
             let body = text
                 .map(|t| tail_clean_words(t, root, char_budget))
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Forging 18→12 character compass M0…".to_owned());
-            let font_id = design::display_italic_font_for(&body, italic_sz);
+                .unwrap_or_else(|| "Forging 18→12 character compass E1…".to_owned());
             let text_col = p.text.lerp_to_gamma(birth_hue, 0.18_f32);
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = text_max_w;
-            job.wrap.max_rows = 2;
-            job.append(
+            let galley = layout_cached_live_utterance_galley(
+                ui,
+                None,
                 &body,
-                0.0_f32,
-                egui::TextFormat {
-                    font_id,
-                    color: text_col,
-                    ..Default::default()
-                },
+                italic_sz,
+                true,
+                text_col,
+                text_max_w,
+                dark,
             );
-            let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.0_f32);
+            let gy = well_y_for(galley.size().y, 5.0_f32);
             painter.galley(pos2(text_x, gy), galley, text_col);
         }
         LiveUtterance::SteppingIn { text } => {
@@ -2938,36 +3264,37 @@ fn paint_live_utterance_well(
             );
             let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
-            let char_budget = (((text_max_w / 6.4_f32).floor() as usize).clamp(20, 72)) * 2;
+            let char_budget = (((text_max_w / 6.4_f32).floor() as usize).clamp(20, 72)) * 5;
             let body = text
                 .map(|t| tail_clean_words(t, root, char_budget))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Weighing invitation and stepping into the room…".to_owned());
             let caret_col = stream::phosphor_caret_color(p.amber, time, p);
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = text_max_w;
-            job.wrap.max_rows = 2;
-            job.append(
-                &body,
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::proportional(11.8_f32),
-                    color: p.text,
-                    ..Default::default()
-                },
+            let caret_w = 4.5_f32;
+            let caret_gap = 2.5_f32;
+            let wrap_w = (text_max_w - caret_w - caret_gap - 1.0_f32).max(24.0_f32);
+            let galley = layout_cached_live_utterance_galley(
+                ui,
+                None,
+                body.trim_end(),
+                11.8_f32,
+                false,
+                p.text,
+                wrap_w,
+                dark,
             );
-            job.append(
-                " ▍",
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::monospace(11.4_f32),
-                    color: caret_col,
-                    ..Default::default()
-                },
+            let galley_pos = pos2(text_x, well_y_for(galley.size().y, 5.0_f32));
+            painter.galley(galley_pos, Arc::clone(&galley), p.text);
+            paint_live_utterance_caret(
+                &painter,
+                &galley,
+                galley_pos,
+                text_max_w,
+                11.8_f32,
+                caret_w,
+                caret_gap,
+                caret_col,
             );
-            let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
-            painter.galley(pos2(text_x, gy), galley, p.text);
         }
         LiveUtterance::AddressingPeer {
             text,
@@ -2998,44 +3325,36 @@ fn paint_live_utterance_well(
             );
             let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
-            let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(18, 68)) * 2;
+            let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(18, 68)) * 7;
             let snippet = tail_clean_words(text, root, char_budget);
             let ivory = if dark { Color32::from_rgb(248, 244, 234) } else { p.text };
             let caret_col = stream::phosphor_caret_color(*peer_hue, time, p);
-
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = text_max_w;
-            job.wrap.max_rows = 2;
-            job.append(
-                &format!("To {}: ", clip_words(peer_label, 14)),
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::new(11.6_f32, theme::font_semibold()),
-                    color: peer_ink,
-                    ..Default::default()
-                },
+            let caret_w = 4.5_f32;
+            let caret_gap = 2.5_f32;
+            let wrap_w = (text_max_w - caret_w - caret_gap - 1.0_f32).max(24.0_f32);
+            let prefix_str = format!("To {}: ", clip_words(peer_label, 14));
+            let galley = layout_cached_live_utterance_galley(
+                ui,
+                Some((&prefix_str, peer_ink)),
+                snippet.trim_end(),
+                11.8_f32,
+                false,
+                ivory,
+                wrap_w,
+                dark,
             );
-            job.append(
-                &snippet,
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::proportional(11.8_f32),
-                    color: ivory,
-                    ..Default::default()
-                },
+            let galley_pos = pos2(text_x, well_y_for(galley.size().y, 5.0_f32));
+            painter.galley(galley_pos, Arc::clone(&galley), ivory);
+            paint_live_utterance_caret(
+                &painter,
+                &galley,
+                galley_pos,
+                text_max_w,
+                11.8_f32,
+                caret_w,
+                caret_gap,
+                caret_col,
             );
-            job.append(
-                " ▍",
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::monospace(11.4_f32),
-                    color: caret_col,
-                    ..Default::default()
-                },
-            );
-            let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
-            painter.galley(pos2(text_x, gy), galley, ivory);
         }
         LiveUtterance::Speaking { text, to_you } => {
             let speech_hue = if *to_you { p.amber } else { persona_col };
@@ -3063,35 +3382,35 @@ fn paint_live_utterance_well(
             );
             let text_x = rect.left() + 9.5_f32;
             let text_max_w = (rect.right() - 7.0_f32 - text_x).max(24.0_f32);
-            let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(20, 72)) * 2;
+            let char_budget = (((text_max_w / 6.5_f32).floor() as usize).clamp(20, 72)) * 7;
             let snippet = tail_clean_words(text, root, char_budget);
             let ivory = if dark { Color32::from_rgb(250, 247, 239) } else { p.text };
             let caret_col = stream::phosphor_caret_color(speech_hue, time, p);
-
-            let mut job = egui::text::LayoutJob::default();
-            job.wrap.max_width = text_max_w;
-            job.wrap.max_rows = 2;
-            job.append(
-                &snippet,
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::proportional(11.9_f32),
-                    color: ivory,
-                    ..Default::default()
-                },
+            let caret_w = 4.5_f32;
+            let caret_gap = 2.5_f32;
+            let wrap_w = (text_max_w - caret_w - caret_gap - 1.0_f32).max(24.0_f32);
+            let galley = layout_cached_live_utterance_galley(
+                ui,
+                None,
+                snippet.trim_end(),
+                11.9_f32,
+                false,
+                ivory,
+                wrap_w,
+                dark,
             );
-            job.append(
-                " ▍",
-                0.0_f32,
-                egui::TextFormat {
-                    font_id: FontId::monospace(11.4_f32),
-                    color: caret_col,
-                    ..Default::default()
-                },
+            let galley_pos = pos2(text_x, well_y_for(galley.size().y, 5.0_f32));
+            painter.galley(galley_pos, Arc::clone(&galley), ivory);
+            paint_live_utterance_caret(
+                &painter,
+                &galley,
+                galley_pos,
+                text_max_w,
+                11.9_f32,
+                caret_w,
+                caret_gap,
+                caret_col,
             );
-            let galley = painter.layout_job(job);
-            let gy = (rect.center().y - galley.size().y * 0.5_f32).max(rect.top() + 2.5_f32);
-            painter.galley(pos2(text_x, gy), galley, ivory);
         }
     }
 }
@@ -3150,8 +3469,8 @@ fn paint_live_telemetry_bar(
         (None, None, p.teal, false)
     } else if is_birth_sanctum {
         (
-            Some("Birth · Forging M0".to_owned()),
-            Some("Birth Sanctum · initializing 18→12 character compass M0".to_owned()),
+            Some("Birth · Forging E1".to_owned()),
+            Some("Birth Sanctum · initializing 18→12 character compass E1".to_owned()),
             p.purple.lerp_to_gamma(p.amber, 0.36_f32),
             true,
         )
@@ -3531,7 +3850,7 @@ fn paint_optical_loupe_popover(
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                    // Header: Crisp Inter SemiBold Name + `M{n}`/`E0` · `{eval_basis}`
+                    // Header: Crisp Inter SemiBold Name + `E{n}`/`E0` · `{eval_basis}`
                     ui.horizontal(|ui| {
                         ui.label(design::semibold(&person.label, 14.0_f32).color(p.text));
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -4262,10 +4581,10 @@ fn paint_persona_change_strip(
     dark: bool,
 ) -> (Rect, Option<Arc<DeltaResult>>) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0_f32), Sense::hover());
-    let delta = delta_service.get_or_request_for_rev(rev, Priority::Visible);
     if !ui.is_rect_visible(rect) {
-        return (rect, delta);
+        return (rect, None);
     }
+    let delta = delta_service.get_or_request_for_rev(rev, Priority::Visible);
 
     let hovered = ui.rect_contains_pointer(rect);
     let fill = if hovered {
@@ -4528,11 +4847,7 @@ fn paint_docked_handoff_callout(
 }
 
 fn model_epoch_tag(epoch: u64) -> String {
-    if epoch == 0 {
-        "E0".to_owned()
-    } else {
-        format!("M{}", epoch - 1)
-    }
+    format!("E{epoch}")
 }
 
 fn paint_model_epoch_pill(
@@ -4580,7 +4895,7 @@ fn paint_model_epoch_pill(
     let tip = if epoch == 0 {
         "Unborn seed (Epoch 0) — compass not yet adopted".to_owned()
     } else {
-        format!("Adopted compass M{} (Epoch {})", epoch - 1, epoch)
+        format!("Adopted compass Epoch {epoch} (E{epoch})")
     };
     resp.on_hover_text(tip);
 }
@@ -4670,7 +4985,7 @@ fn paint_persona_header(
     let row_h = if compact_hdr { 19.0_f32 } else { 20.5_f32 };
     let name_sz = if compact_hdr { 13.5_f32 } else { 14.0_f32 };
 
-    // Always show `E0` for unborn seeds and `M{epoch - 1}` for adopted epochs (`epoch >= 1`).
+    // Always show `E0` for unborn seeds and `E{epoch}` for adopted epochs (`epoch >= 1`).
     let has_epoch_badge = true;
     let epoch_w = if has_epoch_badge {
         let eg = WidgetText::from(design::mono_bold(model_epoch_tag(person.epoch), 9.6_f32))
@@ -4754,7 +5069,7 @@ fn paint_persona_header(
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
     });
 
-    // Greedy adaptive density: guarantee editorial serif name room; fold M{n} to footer first if tight
+    // Greedy adaptive density: guarantee editorial serif name room; fold E{n} to footer first if tight
     let mut show_epoch_inline = has_epoch_badge;
     let mut compact_status_dot = false;
     let mut used_epoch_w = if has_epoch_badge { epoch_w + 5.0_f32 } else { 0.0_f32 };
@@ -4797,7 +5112,7 @@ fn paint_persona_header(
             p.text,
         );
 
-        // Character model epoch pill (`M{epoch - 1}` when `epoch >= 1`, `E0` in Birth Sanctum)
+        // Character model epoch pill (`E{epoch}` when `epoch >= 1`, `E0` in Birth Sanctum)
         if show_epoch_inline {
             paint_model_epoch_pill(ui, person.epoch, is_birth_sanctum, persona_col, p, dark);
         }
@@ -5044,7 +5359,7 @@ fn paint_persona_footer(
         // NEVER show stale `Next ·` queue strings on stopped personas!
         Some("Asleep · stopped cleanly".to_owned())
     } else if is_birth_sanctum {
-        Some("Birth Sanctum · awaiting M0 compass".to_owned())
+        Some("Birth Sanctum · awaiting E1 compass".to_owned())
     } else if in_social_room {
         if display_state.is_live() && directional_hint.is_some() {
             directional_hint.map(|d| d.to_owned())
@@ -5449,4 +5764,102 @@ fn format_persona_tool_label(
     }
     let tip = (friendly != tool).then(|| format!("{queued_prefix}{tool}"));
     Some((clip_words(&format!("{queued_prefix}{friendly}"), max_chars), tip))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn model_epoch_tag_formats_e_prefix_and_never_m0() {
+        assert_eq!(model_epoch_tag(0), "E0");
+        assert_eq!(model_epoch_tag(1), "E1");
+        assert_eq!(model_epoch_tag(2), "E2");
+        assert_eq!(model_epoch_tag(12), "E12");
+        for epoch in 0..=10 {
+            let tag = model_epoch_tag(epoch);
+            assert!(tag.starts_with('E'));
+            assert!(!tag.starts_with('M'));
+            assert_ne!(tag, "M0");
+        }
+
+        let mut unborn = PersonaNow::test_fixture("seed", NowState::Thinking);
+        unborn.epoch = 0;
+        assert!(is_birth_sanctum_persona(&unborn, true));
+
+        let adopted = PersonaNow::test_fixture("ada", NowState::Thinking);
+        assert_eq!(adopted.epoch, 1);
+        assert!(!is_birth_sanctum_persona(&adopted, true));
+    }
+
+    #[test]
+    fn live_utterance_well_height_and_multiline_preview_helpers() {
+        assert_eq!(LIVE_UTTERANCE_MAX_ROWS, 7);
+
+        let thinking = LiveUtterance::ThinkingSelf { text: "Pondering" };
+        let birth = LiveUtterance::BirthSanctum {
+            text: Some("Awakening"),
+        };
+        let speaking = LiveUtterance::Speaking {
+            text: "Ready to review",
+            to_you: true,
+        };
+        let peer = LiveUtterance::AddressingPeer {
+            text: "Checking your patch",
+            peer_label: "Solis".to_owned(),
+            peer_hue: Color32::WHITE,
+        };
+        let stepping = LiveUtterance::SteppingIn { text: None };
+
+        assert_eq!(live_utterance_well_height(&thinking, false), 148.0_f32);
+        assert_eq!(live_utterance_well_height(&birth, false), 148.0_f32);
+        assert_eq!(live_utterance_well_height(&thinking, true), 112.0_f32);
+        assert_eq!(live_utterance_well_height(&speaking, false), 138.0_f32);
+        assert_eq!(live_utterance_well_height(&peer, false), 138.0_f32);
+        assert_eq!(live_utterance_well_height(&stepping, true), 104.0_f32);
+        assert!(
+            live_utterance_well_height(&thinking, false)
+                > live_utterance_well_height(&speaking, false)
+        );
+        assert!(
+            live_utterance_well_height(&speaking, false)
+                > live_utterance_well_height(&speaking, true)
+        );
+
+        let root = Path::new("/tmp/ws");
+        let multiline = humanize_multiline_live_prose(
+            "Thinking: Reviewing /tmp/ws/src/main.rs\n\nNext step: command.run",
+            root,
+        );
+        assert_eq!(multiline, "Reviewing src/main.rs\n\nNext step: Running check");
+
+        let single_tool =
+            humanize_multiline_live_prose("workspace.write · /tmp/ws/src/app.rs", root);
+        assert_eq!(single_tool, "Writing file · app.rs");
+
+        // `tail_clean_words` keeps short multiline text intact and snaps long tails to word boundaries.
+        let short_tail = tail_clean_words("Line one\n\nLine two", root, 80);
+        assert_eq!(short_tail, "Line one\n\nLine two");
+
+        let long_tail =
+            tail_clean_words("alpha bravo charlie delta echo foxtrot golf", root, 24);
+        assert_eq!(long_tail, "…echo foxtrot golf");
+        assert!(long_tail.chars().count() <= 24);
+
+        // Active Wing vs Quiet Hallway priority tiers stay strictly ordered.
+        let live = PersonaNow::test_fixture("a", NowState::Thinking);
+        let ready = PersonaNow::test_fixture("b", NowState::Ready);
+        let waiting = PersonaNow::test_fixture("c", NowState::Waiting);
+        let mut paused_active = PersonaNow::test_fixture("d", NowState::Paused);
+        paused_active.turn = 4;
+        let idle = PersonaNow::test_fixture("e", NowState::Idle);
+        let retired = PersonaNow::test_fixture("f", NowState::Retired);
+
+        assert!(persona_wing_tier(&live) < persona_wing_tier(&ready));
+        assert!(persona_wing_tier(&ready) < persona_wing_tier(&waiting));
+        assert!(persona_wing_tier(&waiting) < persona_wing_tier(&paused_active));
+        assert!(persona_wing_tier(&paused_active) < persona_wing_tier(&idle));
+        assert!(persona_wing_tier(&idle) < persona_wing_tier(&retired));
+    }
 }

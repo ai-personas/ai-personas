@@ -446,22 +446,24 @@ pub(super) fn is_colab_disconnect_call(c: &CallRecord) -> bool {
 }
 
 /// True strictly for genuine HTTP 429 rate limits, daily free caps, or quota exhaustion —
-/// never matches HTTP 502 / Colab runtime disconnects.
+/// never matches HTTP 502 / Colab runtime disconnects or local ACP concurrency pacing backoffs.
 pub(super) fn is_true_rate_limit_or_quota(c: &CallRecord) -> bool {
-    c.is_quota_error
-        || c.is_daily_free_limit
-        || c.http_status == Some(429)
-        || (c.is_rate_limit && !is_colab_disconnect_call(c))
+    !c.is_local_acp_pacing
+        && (c.is_quota_error
+            || c.is_daily_free_limit
+            || c.http_status == Some(429)
+            || (c.is_rate_limit && !is_colab_disconnect_call(c)))
 }
 
 /// Format call outcome sub-counts so every non-zero state (including `rehearsals`,
-/// Lane C `uncertain`, `abandoned`, and `live`) is explicitly accounted for and always adds up to `m.calls`.
+/// local ACP `paced`, Lane C `uncertain`, `abandoned`, and `live`) is explicitly accounted for and always adds up to `m.calls`.
 pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
     let total = m.calls;
     let accepted = m.accepted;
     let rehearsals = m.rehearsals;
     let rejected = m.rejected;
     let failed = m.provider_failed;
+    let pacing = m.local_acp_pacing;
     let uncertain = m.uncertain_calls;
     let abandoned = m.abandoned;
     let live = m.in_flight;
@@ -469,11 +471,12 @@ pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
         .saturating_add(rehearsals)
         .saturating_add(rejected)
         .saturating_add(failed)
+        .saturating_add(pacing)
         .saturating_add(uncertain)
         .saturating_add(abandoned)
         .saturating_add(live);
     let other = total.saturating_sub(accounted);
-    let mut parts: Vec<String> = Vec::with_capacity(7);
+    let mut parts: Vec<String> = Vec::with_capacity(8);
     if compact {
         if accepted > 0 || total == 0 {
             parts.push(format!("{accepted} ok"));
@@ -489,6 +492,9 @@ pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
         }
         if failed > 0 {
             parts.push(format!("{failed} fail"));
+        }
+        if pacing > 0 {
+            parts.push(format!("{pacing} paced"));
         }
         if uncertain > 0 {
             parts.push(format!("{uncertain} uncertain (Lane C)"));
@@ -521,6 +527,9 @@ pub(super) fn format_call_subcounts(m: &MetricBucket, compact: bool) -> String {
         }
         if failed > 0 {
             parts.push(format!("{failed} failed"));
+        }
+        if pacing > 0 {
+            parts.push(format!("{pacing} paced"));
         }
         if uncertain > 0 {
             parts.push(format!("{uncertain} uncertain (Lane C)"));

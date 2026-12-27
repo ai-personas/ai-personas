@@ -1114,6 +1114,17 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                  e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
                  OR (e.kind='package_review' AND e.actor<>?3)
                  OR (e.kind='delivery_check' AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
+                 OR (
+                   e.kind='delegated_task_completed'
+                   AND e.target=?3
+                   AND (
+                     NOT json_valid(CAST(o.bytes AS TEXT))
+                     OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.status'),'')<>'completed'
+                     OR TRIM(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),''))=''
+                     OR instr(lower(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),'')),'interrupted with error:')>0
+                   )
+                 )
+                 OR (e.kind='decision_rejected' AND e.actor='runtime' AND e.target=?3)
                )",
             params![
                 record.body["origin_work"].as_str(),

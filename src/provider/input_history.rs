@@ -116,6 +116,7 @@ pub(crate) fn supports_output_continuation(profile: &str) -> bool {
                 | AccessMode::ColabCli
                 | AccessMode::RemoteEndpoint
                 | AccessMode::GeminiApiKey
+                | AccessMode::Acp
         ) && mode.profile() == profile
     })
 }

@@ -23,7 +23,7 @@ use super::{
     format_active_tool_only_chip, format_bytes, format_duration_ms, format_elapsed_at, format_rate,
     human_tool_verb, is_visual_delta, phosphor_caret_color,
     prose::{
-        fit_docked_prose_job, inline_markdown_galley, inline_markdown_layout_job,
+        fit_docked_prose_job, inline_markdown_galley, inline_markdown_galley_for_slot,
         paint_cadence_wave_bars_only, paint_micro_cadence_spark, paint_top_scroll_fade,
         repair_midword_truncation, sanitize_live_voice_prose, ProseBaseStyle,
     },
@@ -47,7 +47,11 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Rect, RichText,
     Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap},
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 /// Zero-allocation slice view over `FileRevisionLedger` for O(1) virtualized `DeltaSequence`.
 struct DeltaViewSlice<'a> {
@@ -2024,7 +2028,7 @@ pub(super) fn paint_mind_card_with_delta(
                                                 paint_top_shift_drives(ui, person, hue, p, dark);
                                             } else if person.epoch == 0 {
                                                 let unborn_footer = if is_live {
-                                                    "Forging M0 compass…"
+                                                    "Forging E1 compass…"
                                                 } else {
                                                     "E0 · Unborn seed · lazy-on-invite"
                                                 };
@@ -2611,7 +2615,7 @@ fn paint_compact_vad_bars(
     });
 }
 
-enum LiveChannelKind<'a> {
+pub(in crate::desktop::neural::stage) enum LiveChannelKind<'a> {
     /// Inner Thinking: translucent amethyst wash + breathing amethyst spine + italic (`BODY_TEXT` full, `SMALL_TEXT` dual-channel compressed).
     Thinking { eyebrow: &'a str, compressed: bool },
     /// Outward Speech / Peer Dialogue / Live Workcell: crisp upright Inter (`SMALL_TEXT`) + directional/workcell pill.
@@ -2623,7 +2627,7 @@ enum LiveChannelKind<'a> {
     },
 }
 
-fn format_workcell_hover_tooltip(wc: &WorkcellSummary) -> String {
+pub(in crate::desktop::neural::stage) fn format_workcell_hover_tooltip(wc: &WorkcellSummary) -> String {
     let surface = if wc.surface_label.trim().is_empty() {
         "ACP"
     } else {
@@ -2658,7 +2662,7 @@ fn format_workcell_hover_tooltip(wc: &WorkcellSummary) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_dual_channel_live_well(
+pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
     ui: &mut Ui,
     view: &View,
     person: &PersonaNow,
@@ -2876,15 +2880,17 @@ fn paint_dual_channel_live_well(
         {
             let split_gap = 3.0_f32;
             let think_h = if expanded {
-                ((well_h - split_gap) * 0.36_f32).clamp(44.0_f32, 130.0_f32)
+                ((well_h - split_gap) * 0.36_f32).clamp(44.0_f32, 240.0_f32)
             } else {
-                ((well_h - split_gap) * 0.38_f32).clamp(32.0_f32, 48.0_f32)
+                ((well_h - split_gap) * 0.38_f32).clamp(32.0_f32, 110.0_f32)
             };
             let speech_h = (well_h - split_gap - think_h).max(32.0_f32);
             ui.spacing_mut().item_spacing.y = split_gap;
-            paint_borderless_live_channel(
+            paint_borderless_live_channel_inner(
                 ui,
-                ("live-thinking", &person.id, person.call_id.as_deref()),
+                ("live-thinking", &person.id),
+                Some(person.call_id.as_deref()),
+                !expanded,
                 &think,
                 LiveChannelKind::Thinking {
                     eyebrow: &think_hdr,
@@ -2897,9 +2903,11 @@ fn paint_dual_channel_live_well(
                 p,
                 dark,
             );
-            paint_borderless_live_channel(
+            paint_borderless_live_channel_inner(
                 ui,
-                ("live-speech", &person.id, &recip_lbl, person.call_id.as_deref()),
+                ("live-speech", &person.id),
+                Some(person.call_id.as_deref()),
+                !expanded,
                 &speech,
                 LiveChannelKind::Speech {
                     recipient_label: &recip_lbl,
@@ -2916,9 +2924,11 @@ fn paint_dual_channel_live_well(
             );
         }
         (_, Some((speech, recip_lbl, recip_tone, truncated, recip_tip))) => {
-            paint_borderless_live_channel(
+            paint_borderless_live_channel_inner(
                 ui,
-                ("live-speech", &person.id, &recip_lbl, person.call_id.as_deref()),
+                ("live-speech", &person.id),
+                Some(person.call_id.as_deref()),
+                !expanded,
                 &speech,
                 LiveChannelKind::Speech {
                     recipient_label: &recip_lbl,
@@ -2935,9 +2945,11 @@ fn paint_dual_channel_live_well(
             );
         }
         (Some((think_hdr, think)), None) => {
-            paint_borderless_live_channel(
+            paint_borderless_live_channel_inner(
                 ui,
-                ("live-thinking", &person.id, person.call_id.as_deref()),
+                ("live-thinking", &person.id),
+                Some(person.call_id.as_deref()),
+                !expanded,
                 &think,
                 LiveChannelKind::Thinking {
                     eyebrow: &think_hdr,
@@ -2956,10 +2968,59 @@ fn paint_dual_channel_live_well(
     true
 }
 
+const COMPRESSED_LIVE_TAIL_CHARS: usize = 520;
+const COMPACT_LIVE_TAIL_CHARS: usize = 900;
+const SW_GL_EXPANDED_LIVE_TAIL_CHARS: usize = 1600;
+
+fn clean_live_tail_slice(text: &str, max_chars: usize) -> &str {
+    if text.len() <= max_chars {
+        return text;
+    }
+    let mut start_byte = text.len();
+    let mut seen = 0usize;
+    for (idx, _) in text.char_indices().rev() {
+        start_byte = idx;
+        seen += 1;
+        if seen >= max_chars {
+            break;
+        }
+    }
+    if start_byte == 0 {
+        return text;
+    }
+    let tail = &text[start_byte..];
+    let max_skip = tail.len() / 4;
+    if let Some(rel) = tail.find("\n\n") {
+        if rel <= max_skip {
+            let after = tail[rel + 2..].trim_start_matches(['\n', '\r']);
+            if !after.is_empty() {
+                return after;
+            }
+        }
+    }
+    if let Some(rel) = tail.find('\n') {
+        if rel <= max_skip / 2 {
+            let after = tail[rel + 1..].trim_start_matches(['\n', '\r']);
+            if !after.is_empty() {
+                return after;
+            }
+        }
+    }
+    if let Some(rel) = tail.find(char::is_whitespace) {
+        let after = tail[rel..].trim_start();
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    tail
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_borderless_live_channel(
+fn paint_borderless_live_channel_inner(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
+    track_call_id: Option<Option<&str>>,
+    compact_docked: bool,
     text: &str,
     channel: LiveChannelKind<'_>,
     time: f64,
@@ -3172,9 +3233,56 @@ fn paint_borderless_live_channel(
                 } else {
                     text_w
                 };
-                let galley = inline_markdown_galley(
+                let salt_id = egui::Id::new(id_salt);
+                let follow_id = ui.make_persistent_id(salt_id).with("live-channel-follow");
+                if let Some(cid_opt) = track_call_id {
+                    let call_slot_id = ui
+                        .make_persistent_id(salt_id)
+                        .with("live-channel-call-id");
+                    let call_hash = {
+                        let mut h = DefaultHasher::new();
+                        cid_opt.hash(&mut h);
+                        h.finish()
+                    };
+                    if ui.ctx().data(|d| d.get_temp::<u64>(call_slot_id)) != Some(call_hash) {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(call_slot_id, call_hash);
+                            d.insert_temp(follow_id, true);
+                        });
+                    }
+                }
+                let following_live = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(follow_id))
+                    .unwrap_or(true);
+                let trimmed_text = text.trim_end();
+                let live_tail_cap = if !following_live {
+                    usize::MAX
+                } else if well_h <= 110.0_f32 {
+                    COMPRESSED_LIVE_TAIL_CHARS
+                } else if compact_docked || well_h <= 260.0_f32 {
+                    COMPACT_LIVE_TAIL_CHARS
+                } else if design::is_software_gl() {
+                    SW_GL_EXPANDED_LIVE_TAIL_CHARS
+                } else {
+                    usize::MAX
+                };
+                let display_text = if live_tail_cap != usize::MAX
+                    && trimmed_text.len() > live_tail_cap
+                {
+                    clean_live_tail_slice(trimmed_text, live_tail_cap)
+                } else {
+                    trimmed_text
+                };
+                let slot_id_hash = {
+                    let mut h = DefaultHasher::new();
+                    ui.make_persistent_id(salt_id).hash(&mut h);
+                    h.finish()
+                };
+                let galley = inline_markdown_galley_for_slot(
                     ui,
-                    text.trim_end(),
+                    slot_id_hash,
+                    display_text,
                     font_size,
                     base_style,
                     text_col,
@@ -3184,8 +3292,6 @@ fn paint_borderless_live_channel(
                     dark,
                 );
                 let content_h = galley.size().y;
-                let salt_id = egui::Id::new(id_salt);
-                let follow_id = ui.make_persistent_id(salt_id).with("live-channel-follow");
 
                 let paint_galley = |ui: &mut Ui, galley: Arc<egui::Galley>| {
                     ui.set_width(text_w);
@@ -3227,17 +3333,12 @@ fn paint_borderless_live_channel(
                         },
                     );
                 } else {
-                    let following_live = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<bool>(follow_id))
-                        .unwrap_or(true);
                     let target_offset = (content_h - scroll_h).max(0.0_f32);
                     let mut scroll = egui::ScrollArea::vertical()
                         .id_salt(salt_id)
                         .min_scrolled_height(scroll_h)
                         .max_height(scroll_h)
-                        .auto_shrink([false, scroll_h <= 0.5_f32])
-                        .stick_to_bottom(true);
+                        .auto_shrink([false, scroll_h <= 0.5_f32]);
                     if well_h <= 48.0_f32 {
                         scroll = scroll.scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
@@ -3290,7 +3391,7 @@ fn paint_borderless_live_channel(
 /// Calm contemplating well shown during brief live transitions before live reasoning
 /// or speech tokens stream (eliminates clashing `PREVIOUS` + `Streaming decision` chrome!).
 #[allow(clippy::too_many_arguments)]
-fn paint_contemplating_live_well(
+pub(in crate::desktop::neural::stage) fn paint_contemplating_live_well(
     ui: &mut Ui,
     person: &PersonaNow,
     last_response: Option<&TurnResponseSummary>,
@@ -4288,27 +4389,33 @@ fn paint_response_or_stance_well(
                                 stance_quote.filter(|&q| q != body && !body.contains(q));
                             if expanded {
                                 let clean_body = repair_midword_truncation(body);
-                                let job = inline_markdown_layout_job(
+                                let galley = inline_markdown_galley(
+                                    ui,
                                     &clean_body,
                                     11.8_f32,
+                                    ProseBaseStyle::Upright,
                                     body_col,
                                     well_fill,
+                                    wrap_w,
                                     p,
                                     dark,
                                 );
-                                ui.add(egui::Label::new(job).wrap().selectable(true));
+                                ui.add(egui::Label::new(galley).selectable(true));
 
                                 if let Some(ref sub) = resp_sub {
                                     let clean_sub = repair_midword_truncation(sub);
-                                    let sub_job = inline_markdown_layout_job(
+                                    let sub_galley = inline_markdown_galley(
+                                        ui,
                                         &clean_sub,
                                         10.5_f32,
+                                        ProseBaseStyle::Upright,
                                         p.muted,
                                         well_fill,
+                                        wrap_w,
                                         p,
                                         dark,
                                     );
-                                    ui.add(egui::Label::new(sub_job).wrap().selectable(true));
+                                    ui.add(egui::Label::new(sub_galley).selectable(true));
                                 }
 
                                 if let Some(quote) = distinct_stance {
@@ -4468,15 +4575,18 @@ fn paint_response_or_stance_well(
                                 };
                                 if expanded {
                                     let clean_fb = repair_midword_truncation(doing);
-                                    let job = inline_markdown_layout_job(
+                                    let galley = inline_markdown_galley(
+                                        ui,
                                         &clean_fb,
                                         11.8_f32,
+                                        ProseBaseStyle::Upright,
                                         fb_col,
                                         well_fill,
+                                        wrap_w,
                                         p,
                                         dark,
                                     );
-                                    ui.add(egui::Label::new(job).wrap().selectable(true));
+                                    ui.add(egui::Label::new(galley).selectable(true));
                                 } else if remaining_h >= 12.0_f32 {
                                     let fb_line_h = ui
                                         .ctx()

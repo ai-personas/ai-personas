@@ -2788,22 +2788,41 @@ def _launch_llama_server(hw):
             if _help_flag_active(help_text, "--draft-max"):
                 speculative_args.extend(["--draft-max", "16"])
 
-    def compute_cache_ram_mib(use_gpu, auto_fit):
+    def compute_cache_ram_mib(use_gpu, auto_fit, try_slots=4):
         eff_ram_gb = ram_gb
         if eff_ram_gb <= 0.0:
             eff_ram_gb = 51.0 if _SPEC.get("high_mem") else 12.7
         if use_gpu and not auto_fit:
             # 100% GPU offload: weights & active KV stay in VRAM, so allocate generous
-            # host-RAM prompt cache headroom (2 GiB on 12 GB T4, scaling up to 32 GiB
-            # on High-RAM T4/L4/G4/A100/H100) so all personas' Phase-1 appraisal +
-            # Phase-2 decision KV checkpoints stay warm across turns without LRU eviction.
+            # host-RAM prompt cache headroom (up to 2.5 GiB on 2-slot 12.7 GiB T4,
+            # scaling up to 32 GiB on High-RAM T4/L4/G4/A100/H100) so all personas'
+            # Phase-1 appraisal + Phase-2 decision KV checkpoints stay warm across
+            # turns without LRU eviction.
             if eff_ram_gb >= 16.0:
                 scaled_mib = min(32768, int((eff_ram_gb - 10.0) * 1024.0 * 0.6))
                 scaled_mib = (scaled_mib // 256) * 256
                 return max(3072, scaled_mib)
             if eff_ram_gb >= 10.0:
-                # Standard 12.67 GiB T4 cgroup: keep host-RAM cache modest so
-                # DeltaNet checkpoints + mmap + 4-slot prompts never hit cgroup OOM.
+                slots = 4 if try_slots is None else int(try_slots)
+                if slots <= 2:
+                    # Standard 12.67 GiB T4 cgroup with <=2 parallel slots: raise prompt
+                    # cache headroom from 1024 MiB up to 2560 MiB bounded safely by live
+                    # MemAvailable so DeltaNet checkpoints + mmap + OS stay well under OOM.
+                    avail_mib = None
+                    try:
+                        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                            for ln in fh:
+                                if ln.startswith("MemAvailable:"):
+                                    avail_mib = int(ln.split()[1]) // 1024
+                                    break
+                    except Exception:
+                        pass
+                    if avail_mib is None:
+                        avail_mib = int(eff_ram_gb * 1024.0)
+                    return min(2560, max(1024, ((avail_mib - 4096) // 2) // 256 * 256))
+                # Standard 12.67 GiB T4 cgroup with >=3 slots (e.g. 4-slot): keep
+                # host-RAM cache modest so DeltaNet checkpoints + mmap + 4-slot prompts
+                # never hit cgroup OOM.
                 return 1024
             if eff_ram_gb >= 8.0:
                 return 512
@@ -2854,7 +2873,7 @@ def _launch_llama_server(hw):
                 32,
             )
             threads_batch = min(max(cpu_cores, threads), 32)
-        cache_ram_mib = compute_cache_ram_mib(use_gpu, auto_fit)
+        cache_ram_mib = compute_cache_ram_mib(use_gpu, auto_fit, try_slots)
         cmd = [
             bin_path,
             "--model",
@@ -8476,3 +8495,103 @@ def _main():
 
 _main()
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_t4_spec(high_mem: bool, parallel_slots: u32) -> RemoteServerLaunchSpec {
+        RemoteServerLaunchSpec {
+            engine: ColabServingEngine::LlamaServer,
+            accelerator: ColabAccelerator::T4,
+            high_mem,
+            model_id: "qwen3.5-9b-q4km".to_owned(),
+            hf_repo: "bartowski/Qwen_Qwen3.5-9B-GGUF".to_owned(),
+            hf_file: Some("Qwen_Qwen3.5-9B-Q4_K_M.gguf".to_owned()),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            remote_port: 8080,
+            api_key: "test-key-1234567890".to_owned(),
+            ctx_size: 65536,
+            parallel_slots,
+            hf_token: None,
+        }
+    }
+
+    #[test]
+    fn bootstrap_script_scales_cache_ram_mib_for_two_slot_t4() {
+        let script = build_bootstrap_python_script(&sample_t4_spec(false, 2))
+            .expect("bootstrap script builds cleanly");
+        assert!(script.contains("def compute_cache_ram_mib(use_gpu, auto_fit, try_slots=4):"));
+        assert!(script.contains("cache_ram_mib = compute_cache_ram_mib(use_gpu, auto_fit, try_slots)"));
+        assert!(
+            script.contains("min(2560, max(1024, ((avail_mib - 4096) // 2) // 256 * 256))")
+        );
+
+        // When python3 is available, validate full script syntax and execute the
+        // extracted compute_cache_ram_mib helper across T4 / High-RAM / MemAvailable cases.
+        let harness = r#"
+import builtins, io, sys, textwrap
+script = sys.stdin.read()
+compile(script, "bootstrap.py", "exec")
+marker = "    def compute_cache_ram_mib(use_gpu, auto_fit, try_slots=4):"
+start = script.index(marker)
+lines = script[start:].splitlines()
+body = [lines[0]]
+for ln in lines[1:]:
+    if ln.strip() == "" or ln.startswith("        "):
+        body.append(ln)
+    else:
+        break
+src = textwrap.dedent("\n".join(body))
+
+def run_case(ram_gb, high_mem, avail_kb, use_gpu, auto_fit, try_slots):
+    real_open = builtins.open
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/meminfo":
+            if avail_kb is None:
+                raise OSError("unavailable")
+            return io.StringIO(f"MemTotal: 13280000 kB\nMemAvailable: {avail_kb} kB\n")
+        return real_open(path, *args, **kwargs)
+    ns = {"ram_gb": ram_gb, "_SPEC": {"high_mem": high_mem}, "model_size_gb": 5.5, "open": fake_open}
+    exec(src, ns)
+    fn = ns["compute_cache_ram_mib"]
+    return fn(use_gpu, auto_fit) if try_slots == "OMIT" else fn(use_gpu, auto_fit, try_slots)
+
+# Standard 12.7 GiB T4, <=2 slots, ample MemAvailable (~10.5 GiB) -> 2560 MiB
+assert run_case(12.7, False, 10500 * 1024, True, False, 2) == 2560
+assert run_case(12.7, False, 10500 * 1024, True, False, 1) == 2560
+# Standard 12.7 GiB T4, 2 slots, moderate MemAvailable (8 GiB) -> 2048 MiB
+assert run_case(12.7, False, 8192 * 1024, True, False, 2) == 2048
+# Standard 12.7 GiB T4, 2 slots, tight MemAvailable (5 GiB) -> clamped to 1024 MiB
+assert run_case(12.7, False, 5120 * 1024, True, False, 2) == 1024
+# Standard 12.7 GiB T4, 4 slots or omitted try_slots -> stays at 1024 MiB
+assert run_case(12.7, False, 10500 * 1024, True, False, 4) == 1024
+assert run_case(12.7, False, 10500 * 1024, True, False, "OMIT") == 1024
+# Standard 12.7 GiB T4, 2 slots, unreadable /proc/meminfo falls back safely -> 2560 MiB
+assert run_case(12.7, False, None, True, False, 2) == 2560
+# High-RAM (>=24 GB and 51 GB) sizing preserved
+assert run_case(24.0, True, 20000 * 1024, True, False, 2) == 8448
+assert run_case(51.0, True, 45000 * 1024, True, False, 4) == 25088
+"#;
+
+        if let Ok(mut child) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(harness)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(script.as_bytes()).expect("write script");
+            }
+            let output = child.wait_with_output().expect("wait python3");
+            assert!(
+                output.status.success(),
+                "python3 verification failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

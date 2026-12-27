@@ -1577,6 +1577,217 @@ impl App {
                                 ui.add_space(5.0_f32);
                             }
                         }
+
+                        // 4. Level-2 Organ Evolution Proposals (Homeostasis RFCs)
+                        if !self.fabric.pending_proposals.is_empty() {
+                            let persona_id = self.persona.as_str();
+                            let mut matching_indices: Vec<usize> = Vec::new();
+                            let mut other_indices: Vec<usize> = Vec::new();
+                            for (idx, prop) in self.fabric.pending_proposals.iter().enumerate() {
+                                if prop.actor == persona_id {
+                                    matching_indices.push(idx);
+                                } else {
+                                    other_indices.push(idx);
+                                }
+                            }
+                            ui.add_space(4.0_f32);
+                            card(ui)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                        eyebrow(
+                                            ui,
+                                            "Level-2 Organ Evolution Proposals (Homeostasis RFCs)",
+                                        );
+                                        if !matching_indices.is_empty() {
+                                            design::pill_tag(
+                                                ui,
+                                                &format!(
+                                                    "{} for this persona",
+                                                    matching_indices.len()
+                                                ),
+                                                p.amber,
+                                                false,
+                                                false,
+                                            );
+                                        }
+                                        if !other_indices.is_empty() {
+                                            design::pill_tag(
+                                                ui,
+                                                &format!(
+                                                    "{} workspace-wide",
+                                                    other_indices.len()
+                                                ),
+                                                p.muted,
+                                                false,
+                                                false,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0_f32);
+                                    ui.label(
+                                        RichText::new(
+                                            "Host/organ RFC — 18→12 numerical persona weights remain invariant",
+                                        )
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                    );
+                                    if !matching_indices.is_empty() {
+                                        ui.add_space(5.0_f32);
+                                        for (row_idx, &idx) in matching_indices.iter().enumerate() {
+                                            let prop = &self.fabric.pending_proposals[idx];
+                                            if row_idx > 0 {
+                                                ui.add_space(4.0_f32);
+                                            }
+                                            let row_resp = egui::Frame::new()
+                                                .fill(p.wash(p.amber))
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    p.border_for(p.amber),
+                                                ))
+                                                .corner_radius(6)
+                                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            egui::vec2(6.0_f32, 2.0_f32);
+                                                        design::pill_tag(
+                                                            ui,
+                                                            prop.rfc_id.as_str(),
+                                                            p.amber,
+                                                            true,
+                                                            false,
+                                                        );
+                                                        design::pill_tag(
+                                                            ui,
+                                                            &title(prop.trigger_kind.as_str()),
+                                                            p.blue,
+                                                            false,
+                                                            false,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(
+                                                                prop.source_organ.as_str(),
+                                                            )
+                                                            .monospace()
+                                                            .size(10.5_f32)
+                                                            .color(p.muted),
+                                                        );
+                                                    });
+                                                    ui.add_space(2.0_f32);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                prop.proposed_action.as_str(),
+                                                            )
+                                                            .size(theme::SMALL_TEXT)
+                                                            .color(p.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                })
+                                                .response;
+                                            if !prop.rationale.trim().is_empty() {
+                                                row_resp.on_hover_text(prop.rationale.as_str());
+                                            }
+                                        }
+                                    }
+                                    if !other_indices.is_empty() {
+                                        ui.add_space(5.0_f32);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Workspace-wide proposals ({}):",
+                                                other_indices.len()
+                                            ))
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                        );
+                                        ui.add_space(3.0_f32);
+                                        for (row_idx, &idx) in
+                                            other_indices.iter().take(4).enumerate()
+                                        {
+                                            let prop = &self.fabric.pending_proposals[idx];
+                                            if row_idx > 0 {
+                                                ui.add_space(3.0_f32);
+                                            }
+                                            let row_resp = egui::Frame::new()
+                                                .fill(p.panel)
+                                                .stroke(Stroke::new(0.85_f32, p.hairline))
+                                                .corner_radius(6)
+                                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            egui::vec2(6.0_f32, 2.0_f32);
+                                                        design::pill_tag(
+                                                            ui,
+                                                            prop.rfc_id.as_str(),
+                                                            p.muted,
+                                                            true,
+                                                            false,
+                                                        );
+                                                        design::pill_tag(
+                                                            ui,
+                                                            &title(prop.trigger_kind.as_str()),
+                                                            p.muted,
+                                                            false,
+                                                            false,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(
+                                                                prop.source_organ.as_str(),
+                                                            )
+                                                            .monospace()
+                                                            .size(10.5_f32)
+                                                            .color(p.muted),
+                                                        );
+                                                        if !prop.actor.trim().is_empty() {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "· {}",
+                                                                    prop.actor
+                                                                ))
+                                                                .size(10.5_f32)
+                                                                .color(p.muted),
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.add_space(2.0_f32);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                prop.proposed_action.as_str(),
+                                                            )
+                                                            .size(theme::SMALL_TEXT)
+                                                            .color(p.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                })
+                                                .response;
+                                            if !prop.rationale.trim().is_empty() {
+                                                row_resp.on_hover_text(prop.rationale.as_str());
+                                            }
+                                        }
+                                        if other_indices.len() > 4 {
+                                            ui.add_space(2.0_f32);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "+{} more workspace-wide RFCs",
+                                                    other_indices.len() - 4
+                                                ))
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                            );
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0_f32);
+                        }
                     },
                 );
                 if let Some(reference) = open_gen_ref {

@@ -473,8 +473,10 @@ fn classify_gemini_error(err: &Value) -> error_classify::RemoteErrorLabels {
     );
     match status {
         Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION") => {
-            labels.error_type = Some("invalid_request_error");
-            labels.error_type_sha256 = None;
+            if labels.error_type != Some("insufficient_quota") {
+                labels.error_type = Some("invalid_request_error");
+                labels.error_type_sha256 = None;
+            }
         }
         Some("UNAUTHENTICATED") => {
             labels.error_type = Some("authentication_error");
@@ -489,8 +491,19 @@ fn classify_gemini_error(err: &Value) -> error_classify::RemoteErrorLabels {
             labels.error_type_sha256 = None;
         }
         Some("RESOURCE_EXHAUSTED") => {
-            labels.error_type = Some("rate_limit_error");
-            labels.error_code = Some("rate_limit_exceeded");
+            let hard_quota = labels.error_type == Some("insufficient_quota")
+                || labels.error_code == Some("insufficient_quota")
+                || msg.is_some_and(|m| {
+                    error_classify::is_hard_quota_error_message(m, true)
+                        || m.to_ascii_lowercase().contains("billing")
+                });
+            if hard_quota {
+                labels.error_type = Some("insufficient_quota");
+                labels.error_code = Some("insufficient_quota");
+            } else {
+                labels.error_type = Some("rate_limit_error");
+                labels.error_code = Some("rate_limit_exceeded");
+            }
             labels.error_type_sha256 = None;
             labels.error_code_sha256 = None;
         }
@@ -1079,5 +1092,58 @@ impl GeminiStream {
                 (!self.reasoning.is_empty()).then_some(self.reasoning.as_str()),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resource_exhausted_distinguishes_hard_quota_from_transient_rate_limit() {
+        for msg in [
+            "You exceeded your current quota, please check your plan.",
+            "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0",
+            "Please enable billing on your Google Cloud project.",
+        ] {
+            let labels = classify_gemini_error(&json!({
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": msg
+            }));
+            assert_eq!(labels.error_type, Some("insufficient_quota"), "msg={msg}");
+            assert_eq!(labels.error_code, Some("insufficient_quota"), "msg={msg}");
+        }
+
+        for transient_msg in [
+            "Resource has been exhausted (requests per minute).",
+            "Quota exceeded for metric: rpm, limit: 05",
+            "Quota exceeded for metric: rpm, limit: 0.5",
+        ] {
+            let transient = classify_gemini_error(&json!({
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": transient_msg
+            }));
+            assert_eq!(
+                transient.error_type,
+                Some("rate_limit_error"),
+                "msg={transient_msg}"
+            );
+            assert_eq!(
+                transient.error_code,
+                Some("rate_limit_exceeded"),
+                "msg={transient_msg}"
+            );
+        }
+
+        let validation = classify_gemini_error(&json!({
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "limit: 0 is invalid"
+        }));
+        assert_eq!(validation.error_type, Some("invalid_request_error"));
+        assert_eq!(validation.error_code, None);
     }
 }

@@ -396,7 +396,8 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
     };
     if !super::super::is_sha256_hex(digest) {
         return Err(failure(format!(
-            "Malformed object reference {reference:?}: digest must be a 64-character lowercase hex SHA-256 hash (copy the exact object:<sha256> handle from a receipt or discovery result)."
+            "Malformed object reference {reference:?}: digest must be a 64-character lowercase hex SHA-256 hash (got {} chars; copy the exact object:<sha256> handle from a receipt or discovery result).",
+            digest.len()
         )));
     }
     let obj_meta: Option<(String, i64)> = {
@@ -405,6 +406,14 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
         stmt.query_row([digest], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
     };
+    // Internal split snapshot fields (e.g. `your_relationship_notes`, `development`,
+    // `identity`) are strictly private runtime storage and unconditionally denied to personas.
+    if obj_meta
+        .as_ref()
+        .is_some_and(|(media, _)| media == "application/vnd.ap.snap-field+json")
+    {
+        return Err(unavailable(reference));
+    }
     let exists = obj_meta.is_some();
     let handles: Vec<(String, String, String)> = {
         let mut records = db.prepare_cached(
@@ -703,6 +712,70 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
             }
         }
     }
+    let outbox_actors: Vec<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT actor FROM outbox WHERE operation = ?1 OR result = ?1",
+        )?;
+        let rows = stmt
+            .query_map([digest], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for ob_actor in &outbox_actors {
+        protected = true;
+        if ob_actor == actor || shared(db, ob_actor, actor, reference, digest)? {
+            return Ok(None);
+        }
+    }
+    let delegated_task_rows: Vec<(String, String)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT work, actor FROM delegated_tasks
+             WHERE brief_digest = ?1 OR result_digest = ?1",
+        )?;
+        let rows = stmt
+            .query_map([digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (task_work, task_actor) in &delegated_task_rows {
+        protected = true;
+        if task_actor == actor
+            || actor_authorized_for_work_object(db, task_work, actor, i64::MAX)?
+            || shared(db, task_actor, actor, reference, digest)?
+        {
+            return Ok(None);
+        }
+    }
+    let consultation_rows: Vec<(String, Option<String>)> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT c.target_actor, t.actor
+             FROM delegated_consultations c
+             LEFT JOIN delegated_tasks t ON t.task_id = c.task_id
+             WHERE c.question_digest = ?1 OR c.answer_digest = ?1",
+        )?;
+        let rows = stmt
+            .query_map([digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (target_actor, task_actor) in &consultation_rows {
+        protected = true;
+        if target_actor == actor
+            || task_actor.as_deref() == Some(actor)
+            || shared(db, target_actor, actor, reference, digest)?
+        {
+            return Ok(None);
+        }
+        if let Some(ta) = task_actor.as_deref() {
+            if shared(db, ta, actor, reference, digest)? {
+                return Ok(None);
+            }
+        }
+    }
     let authors: Vec<String> = {
         let mut calls=db.prepare_cached("SELECT actor FROM invocations WHERE snapshot=?1 OR response=?1 OR receipt=?1")?;
         let rows = calls.query_map([digest],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -734,4 +807,136 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_active_participation(tx: &rusqlite::Connection, work: &str, actor: &str) -> Result<()> {
+        store::write(
+            tx,
+            "participation",
+            &format!("{work}/{actor}"),
+            0,
+            &json!({
+                "work": work,
+                "persona": actor,
+                "accepted": true,
+                "declined": false,
+                "departure": Value::Null,
+                "closed_by_activity": Value::Null,
+                "cursor": 0,
+                "turn": 1,
+                "context": [],
+                "tools": [],
+                "continuation": {"kind": "ready", "purpose": "work"},
+            }),
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn snap_field_media_is_unconditionally_denied_to_all_personas() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut st = store::Store::create(tmp.path(), |_| Ok(())).expect("create store");
+        let payload = serde_json::to_vec(&json!({
+            "your_relationship_notes": [{"about": "beta", "note": "private impression"}],
+        }))
+        .expect("serialize");
+        let snap_field_digest = st
+            .transaction(|tx| {
+                store::put_bytes(tx, "application/vnd.ap.snap-field+json", &payload)
+            })
+            .expect("put snap-field");
+        let obj_ref = format!("object:{snap_field_digest}");
+
+        // Internal runtime reads (`actor == None`) remain allowed.
+        assert!(object(&st.db, None, &snap_field_digest, &obj_ref).is_ok());
+
+        // Any persona (same-actor or peer) is unconditionally denied.
+        for actor in ["alpha", "beta"] {
+            let err = object(&st.db, Some(actor), &snap_field_digest, &obj_ref)
+                .expect_err("snap-field+json must be denied to personas");
+            assert!(
+                err.to_string().contains("unavailable in this persona's read scope"),
+                "unexpected error for {actor}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn outbox_delegated_task_and_consultation_digests_enforce_read_scope() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut st = store::Store::create(tmp.path(), |_| Ok(())).expect("create store");
+
+        let (op_d, res_d, brief_d, q_d, ans_d) = st
+            .transaction(|tx| {
+                seed_active_participation(tx, "w1", "alpha")?;
+                seed_active_participation(tx, "w1", "beta")?;
+                seed_active_participation(tx, "w2", "gamma")?;
+
+                let snap_d = store::put(tx, &json!({"snapshot": true}))?;
+                tx.execute(
+                    "INSERT INTO invocations VALUES('inv-1','w1','alpha','accepted',?1,?1,NULL,100,100)",
+                    params![snap_d],
+                )?;
+
+                let op_d = store::put(tx, &json!({"id": "op1", "tool": "workspace.write", "input": {"path": "a.txt"}}))?;
+                let res_d = store::put(tx, &json!({"ok": true, "internal_outbox_result": 1}))?;
+                tx.execute(
+                    "INSERT INTO outbox(id, invocation, ordinal, work, actor, operation, state, result)
+                     VALUES('ob-1', 'inv-1', 0, 'w1', 'alpha', ?1, 'completed', ?2)",
+                    params![op_d, res_d],
+                )?;
+
+                let brief_d = store::put(tx, &json!({"brief": "private workcell brief for w1"}))?;
+                tx.execute(
+                    "INSERT INTO delegated_tasks(
+                        task_id, work, actor, invocation, outbox_id, surface, status,
+                        brief_digest, result_digest, lease_token_hash, lease_expires_at,
+                        revision, created, updated
+                     ) VALUES('task-1', 'w1', 'alpha', 'inv-1', 'ob-1', 'claude', 'running', ?1, NULL, 'hash', 9999999999, 1, 100, 100)",
+                    params![brief_d],
+                )?;
+
+                let q_d = store::put(tx, &json!({"question": "Clarify approach for alpha"}))?;
+                let ans_d = store::put(tx, &json!({"reply": "Alpha private consultation reply"}))?;
+                tx.execute(
+                    "INSERT INTO delegated_consultations(
+                        consultation_id, task_id, work, target_actor, question_digest,
+                        question_event_seq, answer_digest, answer_invocation, status,
+                        created, answered_at, expires_at
+                     ) VALUES('cons-1', 'task-1', 'w1', 'alpha', ?1, NULL, ?2, 'inv-1', 'answered', 100, 101, 9999999999)",
+                    params![q_d, ans_d],
+                )?;
+
+                Ok((op_d, res_d, brief_d, q_d, ans_d))
+            })
+            .expect("seed internal objects");
+
+        // 1. outbox.operation & unshared outbox.result: same-actor allowed, cross-actor/cross-work denied.
+        for d in [&op_d, &res_d] {
+            let r = format!("object:{d}");
+            assert!(object(&st.db, Some("alpha"), d, &r).is_ok());
+            assert!(object(&st.db, Some("beta"), d, &r).is_err());
+            assert!(object(&st.db, Some("gamma"), d, &r).is_err());
+        }
+
+        // 2. delegated_tasks.brief_digest: same-actor and same-work peer allowed, cross-work denied.
+        let brief_ref = format!("object:{brief_d}");
+        assert!(object(&st.db, Some("alpha"), &brief_d, &brief_ref).is_ok());
+        assert!(object(&st.db, Some("beta"), &brief_d, &brief_ref).is_ok());
+        assert!(object(&st.db, Some("gamma"), &brief_d, &brief_ref).is_err());
+
+        // 3. delegated_consultations question_digest & answer_digest: target/task actor allowed,
+        //    other peers and cross-work actors denied.
+        for d in [&q_d, &ans_d] {
+            let r = format!("object:{d}");
+            assert!(object(&st.db, Some("alpha"), d, &r).is_ok());
+            assert!(object(&st.db, Some("beta"), d, &r).is_err());
+            assert!(object(&st.db, Some("gamma"), d, &r).is_err());
+        }
+    }
 }

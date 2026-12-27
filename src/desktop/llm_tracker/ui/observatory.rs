@@ -71,6 +71,11 @@ pub(super) fn show_observatory_tab(
         ui.add_space(8.0);
     }
 
+    // 1b. Compact Fabric Safety & Quota Strip (styled identically to `paint_compact_colab_status_strip`)
+    if paint_compact_fabric_safety_strip(ui, r, p) {
+        ui.add_space(8.0);
+    }
+
     // 2. SIGNATURE VISUAL #1: Radial Instrument Cluster (Token Observatory + Vernier 240° Cache Dial + Spend/Value Bridge)
     show_radial_instrument_cluster(ui, ctrl, r, has_workspace_context, has_audit_tab, p);
     ui.add_space(8.0);
@@ -132,9 +137,11 @@ fn show_quota_strip(
         paint_compact_colab_status_strip(ui, ctrl, r, p);
         return;
     }
-    let has_true_quota_alert = active_alerts
-        .iter()
-        .any(|a| !a.is_colab_disconnect && a.http_status != 502);
+    let has_true_quota_alert = active_alerts.iter().any(|a| {
+        !a.is_colab_disconnect
+            && a.http_status != 502
+            && !(a.is_cooldown && !a.is_quota_exhausted && !a.is_circuit_breaker)
+    });
     let strip_accent = if has_true_quota_alert {
         p.coral
     } else if has_active {
@@ -167,10 +174,20 @@ fn show_quota_strip(
             ui.set_width(ui.available_width());
             for alert in active_alerts {
                 let is_disconnect = alert.is_colab_disconnect || alert.http_status == 502;
-                let alert_tone = if is_disconnect { p.amber } else { p.coral };
+                let is_soft_cooldown =
+                    alert.is_cooldown && !alert.is_quota_exhausted && !alert.is_circuit_breaker;
+                let alert_tone = if is_disconnect || is_soft_cooldown {
+                    p.amber
+                } else {
+                    p.coral
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let alert_badge = if alert.is_daily_free_limit {
+                    let alert_badge = if alert.is_circuit_breaker {
+                        "CIRCUIT BREAKER OPEN".to_owned()
+                    } else if alert.is_cooldown {
+                        "SURFACE COOLDOWN".to_owned()
+                    } else if alert.is_daily_free_limit {
                         format!("DAILY FREE QUOTA HIT · HTTP {}", alert.http_status)
                     } else if alert.is_quota_exhausted {
                         if alert.http_status == 0 {
@@ -656,6 +673,564 @@ fn paint_compact_colab_status_strip(
         });
 }
 
+fn paint_compact_fabric_safety_strip(
+    ui: &mut Ui,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) -> bool {
+    use super::super::store::{fabric_surface_display_name, fmt_fabric_remaining};
+    use ai_personas::fabric::{PoolHealthState, PoolSurfaceKind, SurfaceSafetySnapshot};
+
+    let now = now_unix();
+    let is_breaker = |s: &SurfaceSafetySnapshot| -> bool {
+        s.circuit_breaker
+            .as_ref()
+            .is_some_and(|cb| cb.requires_manual_reset || cb.reset_at_unix > now)
+            || matches!(
+                &s.health,
+                PoolHealthState::CircuitOpen {
+                    reset_at_unix,
+                    requires_manual_reset,
+                    ..
+                } if *requires_manual_reset || *reset_at_unix > now
+            )
+    };
+    let is_degraded = |s: &SurfaceSafetySnapshot| -> bool {
+        is_breaker(s)
+            || match &s.health {
+                PoolHealthState::Cooldown { reset_at_unix, .. }
+                | PoolHealthState::Exhausted { reset_at_unix } => *reset_at_unix > now,
+                PoolHealthState::RateLimited { retry_after_unix } => *retry_after_unix > now,
+                PoolHealthState::Unauthenticated | PoolHealthState::Disconnected { .. } => true,
+                PoolHealthState::Healthy | PoolHealthState::CircuitOpen { .. } => false,
+            }
+    };
+
+    let mut visible: Vec<&SurfaceSafetySnapshot> = r
+        .fabric_surfaces
+        .iter()
+        .filter(|s| {
+            !s.explicitly_disabled
+                || is_degraded(s)
+                || s.active_inflight > 0
+                || s.used_last_day > 0
+        })
+        .collect();
+    let browser_pair = super::fmt_browser_tier_preset_pair(
+        r.browser_plan_tier.as_deref(),
+        r.browser_budget_preset.as_deref(),
+    );
+    let has_standalone_browser_budget = r.browser_budget.is_some()
+        && !visible
+            .iter()
+            .any(|s| s.surface == PoolSurfaceKind::GeminiWebTasks);
+    let has_route = r.fabric_routing_strategy.is_some();
+    let has_portfolio = r.subscription_portfolio.verified_monthly_usd > 0.0;
+    let has_delegated = r.delegated_tasks_total > 0;
+    if visible.is_empty()
+        && !has_route
+        && browser_pair.is_none()
+        && !has_standalone_browser_budget
+        && !has_portfolio
+        && !has_delegated
+    {
+        return false;
+    }
+    let surface_rank = |s: &SurfaceSafetySnapshot| -> u8 {
+        if is_breaker(s) {
+            0
+        } else if is_degraded(s) {
+            1
+        } else if s.active_inflight > 0 {
+            2
+        } else if s.used_last_hour > 0 || s.used_last_day > 0 {
+            3
+        } else {
+            4
+        }
+    };
+    visible.sort_by(|a, b| {
+        surface_rank(a)
+            .cmp(&surface_rank(b))
+            .then_with(|| a.surface_slug.cmp(&b.surface_slug))
+    });
+
+    let breaker_count = visible.iter().filter(|s| is_breaker(s)).count()
+        + usize::from(
+            has_standalone_browser_budget
+                && r.browser_budget
+                    .as_ref()
+                    .and_then(|b| b.breaker_until_unix)
+                    .is_some_and(|ts| ts > now),
+        );
+    let degraded_count = visible
+        .iter()
+        .filter(|s| !is_breaker(s) && is_degraded(s))
+        .count();
+
+    let strip_accent = if breaker_count > 0 {
+        p.coral
+    } else if degraded_count > 0 {
+        p.amber
+    } else {
+        p.teal
+    };
+    let bg = p
+        .panel
+        .lerp_to_gamma(strip_accent, if p.dark { 0.07 } else { 0.04 });
+
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(0.85_f32, p.border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+
+                let (dot_r, _) = ui.allocate_exact_size(vec2(7.0, 18.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_r.center(), 3.2, p.ink_on(strip_accent, bg));
+
+                ui.label(design::semibold("Fabric Safety", 11.5_f32).color(p.text));
+
+                if let Some(strat) = r.fabric_routing_strategy.as_deref() {
+                    let strat_lbl = super::fmt_routing_strategy_label(strat);
+                    let strat_norm = strat.trim().to_ascii_lowercase().replace('-', "_");
+                    let strat_tone = match strat_norm.as_str() {
+                        "zero_retention" | "zeroretention" | "private_only" | "confidential" => {
+                            p.purple
+                        }
+                        "max_value" | "maxvalue" => p.teal,
+                        _ => p.blue,
+                    };
+                    let strat_tip = match strat_norm.as_str() {
+                        "max_value" | "maxvalue" => {
+                            "Active Fabric routing strategy: Max Value — prioritizes included subscription capacity and zero-marginal-cost pools."
+                        }
+                        "zero_retention" | "zeroretention" | "private_only" | "confidential" => {
+                            "Active Fabric routing strategy: Zero-Retention — restricts routing to zero-retention APIs and self-hosted private compute."
+                        }
+                        _ => {
+                            "Active Fabric routing strategy from fabric.sqlite balancing cost, headroom, queue depth, and latency."
+                        }
+                    };
+                    badge(ui, &format!("Route: {strat_lbl}"), strat_tone, p)
+                        .on_hover_text(strat_tip);
+                }
+
+                if let Some(pair) = &browser_pair {
+                    let tier_is_paid = r.browser_plan_tier.as_deref().is_some_and(|t| {
+                        let l = t.to_ascii_lowercase();
+                        l.contains("ultra") || l.contains("pro") || l.contains("advanced")
+                    });
+                    let br_tone = if tier_is_paid { p.purple } else { p.teal };
+                    let br_ctx =
+                        super::fabric_tooltip_ctx(r, PoolSurfaceKind::GeminiWebTasks.surface_slug());
+                    badge(ui, &format!("Browser: {pair}"), br_tone, p)
+                        .on_hover_text(super::browser_profile_tooltip(&br_ctx, now));
+                }
+
+                for snap in &visible {
+                    let short = fabric_surface_display_name(snap.surface);
+                    let tip_ctx = super::fabric_tooltip_ctx(r, &snap.surface_slug);
+                    let tip = super::surface_safety_tooltip(snap, &tip_ctx, now);
+
+                    let active_cb = snap
+                        .circuit_breaker
+                        .as_ref()
+                        .filter(|cb| cb.requires_manual_reset || cb.reset_at_unix > now);
+
+                    let (pill_text, pill_tone) = if let Some(cb) = active_cb {
+                        let rem = (cb.reset_at_unix > now)
+                            .then(|| fmt_fabric_remaining(cb.reset_at_unix.saturating_sub(now)));
+                        let txt = match rem {
+                            Some(r) => format!("{short} · BREAKER · COOLDOWN {r}"),
+                            None => format!("{short} · BREAKER · RESET"),
+                        };
+                        (txt, p.coral)
+                    } else {
+                        match &snap.health {
+                            PoolHealthState::CircuitOpen {
+                                reset_at_unix,
+                                requires_manual_reset,
+                                ..
+                            } if *requires_manual_reset || *reset_at_unix > now => {
+                                let rem = (*reset_at_unix > now).then(|| {
+                                    fmt_fabric_remaining(reset_at_unix.saturating_sub(now))
+                                });
+                                let txt = match rem {
+                                    Some(r) => format!("{short} · BREAKER · COOLDOWN {r}"),
+                                    None => format!("{short} · BREAKER · RESET"),
+                                };
+                                (txt, p.coral)
+                            }
+                            PoolHealthState::Exhausted { reset_at_unix }
+                                if *reset_at_unix > now =>
+                            {
+                                let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                                (format!("{short} · EXHAUSTED · {r}"), p.coral)
+                            }
+                            PoolHealthState::Cooldown { reset_at_unix, .. }
+                                if *reset_at_unix > now =>
+                            {
+                                let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                                (format!("{short} · COOLDOWN {r}"), p.amber)
+                            }
+                            PoolHealthState::RateLimited { retry_after_unix }
+                                if *retry_after_unix > now =>
+                            {
+                                let r = fmt_fabric_remaining(retry_after_unix.saturating_sub(now));
+                                (format!("{short} · COOLDOWN {r}"), p.amber)
+                            }
+                            PoolHealthState::Unauthenticated => {
+                                (format!("{short} · UNAUTH"), p.coral)
+                            }
+                            PoolHealthState::Disconnected { .. } => {
+                                (format!("{short} · OFFLINE"), p.amber)
+                            }
+                            _ => match snap.surface {
+                                PoolSurfaceKind::GeminiWebTasks => {
+                                    let (h_used, h_cap, d_used, d_cap) =
+                                        super::browser_budget_counts(
+                                            Some(snap),
+                                            r.browser_budget.as_ref(),
+                                        );
+                                    let mut parts = vec![short.to_owned()];
+                                    if snap.active_inflight > 0 {
+                                        parts.push(format!(
+                                            "{}/{}",
+                                            snap.active_inflight,
+                                            snap.envelope.max_concurrent_inflight
+                                        ));
+                                    }
+                                    if h_cap > 0 {
+                                        parts.push(format!("{h_used}/{h_cap}h"));
+                                    } else if h_used > 0 {
+                                        parts.push(format!("{h_used}h"));
+                                    }
+                                    if d_cap > 0 {
+                                        parts.push(format!("{d_used}/{d_cap}d"));
+                                    } else if d_used > 0 {
+                                        parts.push(format!("{d_used}d"));
+                                    }
+                                    let at_cap = (h_cap > 0 && h_used >= h_cap)
+                                        || (d_cap > 0 && d_used >= d_cap);
+                                    let near_cap = (h_cap > 0
+                                        && h_used.saturating_mul(5) >= h_cap.saturating_mul(4))
+                                        || (d_cap > 0
+                                            && d_used.saturating_mul(5) >= d_cap.saturating_mul(4));
+                                    let mut tone = if at_cap
+                                        || near_cap
+                                        || (snap.active_inflight
+                                            >= snap.envelope.max_concurrent_inflight
+                                            && snap.envelope.max_concurrent_inflight > 0)
+                                    {
+                                        p.amber
+                                    } else if snap.active_inflight > 0
+                                        || h_used > 0
+                                        || d_used > 0
+                                    {
+                                        p.teal
+                                    } else {
+                                        p.muted
+                                    };
+                                    if let Some(h) = snap.headroom.filter(|v| v.is_finite()) {
+                                        let pct = (h.clamp(0.0, 1.0) * 100.0).round();
+                                        if pct < 20.0 {
+                                            tone = p.coral;
+                                        } else if pct < 50.0 && tone != p.coral {
+                                            tone = p.amber;
+                                        }
+                                    }
+                                    (parts.join(" · "), tone)
+                                }
+                                PoolSurfaceKind::ColabCu => {
+                                    let rem_opt = snap
+                                        .remaining_units
+                                        .filter(|v| v.is_finite())
+                                        .or_else(|| {
+                                            r.colab_summary
+                                                .live_balance_cu
+                                                .filter(|v| v.is_finite())
+                                        });
+                                    let inc_opt = snap
+                                        .total_units
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .or_else(|| {
+                                            r.colab_summary
+                                                .included_monthly_cu
+                                                .filter(|v| v.is_finite() && *v > 0.0)
+                                        })
+                                        .or_else(|| {
+                                            r.enrolled_subscriptions
+                                                .iter()
+                                                .find(|s| {
+                                                    s.enabled
+                                                        && s.surface == PoolSurfaceKind::ColabCu
+                                                })
+                                                .and_then(|s| s.included_units)
+                                        });
+                                    let is_free = r
+                                        .colab_summary
+                                        .plan_monthly_usd
+                                        .is_some_and(|m| m <= 0.0);
+                                    let mut parts = vec!["Colab CU".to_owned()];
+                                    if snap.active_inflight > 0 {
+                                        parts.push(format!(
+                                            "{}/{}",
+                                            snap.active_inflight,
+                                            snap.envelope.max_concurrent_inflight
+                                        ));
+                                    }
+                                    let tone = match (rem_opt, inc_opt) {
+                                        (Some(rem), Some(inc)) => {
+                                            parts.push(format!("{rem:.0}/{inc:.0} CU"));
+                                            colab_cu_balance_tone(rem, is_free, p)
+                                        }
+                                        (Some(rem), None) => {
+                                            parts.push(format!("{rem:.0} CU"));
+                                            colab_cu_balance_tone(rem, is_free, p)
+                                        }
+                                        (None, _) => {
+                                            if snap.active_inflight == 0 {
+                                                parts.push(format!(
+                                                    "{}/{}",
+                                                    snap.active_inflight,
+                                                    snap.envelope.max_concurrent_inflight
+                                                ));
+                                            }
+                                            if let Some(h) =
+                                                snap.headroom.filter(|v| v.is_finite())
+                                            {
+                                                let pct = (h.clamp(0.0, 1.0) * 100.0).round();
+                                                parts.push(format!("{pct:.0}%"));
+                                                if pct < 20.0 {
+                                                    p.coral
+                                                } else if pct < 50.0 {
+                                                    p.amber
+                                                } else {
+                                                    p.blue
+                                                }
+                                            } else if snap.active_inflight > 0 {
+                                                p.blue
+                                            } else {
+                                                p.muted
+                                            }
+                                        }
+                                    };
+                                    (parts.join(" · "), tone)
+                                }
+                                _ => {
+                                    let is_cli_or_codex = matches!(
+                                        snap.surface,
+                                        PoolSurfaceKind::Antigravity
+                                            | PoolSurfaceKind::GeminiCli
+                                            | PoolSurfaceKind::OpenCode
+                                            | PoolSurfaceKind::ClaudeSubscription
+                                            | PoolSurfaceKind::CodexAcp
+                                            | PoolSurfaceKind::ChatgptCodexResponses
+                                    );
+                                    let mut parts = vec![
+                                        short.to_owned(),
+                                        format!(
+                                            "{}/{}",
+                                            snap.active_inflight,
+                                            snap.envelope.max_concurrent_inflight
+                                        ),
+                                    ];
+                                    if let Some(rpm) = snap.envelope.max_requests_per_minute {
+                                        if snap.used_last_minute > 0
+                                            || !is_cli_or_codex
+                                            || (snap.envelope.max_requests_per_hour.is_none()
+                                                && snap.envelope.max_requests_per_day.is_none())
+                                        {
+                                            parts.push(format!(
+                                                "{}/{rpm} RPM",
+                                                snap.used_last_minute
+                                            ));
+                                        }
+                                    }
+                                    if let Some(rph) =
+                                        snap.envelope.max_requests_per_hour.filter(|&v| v > 0)
+                                    {
+                                        if snap.used_last_hour > 0 || is_cli_or_codex {
+                                            parts.push(format!("{}/{rph}h", snap.used_last_hour));
+                                        }
+                                    }
+                                    if let Some(rpd) = snap.envelope.max_requests_per_day {
+                                        if snap.used_last_day > 0 || is_cli_or_codex {
+                                            parts.push(format!("{}/{rpd}d", snap.used_last_day));
+                                        }
+                                    } else if snap.used_last_day > 0 && is_cli_or_codex {
+                                        parts.push(format!("{}d", snap.used_last_day));
+                                    }
+                                    let day_at_cap = snap
+                                        .envelope
+                                        .max_requests_per_day
+                                        .is_some_and(|rpd| rpd > 0 && snap.used_last_day >= rpd);
+                                    let day_near_cap = snap.envelope.max_requests_per_day.is_some_and(
+                                        |rpd| {
+                                            rpd > 0
+                                                && snap.used_last_day.saturating_mul(5)
+                                                    >= rpd.saturating_mul(4)
+                                        },
+                                    );
+                                    let hour_at_cap = snap
+                                        .envelope
+                                        .max_requests_per_hour
+                                        .is_some_and(|rph| rph > 0 && snap.used_last_hour >= rph);
+                                    let hour_near_cap = snap
+                                        .envelope
+                                        .max_requests_per_hour
+                                        .is_some_and(|rph| {
+                                            rph > 0
+                                                && snap.used_last_hour.saturating_mul(5)
+                                                    >= rph.saturating_mul(4)
+                                        });
+                                    let rpm_at_cap = snap
+                                        .envelope
+                                        .max_requests_per_minute
+                                        .is_some_and(|rpm| rpm > 0 && snap.used_last_minute >= rpm);
+                                    // Local ToS velocity caps on a healthy surface render in calm amber,
+                                    // reserving coral for genuine upstream exhaustion / breakers / <20% headroom.
+                                    let mut tone = if day_at_cap
+                                        || hour_at_cap
+                                        || rpm_at_cap
+                                        || day_near_cap
+                                        || hour_near_cap
+                                        || (snap.active_inflight
+                                            >= snap.envelope.max_concurrent_inflight
+                                            && snap.envelope.max_concurrent_inflight > 0)
+                                    {
+                                        p.amber
+                                    } else if snap.active_inflight > 0
+                                        || snap.used_last_hour > 0
+                                        || snap.used_last_day > 0
+                                        || snap.headroom.is_some()
+                                    {
+                                        p.teal
+                                    } else {
+                                        p.muted
+                                    };
+                                    if let Some(h) = snap.headroom.filter(|v| v.is_finite()) {
+                                        let pct = (h.clamp(0.0, 1.0) * 100.0).round();
+                                        parts.push(format!("{pct:.0}%"));
+                                        if pct < 20.0 {
+                                            tone = p.coral;
+                                        } else if pct < 50.0 && tone != p.coral {
+                                            tone = p.amber;
+                                        }
+                                    }
+                                    (parts.join(" · "), tone)
+                                }
+                            },
+                        }
+                    };
+
+                    badge(ui, &pill_text, pill_tone, p).on_hover_text(tip);
+                }
+
+                if has_standalone_browser_budget {
+                    if let Some(b) = r.browser_budget.as_ref() {
+                        let br_ctx = super::fabric_tooltip_ctx(
+                            r,
+                            PoolSurfaceKind::GeminiWebTasks.surface_slug(),
+                        );
+                        let br_tip = super::browser_profile_tooltip(&br_ctx, now);
+                        let (pill_text, pill_tone) =
+                            if let Some(br_ts) = b.breaker_until_unix.filter(|&ts| ts > now) {
+                                let rem = fmt_fabric_remaining(br_ts.saturating_sub(now));
+                                (format!("Gemini Browser · BREAKER · COOLDOWN {rem}"), p.coral)
+                            } else {
+                                let at_cap = (b.hourly_cap > 0 && b.hourly_used >= b.hourly_cap)
+                                    || (b.daily_cap > 0 && b.daily_used >= b.daily_cap);
+                                let near_cap = (b.hourly_cap > 0
+                                    && b.hourly_used.saturating_mul(5)
+                                        >= b.hourly_cap.saturating_mul(4))
+                                    || (b.daily_cap > 0
+                                        && b.daily_used.saturating_mul(5)
+                                            >= b.daily_cap.saturating_mul(4));
+                                let tone = if at_cap {
+                                    p.coral
+                                } else if near_cap {
+                                    p.amber
+                                } else if b.hourly_used > 0 || b.daily_used > 0 {
+                                    p.teal
+                                } else {
+                                    p.muted
+                                };
+                                (
+                                    format!(
+                                        "Gemini Browser · {}/{}h · {}/{}d",
+                                        b.hourly_used, b.hourly_cap, b.daily_used, b.daily_cap
+                                    ),
+                                    tone,
+                                )
+                            };
+                        badge(ui, &pill_text, pill_tone, p).on_hover_text(br_tip);
+                    }
+                }
+
+                if r.delegated_tasks_total > 0 {
+                    let wc_txt = if r.delegated_tasks_active > 0 {
+                        format!(
+                            "{} {} ({} active)",
+                            r.delegated_tasks_total,
+                            plural(r.delegated_tasks_total, "workcell", "workcells"),
+                            r.delegated_tasks_active,
+                        )
+                    } else {
+                        format!(
+                            "{} {}",
+                            r.delegated_tasks_total,
+                            plural(r.delegated_tasks_total, "workcell", "workcells"),
+                        )
+                    };
+                    let wc_tone = if r.delegated_tasks_active > 0 {
+                        p.teal
+                    } else {
+                        p.muted
+                    };
+                    badge(ui, &wc_txt, wc_tone, p);
+                }
+
+                let port = &r.subscription_portfolio;
+                if port.verified_monthly_usd > 0.0 {
+                    let mo_str = fmt_usd_short(port.verified_monthly_usd);
+                    let port_lbl = if let Some(mult) = port.portfolio_value_multiplier {
+                        format!(
+                            "Portfolio · {mult:.1}× ({}/{mo_str}/mo)",
+                            fmt_usd_short(port.portfolio_market_equiv_usd),
+                        )
+                    } else {
+                        format!("Portfolio · {mo_str}/mo")
+                    };
+                    let port_tone = match port.portfolio_value_multiplier {
+                        Some(m) if m >= 1.0 => p.purple,
+                        Some(_) => p.teal,
+                        None => p.muted,
+                    };
+                    let port_tip = format!(
+                        "Verified Subscription Portfolio ({} active {})\nVerified monthly list cost: {}/mo\nCommercial API market equivalent in scope: {}",
+                        port.active_subscription_surfaces,
+                        plural(
+                            port.active_subscription_surfaces as u64,
+                            "surface",
+                            "surfaces"
+                        ),
+                        fmt_usd(port.verified_monthly_usd),
+                        fmt_usd(port.portfolio_market_equiv_usd),
+                    );
+                    badge(ui, &port_lbl, port_tone, p).on_hover_text(port_tip);
+                }
+            });
+        });
+    true
+}
+
 // ───────────────────────────── SIGNATURE VISUAL #1: Radial Instrument Cluster ─────────────────────────────
 
 fn show_radial_instrument_cluster(
@@ -694,8 +1269,7 @@ fn show_radial_instrument_cluster(
         });
         let target_h = HERO_CARD_INNER_MIN_H.max(max_nat_h).ceil();
         if (target_h - stored_h).abs() > 1.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(row_h_id, target_h));
-            ui.ctx().request_repaint();
+            let _ = design::update_layout_height_bounded(ui.ctx(), row_h_id, target_h);
         }
     } else if avail >= 580.0 {
         let _ = paint_token_observatory_instrument(
@@ -722,8 +1296,7 @@ fn show_radial_instrument_cluster(
         });
         let target_h = HERO_CARD_INNER_MIN_H.max(max_nat_h).ceil();
         if (target_h - stored_h).abs() > 1.0 {
-            ui.ctx().data_mut(|d| d.insert_temp(row2_h_id, target_h));
-            ui.ctx().request_repaint();
+            let _ = design::update_layout_height_bounded(ui.ctx(), row2_h_id, target_h);
         }
     } else {
         let _ = paint_token_observatory_instrument(
@@ -1077,6 +1650,23 @@ fn paint_token_observatory_instrument(
                     ctrl.tab = TrackerTab::Calls;
                 }
             }
+            if t.local_acp_pacing > 0 {
+                let lbl = if compact_outcomes {
+                    format!("{} paced", compact_tokens(t.local_acp_pacing))
+                } else {
+                    format!("{} paced", fmt_int(t.local_acp_pacing))
+                };
+                let tip = format!(
+                    "{} locally paced ACP {} (concurrency or ToS velocity backoff; not an upstream failure) — click to inspect in Calls",
+                    fmt_int(t.local_acp_pacing),
+                    plural(t.local_acp_pacing, "call", "calls"),
+                );
+                if clickable_semantic_chip(ui, &lbl, p.muted, &tip, p) {
+                    ctrl.call_filter = CallFilter::All;
+                    ctrl.call_search.clear();
+                    ctrl.tab = TrackerTab::Calls;
+                }
+            }
             if t.uncertain_calls > 0 {
                 let lbl = if compact_outcomes {
                     format!("{} unc", compact_tokens(t.uncertain_calls))
@@ -1171,13 +1761,10 @@ fn paint_spend_value_bridge_instrument(
         && !has_deployed_cloud
         && colab.estimated_cu_burned > 0.005;
 
+    let port = &r.subscription_portfolio;
     let (pill_text, pill_tone, footer_text, footer_hover) = if let Some(sub) =
         r.subscription_roi.first()
     {
-        let m_str = sub
-            .value_multiplier
-            .map(|m| format!("{m:.1}× ON {}/MO", fmt_usd_short(sub.monthly_usd)))
-            .unwrap_or_else(|| "OAUTH PLAN".to_owned());
         let cloud_note = if has_deployed_cloud {
             format!(
                 " · Cloud {} ({} net cash)",
@@ -1187,13 +1774,53 @@ fn paint_spend_value_bridge_instrument(
         } else {
             String::new()
         };
-        let foot = format!(
-            "{} API value on {} ({}/mo){cloud_note}",
-            fmt_usd(sub.market_equiv_usd),
-            sub.account_display,
-            fmt_usd_short(sub.monthly_usd)
-        );
-        (m_str, p.purple, foot.clone(), foot)
+        let show_multi_portfolio =
+            r.subscription_roi.len() > 1 || port.verified_monthly_usd > sub.monthly_usd + 1e-6;
+        if show_multi_portfolio {
+            let mo_short = fmt_usd_short(port.verified_monthly_usd);
+            let m_str = port
+                .portfolio_value_multiplier
+                .map(|m| format!("{m:.1}× PORTFOLIO ({mo_short}/MO)"))
+                .unwrap_or_else(|| format!("PORTFOLIO {mo_short}/MO"));
+            let surfaces_n = port
+                .active_subscription_surfaces
+                .max(r.subscription_roi.len());
+            let foot = format!(
+                "{} API value across {surfaces_n} active {} ({mo_short}/mo){cloud_note}",
+                fmt_usd(port.portfolio_market_equiv_usd),
+                plural(surfaces_n as u64, "plan", "plans"),
+            );
+            let plan_breakdown: Vec<String> = r
+                .subscription_roi
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({}/mo · {} API value)",
+                        s.account_display,
+                        fmt_usd_short(s.monthly_usd),
+                        fmt_usd(s.market_equiv_usd),
+                    )
+                })
+                .collect();
+            let hover = if plan_breakdown.is_empty() {
+                foot.clone()
+            } else {
+                format!("{foot}\nVerified plans: {}", plan_breakdown.join(" · "))
+            };
+            (m_str, p.purple, foot, hover)
+        } else {
+            let m_str = sub
+                .value_multiplier
+                .map(|m| format!("{m:.1}× ON {}/MO", fmt_usd_short(sub.monthly_usd)))
+                .unwrap_or_else(|| "OAUTH PLAN".to_owned());
+            let foot = format!(
+                "{} API value on {} ({}/mo){cloud_note}",
+                fmt_usd(sub.market_equiv_usd),
+                sub.account_display,
+                fmt_usd_short(sub.monthly_usd)
+            );
+            (m_str, p.purple, foot.clone(), foot)
+        }
     } else if has_deployed_cloud {
         let net_txt = format!("CLOUD NET {}", fmt_usd(cs.total_net_cash_usd));
         let foot = format!(
@@ -1306,6 +1933,19 @@ fn paint_spend_value_bridge_instrument(
             }
         };
         (pill, p.blue, foot, hover)
+    } else if port.verified_monthly_usd > 0.0 {
+        let mo_short = fmt_usd_short(port.verified_monthly_usd);
+        let pill = port
+            .portfolio_value_multiplier
+            .map(|m| format!("{m:.1}× PORTFOLIO ({mo_short}/MO)"))
+            .unwrap_or_else(|| format!("PORTFOLIO {mo_short}/MO"));
+        let surfaces_n = port.active_subscription_surfaces.max(1);
+        let foot = format!(
+            "{} API value across {surfaces_n} active {} ({mo_short}/mo verified)",
+            fmt_usd(port.portfolio_market_equiv_usd),
+            plural(surfaces_n as u64, "plan", "plans"),
+        );
+        (pill, p.purple, foot.clone(), foot)
     } else {
         let saved = t.saved_vs_market_usd();
         let verified_plans: Vec<String> = r
@@ -1594,8 +2234,19 @@ fn show_billing_mix_compact_card(
         });
         ui.add_space(8.0);
         if r.by_billing.is_empty() {
-            ui.label(RichText::new("No calls recorded yet.").color(p.muted));
-            return;
+            if r.subscription_portfolio.verified_monthly_usd > 0.0
+                || r.subscription_portfolio.active_subscription_surfaces > 0
+            {
+                ui.label(
+                    RichText::new("No direct API calls recorded yet.")
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0);
+            } else {
+                ui.label(RichText::new("No calls recorded yet.").color(p.muted));
+                return;
+            }
         }
         for (&mode, bucket) in &r.by_billing {
             let tone = billing_color(mode, p);
@@ -1715,16 +2366,58 @@ fn show_billing_mix_compact_card(
                 .color(p.ink_on(p.teal, p.panel)),
             );
         }
+        let port = &r.subscription_portfolio;
         if let Some(sub) = r.subscription_roi.first() {
-            let m_txt = sub
-                .value_multiplier
-                .map(|m| format!("{m:.1}× market value"))
-                .unwrap_or_else(|| "active".to_owned());
+            let show_multi_portfolio =
+                r.subscription_roi.len() > 1 || port.verified_monthly_usd > sub.monthly_usd + 1e-6;
+            if show_multi_portfolio {
+                let m_txt = port
+                    .portfolio_value_multiplier
+                    .map(|m| format!("{m:.1}× portfolio value"))
+                    .unwrap_or_else(|| "active".to_owned());
+                let surfaces_n = port
+                    .active_subscription_surfaces
+                    .max(r.subscription_roi.len());
+                ui.label(
+                    RichText::new(format!(
+                        "Subscription portfolio ({surfaces_n} active {} · {}/mo verified): {} API equiv. · {m_txt}",
+                        plural(surfaces_n as u64, "surface", "surfaces"),
+                        fmt_usd_short(port.verified_monthly_usd),
+                        fmt_usd(port.portfolio_market_equiv_usd),
+                    ))
+                    .size(11.0)
+                    .color(p.ink_on(p.purple, p.panel)),
+                );
+            } else {
+                let m_txt = sub
+                    .value_multiplier
+                    .map(|m| format!("{m:.1}× market value"))
+                    .unwrap_or_else(|| "active".to_owned());
+                ui.label(
+                    RichText::new(format!(
+                        "Paid OAuth plan: {} ({}/mo) · {m_txt}",
+                        sub.plan_label,
+                        fmt_usd_short(sub.monthly_usd)
+                    ))
+                    .size(11.0)
+                    .color(p.ink_on(p.purple, p.panel)),
+                );
+            }
+        } else if port.verified_monthly_usd > 0.0 {
+            let m_txt = port
+                .portfolio_value_multiplier
+                .map(|m| format!(" · {m:.1}× portfolio value"))
+                .unwrap_or_default();
             ui.label(
                 RichText::new(format!(
-                    "Paid OAuth plan: {} ({}/mo) · {m_txt}",
-                    sub.plan_label,
-                    fmt_usd_short(sub.monthly_usd)
+                    "Subscription portfolio ({} active {} · {}/mo verified){m_txt}",
+                    port.active_subscription_surfaces,
+                    plural(
+                        port.active_subscription_surfaces as u64,
+                        "surface",
+                        "surfaces"
+                    ),
+                    fmt_usd_short(port.verified_monthly_usd),
                 ))
                 .size(11.0)
                 .color(p.ink_on(p.purple, p.panel)),

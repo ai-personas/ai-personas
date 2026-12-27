@@ -12,15 +12,30 @@
   const MAX_ACP_TURNS = 8;
   const STREAM_INTERVAL_MS = 250;
   const TURN_SETTLE_MS = 2400;
-  const TURN_TIMEOUT_MS = 180000;
+  const TURN_IDLE_STALL_MS = 120000;
+  const TURN_MAX_TOTAL_MS = 600000;
+  const TURN_ACTIVE_EXTENSION_MS = 180000;
+  const TURN_HARD_CAP_MS = 1200000;
+  const STREAM_KEEPALIVE_INTERVAL_MS = 45000;
+  const SUBSTANTIAL_FALLBACK_MIN_CHARS = 1200;
   const SEND_POLL_TIMEOUT_MS = 4000;
   const LAUNCH_HASH_MAX_AGE_MS = 5 * 60 * 1000;
-  const UNUSUAL_TRAFFIC_COOLDOWN_SECS = 900;
+  const UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS = 21600; // 6 hours
+  const UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS = 86400; // 24 hours
   const UNUSUAL_TRAFFIC_HUD_MESSAGE =
-    "PAUSED: Google unusual traffic / verification detected — automated browser dispatch halted";
-  const UNUSUAL_TRAFFIC_URL_RE = /\/sorry\b|recaptcha|challenge\/recaptcha/i;
+    "PAUSED: Google ToS / account-safety / unusual traffic check detected — automated browser dispatch halted";
+  const UNUSUAL_TRAFFIC_URL_RE =
+    /\/sorry\b|recaptcha|challenge\/recaptcha|g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:challenge|disabled|locked|suspended|signin|servicelogin|interactivelogin|accountchooser|logout|signout|verify|recovery|rejected|denied|v3\/signin))/i;
+  const SEVERE_ACCOUNT_URL_RE =
+    /g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:disabled|locked|suspended|challenge|verify|rejected|denied))/i;
+  const SEVERE_ACCOUNT_SAFETY_TEXT_RE =
+    /account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|your\s+(?:google\s+)?account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|access\s+(?:to\s+gemini\s+)?(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted)|you(?:'ve| have)\s+been\s+signed\s+out|signed\s+out\s+of\s+your\s+(?:google\s+)?account|sign\s+in\s+to\s+continue|please\s+sign\s+in\s+again|session\s+(?:has\s+)?expired|verify\s+your\s+identity|verify\s+your\s+account|verify\s+it(?:'s| is)\s+you|confirm\s+it(?:'s| is)\s+you|identity\s+verification|automated\s+(?:queries|requests|traffic|access|activity)|suspicious\s+activity|policy\s+violation|violat(?:ed|ing)\s+(?:our\s+|google(?:'s)?\s+)?(?:terms|policies|policy)|prohibited\s+use/i;
   const UNUSUAL_TRAFFIC_TEXT_RE =
-    /our systems have detected unusual traffic|unusual traffic from your computer|verify you(?:'re| are) human|too many requests|you(?:'ve| have) reached your (?:daily |hourly |message )?limit|rate limit exceeded/i;
+    /our\s+systems\s+have\s+detected\s+unusual\s+traffic|unusual\s+traffic\s+from\s+your\s+computer|unusual\s+traffic|verify\s+you(?:'re| are)\s+human|verify\s+your\s+identity|verify\s+your\s+account|verify\s+it(?:'s| is)\s+you|confirm\s+it(?:'s| is)\s+you|identity\s+verification|you(?:'ve| have)\s+been\s+signed\s+out|signed\s+out\s+of\s+your\s+(?:google\s+)?account|sign\s+in\s+to\s+continue|please\s+sign\s+in\s+again|session\s+(?:has\s+)?expired|account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|your\s+(?:google\s+)?account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|access\s+(?:to\s+gemini\s+)?(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted)|automated\s+(?:queries|requests|traffic|access|activity)|suspicious\s+activity|too\s+many\s+requests|you(?:'ve| have)\s+reached\s+your\s+(?:daily\s+|hourly\s+|message\s+|usage\s+)?limit|rate\s+limit(?:\s+exceeded)?|quota\s+(?:exceeded|limit|reached)|usage\s+limit(?:\s+reached)?|policy\s+violation|violat(?:ed|ing)\s+(?:our\s+|google(?:'s)?\s+)?(?:terms|policies|policy)|acceptable\s+use\s+policy|terms\s+of\s+service|updated\s+(?:our\s+)?(?:terms|policies)|privacy\s+policy\s+update/i;
+  const SECURITY_OR_TOS_DIALOG_RE =
+    /\b(?:terms(?:\s+of\s+service|\s+and\s+conditions)?|tos|privacy|policy|policies|consent|cookie(?:s)?|agree|verify|verification|captcha|recaptcha|unusual\s+(?:traffic|activity)|suspicious|sign\s*in|signed\s*out|log\s*in|account|suspended|disabled|locked|restricted|flagged|quota|limit|billing|upgrade|subscribe|subscription|payment)\b/i;
+  const CANCEL_GENERATION_DIALOG_RE = /cancel\s+response\s+generation\??/i;
+  const YES_CANCEL_BTN_RE = /^yes,?\s*cancel$/i;
   const UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR =
     "pre, code, user-query, #ap-browser-acp-hud, #ap-gemini-acp-hud, #ap-cdp-acp-hud";
   const UNUSUAL_TRAFFIC_INTERSTITIAL_SELECTOR = [
@@ -52,6 +67,7 @@
 
   const ALLOWLISTED_ACP_TOOLS = new Set([
     "personas_claim_delegated_task",
+    "personas_claim_task",
     "personas_consult_persona",
     "personas_poll_consultation",
     "personas_report_progress",
@@ -60,6 +76,15 @@
     "personas_workspace_search",
     "personas_workspace_read",
   ]);
+
+  const SIDEBAR_EXCLUDE_SELECTOR =
+    "bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']";
+  const ISOLATED_SESSION_BOUNDARY =
+    "[NEW ISOLATED WORKCELL SESSION — IGNORE ALL PRIOR CONVERSATION TURNS ABOVE]";
+  const CLAIMED_RESUME_STORAGE_KEY = "__ap_claimed_resume";
+  const FRESH_NAV_GUARD_STORAGE_KEY = "__ap_fresh_nav_guard";
+  const CLAIMED_RESUME_MAX_AGE_MS = 60 * 1000;
+  const FRESH_NAV_GUARD_MAX_AGE_MS = 20 * 1000;
 
   const expandedThoughtNodes = new WeakSet();
 
@@ -72,16 +97,95 @@
     phase: "standby",
     modelId: null,
     modelName: null,
+    detectedPlan: null,
     streamBytes: 0,
     toolCallsCount: 0,
     mcpCalls: 0,
     runningTask: false,
     cancelled: false,
     cancelReason: null,
+    timedOut: false,
     unusualTrafficTriggered: false,
     hudDeferred: false,
     logs: [],
   };
+
+  function getEffectiveTurnIdleStallMs() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.turnIdleStallMs) > 0) {
+      return Number(hooks.turnIdleStallMs);
+    }
+    if (hooks && Number(hooks.turnTimeoutMs) > 0) {
+      return Number(hooks.turnTimeoutMs);
+    }
+    return TURN_IDLE_STALL_MS;
+  }
+
+  function getEffectiveTurnMaxTotalMs() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.turnMaxTotalMs) > 0) {
+      return Number(hooks.turnMaxTotalMs);
+    }
+    if (hooks && !(Number(hooks.turnIdleStallMs) > 0) && Number(hooks.turnTimeoutMs) > 0) {
+      return Number(hooks.turnTimeoutMs);
+    }
+    return TURN_MAX_TOTAL_MS;
+  }
+
+  function getEffectiveTurnHardCapMs(baseMaxTotalMs) {
+    const base = Number(baseMaxTotalMs) > 0 ? Number(baseMaxTotalMs) : getEffectiveTurnMaxTotalMs();
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.turnHardCapMs) > 0) {
+      return Math.max(base, Number(hooks.turnHardCapMs));
+    }
+    if (hooks && (Number(hooks.turnMaxTotalMs) > 0 || Number(hooks.turnTimeoutMs) > 0)) {
+      return base;
+    }
+    return Math.max(base, TURN_HARD_CAP_MS);
+  }
+
+  function getEffectiveTurnActiveExtensionMs() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.turnActiveExtensionMs) > 0) {
+      return Number(hooks.turnActiveExtensionMs);
+    }
+    return TURN_ACTIVE_EXTENSION_MS;
+  }
+
+  function getEffectiveStreamKeepaliveIntervalMs() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.streamKeepaliveIntervalMs) > 0) {
+      return Number(hooks.streamKeepaliveIntervalMs);
+    }
+    return STREAM_KEEPALIVE_INTERVAL_MS;
+  }
+
+  function getEffectiveSubstantialFallbackMinChars() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.substantialFallbackMinChars) > 0) {
+      return Number(hooks.substantialFallbackMinChars);
+    }
+    return SUBSTANTIAL_FALLBACK_MIN_CHARS;
+  }
+
+  function getEffectiveTurnSettleMs(isMultiStepMode) {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Number(hooks.turnSettleMs) > 0) {
+      return Number(hooks.turnSettleMs);
+    }
+    return isMultiStepMode ? Math.max(TURN_SETTLE_MS, 7000) : TURN_SETTLE_MS;
+  }
+
+  function getEffectiveStreamIntervalMs() {
+    if (
+      typeof globalThis !== "undefined" &&
+      globalThis.__AP_TEST_HOOKS__ &&
+      Number(globalThis.__AP_TEST_HOOKS__.streamIntervalMs) > 0
+    ) {
+      return Number(globalThis.__AP_TEST_HOOKS__.streamIntervalMs);
+    }
+    return STREAM_INTERVAL_MS;
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -172,7 +276,75 @@
       window.sessionStorage.removeItem("__ap_launch_hash");
       window.sessionStorage.removeItem("__ap_launch_bootstrap");
       window.sessionStorage.removeItem("__ap_launch_ts");
+      window.sessionStorage.removeItem(CLAIMED_RESUME_STORAGE_KEY);
+      window.sessionStorage.removeItem(FRESH_NAV_GUARD_STORAGE_KEY);
     } catch (_) {}
+  }
+
+  function saveClaimedResumeForReload(taskId, claimData, meta = {}) {
+    if (!taskId) return;
+    try {
+      const completedTask = window.sessionStorage.getItem("__ap_completed_task") || "";
+      if (completedTask === String(taskId)) {
+        window.sessionStorage.removeItem("__ap_completed_task");
+      }
+      const bootstrap = {
+        taskId: String(taskId),
+        mode: meta.mode || runtimeState.mode || "task",
+        surface: meta.surface || runtimeState.surface || "gemini_web_tasks",
+        port: normalizePort(meta.port) || runtimeState.port || null,
+        model: meta.model || runtimeState.model || null,
+        capturedAt: Date.now(),
+      };
+      window.sessionStorage.setItem("__ap_launch_bootstrap", JSON.stringify(bootstrap));
+      window.sessionStorage.setItem("__ap_launch_ts", String(Date.now()));
+      if (claimData && typeof claimData === "object") {
+        window.sessionStorage.setItem(
+          CLAIMED_RESUME_STORAGE_KEY,
+          JSON.stringify({ taskId: String(taskId), claim: claimData, ts: Date.now() })
+        );
+      }
+      window.sessionStorage.setItem(
+        FRESH_NAV_GUARD_STORAGE_KEY,
+        JSON.stringify({ taskId: String(taskId), ts: Date.now() })
+      );
+    } catch (_) {}
+  }
+
+  function consumeClaimedResume(taskId) {
+    if (!taskId) return null;
+    try {
+      const raw = window.sessionStorage.getItem(CLAIMED_RESUME_STORAGE_KEY);
+      if (!raw) return null;
+      window.sessionStorage.removeItem(CLAIMED_RESUME_STORAGE_KEY);
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        parsed.taskId === String(taskId) &&
+        parsed.claim &&
+        (!parsed.ts || Date.now() - Number(parsed.ts) <= CLAIMED_RESUME_MAX_AGE_MS)
+      ) {
+        return parsed.claim;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function hasRecentFreshNavGuard(taskId) {
+    if (!taskId) return false;
+    try {
+      const raw = window.sessionStorage.getItem(FRESH_NAV_GUARD_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return Boolean(
+        parsed &&
+          parsed.taskId === String(taskId) &&
+          parsed.ts &&
+          Date.now() - Number(parsed.ts) <= FRESH_NAV_GUARD_MAX_AGE_MS
+      );
+    } catch (_) {
+      return false;
+    }
   }
 
   function mergeLaunchSources(...sources) {
@@ -344,12 +516,50 @@
     }
   }
 
+  function classifyTextSafetySeverity(text) {
+    if (SEVERE_ACCOUNT_SAFETY_TEXT_RE.test(String(text || ""))) {
+      return {
+        severity: "severe",
+        cooldownSecs: UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS,
+      };
+    }
+    return {
+      severity: "standard",
+      cooldownSecs: UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS,
+    };
+  }
+
+  function isSorryCaptchaOrSignInPage() {
+    const href = String(window.location.href || "");
+    if (UNUSUAL_TRAFFIC_URL_RE.test(href)) {
+      return true;
+    }
+    try {
+      const iframes = document.querySelectorAll(
+        'iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]'
+      );
+      for (let i = 0; i < iframes.length; i++) {
+        const frame = iframes[i];
+        if (frame.closest(UNUSUAL_TRAFFIC_EXCLUDED_SELECTOR)) continue;
+        if (isVisible(frame, { requireInViewport: false })) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function detectUnusualTrafficOrRateLimit(opts = {}) {
     const href = String(window.location.href || "");
     if (UNUSUAL_TRAFFIC_URL_RE.test(href)) {
+      const isSevere = SEVERE_ACCOUNT_URL_RE.test(href);
       return {
         triggered: true,
-        reason: `Google unusual traffic / verification URL detected (${href})`,
+        severity: isSevere ? "severe" : "standard",
+        cooldownSecs: isSevere
+          ? UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS
+          : UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS,
+        reason: `Google account-safety / verification URL detected (${href})`,
       };
     }
 
@@ -366,6 +576,8 @@
         if (isVisible(frame, { requireInViewport: false })) {
           return {
             triggered: true,
+            severity: "standard",
+            cooldownSecs: UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS,
             reason: "Google reCAPTCHA verification challenge detected",
           };
         }
@@ -392,9 +604,12 @@
         if (!txt) continue;
         const match = txt.match(UNUSUAL_TRAFFIC_TEXT_RE);
         if (match) {
+          const { severity, cooldownSecs } = classifyTextSafetySeverity(txt);
           return {
             triggered: true,
-            reason: `Google unusual traffic / rate limit detected: "${match[0]}"`,
+            severity,
+            cooldownSecs,
+            reason: `Google ToS / account-safety / rate-limit notice detected (${severity}): "${match[0]}"`,
           };
         }
       }
@@ -407,9 +622,12 @@
         if (bodyText) {
           const match = bodyText.match(UNUSUAL_TRAFFIC_TEXT_RE);
           if (match) {
+            const { severity, cooldownSecs } = classifyTextSafetySeverity(bodyText);
             return {
               triggered: true,
-              reason: `Google unusual traffic / verification interstitial detected: "${match[0]}"`,
+              severity,
+              cooldownSecs,
+              reason: `Google ToS / account-safety / verification interstitial detected (${severity}): "${match[0]}"`,
             };
           }
         }
@@ -420,10 +638,23 @@
   }
 
   async function handleUnusualTrafficAbort(taskId, detection) {
+    const severity =
+      detection && detection.severity === "severe" ? "severe" : "standard";
+    const cooldownSecs =
+      Number(detection && detection.cooldownSecs) > 0
+        ? Math.floor(Number(detection.cooldownSecs))
+        : severity === "severe"
+        ? UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS
+        : UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS;
     const reason =
       (detection && detection.reason) ||
       "Google unusual traffic / verification detected";
-    clickStopButton();
+
+    // Only attempt to stop generation on normal Gemini pages — NEVER click UI on /sorry, CAPTCHA, or sign-in pages
+    if (!isSorryCaptchaOrSignInPage()) {
+      await stopGenerationAndConfirm({ waitForModalMs: 1200 });
+    }
+
     const alreadyTriggered = runtimeState.unusualTrafficTriggered;
     runtimeState.unusualTrafficTriggered = true;
     runtimeState.cancelled = true;
@@ -432,7 +663,7 @@
     runtimeState.phase = "paused_cooldown";
     ensureHud();
     hudLog(UNUSUAL_TRAFFIC_HUD_MESSAGE);
-    hudLog(`Detail: ${reason}`);
+    hudLog(`Detail (${severity}, ${cooldownSecs}s): ${reason}`);
     updateHud();
     clearSessionBootstrap(taskId || runtimeState.taskId);
 
@@ -441,7 +672,8 @@
         type: "AP_UNUSUAL_TRAFFIC",
         taskId: taskId || runtimeState.taskId || null,
         port: runtimeState.port,
-        cooldownSecs: UNUSUAL_TRAFFIC_COOLDOWN_SECS,
+        cooldownSecs,
+        severity,
         reason,
       });
     }
@@ -603,32 +835,759 @@
     return /^notebook(?:lm)?\.google\.com$/i.test(window.location.hostname || "");
   }
 
-  // ── Gemini DOM Model Detection ──
+  function normalizeGeminiBrandText(input) {
+    if (input == null) return "";
+    let raw = "";
+    if (typeof input === "string") {
+      raw = input;
+    } else if (input instanceof Element) {
+      try {
+        const clone = input.cloneNode(true);
+        const noise = clone.querySelectorAll(
+          'mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, svg, [aria-hidden="true"]'
+        );
+        for (let i = 0; i < noise.length; i++) {
+          noise[i].remove();
+        }
+        const parts = [];
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === 3) {
+            const txt = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
+            if (txt) parts.push(txt);
+            return;
+          }
+          const children = node.childNodes || [];
+          for (let i = 0; i < children.length; i++) {
+            walk(children[i]);
+          }
+        };
+        walk(clone);
+        raw = parts.join(" ");
+      } catch (_) {
+        raw = String(input.innerText || input.textContent || "");
+      }
+    } else {
+      raw = String(input);
+    }
+    let s = stripTrailingBadges(raw);
+    s = s
+      .replace(
+        /\b(gemini)(?=(?:carbon|neon|helium|hydrogen|ultra|pro|advanced|flash|thinking|fast|nano|lite)\b|\d+(?:\.\d+)?(?:\b|(?=(?:carbon|neon|helium|hydrogen|ultra|pro|advanced|flash|thinking|fast|nano|lite)\b)))/gi,
+        "$1 "
+      )
+      .replace(
+        /\b(gemini\s+\d+(?:\.\d+)?)(?=(?:carbon|neon|helium|hydrogen|ultra|pro|advanced|flash|thinking|fast|nano|lite)\b)/gi,
+        "$1 "
+      );
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  function getElementAllLabelText(el) {
+    if (!el || !(el instanceof Element)) return "";
+    const candidates = [
+      normalizeGeminiBrandText(el),
+      normalizeGeminiBrandText(el.getAttribute("aria-label") || ""),
+      normalizeGeminiBrandText(el.getAttribute("title") || ""),
+      normalizeGeminiBrandText(el.getAttribute("mattooltip") || ""),
+    ];
+    const out = [];
+    const seen = new Set();
+    for (const part of candidates) {
+      if (!part) continue;
+      const key = part.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(part);
+    }
+    return out.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  // ── Gemini DOM Model & Read-Only Plan Tier Detection ──
+
+  const GEMINI_FRONTIER_ULTRA_RE =
+    /\bgemini(?:\s+\d+(?:\.\d+)?)?\s+(?:carbon|neon|hydrogen)\b/i;
 
   const MODEL_EXCLUDE_RE =
     /(?:upgrade|try |subscribe|sign in|log in|gemini advanced|get pro|get ultra|new chat|settings|help|activity|gem\b|feedback|share|send|more options|menu|account|notification)/i;
 
-  function detectGeminiModel() {
+  const PLAN_UPSELL_EXCLUDE_RE =
+    /\b(?:upgrade(?:\s+to)?|try\s+(?:gemini|google|ai|pro|ultra|advanced|for\s+free)|get\s+(?:gemini|google|ai|pro|ultra|advanced)|subscribe|subscription|free\s+trial|start\s+trial|unlock|switch\s+to|see\s+plans|compare\s+plans|view\s+plans|billing|buy\s+now|pricing|go\s+pro|go\s+ultra)\b/i;
+
+  const PLAN_UPSELL_HREF_RE =
+    /(?:one\.google\.com|\/(?:upgrade|subscriptions?|pricing|plans?|explore-plan|ai-plans?|gemini-advanced)\b|[?&](?:plan|upgrade|subscribe|utm_[^=]*=[^&]*(?:upgrade|upsell|promo)))/i;
+
+  const PLAN_UPSELL_LINK_SELECTOR = [
+    'a[href*="one.google.com" i]',
+    'a[href*="upgrade" i]',
+    'a[href*="gemini-advanced" i]',
+    'a[href*="ai-plans" i]',
+    'a[href*="explore-plan" i]',
+    'a[href*="subscriptions" i]',
+    'a[href*="pricing" i]',
+  ].join(", ");
+
+  // Excludes conversation/response prose, editable prompt bodies, chat history, HUD, and dialogs,
+  // while permitting composer/top-bar chrome (input-area-v2, input-container, chat-window-content)
+  // to be inspected passively for upsell CTAs, model pickers, and paid mode selector chips.
+  const PLAN_NON_CHROME_EXCLUDE_SELECTOR = [
+    "model-response",
+    "user-query",
+    "message-content",
+    "response-container",
+    "model-thoughts",
+    "chat-message",
+    ".conversation-turn",
+    ".conversation-container",
+    ".markdown",
+    ".model-response-text",
+    ".response-content",
+    ".user-query-container",
+    ".query-text",
+    '[data-test-id*="model-response" i]',
+    '[data-test-id*="user-query" i]',
+    "[data-message-author-role]",
+    "pre",
+    "code",
+    "immersive-panel",
+    "deep-research-immersive-panel",
+    "artifact-container",
+    "labs-tailwind-doc-viewer",
+    "rich-textarea",
+    ".ql-editor",
+    '[contenteditable="true"]',
+    "textarea",
+    "conversations-list",
+    ".conversation-items-container",
+    '[data-test-id*="conversation" i]',
+    "#ap-gemini-acp-hud",
+    "#ap-browser-acp-hud",
+    "#ap-cdp-acp-hud",
+    "mat-dialog-container",
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="alert"]',
+    "snack-bar-container",
+    ".mat-mdc-snack-bar-container",
+  ].join(", ");
+
+  const PLAN_CONTENT_EXCLUDE_SELECTOR = [
+    PLAN_NON_CHROME_EXCLUDE_SELECTOR,
+    "input-area-v2",
+    "input-container",
+  ].join(", ");
+
+  const PLAN_MODEL_SWITCHER_SELECTOR = [
+    'button[aria-label*="model" i]',
+    '[data-test-id*="model-selector" i]',
+    '[data-test-id*="model-picker" i]',
+    '[data-test-id*="bard-mode" i]',
+    "bard-mode-switcher",
+    "model-picker",
+  ].join(", ");
+
+  const PLAN_BADGE_SELECTORS = [
+    "bard-logo",
+    "pillbox",
+    "upgrade-button",
+    "subscription-badge",
+    '[data-test-id*="bard-logo" i]',
+    '[data-test-id*="logo" i]',
+    '[data-test-id*="plan" i]',
+    '[data-test-id*="tier" i]',
+    '[data-test-id*="badge" i]',
+    '[data-test-id*="pill" i]',
+    '[data-test-id*="subscription" i]',
+    '[data-test-id*="membership" i]',
+    '[data-test-id*="gemini-advanced" i]',
+    '[data-test-id*="ultra" i]',
+    '[data-test-id*="pro-badge" i]',
+    '[data-test-id*="upgrade" i]',
+    '[data-test-id*="upsell" i]',
+    '[class*="plan-badge" i]',
+    '[class*="tier-badge" i]',
+    '[class*="plan-pill" i]',
+    '[class*="subscription" i]',
+    '[class*="bard-logo" i]',
+    '[class*="logo-pill" i]',
+    '[class*="pillbox" i]',
+    '[class*="badge" i]',
+    '[class*="pill" i]',
+    '[class*="logo" i]',
+    '[class*="upgrade" i]',
+    '[class*="upsell" i]',
+    "header a",
+    "header button",
+    "header span",
+    "header div",
+    'header [role="button"]',
+    "top-bar-actions a",
+    "top-bar-actions button",
+    "top-bar-actions span",
+    "top-bar-actions div",
+    'top-bar-actions [role="button"]',
+    '[role="banner"] a',
+    '[role="banner"] button',
+    '[role="banner"] span',
+    '[role="banner"] div',
+    '[role="banner"] [role="button"]',
+    "bard-sidenav a",
+    "bard-sidenav button",
+    "nav a",
+    "nav button",
+    'a[href*="one.google.com" i]',
+    'a[href*="upgrade" i]',
+    'a[href*="gemini-advanced" i]',
+    'a[href*="ai-plans" i]',
+    'a[href*="explore-plan" i]',
+    'a[href*="subscriptions" i]',
+  ];
+
+  const PLAN_BADGE_PRIORITY = {
+    ultra: 3,
+    pro: 2,
+    advanced: 1,
+  };
+
+  const PLAN_MODEL_VERSION_RE = /\b\d+\.\d+\b/;
+  const PLAN_MODEL_VARIANT_RE = /\b(?:flash|thinking|fast|experimental|reasoning|nano|lite)\b/i;
+  const PLAN_ACCOUNT_CHROME_RE = /(?:google\s+account|sign\s+out|switch\s+account|profile\s+picture)/i;
+
+  function normalizePlanTier(raw) {
+    if (raw == null) return null;
+    const s = String(raw)
+      .trim()
+      .toLowerCase()
+      .replace(/[_-]+/g, " ")
+      .replace(/\s+/g, " ");
+    if (!s) return null;
+    if (/\bultra\b/.test(s) || GEMINI_FRONTIER_ULTRA_RE.test(s)) return "ultra";
+    if (/\bpro\b/.test(s)) return "pro";
+    if (/\badvanced\b/.test(s) || /\bai\s+premium\b/.test(s)) return "advanced";
+    if (/\b(?:standard|free|basic)\b/.test(s)) return "standard";
+    return null;
+  }
+
+  function isGenericGeminiModelName(name) {
+    const s = String(name || "").replace(/\s+/g, " ").trim();
+    if (!s) return true;
+    return /^(?:gemini(?:\s*[·•:\-|]\s*(?:chat|task|agent|notebook|app|web))?)$/i.test(s);
+  }
+
+  function planTierRank(tier) {
+    const norm = normalizePlanTier(tier);
+    if (norm === "ultra") return 3;
+    if (norm === "pro" || norm === "advanced") return 2;
+    if (norm === "standard") return 1;
+    return 0;
+  }
+
+  function isPlanUpsellLink(el) {
+    if (!el || !(el instanceof Element)) return false;
+    const anchor = el.matches("a[href]") ? el : el.closest("a[href]");
+    if (!anchor) return false;
+    const href = String(anchor.getAttribute("href") || "");
+    return PLAN_UPSELL_HREF_RE.test(href);
+  }
+
+  function isInsideUpsellControl(el) {
+    if (!el || !(el instanceof Element)) return false;
+    if (isPlanUpsellLink(el)) return true;
+    const control = el.closest(
+      'button, a, [role="button"], upgrade-button, [data-test-id*="upgrade" i], [data-test-id*="upsell" i], [class*="upgrade" i], [class*="upsell" i]'
+    );
+    if (!control) return false;
+    if (control !== el) {
+      if (isPlanUpsellLink(control)) return true;
+      const ctrlLabel = getElementAllLabelText(control);
+      if (ctrlLabel && PLAN_UPSELL_EXCLUDE_RE.test(ctrlLabel)) return true;
+    }
+    return false;
+  }
+
+  function isExcludedFromPlanChrome(el) {
+    if (!el || !(el instanceof Element)) return true;
+    if (isInsideHud(el)) return true;
+    if (
+      el.matches(PLAN_NON_CHROME_EXCLUDE_SELECTOR) ||
+      el.closest(PLAN_NON_CHROME_EXCLUDE_SELECTOR)
+    ) {
+      return true;
+    }
+    if (isChatHistoryLink(el)) return true;
+    return false;
+  }
+
+  function isExcludedFromPlanDetection(el) {
+    if (!el || !(el instanceof Element)) return true;
+    if (isInsideHud(el)) return true;
+    if (el.matches(PLAN_CONTENT_EXCLUDE_SELECTOR) || el.closest(PLAN_CONTENT_EXCLUDE_SELECTOR)) {
+      return true;
+    }
+    if (isChatHistoryLink(el)) return true;
+    return false;
+  }
+
+  function hasVisibleSignInPrompt() {
+    const els = deepQuerySelectorAll('a, button, [role="button"]');
+    for (const el of els) {
+      if (!isVisible(el, { requireInViewport: false })) continue;
+      if (isExcludedFromPlanDetection(el)) continue;
+      const href = String(el.getAttribute("href") || "");
+      if (/accounts\.google\.com\/.*(?:signin|servicelogin)/i.test(href)) {
+        return true;
+      }
+      const label = cleanLabel(el);
+      if (/^(?:sign\s+in|log\s+in)$/i.test(label)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isGeminiPageHydrated() {
+    if (isNotebookHost() || isSorryCaptchaOrSignInPage()) return false;
+    const host = String(window.location.hostname || "").toLowerCase();
+    if (host !== "gemini.google.com") return false;
+    if (findComposer()) return true;
+    if (getResponseNodes().length > 0) return true;
+    if (hasVisibleSignInPrompt()) return false;
+    const shellSelectors = [
+      "bard-sidenav",
+      "side-navigation-content",
+      "bard-mode-switcher",
+      "model-picker",
+      "chat-window",
+      "input-area-v2",
+      "bard-logo",
+      "top-bar-actions",
+      '[data-test-id*="model-selector" i]',
+      '[data-test-id*="new-chat" i]',
+    ];
+    for (const sel of shellSelectors) {
+      const els = deepQuerySelectorAll(sel);
+      if (els.some((el) => isVisible(el, { requireInViewport: false }))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function collectModelSwitcherPlanTexts(modelInfo) {
+    const texts = [];
+    const seen = new Set();
+    const pushText = (raw) => {
+      const s = normalizeGeminiBrandText(raw);
+      if (!s || s.length > 64) return;
+      if (PLAN_UPSELL_EXCLUDE_RE.test(s)) return;
+      const key = s.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      texts.push(s);
+    };
+
+    if (modelInfo && typeof modelInfo === "object") {
+      pushText(modelInfo.modelName);
+      pushText(modelInfo.modelId);
+    }
+
+    const switcherSelectors = [
+      'button[aria-label*="model" i]',
+      '[data-test-id*="model-selector" i]',
+      '[data-test-id*="model-picker" i]',
+      '[data-test-id*="bard-mode" i]',
+      "bard-mode-switcher button",
+      'bard-mode-switcher [role="button"]',
+      "model-picker button",
+      'model-picker [role="button"]',
+      "model-picker",
+      "bard-logo",
+      "top-bar-actions button",
+      'top-bar-actions [role="button"]',
+      'top-bar-actions [aria-haspopup="menu"]',
+      'top-bar-actions [aria-haspopup="listbox"]',
+      "top-bar-actions",
+      '[role="banner"] button',
+      '[role="banner"] [role="button"]',
+      '[role="banner"] [aria-haspopup="menu"]',
+      '[role="banner"] [aria-haspopup="listbox"]',
+      'header [role="button"]',
+      'header button[aria-haspopup="menu"]',
+      'header button[aria-haspopup="listbox"]',
+      'header [aria-haspopup="menu"]',
+      'header [aria-haspopup="listbox"]',
+      "header button",
+    ];
+
+    const collectFromSelector = (sel, topChromeOnly = false) => {
+      const els = deepQuerySelectorAll(sel);
+      for (const el of els) {
+        if (!isVisible(el, { requireInViewport: false })) continue;
+        if (
+          el.closest &&
+          el.closest('bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]')
+        ) {
+          continue;
+        }
+        if (isExcludedFromPlanChrome(el)) continue;
+        if (isInsideUpsellControl(el)) continue;
+        if (el.querySelector && el.querySelector(PLAN_UPSELL_LINK_SELECTOR)) continue;
+        if (topChromeOnly) {
+          const inKnownChrome = Boolean(
+            el.closest &&
+              el.closest(
+                'header, [role="banner"], top-bar-actions, bard-logo, model-picker, bard-mode-switcher, input-area-v2, input-container'
+              )
+          );
+          if (!inKnownChrome) {
+            const rect = el.getBoundingClientRect();
+            if (rect.top > 180) continue;
+          }
+        }
+        const allLabel = getElementAllLabelText(el);
+        if (allLabel && PLAN_UPSELL_EXCLUDE_RE.test(allLabel)) continue;
+        const txt =
+          normalizeGeminiBrandText(el) ||
+          normalizeGeminiBrandText(
+            el.getAttribute("aria-label") ||
+              el.getAttribute("mattooltip") ||
+              el.getAttribute("title") ||
+              ""
+          );
+        if (txt) pushText(txt);
+      }
+    };
+
+    for (const sel of switcherSelectors) {
+      collectFromSelector(sel, false);
+    }
+    collectFromSelector('[aria-haspopup="menu"]', true);
+    collectFromSelector('[aria-haspopup="listbox"]', true);
+    return texts;
+  }
+
+  function isModeControlEnabled(el) {
+    if (!el || !(el instanceof Element)) return false;
+    if (!isVisible(el, { requireInViewport: false })) return false;
+    if (el.disabled === true || el.hasAttribute("disabled")) return false;
+    if (el.getAttribute("aria-disabled") === "true") return false;
+    if (
+      el.classList.contains("disabled") ||
+      el.classList.contains("mat-button-toggle-disabled") ||
+      el.classList.contains("mat-mdc-chip-disabled") ||
+      el.classList.contains("mdc-chip--disabled")
+    ) {
+      return false;
+    }
+    const parentToggle = el.closest(
+      'mat-button-toggle, mat-chip-option, mat-chip, [role="radio"], [role="tab"]'
+    );
+    if (parentToggle && parentToggle !== el) {
+      if (
+        parentToggle.disabled === true ||
+        parentToggle.hasAttribute("disabled") ||
+        parentToggle.getAttribute("aria-disabled") === "true" ||
+        parentToggle.classList.contains("disabled") ||
+        parentToggle.classList.contains("mat-button-toggle-disabled")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sharesLocalChromeContainer(a, b, compScope) {
+    if (!a || !b || a === b) return false;
+    if (a.contains(b) || b.contains(a)) return false;
+    const ancestorsA = new Set();
+    let cur = a.parentElement;
+    for (let depth = 0; depth < 4 && cur; depth++) {
+      ancestorsA.add(cur);
+      cur = cur.parentElement;
+    }
+    cur = b.parentElement;
+    for (let depth = 0; depth < 4 && cur; depth++) {
+      if (ancestorsA.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    const chromeSel =
+      '[role="tablist"], [role="radiogroup"], mat-button-toggle-group, input-area-v2, input-container, .input-area-container, .bottom-container, .query-box, .omnibox-container, .chat-input-container, header, [role="banner"], top-bar-actions';
+    const ca = a.closest(chromeSel);
+    const cb = b.closest(chromeSel);
+    if (ca && cb && ca === cb) return true;
+    if (compScope && compScope !== document && compScope.contains(a) && compScope.contains(b)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Strictly read-only passive inspection of visible enabled header/composer mode selectors
+  // (e.g. Chat | Task segmented control or enabled Agent mode button/tab).
+  // ONLY called after Pass 3 (!sawFreeUpsellCta) gate in detectGeminiPlanTier().
+  function detectPaidGeminiModeSelector() {
+    if (isNotebookHost() || isSorryCaptchaOrSignInPage()) return null;
     const comp = findComposer();
     const compScope = comp ? getComposerContainer(comp) : null;
-    const modelWordRe =
-      /\b(carbon|neon|helium|hydrogen|gemini|pro|thinking|flash|ultra|3\.1|3\.0|2\.5|fast)\b/i;
+    const modeSelector =
+      'button, [role="tab"], [role="radio"], [role="button"], [role="switch"], mat-button-toggle, mat-button-toggle button, mat-chip, mat-chip-option';
+    const chromeContainerSel =
+      'header, [role="banner"], top-bar-actions, input-area-v2, input-container, .input-area-container, .bottom-container, .query-box, .omnibox-container, .chat-input-container, [role="tablist"], [role="radiogroup"], mat-button-toggle-group, bard-mode-switcher';
 
-    const extractFromRoot = (root, selectors) => {
+    const els = deepQuerySelectorAll(modeSelector);
+    const chatControls = [];
+    const taskControls = [];
+
+    for (const el of els) {
+      if (!isModeControlEnabled(el)) continue;
+      if (isExcludedFromPlanChrome(el)) continue;
+      if (
+        el.closest &&
+        el.closest('bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]')
+      ) {
+        continue;
+      }
+      if (isInsideUpsellControl(el)) continue;
+      const allLabel = getElementAllLabelText(el);
+      if (
+        allLabel &&
+        (PLAN_UPSELL_EXCLUDE_RE.test(allLabel) || /\b(?:locked|unavailable)\b/i.test(allLabel))
+      ) {
+        continue;
+      }
+
+      const txt =
+        normalizeGeminiBrandText(el) ||
+        normalizeGeminiBrandText(
+          el.getAttribute("aria-label") ||
+            el.getAttribute("mattooltip") ||
+            el.getAttribute("title") ||
+            ""
+        );
+      if (!txt || txt.length > 32) continue;
+
+      if (/^chat$/i.test(txt)) {
+        chatControls.push(el);
+      } else if (/^tasks?$/i.test(txt)) {
+        taskControls.push(el);
+      } else if (/^(?:agent|agent\s+mode)$/i.test(txt)) {
+        const inChrome = Boolean(
+          (el.closest && el.closest(chromeContainerSel)) ||
+            (compScope && compScope !== document && compScope.contains(el)) ||
+            el.matches(
+              '[role="tab"], [role="radio"], [role="switch"], mat-button-toggle, mat-chip, mat-chip-option'
+            )
+        );
+        if (inChrome) {
+          return "pro";
+        }
+      }
+    }
+
+    for (const chatEl of chatControls) {
+      for (const taskEl of taskControls) {
+        if (sharesLocalChromeContainer(chatEl, taskEl, compScope)) {
+          return "pro";
+        }
+      }
+    }
+    return null;
+  }
+
+  function detectGeminiPlanTier(modelInfo = null) {
+    if (isNotebookHost() || isSorryCaptchaOrSignInPage()) {
+      return null;
+    }
+    const host = String(window.location.hostname || "").toLowerCase();
+    if (host && host !== "gemini.google.com") {
+      return null;
+    }
+    if (!findComposer() && getResponseNodes().length === 0 && hasVisibleSignInPrompt()) {
+      return null;
+    }
+
+    let bestBadgePlan = null;
+    let bestBadgeRank = 0;
+    let sawFreeUpsellCta = false;
+
+    const considerBadgeTier = (tier) => {
+      const rank = PLAN_BADGE_PRIORITY[tier] || 0;
+      if (rank > bestBadgeRank) {
+        bestBadgeRank = rank;
+        bestBadgePlan = tier;
+      }
+    };
+
+    // Pass 1: Explicit visible active plan badge/logo/header pill (strictly read-only).
+    // Tracks sawFreeUpsellCta while prioritizing visible active badges (ultra > pro > advanced).
+    const visitedPass1 = new Set();
+    for (const sel of PLAN_BADGE_SELECTORS) {
+      const els = deepQuerySelectorAll(sel);
+      for (const el of els) {
+        if (visitedPass1.has(el)) continue;
+        visitedPass1.add(el);
+        if (!isVisible(el, { requireInViewport: false })) continue;
+        if (isExcludedFromPlanDetection(el)) continue;
+        if (
+          el.matches(PLAN_MODEL_SWITCHER_SELECTOR) ||
+          el.closest(PLAN_MODEL_SWITCHER_SELECTOR)
+        ) {
+          continue;
+        }
+        if (el.querySelector && el.querySelector(PLAN_MODEL_SWITCHER_SELECTOR)) {
+          continue;
+        }
+
+        const txt = normalizeGeminiBrandText(el);
+        const combined = getElementAllLabelText(el);
+        if (!combined || combined.length > 120) continue;
+        if (PLAN_ACCOUNT_CHROME_RE.test(combined)) continue;
+
+        const upsellLink = isInsideUpsellControl(el);
+        if (upsellLink || PLAN_UPSELL_EXCLUDE_RE.test(combined)) {
+          sawFreeUpsellCta = true;
+          continue;
+        }
+
+        // Skip wrapper containers that enclose an upsell link so the link text cannot bleed in
+        if (el.querySelector && el.querySelector(PLAN_UPSELL_LINK_SELECTOR)) {
+          continue;
+        }
+
+        // Skip interactive menu/listbox triggers or model-version labels (handled in Passes 2 & 4)
+        const hasPopup = el.getAttribute("aria-haspopup");
+        if (hasPopup === "menu" || hasPopup === "listbox") continue;
+        if (PLAN_MODEL_VERSION_RE.test(combined) || PLAN_MODEL_VARIANT_RE.test(combined)) {
+          continue;
+        }
+        if ((txt && txt.length > 48) || (!txt && combined.length > 48)) continue;
+
+        const candidateTier = normalizePlanTier(txt) || normalizePlanTier(combined);
+        if (candidateTier && PLAN_BADGE_PRIORITY[candidateTier]) {
+          considerBadgeTier(candidateTier);
+        }
+      }
+    }
+
+    // Also scan visible chrome/composer controls (outside conversation turns) for free-user upsell CTAs,
+    // checking text + aria-label + title + mattooltip via getElementAllLabelText().
+    if (!bestBadgePlan && !sawFreeUpsellCta) {
+      const ctaEls = deepQuerySelectorAll(
+        'button, a[href], [role="button"], upgrade-button, [data-test-id*="upgrade" i], [data-test-id*="upsell" i], [mattooltip], [title], [aria-label*="upgrade" i], [aria-label*="try " i]'
+      );
+      for (const el of ctaEls) {
+        if (!isVisible(el, { requireInViewport: false })) continue;
+        if (isExcludedFromPlanChrome(el)) continue;
+        if (
+          el.matches(PLAN_MODEL_SWITCHER_SELECTOR) ||
+          el.closest(PLAN_MODEL_SWITCHER_SELECTOR)
+        ) {
+          continue;
+        }
+        const allLabel = getElementAllLabelText(el);
+        if (
+          isPlanUpsellLink(el) ||
+          (allLabel && allLabel.length <= 120 && PLAN_UPSELL_EXCLUDE_RE.test(allLabel))
+        ) {
+          sawFreeUpsellCta = true;
+          break;
+        }
+      }
+    }
+
+    if (bestBadgePlan) {
+      return bestBadgePlan;
+    }
+
+    // Pass 2: Model switcher / top-bar explicit "ultra" (incl. Gemini Carbon/Neon/4 Hydrogen) / "advanced"
+    const resolvedModel = modelInfo || detectGeminiModelBase();
+    const switcherTexts = collectModelSwitcherPlanTexts(resolvedModel);
+    for (const s of switcherTexts) {
+      const t = normalizePlanTier(s);
+      if (t === "ultra") return "ultra";
+    }
+    for (const s of switcherTexts) {
+      const t = normalizePlanTier(s);
+      if (t === "advanced") return "advanced";
+    }
+
+    // Pass 3: If a free-user upsell CTA is visible, return "standard"
+    // (prevents free user on 2.5 Pro preview or teaser mode chips from falsely reporting "pro")
+    if (sawFreeUpsellCta) {
+      return "standard";
+    }
+
+    // Pass 4: Model switcher "pro" fallback
+    for (const s of switcherTexts) {
+      const t = normalizePlanTier(s);
+      if (t === "pro") return "pro";
+    }
+
+    // Pass 4b: Read-only paid mode selector chips (Chat | Task or enabled Agent), strictly after !sawFreeUpsellCta
+    const paidModeTier = detectPaidGeminiModeSelector();
+    if (paidModeTier) {
+      return paidModeTier;
+    }
+
+    // Pass 5: Hydrated gemini.google.com -> "standard"; unhydrated/sorry/sign-in/notebook -> null
+    if (isGeminiPageHydrated()) {
+      return "standard";
+    }
+    return null;
+  }
+
+  function detectGeminiModelBase() {
+    const comp = findComposer();
+    const compScope = comp ? getComposerContainer(comp) : null;
+    const specificModelWordRe =
+      /\b(?:gemini(?:\s+\d+(?:\.\d+)?)?\s+(?:carbon|neon|helium|hydrogen)|pro|thinking|flash|ultra|3\.1|3\.0|2\.5|fast|nano|lite)\b/i;
+    const genericGeminiRe = /\bgemini\b/i;
+
+    const extractFromRoot = (root, selectors, opts = {}) => {
+      let genericFallback = null;
+      const seen = new Set();
       for (const sel of selectors) {
         const els = deepQuerySelectorAll(sel, root);
         for (const el of els) {
-          if (!isVisible(el)) continue;
+          if (seen.has(el)) continue;
+          seen.add(el);
+          if (!isVisible(el, { requireInViewport: false })) continue;
           if (
             el.closest &&
-            el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']")
+            el.closest('bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]')
           ) {
             continue;
           }
-          const txt = cleanLabel(el);
+          if (isExcludedFromPlanChrome(el)) continue;
+          if (isInsideUpsellControl(el)) continue;
+          if (el.querySelector && el.querySelector(PLAN_UPSELL_LINK_SELECTOR)) continue;
+          if (opts.topChromeOnly) {
+            const inKnownChrome = Boolean(
+              el.closest &&
+                el.closest(
+                  'header, [role="banner"], top-bar-actions, bard-logo, model-picker, bard-mode-switcher, input-area-v2, input-container'
+                )
+            );
+            if (!inKnownChrome) {
+              const rect = el.getBoundingClientRect();
+              if (rect.top > 180) continue;
+            }
+          }
+
+          const allLabel = getElementAllLabelText(el);
+          if (allLabel && PLAN_UPSELL_EXCLUDE_RE.test(allLabel)) continue;
+
+          const txt =
+            normalizeGeminiBrandText(el) ||
+            normalizeGeminiBrandText(
+              el.getAttribute("aria-label") ||
+                el.getAttribute("mattooltip") ||
+                el.getAttribute("title") ||
+                ""
+            );
           if (!txt || txt.length > 48) continue;
-          if (MODEL_EXCLUDE_RE.test(txt)) continue;
-          if (modelWordRe.test(txt)) {
+          if (MODEL_EXCLUDE_RE.test(txt) || PLAN_UPSELL_EXCLUDE_RE.test(txt)) continue;
+
+          if (specificModelWordRe.test(txt)) {
             const clean = txt.replace(/\s+/g, " ").trim();
             const label = /gemini/i.test(clean) ? clean : `Gemini · ${clean}`;
             return {
@@ -636,32 +1595,76 @@
               modelName: label,
             };
           }
+          if (!genericFallback && genericGeminiRe.test(txt) && !isGenericGeminiModelName(txt)) {
+            const clean = txt.replace(/\s+/g, " ").trim();
+            genericFallback = {
+              modelId: clean.toLowerCase().replace(/[^a-z0-9._-]+/g, "-"),
+              modelName: clean,
+            };
+          }
         }
       }
-      return null;
+      return genericFallback;
     };
 
     if (compScope && compScope !== document) {
-      const fromComposer = extractFromRoot(compScope, [
+      const fromComposerPicker = extractFromRoot(compScope, [
         'button[aria-label*="model" i]',
-        '[data-test-id*="model-selector"]',
-        '[data-test-id*="bard-mode"]',
+        '[data-test-id*="model-selector" i]',
+        '[data-test-id*="model-picker" i]',
+        '[data-test-id*="bard-mode" i]',
         "bard-mode-switcher button",
+        'bard-mode-switcher [role="button"]',
+        "model-picker button",
+        'model-picker [role="button"]',
+        "model-picker",
         'button[aria-haspopup="menu"]',
         'button[aria-haspopup="listbox"]',
-        "button",
+        '[aria-haspopup="menu"]',
+        '[aria-haspopup="listbox"]',
       ]);
-      if (fromComposer) return fromComposer;
+      if (fromComposerPicker) return fromComposerPicker;
     }
 
     const fromPage = extractFromRoot(document, [
       'button[aria-label*="model" i]',
-      '[data-test-id*="model-selector"]',
-      '[data-test-id*="bard-mode"]',
+      '[data-test-id*="model-selector" i]',
+      '[data-test-id*="model-picker" i]',
+      '[data-test-id*="bard-mode" i]',
       "bard-mode-switcher button",
+      'bard-mode-switcher [role="button"]',
+      "model-picker button",
+      'model-picker [role="button"]',
+      "model-picker",
+      "bard-logo",
+      "top-bar-actions button",
+      'top-bar-actions [role="button"]',
+      'top-bar-actions [aria-haspopup="menu"]',
+      'top-bar-actions [aria-haspopup="listbox"]',
+      "top-bar-actions",
+      '[role="banner"] button',
+      '[role="banner"] [role="button"]',
+      '[role="banner"] [aria-haspopup="menu"]',
+      '[role="banner"] [aria-haspopup="listbox"]',
+      'header [role="button"]',
       "header button",
+      'header [aria-haspopup="menu"]',
+      'header [aria-haspopup="listbox"]',
     ]);
     if (fromPage) return fromPage;
+
+    const fromTopChromePopup = extractFromRoot(
+      document,
+      ['[aria-haspopup="menu"]', '[aria-haspopup="listbox"]'],
+      { topChromeOnly: true }
+    );
+    if (fromTopChromePopup) return fromTopChromePopup;
+
+    if (compScope && compScope !== document) {
+      const fromComposerFallback = extractFromRoot(compScope, ["button", '[role="button"]']);
+      if (fromComposerFallback) return fromComposerFallback;
+    }
+
     if (isNotebookHost()) {
       return {
         modelId: "gemini-web-notebook",
@@ -680,6 +1683,112 @@
       modelId: `gemini-web-${runtimeState.mode}`,
       modelName: `Gemini · ${modeLabel}`,
     };
+  }
+
+  function detectGeminiModel() {
+    const base = detectGeminiModelBase();
+    const planTier = detectGeminiPlanTier(base);
+    return {
+      modelId: base.modelId,
+      modelName: base.modelName,
+      planTier,
+    };
+  }
+
+  const IDLE_REPROBE_DELAYS_MS = [1500, 4000];
+  let idleReprobeTimers = [];
+
+  function isHighConfidencePlanAndModelLocked() {
+    const tier = normalizePlanTier(runtimeState.detectedPlan);
+    const hasPaidTier = tier === "ultra" || tier === "pro";
+    const hasSpecificModel = Boolean(
+      runtimeState.modelName && !isGenericGeminiModelName(runtimeState.modelName)
+    );
+    return hasPaidTier && hasSpecificModel;
+  }
+
+  function cancelIdleHydrationReprobes() {
+    for (const id of idleReprobeTimers) {
+      clearTimeout(id);
+    }
+    idleReprobeTimers = [];
+  }
+
+  function getEffectiveIdleReprobeDelaysMs() {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    if (hooks && Array.isArray(hooks.reprobeDelaysMs)) {
+      return hooks.reprobeDelaysMs
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n >= 0)
+        .slice(0, IDLE_REPROBE_DELAYS_MS.length);
+    }
+    return IDLE_REPROBE_DELAYS_MS;
+  }
+
+  function runIdleHydrationReprobe() {
+    if (runtimeState.unusualTrafficTriggered || isNotebookHost() || isSorryCaptchaOrSignInPage()) {
+      cancelIdleHydrationReprobes();
+      return false;
+    }
+    if (isHighConfidencePlanAndModelLocked()) {
+      cancelIdleHydrationReprobes();
+      return false;
+    }
+
+    const probed = detectGeminiModel();
+    const prevModel = runtimeState.modelName;
+    const prevPlan = runtimeState.detectedPlan;
+
+    const probedModel = String(probed.modelName || "").replace(/\s+/g, " ").trim();
+    const modelImproved = Boolean(
+      probedModel &&
+        probedModel !== prevModel &&
+        !isGenericGeminiModelName(probedModel)
+    );
+    const planUpgraded = Boolean(
+      probed.planTier && planTierRank(probed.planTier) > planTierRank(prevPlan)
+    );
+
+    if (modelImproved) {
+      runtimeState.modelId = probed.modelId;
+      runtimeState.modelName = probedModel;
+    }
+    if (planUpgraded) {
+      runtimeState.detectedPlan = probed.planTier;
+    }
+
+    if (modelImproved || planUpgraded) {
+      updateHud();
+      sendBg({
+        type: "AP_UPDATE_TAB_META",
+        modelId: runtimeState.modelId,
+        modelName: runtimeState.modelName,
+        detectedModel: runtimeState.modelName,
+        detectedPlan: runtimeState.detectedPlan,
+        detected_plan: runtimeState.detectedPlan,
+        port: runtimeState.port,
+        url: window.location.href,
+      }).catch(() => {});
+    }
+
+    if (isHighConfidencePlanAndModelLocked()) {
+      cancelIdleHydrationReprobes();
+    }
+    return modelImproved || planUpgraded;
+  }
+
+  function scheduleIdleHydrationReprobes() {
+    cancelIdleHydrationReprobes();
+    if (isNotebookHost() || isSorryCaptchaOrSignInPage()) return;
+    if (isHighConfidencePlanAndModelLocked()) return;
+    const delays = getEffectiveIdleReprobeDelaysMs();
+    for (const delayMs of delays) {
+      const timerId = setTimeout(() => {
+        idleReprobeTimers = idleReprobeTimers.filter((id) => id !== timerId);
+        runIdleHydrationReprobe();
+      }, delayMs);
+      idleReprobeTimers.push(timerId);
+    }
   }
 
   // ── Backdrop & Editable Composer Detection ──
@@ -865,6 +1974,43 @@
     return findVisibleSidebar();
   }
 
+  function isChatHistoryLink(el) {
+    if (!el || !(el instanceof Element)) return false;
+    const anchor = el.matches("a[href]") ? el : el.closest("a[href]");
+    if (anchor) {
+      const href = anchor.getAttribute("href") || "";
+      // Exclude specific chat history threads (/app/<id> or /u/0/app/<id>), NOT clean /app links
+      if (/\/app\/[^/?#]+/i.test(href)) return true;
+    }
+    if (
+      el.closest(
+        '[data-test-id*="conversation"], .conversation-items-container, conversations-list'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isCleanGeminiAppUrl(urlStr) {
+    try {
+      const raw = urlStr !== undefined ? String(urlStr || "") : window.location.href || "";
+      const u = new URL(raw, window.location.origin);
+      return (
+        u.hostname.toLowerCase() === "gemini.google.com" &&
+        /^\/(?:u\/\d+\/)?app\/?$/i.test(u.pathname || "")
+      );
+    } catch (_) {
+      return /^\/(?:u\/\d+\/)?app\/?$/i.test(window.location.pathname || "");
+    }
+  }
+
+  function getCleanGeminiAppUrl() {
+    const m = String(window.location.pathname || "").match(/^(\/u\/\d+)?\//i);
+    const prefix = m && m[1] ? m[1] : "";
+    return `https://gemini.google.com${prefix}/app`;
+  }
+
   function findClickableMatching(regex, root = document, opts = {}) {
     const selector =
       opts.selector ||
@@ -875,15 +2021,8 @@
       if (opts.excludeDisabled && (el.disabled || el.getAttribute("aria-disabled") === "true")) {
         continue;
       }
-      if (opts.excludeChatHistory) {
-        if (
-          el.matches('a[href*="/app/"]') ||
-          el.closest(
-            'a[href*="/app/"], [data-test-id*="conversation"], .conversation-items-container, conversations-list'
-          )
-        ) {
-          continue;
-        }
+      if (opts.excludeChatHistory && isChatHistoryLink(el)) {
+        continue;
       }
       const label = cleanLabel(el);
       const txt = cleanText(el);
@@ -895,19 +2034,43 @@
   }
 
   async function clickOnboardingButtons() {
-    const onboardingRe = /^(?:let'?s\s+get\s+started|get\s+started|continue|got\s+it|accept)$/i;
+    const onboardingRe = /^(?:let'?s\s+get\s+started|get\s+started|got\s+it)$/i;
     const dialogs = getOpenDialogs();
     const roots = dialogs.length > 0 ? dialogs : [document];
     for (const root of roots) {
+      if (root !== document) {
+        const dlgText = String(root.innerText || root.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (SECURITY_OR_TOS_DIALOG_RE.test(dlgText)) {
+          hudLog("Skipping security/ToS/account dialog in clickOnboardingButtons");
+          continue;
+        }
+      }
       const btn = findClickableMatching(onboardingRe, root, {
         selector: 'button, [role="button"]',
         excludeDisabled: true,
       });
-      if (btn && !MODEL_EXCLUDE_RE.test(cleanLabel(btn))) {
-        btn.click();
-        hudLog(`Clicked onboarding button: ${cleanLabel(btn)}`);
-        await sleep(800);
-        return true;
+      if (btn) {
+        const enclosingDialog =
+          btn.closest &&
+          btn.closest('mat-dialog-container, [role="dialog"], [role="alertdialog"]');
+        if (enclosingDialog) {
+          const dlgText = String(enclosingDialog.innerText || enclosingDialog.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (SECURITY_OR_TOS_DIALOG_RE.test(dlgText)) {
+            hudLog("Skipping button inside security/ToS/account dialog");
+            continue;
+          }
+        }
+        const label = cleanLabel(btn);
+        if (!MODEL_EXCLUDE_RE.test(label) && !SECURITY_OR_TOS_DIALOG_RE.test(label)) {
+          btn.click();
+          hudLog(`Clicked onboarding button: ${label}`);
+          await sleep(800);
+          return true;
+        }
       }
     }
     return false;
@@ -1130,7 +2293,8 @@
 
   // ── Surface Mode Selection (Task / Chat / Agent / Notebook) ──
 
-  async function clickScopedNewChat() {
+  async function clickScopedNewChat(taskContext = {}) {
+    await confirmCancelGenerationDialog(0);
     const sidebar = await ensureSidebarOpen();
     const searchRoots = [];
     if (sidebar) searchRoots.push(sidebar);
@@ -1138,18 +2302,143 @@
     if (header) searchRoots.push(header);
     searchRoots.push(document);
 
+    const directNewChatSelectors = [
+      'a[href="/app"]',
+      'a[href*="/u/"][href$="/app"]',
+      'button[aria-label*="new chat" i]',
+      'a[aria-label*="new chat" i]',
+      '[data-test-id*="new-chat" i]',
+    ];
+
+    let clickedBtn = null;
     for (const root of searchRoots) {
-      const btn = findClickableMatching(/^new\s+chat$/i, root, {
+      for (const sel of directNewChatSelectors) {
+        const els = deepQuerySelectorAll(sel, root);
+        for (const el of els) {
+          if (!isVisible(el)) continue;
+          if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+          if (isChatHistoryLink(el)) continue;
+          clickedBtn = el;
+          break;
+        }
+        if (clickedBtn) break;
+      }
+      if (clickedBtn) break;
+
+      const textBtn = findClickableMatching(/^new\s+chat$/i, root, {
         selector: 'button, a, [role="button"], [role="menuitem"]',
         excludeDisabled: true,
         excludeChatHistory: true,
       });
-      if (btn) {
-        btn.click();
-        hudLog("Clicked scoped: New chat");
-        await sleep(1000);
-        return true;
+      if (textBtn) {
+        clickedBtn = textBtn;
+        break;
       }
+    }
+
+    if (clickedBtn) {
+      clickedBtn.click();
+      hudLog(`Clicked scoped New chat: ${cleanLabel(clickedBtn) || clickedBtn.tagName}`);
+      // Verify post-click that responses cleared and URL is clean /app
+      const verifyDeadline = Date.now() + 2400;
+      while (Date.now() < verifyDeadline) {
+        await sleep(200);
+        if (getResponseNodes().length === 0 && isCleanGeminiAppUrl()) {
+          return { reset: true, navigated: false };
+        }
+      }
+      if (getResponseNodes().length === 0 && isCleanGeminiAppUrl()) {
+        return { reset: true, navigated: false };
+      }
+      hudLog("New chat click did not yield clean /app thread — falling back to clean /app navigation");
+    }
+
+    // Fallback: navigate to clean /app with tabIntent + sessionStorage resume preserved (avoiding double-claim)
+    if (!isCleanGeminiAppUrl() || getResponseNodes().length > 0) {
+      const tid = (taskContext && taskContext.taskId) || runtimeState.taskId || null;
+      if (tid && hasRecentFreshNavGuard(tid)) {
+        hudLog("Clean /app reload already attempted recently for this task — continuing in place");
+        return { reset: false, navigated: false };
+      }
+      if (tid) {
+        saveClaimedResumeForReload(tid, taskContext && taskContext.claim, {
+          mode: runtimeState.mode,
+          surface: runtimeState.surface,
+          port: runtimeState.port,
+          model: runtimeState.model,
+        });
+      }
+      const cleanUrl = getCleanGeminiAppUrl();
+      hudLog(`Navigating to clean Gemini thread: ${cleanUrl}`);
+      try {
+        window.location.assign(cleanUrl);
+      } catch (_) {
+        window.location.href = cleanUrl;
+      }
+      return { reset: false, navigated: true };
+    }
+
+    return { reset: true, navigated: false };
+  }
+
+  async function trySelectAgentOnCleanApp() {
+    const comp = await waitForComposer(6000);
+    if (!comp) return false;
+    const scope = getComposerContainer(comp);
+    const pillSelector =
+      'button, [role="radio"], [role="tab"], [role="switch"], [role="menuitem"], mat-button-toggle button, mat-chip, mat-chip-option';
+
+    // 1. Direct Agent pill in composer toolbar
+    const directAgentPill = findClickableMatching(/^(?:agent(?:\s+mode)?|gemini\s+agent)$/i, scope, {
+      selector: pillSelector,
+      excludeDisabled: true,
+      excludeChatHistory: true,
+    });
+    if (directAgentPill) {
+      if (!isControlActive(directAgentPill)) {
+        directAgentPill.click();
+        hudLog(`Selected composer Agent mode: ${cleanLabel(directAgentPill)}`);
+        await sleep(600);
+      } else {
+        hudLog("Composer Agent mode already active on clean /app");
+      }
+      return true;
+    }
+
+    // 2. Tools -> Agent option in composer toolbar
+    const toolsBtn = findClickableMatching(/^tools$/i, scope, {
+      selector: 'button, [role="button"]',
+      excludeDisabled: true,
+      excludeChatHistory: true,
+    });
+    if (toolsBtn) {
+      toolsBtn.click();
+      hudLog("Opened composer Tools menu to check for Agent option");
+      await sleep(450);
+      const overlayRoots = deepQuerySelectorAll(
+        '[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane'
+      ).filter((el) => isVisible(el));
+      for (const overlay of overlayRoots) {
+        const agentItem = findClickableMatching(
+          /^(?:agent(?:\s+mode)?|gemini\s+agent)$/i,
+          overlay,
+          {
+            selector: 'button, [role="menuitem"], [role="option"], [role="button"], mat-list-item',
+            excludeDisabled: true,
+          }
+        );
+        if (agentItem) {
+          agentItem.click();
+          hudLog(`Selected Tools → ${cleanLabel(agentItem)} on clean /app`);
+          await sleep(700);
+          return true;
+        }
+      }
+      // Close Tools menu cleanly if Agent wasn't in it
+      try {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      } catch (_) {}
+      await sleep(200);
     }
     return false;
   }
@@ -1161,32 +2450,60 @@
 
     // ── AGENT MODE ──
     if (m === "agent") {
-      const sidebar = await ensureSidebarOpen();
-      const navRoot = sidebar || document;
-      let agentNav = findClickableMatching(/^agent$/i, navRoot, {
-        selector: 'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="listitem"]',
-        excludeChatHistory: true,
-      });
-      if (agentNav && isControlActive(agentNav) && getUserQueryNodes().length > 0) {
-        // Reusing a tab that already completed an Agent task: reset via New chat before re-entering Agent
-        await clickScopedNewChat();
-        const freshSidebar = await ensureSidebarOpen();
-        agentNav = findClickableMatching(/^agent$/i, freshSidebar || document, {
+      const onAgentPath = /\/agent\b/i.test(window.location.pathname || "");
+
+      // If currently on /agent with prior turns, first check for an in-view New task / New chat control
+      if (onAgentPath && (getResponseNodes().length > 0 || getUserQueryNodes().length > 0)) {
+        const mainOrHeader = [document.querySelector("main"), document.querySelector("header")].filter(Boolean);
+        for (const root of mainOrHeader) {
+          const inViewNew = findClickableMatching(/^(?:new\s+(?:task|chat)|start\s+new\s+(?:task|chat))$/i, root, {
+            selector: 'button, [role="button"]',
+            excludeDisabled: true,
+            excludeChatHistory: true,
+          });
+          if (inViewNew) {
+            inViewNew.click();
+            hudLog(`Clicked in-view Agent reset: ${cleanLabel(inViewNew)}`);
+            await sleep(1000);
+            break;
+          }
+        }
+      }
+
+      // If not on /agent yet, ensure a clean /app thread and try Tools -> Agent / composer Agent first
+      let selectedCleanAppAgent = false;
+      if (!onAgentPath) {
+        if (!isCleanGeminiAppUrl() || getResponseNodes().length > 0) {
+          const resetRes = await clickScopedNewChat(taskContext);
+          if (resetRes && resetRes.navigated) {
+            return { handedOff: false, navigated: true, persistentAgent: false };
+          }
+        }
+        if (isCleanGeminiAppUrl() && getResponseNodes().length === 0) {
+          selectedCleanAppAgent = await trySelectAgentOnCleanApp();
+        }
+      }
+
+      if (!selectedCleanAppAgent) {
+        const sidebar = await ensureSidebarOpen();
+        const navRoot = sidebar || document;
+        const agentNav = findClickableMatching(/^agent$/i, navRoot, {
           selector: 'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="listitem"]',
           excludeChatHistory: true,
         });
-      }
-      if (agentNav) {
-        if (!isControlActive(agentNav)) {
-          agentNav.click();
-          hudLog("Clicked sidebar: Agent");
-          await sleep(1600);
+        if (agentNav) {
+          if (!isControlActive(agentNav)) {
+            agentNav.click();
+            hudLog("Clicked sidebar: Agent");
+            await sleep(1600);
+          } else {
+            hudLog("Sidebar Agent mode already active");
+          }
         } else {
-          hudLog("Sidebar Agent mode already active");
+          hudLog("Sidebar Agent nav item not found — continuing on current view");
         }
-      } else {
-        hudLog("Sidebar Agent nav item not found — continuing on current view");
       }
+
       await clickOnboardingButtons();
       await waitForComposer(15000);
       // Let Agent/Daily Brief view finish hydrating existing response nodes BEFORE snapshotting baselineNodes
@@ -1203,7 +2520,9 @@
           stableFor += 250;
         }
       }
-      return { handedOff: false };
+      const persistentAgent =
+        /\/agent\b/i.test(window.location.pathname || "") || getResponseNodes().length > 0;
+      return { handedOff: false, navigated: false, persistentAgent };
     }
 
     // ── NOTEBOOK / NOTEBOOKLM MODE ──
@@ -1341,9 +2660,12 @@
 
     // ── CHAT MODE ──
     if (m === "chat" || m === "planning") {
-      const offLanding = !/^\/(?:u\/\d+\/)?app\/?$/i.test(window.location.pathname || "");
+      const offLanding = !isCleanGeminiAppUrl();
       if (getResponseNodes().length > 0 || offLanding) {
-        await clickScopedNewChat();
+        const resetRes = await clickScopedNewChat(taskContext);
+        if (resetRes && resetRes.navigated) {
+          return { handedOff: false, navigated: true };
+        }
       }
       const comp = await waitForComposer(15000);
       const scope = getComposerContainer(comp);
@@ -1359,13 +2681,16 @@
           await sleep(500);
         }
       }
-      return { handedOff: false };
+      return { handedOff: false, navigated: false };
     }
 
     // ── TASK MODE (default) ──
-    const offLanding = !/^\/(?:u\/\d+\/)?app\/?$/i.test(window.location.pathname || "");
+    const offLanding = !isCleanGeminiAppUrl();
     if (getResponseNodes().length > 0 || offLanding) {
-      await clickScopedNewChat();
+      const resetRes = await clickScopedNewChat(taskContext);
+      if (resetRes && resetRes.navigated) {
+        return { handedOff: false, navigated: true };
+      }
     }
     const comp = await waitForComposer(15000);
     const scope = getComposerContainer(comp);
@@ -1466,10 +2791,7 @@
       for (const el of els) {
         if (
           isVisible(el) &&
-          !(
-            el.closest &&
-            el.closest("bard-sidenav, side-navigation-content, mat-sidenav, nav, aside, [role='navigation']")
-          )
+          !(el.closest && el.closest(SIDEBAR_EXCLUDE_SELECTOR))
         ) {
           return el;
         }
@@ -1480,6 +2802,7 @@
     );
     for (const icon of stopIcons) {
       if (!isVisible(icon)) continue;
+      if (icon.closest && icon.closest(SIDEBAR_EXCLUDE_SELECTOR)) continue;
       const iconName = (
         icon.getAttribute("fonticon") ||
         icon.getAttribute("data-mat-icon-name") ||
@@ -1490,7 +2813,13 @@
         .toLowerCase();
       if (iconName === "stop" || iconName === "stop_circle") {
         const btn = icon.closest('button, [role="button"]');
-        if (btn && isVisible(btn)) return btn;
+        if (
+          btn &&
+          isVisible(btn) &&
+          !(btn.closest && btn.closest(SIDEBAR_EXCLUDE_SELECTOR))
+        ) {
+          return btn;
+        }
       }
     }
     return null;
@@ -1506,6 +2835,109 @@
       } catch (_) {}
     }
     return false;
+  }
+
+  function findCancelGenerationModal() {
+    if (isSorryCaptchaOrSignInPage()) {
+      return null;
+    }
+    const dialogs = getOpenDialogs();
+    for (const dialog of dialogs) {
+      const rawText = String(dialog.innerText || dialog.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!rawText) continue;
+      if (!CANCEL_GENERATION_DIALOG_RE.test(rawText)) continue;
+      if (SECURITY_OR_TOS_DIALOG_RE.test(rawText)) continue;
+
+      // Reject any dialog hosting a reCAPTCHA iframe
+      try {
+        const captchaFrames = deepQuerySelectorAll(
+          'iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]',
+          dialog
+        );
+        if (captchaFrames.some((f) => isVisible(f, { requireInViewport: false }))) {
+          continue;
+        }
+      } catch (_) {}
+
+      const buttons = deepQuerySelectorAll('button, [role="button"]', dialog);
+      for (const btn of buttons) {
+        if (!isVisible(btn)) continue;
+        if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+        const txt = cleanText(btn);
+        const label = cleanLabel(btn);
+        const matched = YES_CANCEL_BTN_RE.test(txt) || YES_CANCEL_BTN_RE.test(label);
+        if (!matched) continue;
+        if (SECURITY_OR_TOS_DIALOG_RE.test(txt) || SECURITY_OR_TOS_DIALOG_RE.test(label)) {
+          continue;
+        }
+        return { dialog, confirmButton: btn };
+      }
+    }
+    return null;
+  }
+
+  async function confirmCancelGenerationDialog(maxWaitMs = 1800) {
+    const waitMs = Math.max(0, Number(maxWaitMs) || 0);
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      const modal = findCancelGenerationModal();
+      if (modal && modal.confirmButton) {
+        try {
+          modal.confirmButton.click();
+          hudLog("Confirmed Gemini 'Cancel response generation?' dialog (Yes, cancel)");
+        } catch (_) {
+          return false;
+        }
+        if (waitMs > 0) {
+          const closeDeadline = Date.now() + Math.min(350, waitMs);
+          while (Date.now() < closeDeadline) {
+            await sleep(40);
+            if (!findCancelGenerationModal()) break;
+          }
+        }
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await sleep(Math.min(80, Math.max(15, deadline - Date.now())));
+    }
+  }
+
+  async function stopGenerationAndConfirm({ waitForModalMs = 1800 } = {}) {
+    const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+    const effectiveWaitMs =
+      waitForModalMs === 1800 &&
+      hooks &&
+      hooks.cancelModalWaitMs !== undefined &&
+      Number.isFinite(Number(hooks.cancelModalWaitMs)) &&
+      Number(hooks.cancelModalWaitMs) >= 0
+        ? Number(hooks.cancelModalWaitMs)
+        : Math.max(0, Number(waitForModalMs) || 0);
+
+    if (isSorryCaptchaOrSignInPage()) {
+      return { stopped: false, confirmedModal: false };
+    }
+
+    let confirmedModal = false;
+    const existingModal = findCancelGenerationModal();
+    if (existingModal && existingModal.confirmButton) {
+      try {
+        existingModal.confirmButton.click();
+        hudLog("Confirmed Gemini 'Cancel response generation?' dialog (Yes, cancel)");
+        confirmedModal = true;
+      } catch (_) {}
+    }
+
+    const stopped = clickStopButton();
+    if (!confirmedModal && stopped) {
+      confirmedModal = await confirmCancelGenerationDialog(effectiveWaitMs);
+    } else if (!confirmedModal) {
+      confirmedModal = await confirmCancelGenerationDialog(0);
+    }
+    return { stopped, confirmedModal };
   }
 
   function isGeminiGenerating() {
@@ -1660,6 +3092,26 @@
     return [];
   }
 
+  function getArtifactNodes() {
+    const selectors = [
+      "immersive-panel",
+      "deep-research-immersive-panel",
+      "artifact-container",
+      '[data-test-id*="artifact" i]',
+      '[data-test-id*="canvas" i]',
+      ".canvas-container",
+      ".immersive-editor",
+    ];
+    const found = [];
+    for (const sel of selectors) {
+      const els = deepQuerySelectorAll(sel).filter((el) =>
+        isVisible(el, { requireInViewport: false })
+      );
+      for (const el of els) found.push(el);
+    }
+    return filterOuterElements(found);
+  }
+
   function autoExpandCollapsedThoughts(node) {
     const thoughtContainers = deepQuerySelectorAll("model-thoughts", node);
     for (const tc of thoughtContainers) {
@@ -1688,12 +3140,187 @@
     }
   }
 
+  const LIVE_DOM_BASE_EXCLUDE_SELECTOR = [
+    "mat-icon",
+    ".mat-icon",
+    ".google-symbols",
+    ".material-icons",
+    ".material-symbols-outlined",
+    ".material-symbols-rounded",
+    "message-actions",
+    ".message-actions",
+    ".response-footer",
+    ".action-buttons",
+    ".feedback-buttons",
+    ".code-block-decoration",
+    ".copy-button",
+    ".cdk-visually-hidden",
+    ".sr-only",
+    ".visually-hidden",
+    '[aria-hidden="true"]',
+    "svg",
+    "script",
+    "style",
+    "noscript",
+    'button[aria-label*="copy" i]',
+    'button[aria-label*="more" i]',
+    'button[aria-label*="reply" i]',
+    'button[aria-label*="thumb" i]',
+    'button[aria-label*="share" i]',
+    'button[aria-label*="download" i]',
+  ].join(", ");
+
+  const LIVE_DOM_THOUGHT_EXCLUDE_SELECTOR = 'model-thoughts, [data-test-id*="thought"]';
+  const LIVE_DOM_THOUGHT_HEADER_EXCLUDE_SELECTOR =
+    "button.thoughts-header-button, button[aria-expanded], .thoughts-header";
+  const LIVE_DOM_BLOCK_TAG_RE =
+    /^(?:ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DETAILS|DIALOG|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HGROUP|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|TBODY|TFOOT|THEAD|TR|UL|CODE-BLOCK|MODEL-RESPONSE|MESSAGE-CONTENT|RESPONSE-CONTAINER|EXPANSION-PANEL|MAT-EXPANSION-PANEL|TASK-CARD|RESEARCH-STEPS|DEEP-RESEARCH-CARD|IMMERSIVE-PANEL|ARTIFACT-CONTAINER)$/i;
+  const LIVE_DOM_CELL_TAG_RE = /^(?:TD|TH)$/i;
+
+  function matchesDomSelector(el, selector) {
+    if (!el || typeof el.matches !== "function" || !selector) return false;
+    try {
+      return el.matches(selector);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractLiveDomText(rootEl, opts = {}) {
+    if (!rootEl) return "";
+    const stripThoughts = opts.stripThoughts !== false;
+    const getStyle =
+      typeof opts.getComputedStyle === "function"
+        ? opts.getComputedStyle
+        : typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+        ? (el) => window.getComputedStyle(el)
+        : null;
+    const excludeSelector = stripThoughts
+      ? `${LIVE_DOM_BASE_EXCLUDE_SELECTOR}, ${LIVE_DOM_THOUGHT_EXCLUDE_SELECTOR}`
+      : `${LIVE_DOM_BASE_EXCLUDE_SELECTOR}, ${LIVE_DOM_THOUGHT_HEADER_EXCLUDE_SELECTOR}`;
+
+    const endsWithNewline = (arr) => arr.length > 0 && arr[arr.length - 1].endsWith("\n");
+    const endsWithWhitespace = (arr) => arr.length > 0 && /\s$/.test(arr[arr.length - 1]);
+
+    const walk = (node, inPre) => {
+      if (!node) return "";
+      const nodeType = node.nodeType;
+      if (nodeType === 3) {
+        // TEXT_NODE
+        const raw = String(node.nodeValue || "");
+        if (!raw) return "";
+        if (inPre) return raw;
+        const collapsed = raw.replace(/[ \t\r\n]+/g, " ");
+        return collapsed;
+      }
+      if (nodeType !== 1 && nodeType !== 11) {
+        // Not ELEMENT_NODE or DOCUMENT_FRAGMENT_NODE (ShadowRoot)
+        return "";
+      }
+
+      const tag = String(node.tagName || "").toUpperCase();
+      if (nodeType === 1 && node !== rootEl) {
+        if (
+          typeof node.getAttribute === "function" &&
+          node.getAttribute("aria-hidden") === "true"
+        ) {
+          return "";
+        }
+        if (matchesDomSelector(node, excludeSelector)) {
+          return "";
+        }
+        if (getStyle) {
+          try {
+            const st = getStyle(node);
+            if (
+              st &&
+              (st.display === "none" ||
+                st.visibility === "hidden" ||
+                st.visibility === "collapse")
+            ) {
+              return "";
+            }
+          } catch (_) {}
+        }
+      }
+
+      if (tag === "BR" || tag === "HR") {
+        return "\n";
+      }
+
+      const nextInPre = inPre || tag === "PRE" || tag === "CODE";
+      const children = node.shadowRoot
+        ? Array.from(node.shadowRoot.childNodes || [])
+        : Array.from(node.childNodes || []);
+
+      const parts = [];
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const chunk = walk(child, nextInPre);
+        if (!chunk) continue;
+
+        if (child.nodeType === 1 && !nextInPre) {
+          const childTag = String(child.tagName || "").toUpperCase();
+          let childStyle = null;
+          if (getStyle) {
+            try {
+              childStyle = getStyle(child);
+            } catch (_) {}
+          }
+          const display = String((childStyle && childStyle.display) || "").toLowerCase();
+          const isBlock =
+            LIVE_DOM_BLOCK_TAG_RE.test(childTag) ||
+            /^(?:block|flex|grid|list-item|table|table-row|flow-root)$/.test(display);
+          const isSpacedInline =
+            !isBlock &&
+            (LIVE_DOM_CELL_TAG_RE.test(childTag) ||
+              /^(?:inline-block|inline-flex|inline-grid|table-cell)$/.test(display) ||
+              childTag.includes("-"));
+
+          const trimmedChunk = isBlock ? chunk.replace(/^[ \t]+|[ \t]+$/g, "") : chunk;
+          if (!trimmedChunk) continue;
+
+          if (isBlock) {
+            if (parts.length > 0 && !endsWithNewline(parts)) {
+              parts.push("\n");
+            }
+            parts.push(trimmedChunk);
+            if (!trimmedChunk.endsWith("\n")) {
+              parts.push("\n");
+            }
+          } else if (isSpacedInline) {
+            const cleanedInline = trimmedChunk.replace(/^[ \t]+/, "");
+            if (!cleanedInline) continue;
+            if (parts.length > 0 && !endsWithWhitespace(parts) && !/^\s/.test(cleanedInline)) {
+              parts.push(" ");
+            }
+            parts.push(cleanedInline);
+          } else {
+            parts.push(trimmedChunk);
+          }
+        } else {
+          if (!nextInPre && chunk === " " && (parts.length === 0 || endsWithWhitespace(parts))) {
+            continue;
+          }
+          parts.push(chunk);
+        }
+      }
+      return parts.join("");
+    };
+
+    return walk(rootEl, false)
+      .replace(/\b(?:replymore_horiz|more_horiz|more_vert|content_copy|thumb_up|thumb_down)\b/g, "")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
   function extractNodeThoughtAndText(node) {
     if (!node) return { thought: "", text: "" };
 
     autoExpandCollapsedThoughts(node);
 
-    // Leaf-only thought extraction (eliminates 2x-8x parent+child duplication)
+    // Leaf-only thought extraction via live-DOM walker (eliminates 2x-8x parent+child duplication)
     const thoughtSelectors =
       'model-thoughts .markdown, model-thoughts .thoughts-content, [data-test-id*="thought-content"], model-thoughts';
     const rawThoughtMatches = deepQuerySelectorAll(thoughtSelectors, node).filter((el) =>
@@ -1701,29 +3328,11 @@
     );
     const leafThoughtEls = filterLeafElements(rawThoughtMatches);
     const thought = leafThoughtEls
-      .map((el) => (el.innerText || "").trim())
+      .map((el) => extractLiveDomText(el, { stripThoughts: false }))
       .filter(Boolean)
       .join("\n")
       .replace(/^(?:show|hide)\s+thinking\s*/i, "")
       .trim();
-
-    // Leaf-only response text extraction (excluding model-thoughts & UI action chrome)
-    const cleanElText = (el) => {
-      try {
-        const clone = el.cloneNode(true);
-        const uiChrome = clone.querySelectorAll(
-          'model-thoughts, [data-test-id*="thought"], mat-icon, .google-symbols, .material-icons, .material-symbols-outlined, .material-symbols-rounded, message-actions, .response-footer, .action-buttons, .feedback-buttons, button[aria-label*="copy" i], button[aria-label*="more" i], button[aria-label*="reply" i], button[aria-label*="thumb" i], button[aria-label*="share" i]'
-        );
-        for (let i = 0; i < uiChrome.length; i++) {
-          if (!uiChrome[i].closest("pre, code")) uiChrome[i].remove();
-        }
-        return (clone.innerText || clone.textContent || "")
-          .replace(/\b(?:replymore_horiz|more_horiz|more_vert|content_copy|thumb_up|thumb_down)\b/g, "")
-          .trim();
-      } catch (_) {
-        return (el.innerText || "").trim();
-      }
-    };
 
     const bodySelectors =
       ".markdown, message-content, .response-content, .to-user-message-card-content, labs-tailwind-doc-viewer";
@@ -1737,11 +3346,11 @@
     let text = "";
     if (leafBodyEls.length > 0) {
       text = leafBodyEls
-        .map((el) => cleanElText(el))
+        .map((el) => extractLiveDomText(el, { stripThoughts: true }))
         .filter(Boolean)
         .join("\n\n");
     } else {
-      text = cleanElText(node);
+      text = extractLiveDomText(node, { stripThoughts: true });
     }
 
     if (thought && text.startsWith(thought)) {
@@ -1774,13 +3383,54 @@
       .replace(/&amp;/gi, "&");
   }
 
+  function normalizeScrapedText(text) {
+    if (!text) return "";
+    let norm = decodeHtmlEntities(text);
+    norm = norm
+      .replace(/[\u201c\u201d\u201e\u201f]/g, '"')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/\u00a0/g, " ")
+      .replace(/[\u200b\u200c\u200d\ufeff]/g, "");
+    // Strip Gemini DOM code-block headers/footers rendered into text
+    norm = norm.replace(
+      /^[ \t]*(?:json|xml|html|text|plaintext|acp_call|acp-call)[ \t]*\r?\n[ \t]*(?:copy code|content_copy)[ \t]*\r?\n/gim,
+      ""
+    );
+    norm = norm.replace(/^[ \t]*(?:copy code|content_copy)[ \t]*\r?\n?/gim, "");
+    norm = norm.replace(/^[ \t]*use code with caution\.?[ \t]*\r?\n?/gim, "");
+    return norm;
+  }
+
   function stripCodeHeaderNoise(raw) {
-    let s = String(raw || "").trim();
+    let s = normalizeScrapedText(raw).trim();
     // Strip markdown code fences
-    s = s.replace(/^```(?:acp_call|json|xml|text|plaintext)?\s*/i, "").replace(/\s*```$/i, "").trim();
-    // Strip Gemini rendered code-card headers ("json\nCopy code\n", "Copy code\n", etc.)
-    s = s.replace(/^(?:(?:acp_call|json|xml|text|plaintext)\s*\n)?\s*(?:Copy\s+code|content_copy)\s*\n?/i, "").trim();
+    s = s
+      .replace(/^```(?:acp_call|acp-call|json|xml|text|plaintext)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    // Strip Gemini rendered code-card headers ("json\nCopy code\n", "Copy code ", etc.)
+    s = s
+      .replace(
+        /^(?:(?:acp_call|acp-call|json|xml|text|plaintext)\s*(?:\r?\n\s*)?)?(?:copy\s+code|content_copy)\s*/i,
+        ""
+      )
+      .trim();
     return s;
+  }
+
+  function isPlaceholderExampleCall(call) {
+    const args = (call && call.arguments) || {};
+    for (const v of Object.values(args)) {
+      if (
+        typeof v === "string" &&
+        (v.trim() === "..." ||
+          v.trim() === "<full grounded result>" ||
+          v.trim() === "<grounded result>")
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function tryParseToolJson(rawCandidate) {
@@ -1796,13 +3446,21 @@
     for (const candidate of attempts) {
       try {
         const obj = JSON.parse(candidate);
-        if (obj && typeof obj.tool === "string" && obj.tool.trim()) {
-          return {
-            tool: obj.tool.trim(),
-            arguments: obj.arguments && typeof obj.arguments === "object" ? obj.arguments : {},
-            raw: candidate,
-          };
-        }
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+        const rawTool =
+          typeof obj.tool === "string" && obj.tool.trim()
+            ? obj.tool.trim()
+            : typeof obj.name === "string" && obj.name.trim()
+            ? obj.name.trim()
+            : null;
+        if (!rawTool) continue;
+        const args = obj.arguments === undefined || obj.arguments === null ? {} : obj.arguments;
+        if (typeof args !== "object" || Array.isArray(args)) continue;
+        return {
+          tool: rawTool,
+          arguments: args,
+          raw: candidate,
+        };
       } catch (_) {}
     }
     return null;
@@ -1821,18 +3479,20 @@
 
   function extractBalancedJsonObjects(text) {
     const objects = [];
+    if (!text) return objects;
     const len = text.length;
-    for (let i = 0; i < len; i++) {
-      if (text[i] !== "{") continue;
-      // Fast pre-check that this object starts near a "tool":"personas_..." key
-      const snippet = text.slice(i, Math.min(len, i + 120));
-      if (!/^\{\s*"tool"\s*:\s*"personas_[a-z0-9_]+"/i.test(snippet)) continue;
+    let i = 0;
+    while (i < len) {
+      const start = text.indexOf("{", i);
+      if (start === -1) break;
+      // Fast exit if no personas_ tool reference remains in the rest of text
+      if (text.indexOf("personas_", start) === -1) break;
 
       let depth = 0;
       let inString = false;
       let escaped = false;
       let endIdx = -1;
-      for (let j = i; j < len; j++) {
+      for (let j = start; j < len; j++) {
         const ch = text[j];
         if (inString) {
           if (escaped) {
@@ -1856,10 +3516,18 @@
           }
         }
       }
-      if (endIdx > i) {
-        objects.push(text.slice(i, endIdx + 1));
-        i = endIdx;
+      if (endIdx > start) {
+        const slice = text.slice(start, endIdx + 1);
+        if (slice.includes("personas_")) {
+          const parsed = tryParseToolJson(slice);
+          if (parsed) {
+            objects.push(slice);
+            i = endIdx + 1;
+            continue;
+          }
+        }
       }
+      i = start + 1;
     }
     return objects;
   }
@@ -1868,48 +3536,45 @@
     const calls = [];
     if (!text) return calls;
 
-    const normalized = decodeHtmlEntities(text);
+    const normalized = normalizeScrapedText(text);
     const seenKeys = new Set();
 
-    const addIfUnique = (parsed, requireAllowlist) => {
+    const addIfUnique = (parsed, requireAllowlist, rejectPlaceholder = false) => {
       if (!parsed || !parsed.tool) return;
       if (requireAllowlist && !ALLOWLISTED_ACP_TOOLS.has(parsed.tool)) return;
+      if (rejectPlaceholder && isPlaceholderExampleCall(parsed)) return;
       const key = `${parsed.tool}::${stableStringify(parsed.arguments)}`;
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
       calls.push(parsed);
     };
 
-    // 1) Explicit <acp_call>...</acp_call> tags
-    const tagRe = /<acp_call>\s*([\s\S]*?)\s*<\/acp_call>/gi;
+    // 1) Explicit <acp_call>...</acp_call> tags (with optional attributes)
+    const tagRe = /<acp_call(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/acp_call>/gi;
     let m;
     while ((m = tagRe.exec(normalized)) !== null) {
-      addIfUnique(tryParseToolJson(m[1]), false);
+      addIfUnique(tryParseToolJson(m[1]), false, false);
     }
 
-    // 2) Fenced ```acp_call / ```json blocks
-    const fenceRe = /```(?:acp_call|json)\s*\n?([\s\S]*?)\s*```/gi;
+    // 2) Fenced ```acp_call / ```acp-call / ```json blocks
+    const fenceRe = /```(?:acp_call|acp-call|json)\s*\r?\n?([\s\S]*?)\s*```/gi;
     while ((m = fenceRe.exec(normalized)) !== null) {
       const inner = m[1];
-      if (/<acp_call>/i.test(inner)) {
-        const innerTagRe = /<acp_call>\s*([\s\S]*?)\s*<\/acp_call>/gi;
+      if (/<acp_call(?:\s[^>]*)?>/i.test(inner)) {
+        const innerTagRe = /<acp_call(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/acp_call>/gi;
         let im;
         while ((im = innerTagRe.exec(inner)) !== null) {
-          addIfUnique(tryParseToolJson(im[1]), false);
+          addIfUnique(tryParseToolJson(im[1]), false, false);
         }
       } else {
-        addIfUnique(tryParseToolJson(inner), true);
+        addIfUnique(tryParseToolJson(inner), true, false);
       }
     }
 
-    // 3) Gemini rendered code cards ("json\nCopy code\n{...}") & standalone allowlisted {"tool":"personas_*"} JSON
-    const cleanedCards = normalized.replace(
-      /(?:^|\n)\s*(?:acp_call|json)\s*\n\s*(?:Copy\s+code|content_copy)\s*\n/gi,
-      "\n"
-    );
-    const balancedObjs = extractBalancedJsonObjects(cleanedCards);
+    // 3) Gemini rendered code cards & standalone allowlisted JSON objects ("tool" or "name" in any key order)
+    const balancedObjs = extractBalancedJsonObjects(normalized);
     for (const rawObj of balancedObjs) {
-      addIfUnique(tryParseToolJson(rawObj), true);
+      addIfUnique(tryParseToolJson(rawObj), true, true);
     }
 
     return calls;
@@ -1920,7 +3585,7 @@
   function isResponseAborting(resp) {
     if (!resp || typeof resp !== "object") return false;
     if (resp.abort === true || resp.cancelled === true) return true;
-    const st = String(resp.status || "").toLowerCase();
+    const st = String(resp.task_status || resp.status || "").toLowerCase();
     if (st === "cancelled" || st === "aborted") return true;
     if (resp.ignored === true && st && st !== "running") return true;
     return false;
@@ -1978,28 +3643,131 @@
     }
   }
 
+  function hasTaskCardCompleteSignal(nodes, rawText) {
+    if (/(?:^|\n)\s*(?:complete|completed)\s*(?:\n|$)/i.test(String(rawText || ""))) {
+      return true;
+    }
+    const list = Array.isArray(nodes) ? nodes : nodes ? [nodes] : [];
+    for (const node of list) {
+      if (!node || typeof node.querySelectorAll !== "function") continue;
+      const badges = deepQuerySelectorAll(
+        '[data-test-id*="status" i], [class*="status" i], [class*="complete" i], [role="status"], span, div',
+        node
+      );
+      for (const el of badges) {
+        if (!isVisible(el, { requireInViewport: false })) continue;
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^(?:complete|completed|task complete)$/i.test(txt)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasResponseCompletionActions(nodes) {
+    const list = Array.isArray(nodes) ? nodes : nodes ? [nodes] : [];
+    const selector = [
+      "message-actions",
+      '[data-test-id*="copy-button" i]',
+      'button[aria-label*="Good response" i]',
+      'button[aria-label*="Copy response" i]',
+      'button[aria-label*="Share & export" i]',
+    ].join(", ");
+    for (const node of list) {
+      if (!node || typeof node.querySelectorAll !== "function") continue;
+      if (
+        typeof node.matches === "function" &&
+        node.matches(selector) &&
+        isVisible(node, { requireInViewport: false })
+      ) {
+        return true;
+      }
+      const matches = deepQuerySelectorAll(selector, node);
+      for (const el of matches) {
+        if (isVisible(el, { requireInViewport: false })) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function stripAcpCallMarkup(text) {
+    return String(text || "")
+      .replace(/```(?:acp_call|acp-call)\s*\r?\n?[\s\S]*?```/gi, "")
+      .replace(/<acp_call(?:\s[^>]*)?>[\s\S]*?<\/acp_call>/gi, "")
+      .trim();
+  }
+
+  function isComposerIdle() {
+    const comp = findComposer();
+    if (!comp) return false;
+    const stopBtn = findStopButton();
+    if (!stopBtn) return true;
+    const compScope = getComposerContainer(comp);
+    return !(compScope && compScope !== document && compScope.contains(stopBtn));
+  }
+
+  function extractCombinedNodesThoughtAndText(nodes) {
+    const thoughts = [];
+    const texts = [];
+    const seenTexts = new Set();
+    for (const node of nodes) {
+      const { thought, text } = extractNodeThoughtAndText(node);
+      if (thought && !thoughts.includes(thought)) {
+        thoughts.push(thought);
+      }
+      if (text && !seenTexts.has(text)) {
+        seenTexts.add(text);
+        texts.push(text);
+      }
+    }
+    return {
+      thought: thoughts.join("\n").trim(),
+      text: texts.join("\n\n").trim(),
+    };
+  }
+
   async function streamTurnUntilSettled(taskId, baselineNodes, promptMarker) {
     const startMs = Date.now();
+    const turnIdleStallMs = getEffectiveTurnIdleStallMs();
+    const baseMaxTotalMs = getEffectiveTurnMaxTotalMs();
+    let effectiveMaxTotalMs = baseMaxTotalMs;
+    const turnHardCapMs = getEffectiveTurnHardCapMs(baseMaxTotalMs);
+    const turnActiveExtensionMs = getEffectiveTurnActiveExtensionMs();
+    const keepaliveIntervalMs = getEffectiveStreamKeepaliveIntervalMs();
+    const streamIntervalMs = getEffectiveStreamIntervalMs();
     let lastText = "";
     let lastThought = "";
-    let lastChangedAt = Date.now();
+    let lastChangedAt = startMs;
+    let lastKeepaliveAt = startMs;
     let lastTrafficDomCheckAt = 0;
     let sawResponse = false;
+    let settled = false;
+    let timeoutKind = null;
     const isMultiStepMode =
       runtimeState.mode === "task" ||
       runtimeState.mode === "agent" ||
       runtimeState.mode === "notebook";
-    const effectiveSettleMs = isMultiStepMode ? Math.max(TURN_SETTLE_MS, 7000) : TURN_SETTLE_MS;
+    const effectiveSettleMs = getEffectiveTurnSettleMs(isMultiStepMode);
+    const hasCustomSettleHook = Boolean(
+      typeof globalThis !== "undefined" &&
+        globalThis.__AP_TEST_HOOKS__ &&
+        Number(globalThis.__AP_TEST_HOOKS__.turnSettleMs) > 0
+    );
+    const acpSettleMs = hasCustomSettleHook ? Math.min(900, effectiveSettleMs) : 900;
+    const acpForceSettleMs = hasCustomSettleHook ? Math.min(3000, effectiveSettleMs * 2) : 3000;
 
-    while (Date.now() - startMs < TURN_TIMEOUT_MS) {
+    while (true) {
       if (runtimeState.cancelled) {
-        clickStopButton();
+        await stopGenerationAndConfirm();
         break;
       }
 
-      await sleep(STREAM_INTERVAL_MS);
+      await sleep(streamIntervalMs);
       if (runtimeState.cancelled) {
-        clickStopButton();
+        await stopGenerationAndConfirm();
         break;
       }
 
@@ -2009,7 +3777,14 @@
       const trafficHit = detectUnusualTrafficOrRateLimit({ urlOnly: !doFullDomCheck });
       if (trafficHit) {
         await handleUnusualTrafficAbort(taskId, trafficHit);
-        return { text: lastText, thought: lastThought, unusualTraffic: true };
+        return {
+          text: lastText,
+          thought: lastThought,
+          unusualTraffic: true,
+          timedOut: false,
+          timeoutKind: null,
+          effectiveMaxTotalMs,
+        };
       }
 
       const generating = isGeminiGenerating();
@@ -2031,21 +3806,40 @@
         // Wait for our submitted user-query bubble before reading any response node
         newNodes = [];
       }
-      // NEVER read nodes[baseline - 1] when no new response node has appeared!
-      const targetNode = newNodes.length > 0 ? newNodes[newNodes.length - 1] : null;
+
+      // Also capture any newly added artifact/canvas panels for this turn
+      const newArtifacts = getArtifactNodes().filter(
+        (a) =>
+          !baselineNodes.has(a) &&
+          (!promptAnchor || isNodeAfterAnchor(a, promptAnchor) || !a.closest("main, chat-window"))
+      );
+      const turnNodes = filterOuterElements([...newNodes, ...newArtifacts]);
 
       const modelInfo = detectGeminiModel();
-      runtimeState.modelId = modelInfo.modelId;
-      runtimeState.modelName = modelInfo.modelName;
+      if (
+        modelInfo.modelName &&
+        (!runtimeState.modelName ||
+          !isGenericGeminiModelName(modelInfo.modelName) ||
+          isGenericGeminiModelName(runtimeState.modelName))
+      ) {
+        runtimeState.modelId = modelInfo.modelId;
+        runtimeState.modelName = modelInfo.modelName;
+      }
+      if (modelInfo.planTier) {
+        runtimeState.detectedPlan = modelInfo.planTier;
+      }
+      const detectedPlan = modelInfo.planTier || runtimeState.detectedPlan || null;
 
-      if (targetNode) {
-        const { thought, text } = extractNodeThoughtAndText(targetNode);
+      if (turnNodes.length > 0) {
+        const { thought, text } = extractCombinedNodesThoughtAndText(turnNodes);
 
         if (thought && thought !== lastThought) {
           const delta = computeLcpDelta(lastThought, thought);
           lastThought = thought;
           if (delta.length > 0) {
-            lastChangedAt = Date.now();
+            const changedNow = Date.now();
+            lastChangedAt = changedNow;
+            lastKeepaliveAt = changedNow;
             sawResponse = true;
             runtimeState.streamBytes += delta.length;
             runtimeState.phase = "thinking";
@@ -2063,12 +3857,15 @@
               streamBytes: runtimeState.streamBytes,
               modelId: modelInfo.modelId,
               modelName: modelInfo.modelName,
+              detectedPlan,
+              detected_plan: detectedPlan,
               phase: "thinking",
             });
             if (isResponseAborting(streamResp)) {
               runtimeState.cancelled = true;
-              runtimeState.cancelReason = (streamResp && streamResp.status) || "cancelled";
-              clickStopButton();
+              runtimeState.cancelReason =
+                (streamResp && (streamResp.task_status || streamResp.status)) || "cancelled";
+              await stopGenerationAndConfirm();
               break;
             }
           }
@@ -2078,7 +3875,9 @@
           const delta = computeLcpDelta(lastText, text);
           lastText = text;
           if (delta.length > 0) {
-            lastChangedAt = Date.now();
+            const changedNow = Date.now();
+            lastChangedAt = changedNow;
+            lastKeepaliveAt = changedNow;
             sawResponse = true;
             runtimeState.streamBytes += delta.length;
             runtimeState.phase = "streaming";
@@ -2096,50 +3895,180 @@
               streamBytes: runtimeState.streamBytes,
               modelId: modelInfo.modelId,
               modelName: modelInfo.modelName,
+              detectedPlan,
+              detected_plan: detectedPlan,
               phase: "streaming",
             });
             if (isResponseAborting(streamResp)) {
               runtimeState.cancelled = true;
-              runtimeState.cancelReason = (streamResp && streamResp.status) || "cancelled";
-              clickStopButton();
+              runtimeState.cancelReason =
+                (streamResp && (streamResp.task_status || streamResp.status)) || "cancelled";
+              await stopGenerationAndConfirm();
               break;
             }
           }
         }
       }
 
+      const nowMs = Date.now();
+      const elapsedMs = nowMs - startMs;
+      const idleMs = nowMs - lastChangedAt;
+
+      // Evaluate ALL settle checks BEFORE timeout break so a just-completed turn never falsely times out
+
       // Settle faster once a complete ACP tool call is emitted
       const hasAcpCall = lastText.includes("</acp_call>") || parseAcpCalls(lastText).length > 0;
       if (
         sawResponse &&
         hasAcpCall &&
-        ((!generating && Date.now() - lastChangedAt >= 900) ||
-          Date.now() - lastChangedAt >= 3000)
+        ((!generating && idleMs >= acpSettleMs) || idleMs >= acpForceSettleMs)
       ) {
+        settled = true;
         break;
       }
+
+      const transient = isTransientTaskStatusText(lastText);
 
       if (
         sawResponse &&
         !generating &&
-        !isTransientTaskStatusText(lastText) &&
-        Date.now() - lastChangedAt >= effectiveSettleMs
+        !transient &&
+        idleMs >= effectiveSettleMs
       ) {
+        settled = true;
         break;
+      }
+
+      // Stale-generating safety valves: response completion actions, Gemini Task cards showing "Complete", or idle composer
+      if (sawResponse && generating && !transient) {
+        const composerIdle = isComposerIdle();
+        if (
+          hasResponseCompletionActions(turnNodes) &&
+          composerIdle &&
+          idleMs >= Math.min(effectiveSettleMs, 4000)
+        ) {
+          hudLog("Response completion actions visible with idle composer — settling turn");
+          settled = true;
+          break;
+        }
+        const taskCompleteSignal = hasTaskCardCompleteSignal(turnNodes, lastText);
+        if (taskCompleteSignal && composerIdle && idleMs >= 12000) {
+          hudLog("Task card shows Complete with unchanged output and idle composer — settling turn");
+          settled = true;
+          break;
+        }
+        if (composerIdle && idleMs >= 20000) {
+          hudLog("Output unchanged for 20s with idle composer — settling turn");
+          settled = true;
+          break;
+        }
+        if (taskCompleteSignal && idleMs >= 35000) {
+          hudLog("Task card Complete and output unchanged for 35s — settling turn");
+          settled = true;
+          break;
+        }
       }
 
       // Guard: if stuck on transient status text (e.g., Gemini provisioning a new Notebook) with no generation for >60s, settle anyway
       if (
         sawResponse &&
         !generating &&
-        isTransientTaskStatusText(lastText) &&
-        Date.now() - lastChangedAt >= 60000
+        transient &&
+        idleMs >= 60000
       ) {
+        settled = true;
+        break;
+      }
+
+      // Emit periodic keepalive during silent deep-thinking so backend lease & watchdog stay fresh
+      if (generating && nowMs - lastKeepaliveAt >= keepaliveIntervalMs) {
+        lastKeepaliveAt = nowMs;
+        const kaPhase = runtimeState.phase === "streaming" ? "streaming" : "thinking";
+        const kaResp = await sendBg({
+          type: "AP_STREAM_CHUNK",
+          taskId,
+          port: runtimeState.port,
+          sessionUpdate:
+            kaPhase === "thinking" ? "agent_thought_chunk" : "agent_message_chunk",
+          delta: "",
+          preview: lastText ? lastText.slice(-1800) : null,
+          reasoning: lastThought ? lastThought.slice(-1800) : null,
+          isThought: kaPhase === "thinking",
+          keepalive: true,
+          streamBytes: runtimeState.streamBytes,
+          modelId: modelInfo.modelId,
+          modelName: modelInfo.modelName,
+          detectedPlan,
+          detected_plan: detectedPlan,
+          phase: kaPhase,
+        });
+        if (isResponseAborting(kaResp)) {
+          runtimeState.cancelled = true;
+          runtimeState.cancelReason =
+            (kaResp && (kaResp.task_status || kaResp.status)) || "cancelled";
+          await stopGenerationAndConfirm();
+          break;
+        }
+      }
+
+      // Idle-stall timeout (fires ONLY when zero new DOM text/thought chars arrive for turnIdleStallMs)
+      // plus activity-extended max-total cap (effectiveMaxTotalMs up to turnHardCapMs).
+      if (elapsedMs >= effectiveMaxTotalMs) {
+        if (
+          sawResponse &&
+          idleMs < Math.min(turnIdleStallMs, 30000) &&
+          effectiveMaxTotalMs < turnHardCapMs
+        ) {
+          const prevCapSecs = Math.round(effectiveMaxTotalMs / 1000);
+          effectiveMaxTotalMs = Math.min(
+            turnHardCapMs,
+            effectiveMaxTotalMs + turnActiveExtensionMs
+          );
+          hudLog(
+            `Turn still actively progressing at ${prevCapSecs}s — extending deadline to ${Math.round(effectiveMaxTotalMs / 1000)}s`
+          );
+          continue;
+        }
+        if (
+          sawResponse &&
+          !transient &&
+          (!generating ||
+            isComposerIdle() ||
+            hasResponseCompletionActions(turnNodes) ||
+            hasTaskCardCompleteSignal(turnNodes, lastText))
+        ) {
+          hudLog(
+            "Turn reached max total deadline with completion signal — settling cleanly"
+          );
+          settled = true;
+          break;
+        }
+        timeoutKind = "max_total";
+        break;
+      }
+      if (idleMs >= turnIdleStallMs) {
+        timeoutKind = "idle_stall";
         break;
       }
     }
 
-    return { text: lastText, thought: lastThought };
+    const timedOut = !settled && !runtimeState.cancelled && Boolean(timeoutKind);
+    if (timedOut) {
+      runtimeState.timedOut = true;
+      await stopGenerationAndConfirm();
+      const limitSecs = Math.max(
+        1,
+        Math.round(
+          (timeoutKind === "max_total" ? effectiveMaxTotalMs : turnIdleStallMs) / 1000
+        )
+      );
+      hudLog(
+        `Turn timed out (${timeoutKind}, ${limitSecs}s)` +
+          (lastText ? ` with partial output (${lastText.length} chars)` : " with no output")
+      );
+    }
+
+    return { text: lastText, thought: lastThought, timedOut, timeoutKind, effectiveMaxTotalMs };
   }
 
   // ── Bidirectional ACP -> MCP Tool Execution ──
@@ -2161,11 +4090,12 @@
 
     if (isResponseAborting(resp)) {
       runtimeState.cancelled = true;
-      runtimeState.cancelReason = (resp && resp.status) || "cancelled";
-      clickStopButton();
+      runtimeState.cancelReason =
+        (resp && (resp.task_status || resp.status)) || "cancelled";
+      await stopGenerationAndConfirm();
       return {
         aborted: true,
-        completedTask: false,
+        completedTask: String(runtimeState.cancelReason).toLowerCase() === "completed",
         resultBlock: "",
       };
     }
@@ -2224,6 +4154,7 @@
     runtimeState.runningTask = true;
     runtimeState.cancelled = false;
     runtimeState.cancelReason = null;
+    runtimeState.timedOut = false;
     runtimeState.unusualTrafficTriggered = false;
     runtimeState.taskId = taskId;
     runtimeState.mode = (mode || "task").toLowerCase();
@@ -2239,6 +4170,12 @@
     runtimeState.hudDeferred = runtimeState.mode === "agent";
     updateHud();
 
+    let claimConflict = false;
+    let navigatingForFreshChat = false;
+    let handedOff = false;
+    let budgetBlocked = false;
+    let finalTurnText = "";
+
     try {
       // PRE-FLIGHT GUARD: check unusual traffic / rate limit BEFORE claiming or starting task
       const preStartTraffic = detectUnusualTrafficOrRateLimit();
@@ -2247,20 +4184,83 @@
         return;
       }
 
+      // Clean up any leftover "Cancel response generation?" modal before starting a new task
+      await confirmCancelGenerationDialog(0);
+
       // STEP 1: CLAIM FIRST before surface selection so watchdog sees claim & Notebook gets brief/title
       const initialModel = detectGeminiModel();
-      runtimeState.modelId = initialModel.modelId;
-      runtimeState.modelName = initialModel.modelName;
+      if (
+        initialModel.modelName &&
+        (!runtimeState.modelName ||
+          !isGenericGeminiModelName(initialModel.modelName) ||
+          isGenericGeminiModelName(runtimeState.modelName))
+      ) {
+        runtimeState.modelId = initialModel.modelId;
+        runtimeState.modelName = initialModel.modelName;
+      }
+      if (initialModel.planTier) {
+        runtimeState.detectedPlan = initialModel.planTier;
+      }
+      const initialDetectedPlan = initialModel.planTier || runtimeState.detectedPlan || null;
 
-      hudLog(`Claiming task ${taskId} (${initialModel.modelName})…`);
-      const claim = await sendBg({
-        type: "AP_CLAIM_TASK",
-        taskId,
-        mode: runtimeState.mode,
-        modelId: initialModel.modelId,
-        modelName: initialModel.modelName,
-        port: runtimeState.port,
-      });
+      // Check if we just navigated cleanly to /app for this already-claimed task (avoid double-claiming)
+      let claim = consumeClaimedResume(taskId);
+      if (claim) {
+        hudLog(`Resuming already-claimed task ${taskId} on clean /app thread…`);
+      } else {
+        hudLog(`Claiming task ${taskId} (${runtimeState.modelName || initialModel.modelName})…`);
+        claim = await sendBg({
+          type: "AP_CLAIM_TASK",
+          taskId,
+          mode: runtimeState.mode,
+          surface: runtimeState.surface,
+          model: runtimeState.model,
+          modelId: runtimeState.modelId || initialModel.modelId,
+          modelName: runtimeState.modelName || initialModel.modelName,
+          detectedPlan: initialDetectedPlan,
+          detected_plan: initialDetectedPlan,
+          port: runtimeState.port,
+        });
+      }
+
+      const isClaimConflict = Boolean(
+        claim &&
+          (claim.already_claimed === true ||
+            claim.conflict === true ||
+            Number(claim.status) === 409 ||
+            Number(claim.status_code) === 409)
+      );
+      if (isClaimConflict) {
+        claimConflict = true;
+        runtimeState.hudDeferred = false;
+        runtimeState.phase = "standby";
+        runtimeState.taskId = null;
+        clearSessionBootstrap(taskId);
+        hudLog(`Task ${taskId} is already claimed by another tab — standing down cleanly`);
+        updateHud();
+        return;
+      }
+      const isBudgetBlocked = Boolean(
+        claim &&
+          (claim.budget_blocked === true || claim.circuit_breaker_open === true)
+      );
+      if (isBudgetBlocked) {
+        budgetBlocked = true;
+        runtimeState.hudDeferred = false;
+        runtimeState.phase =
+          claim.circuit_breaker_open === true || claim.reason === "circuit_breaker"
+            ? "paused_cooldown"
+            : "standby";
+        runtimeState.taskId = null;
+        clearSessionBootstrap(null);
+        hudLog(
+          `Task ${taskId} dispatch deferred (${
+            (claim && (claim.error || claim.reason)) || "budget/circuit breaker active"
+          }) — standing down cleanly`
+        );
+        updateHud();
+        return;
+      }
       if (!claim || !claim.ok) {
         throw new Error((claim && claim.error) || "failed to claim delegated task");
       }
@@ -2270,7 +4270,10 @@
 
       if (runtimeState.cancelled) {
         runtimeState.hudDeferred = false;
-        runtimeState.phase = "cancelled";
+        runtimeState.phase =
+          String(runtimeState.cancelReason || "").toLowerCase() === "completed"
+            ? "completed"
+            : "cancelled";
         clearSessionBootstrap(taskId);
         updateHud();
         return;
@@ -2281,6 +4284,7 @@
         brief: (claim.claimed && claim.claimed.brief) || claim.brief || "",
         title: (claim.claimed && claim.claimed.title) || claim.title || "",
         bootstrapPrompt: claim.acp_bootstrap_prompt || "",
+        claim,
       };
 
       // STEP 2: Select Gemini Browser surface mode (Task / Chat / Agent / Notebook)
@@ -2288,11 +4292,18 @@
       updateHud();
 
       const surfaceRes = await selectGeminiSurfaceMode(runtimeState.mode, taskContext);
+      if (surfaceRes && surfaceRes.navigated) {
+        navigatingForFreshChat = true;
+        hudLog(`Reloading clean /app to resume ${taskId} without prior thread pollution`);
+        return;
+      }
+
       runtimeState.hudDeferred = false;
       ensureHud();
       updateHud();
 
       if (surfaceRes && surfaceRes.handedOff) {
+        handedOff = true;
         runtimeState.phase = "handed_off";
         hudLog(`Handed off ${taskId} to newly opened Notebook tab`);
         updateHud();
@@ -2303,19 +4314,43 @@
         return;
       }
       if (runtimeState.cancelled) {
-        runtimeState.phase = "cancelled";
+        runtimeState.phase =
+          String(runtimeState.cancelReason || "").toLowerCase() === "completed"
+            ? "completed"
+            : "cancelled";
         clearSessionBootstrap(taskId);
         updateHud();
         return;
       }
 
       const postSurfaceModel = detectGeminiModel();
-      runtimeState.modelId = postSurfaceModel.modelId;
-      runtimeState.modelName = postSurfaceModel.modelName;
+      if (
+        postSurfaceModel.modelName &&
+        (!runtimeState.modelName ||
+          !isGenericGeminiModelName(postSurfaceModel.modelName) ||
+          isGenericGeminiModelName(runtimeState.modelName))
+      ) {
+        runtimeState.modelId = postSurfaceModel.modelId;
+        runtimeState.modelName = postSurfaceModel.modelName;
+      }
+      if (postSurfaceModel.planTier) {
+        runtimeState.detectedPlan = postSurfaceModel.planTier;
+      }
 
-      let nextPrompt = claim.acp_bootstrap_prompt;
+      let nextPrompt = claim.acp_bootstrap_prompt || "";
+      const needsAgentIsolationBoundary =
+        runtimeState.mode === "agent" &&
+        Boolean(
+          (surfaceRes && surfaceRes.persistentAgent) ||
+            /\/agent\b/i.test(window.location.pathname || "") ||
+            getResponseNodes().length > 0
+        );
+      if (needsAgentIsolationBoundary && !nextPrompt.includes(ISOLATED_SESSION_BOUNDARY)) {
+        nextPrompt = `${ISOLATED_SESSION_BOUNDARY}\n\n${nextPrompt}`;
+      }
+
       let taskCompleted = false;
-      let finalTurnText = "";
+      finalTurnText = "";
 
       for (let turn = 1; turn <= MAX_ACP_TURNS; turn++) {
         if (runtimeState.cancelled) break;
@@ -2327,16 +4362,24 @@
           return;
         }
 
-        // Gentle human pacing before submission (1.2-2.0s before Turn 1, 2.8-4.5s before Turn >= 2)
-        const paceMs =
-          turn === 1
-            ? 1200 + Math.floor(Math.random() * 800)
-            : 2800 + Math.floor(Math.random() * 1700);
+        // Gentle human pacing before submission (2.0-4.0s before Turn 1, 4.0-7.5s before Turn >= 2)
+        const skipPacing = Boolean(
+          typeof globalThis !== "undefined" &&
+            globalThis.__AP_TEST_HOOKS__ &&
+            globalThis.__AP_TEST_HOOKS__.skipPacing
+        );
+        const paceMs = skipPacing
+          ? 0
+          : turn === 1
+          ? 2000 + Math.floor(Math.random() * 2000)
+          : 4000 + Math.floor(Math.random() * 3500);
         runtimeState.phase = `pacing (turn ${turn})`;
-        hudLog(`Pacing ${paceMs}ms before submitting ACP turn ${turn}…`);
-        updateHud();
-        await interruptibleSleep(paceMs);
-        if (runtimeState.cancelled) break;
+        if (paceMs > 0) {
+          hudLog(`Pacing ${paceMs}ms before submitting ACP turn ${turn}…`);
+          updateHud();
+          await interruptibleSleep(paceMs);
+          if (runtimeState.cancelled) break;
+        }
 
         const postPaceTraffic = detectUnusualTrafficOrRateLimit();
         if (postPaceTraffic) {
@@ -2344,7 +4387,7 @@
           return;
         }
 
-        const baselineNodes = new Set(getResponseNodes());
+        const baselineNodes = new Set([...getResponseNodes(), ...getArtifactNodes()]);
         const promptMarker = turn === 1 ? taskId : "<acp_result";
         runtimeState.phase = `turn ${turn}`;
         hudLog(`Submitting ACP turn ${turn} to Gemini (${runtimeState.mode})…`);
@@ -2361,6 +4404,51 @@
 
         if (turnOut.text && turnOut.text.trim()) {
           finalTurnText = turnOut.text;
+        }
+
+        if (turnOut.timedOut) {
+          const timeoutKind = turnOut.timeoutKind || "idle_stall";
+          const cleanedSubstantial = stripAcpCallMarkup(turnOut.text || "");
+          const hasUnexecutedNonCompleteCall = parseAcpCalls(turnOut.text || "").some(
+            (c) => c.tool !== "personas_complete_task"
+          );
+          if (
+            timeoutKind === "max_total" &&
+            cleanedSubstantial.length >= getEffectiveSubstantialFallbackMinChars() &&
+            !isTransientTaskStatusText(cleanedSubstantial) &&
+            !hasUnexecutedNonCompleteCall
+          ) {
+            runtimeState.timedOut = false;
+            finalTurnText = cleanedSubstantial;
+            hudLog(
+              `Turn ${turn} reached max_total with substantial grounded output (${cleanedSubstantial.length} chars) — auto-completing task`
+            );
+            break;
+          }
+
+          runtimeState.timedOut = true;
+          const limitSecs = Math.max(
+            1,
+            Math.round(
+              (timeoutKind === "max_total"
+                ? turnOut.effectiveMaxTotalMs || getEffectiveTurnMaxTotalMs()
+                : getEffectiveTurnIdleStallMs()) / 1000
+            )
+          );
+          const kindDesc =
+            timeoutKind === "max_total"
+              ? `max total cap ${limitSecs}s`
+              : `idle stall ${limitSecs}s`;
+          const partialLen = (turnOut.text || "").trim().length;
+          const timeoutErr = new Error(
+            partialLen > 0
+              ? `Gemini turn ${turn} timed out (${kindDesc}) with partial/truncated output (${partialLen} chars)`
+              : `Gemini turn ${turn} timed out (${kindDesc}) with no response output`
+          );
+          timeoutErr.timedOut = true;
+          timeoutErr.timeoutKind = timeoutKind;
+          timeoutErr.partialOutput = cleanedSubstantial.slice(0, 32000);
+          throw timeoutErr;
         }
 
         const calls = parseAcpCalls(turnOut.text);
@@ -2394,8 +4482,10 @@
       }
 
       if (runtimeState.cancelled) {
-        runtimeState.phase = "cancelled";
-        hudLog(`Task ${taskId} stopped (${runtimeState.cancelReason || "cancelled"})`);
+        const stopReason = String(runtimeState.cancelReason || "cancelled");
+        runtimeState.phase =
+          stopReason.toLowerCase() === "completed" ? "completed" : "cancelled";
+        hudLog(`Task ${taskId} stopped (${stopReason})`);
         clearSessionBootstrap(taskId);
         updateHud();
         return;
@@ -2406,10 +4496,7 @@
           throw new Error("Gemini returned empty response output before completion");
         }
         hudLog("Auto-completing delegated task with Gemini final response…");
-        const cleanSummary = finalTurnText
-          .replace(/<acp_call>[\s\S]*?<\/acp_call>/gi, "")
-          .trim()
-          .slice(0, 32000);
+        const cleanSummary = stripAcpCallMarkup(finalTurnText).slice(0, 32000);
         const compResp = await sendBg({
           type: "AP_COMPLETE_TASK",
           taskId,
@@ -2435,19 +4522,36 @@
       runtimeState.phase = "error";
       hudLog(`Error: ${errMsg}`);
       updateHud();
-      if (!runtimeState.cancelled && taskId) {
+      if (!runtimeState.cancelled && !claimConflict && !budgetBlocked && taskId) {
         await sendBg({
           type: "AP_FAIL_TASK",
           taskId,
           port: runtimeState.port,
           error: errMsg,
           reason: errMsg,
+          timedOut: Boolean((err && err.timedOut) || runtimeState.timedOut),
+          timeoutKind: (err && err.timeoutKind) || null,
+          partialOutput:
+            (err && err.partialOutput) ||
+            stripAcpCallMarkup(finalTurnText).slice(0, 32000) ||
+            null,
         });
       }
       clearSessionBootstrap(taskId);
     } finally {
       runtimeState.hudDeferred = false;
       runtimeState.runningTask = false;
+      if (!navigatingForFreshChat && taskId) {
+        sendBg({
+          type: "AP_TASK_FINISHED",
+          taskId,
+          phase: runtimeState.phase,
+          conflict: claimConflict,
+          handedOff,
+          budgetBlocked,
+          port: runtimeState.port,
+        }).catch(() => {});
+      }
     }
   }
 
@@ -2457,15 +4561,15 @@
     if (!msg || !msg.type) return;
 
     if (msg.type === "AP_CANCEL_TASK") {
-      const st = String(msg.status || "").toLowerCase();
+      const st = String(msg.task_status || msg.status || "").toLowerCase();
       if (
         (!msg.taskId || msg.taskId === runtimeState.taskId) &&
         runtimeState.phase !== "completed" &&
         st !== "completed"
       ) {
         runtimeState.cancelled = true;
-        runtimeState.cancelReason = msg.status || "cancelled";
-        clickStopButton();
+        runtimeState.cancelReason = msg.task_status || msg.status || "cancelled";
+        stopGenerationAndConfirm().catch(() => {});
         runtimeState.hudDeferred = false;
         runtimeState.phase = "cancelled";
         hudLog(`Cancelled by Persona Studio (${runtimeState.cancelReason})`);
@@ -2479,6 +4583,7 @@
       if (msg.taskId && !runtimeState.runningTask) {
         runtimeState.cancelled = false;
         runtimeState.cancelReason = null;
+        runtimeState.timedOut = false;
         runtimeState.unusualTrafficTriggered = false;
         runtimeState.streamBytes = 0;
         runtimeState.toolCallsCount = 0;
@@ -2539,6 +4644,10 @@
     const modelInfo = detectGeminiModel();
     runtimeState.modelId = modelInfo.modelId;
     runtimeState.modelName = modelInfo.modelName;
+    if (modelInfo.planTier) {
+      runtimeState.detectedPlan = modelInfo.planTier;
+    }
+    const initDetectedPlan = modelInfo.planTier || runtimeState.detectedPlan || null;
 
     const reg = await sendBg({
       type: "AP_REGISTER_TAB",
@@ -2547,6 +4656,8 @@
       surface: initialMerged.surface,
       model: initialMerged.model,
       modelName: modelInfo.modelName,
+      detectedPlan: initDetectedPlan,
+      detected_plan: initDetectedPlan,
       port: runtimeState.port,
       phase: initialMerged.taskId ? "starting" : "standby",
       url: window.location.href,
@@ -2589,14 +4700,19 @@
         runtimeState.phase = "ready";
         hudLog(`Gemini ${finalIntent.mode} mode ready for ACP`);
         updateHud();
+        scheduleIdleHydrationReprobes();
       } else {
         runtimeState.hudDeferred = false;
         ensureHud();
         runtimeState.phase = reg && reg.gatewayConnected ? "connected" : "standby";
         updateHud();
+        scheduleIdleHydrationReprobes();
       }
     }
   }
+
+  window.addEventListener("beforeunload", cancelIdleHydrationReprobes);
+  window.addEventListener("pagehide", cancelIdleHydrationReprobes);
 
   window.addEventListener("hashchange", () => {
     const h = parseHashParams();
@@ -2611,9 +4727,74 @@
     }
   });
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => setTimeout(init, 400));
-  } else {
-    setTimeout(init, 400);
+  if (typeof globalThis !== "undefined" && globalThis.__AP_TEST_HOOKS__) {
+    globalThis.__AP_TEST_HOOKS__.content = {
+      runtimeState,
+      ISOLATED_SESSION_BOUNDARY,
+      ALLOWLISTED_ACP_TOOLS,
+      IDLE_REPROBE_DELAYS_MS,
+      normalizeScrapedText,
+      normalizeGeminiBrandText,
+      getElementAllLabelText,
+      isGenericGeminiModelName,
+      stripCodeHeaderNoise,
+      tryParseToolJson,
+      extractBalancedJsonObjects,
+      parseAcpCalls,
+      extractLiveDomText,
+      extractNodeThoughtAndText,
+      findStopButton,
+      findCancelGenerationModal,
+      confirmCancelGenerationDialog,
+      stopGenerationAndConfirm,
+      clickOnboardingButtons,
+      detectUnusualTrafficOrRateLimit,
+      detectGeminiModel,
+      detectGeminiModelBase,
+      detectGeminiPlanTier,
+      detectPaidGeminiModeSelector,
+      collectModelSwitcherPlanTexts,
+      normalizePlanTier,
+      PLAN_UPSELL_EXCLUDE_RE,
+      PLAN_NON_CHROME_EXCLUDE_SELECTOR,
+      SECURITY_OR_TOS_DIALOG_RE,
+      TURN_IDLE_STALL_MS,
+      TURN_MAX_TOTAL_MS,
+      TURN_ACTIVE_EXTENSION_MS,
+      TURN_HARD_CAP_MS,
+      STREAM_KEEPALIVE_INTERVAL_MS,
+      SUBSTANTIAL_FALLBACK_MIN_CHARS,
+      getEffectiveTurnHardCapMs,
+      getEffectiveTurnActiveExtensionMs,
+      getEffectiveStreamKeepaliveIntervalMs,
+      getEffectiveSubstantialFallbackMinChars,
+      hasResponseCompletionActions,
+      stripAcpCallMarkup,
+      isTransientTaskStatusText,
+      isResponseAborting,
+      executeAcpCallAndFormat,
+      hasTaskCardCompleteSignal,
+      isCleanGeminiAppUrl,
+      isChatHistoryLink,
+      clickScopedNewChat,
+      selectGeminiSurfaceMode,
+      streamTurnUntilSettled,
+      runAcpTaskSession,
+      init,
+      scheduleIdleHydrationReprobes,
+      cancelIdleHydrationReprobes,
+      runIdleHydrationReprobe,
+      isHighConfidencePlanAndModelLocked,
+      saveClaimedResumeForReload,
+      consumeClaimedResume,
+    };
+  }
+
+  if (typeof globalThis === "undefined" || !globalThis.__AP_TEST_HOOKS__ || !globalThis.__AP_TEST_HOOKS__.skipAutoInit) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => setTimeout(init, 400));
+    } else {
+      setTimeout(init, 400);
+    }
   }
 })();

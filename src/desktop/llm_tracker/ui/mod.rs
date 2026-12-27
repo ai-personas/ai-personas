@@ -507,6 +507,32 @@ pub fn paint_topbar_pill(
                     ));
                 }
             }
+            if summary.fabric_breaker_count > 0 || summary.fabric_cooldown_count > 0 {
+                let mut parts = Vec::new();
+                if summary.fabric_breaker_count > 0 {
+                    parts.push(format!(
+                        "{} circuit {}",
+                        summary.fabric_breaker_count,
+                        plural(summary.fabric_breaker_count as u64, "breaker", "breakers"),
+                    ));
+                }
+                if summary.fabric_cooldown_count > 0 {
+                    parts.push(format!(
+                        "{} {}",
+                        summary.fabric_cooldown_count,
+                        plural(summary.fabric_cooldown_count as u64, "cooldown", "cooldowns"),
+                    ));
+                }
+                let surfaces_note = if summary.fabric_alert_surfaces.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", summary.fabric_alert_surfaces.join(", "))
+                };
+                tip.push_str(&format!(
+                    "\nFabric safety (fabric.sqlite): {}{surfaces_note}",
+                    parts.join(" · "),
+                ));
+            }
             if let Some(alert) = &summary.active_quota_alert {
                 let prov = summary
                     .active_quota_provider
@@ -719,6 +745,561 @@ pub fn show_console(
         });
 
     (actions, false)
+}
+
+/// Match a tracker provider label + billing mode to its `fabric.sqlite` safety snapshot.
+pub(super) fn match_fabric_surface<'a>(
+    surfaces: &'a [ai_personas::fabric::SurfaceSafetySnapshot],
+    provider_label: &str,
+    billing_mode: super::pricing::BillingMode,
+) -> Option<&'a ai_personas::fabric::SurfaceSafetySnapshot> {
+    use super::pricing::BillingMode;
+    use ai_personas::fabric::PoolSurfaceKind;
+
+    let low = provider_label.trim().to_ascii_lowercase();
+    let target = if low.contains("antigravity") || low.contains("agy") {
+        Some(PoolSurfaceKind::Antigravity)
+    } else if low.contains("gemini cli") || low.contains("gemini_cli") || low.contains("gemini-cli") {
+        Some(PoolSurfaceKind::GeminiCli)
+    } else if low.contains("gemini browser")
+        || low.contains("gemini_web")
+        || low.contains("browser_acp")
+        || low.contains("browser acp")
+    {
+        Some(PoolSurfaceKind::GeminiWebTasks)
+    } else if low.contains("opencode") {
+        Some(PoolSurfaceKind::OpenCode)
+    } else if low.contains("acp") && low.contains("claude") {
+        Some(PoolSurfaceKind::ClaudeSubscription)
+    } else if low.contains("acp") && low.contains("codex") {
+        Some(PoolSurfaceKind::CodexAcp)
+    } else if low.contains("chatgpt") || low.contains("openai oauth") {
+        Some(PoolSurfaceKind::ChatgptCodexResponses)
+    } else if low.contains("openrouter") {
+        Some(PoolSurfaceKind::OpenRouterApi)
+    } else if low.contains("anthropic") {
+        Some(PoolSurfaceKind::AnthropicApiKey)
+    } else if low.contains("gemini") {
+        Some(PoolSurfaceKind::GeminiApiCredits)
+    } else if low.contains("openai") {
+        Some(PoolSurfaceKind::PlatformApi)
+    } else if low.contains("colab") || billing_mode == BillingMode::ColabCompute {
+        Some(PoolSurfaceKind::ColabCu)
+    } else if low.contains("local") || billing_mode == BillingMode::LocalSelfHosted {
+        Some(PoolSurfaceKind::LocalLlm)
+    } else if low.contains("remote") {
+        Some(PoolSurfaceKind::RemoteEndpoint)
+    } else {
+        None
+    }?;
+    surfaces.iter().find(|s| s.surface == target)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FabricTooltipContext<'a> {
+    pub delegated_counts: Option<(u64, u64)>,
+    pub routing_strategy: Option<&'a str>,
+    pub browser_plan_tier: Option<&'a str>,
+    pub browser_budget_preset: Option<&'a str>,
+    pub browser_budget: Option<&'a ai_personas::fabric::BrowserBudgetSnapshot>,
+}
+
+pub(super) fn fabric_tooltip_ctx<'a>(
+    r: &'a TrackerRollup,
+    surface_slug: &str,
+) -> FabricTooltipContext<'a> {
+    FabricTooltipContext {
+        delegated_counts: r.delegated_by_surface.get(surface_slug).copied(),
+        routing_strategy: r.fabric_routing_strategy.as_deref(),
+        browser_plan_tier: r.browser_plan_tier.as_deref(),
+        browser_budget_preset: r.browser_budget_preset.as_deref(),
+        browser_budget: r.browser_budget.as_ref(),
+    }
+}
+
+fn title_case_slug(raw: &str) -> String {
+    raw.split(['_', '-', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str().to_ascii_lowercase()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn fmt_routing_strategy_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "max_value" | "maxvalue" => "Max Value".to_owned(),
+        "balanced" => "Balanced".to_owned(),
+        "zero_retention" | "zeroretention" | "private_only" | "confidential" => {
+            "Zero-Retention".to_owned()
+        }
+        "low_latency" | "latency" | "fastest" => "Low Latency".to_owned(),
+        "lowest_cost" | "cost_minimizing" | "cheapest" => "Lowest Cost".to_owned(),
+        _ => title_case_slug(raw),
+    }
+}
+
+fn fmt_browser_plan_tier_label(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "" | "unknown" | "none" => None,
+        "ultra" | "ai_ultra" | "google_ai_ultra" | "gemini_ultra" => Some("Ultra".to_owned()),
+        "pro" | "ai_pro" | "google_ai_pro" | "gemini_pro" | "advanced" | "gemini_advanced" => {
+            Some("Pro".to_owned())
+        }
+        "free" | "standard" => Some("Free".to_owned()),
+        _ => Some(title_case_slug(raw)),
+    }
+}
+
+fn fmt_browser_budget_preset_label(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "" | "none" => None,
+        "power" | "high" | "aggressive" => Some("Power".to_owned()),
+        "balanced" | "normal" | "standard" | "default" => Some("Balanced".to_owned()),
+        "conservative" | "gentle" | "safe" | "low" => Some("Conservative".to_owned()),
+        "auto" => Some("Auto".to_owned()),
+        _ => Some(title_case_slug(raw)),
+    }
+}
+
+pub(super) fn fmt_browser_tier_preset_pair(
+    tier: Option<&str>,
+    preset: Option<&str>,
+) -> Option<String> {
+    let t = tier.and_then(fmt_browser_plan_tier_label);
+    let pr = preset.and_then(fmt_browser_budget_preset_label);
+    match (t, pr) {
+        (Some(t), Some(pr)) => Some(format!("{t} · {pr}")),
+        (Some(t), None) => Some(t),
+        (None, Some(pr)) => Some(pr),
+        (None, None) => None,
+    }
+}
+
+pub(super) fn browser_budget_counts(
+    snap: Option<&ai_personas::fabric::SurfaceSafetySnapshot>,
+    budget: Option<&ai_personas::fabric::BrowserBudgetSnapshot>,
+) -> (u32, u32, u32, u32) {
+    if let Some(b) = budget {
+        let h_used = snap.map_or(b.hourly_used, |s| s.used_last_hour.max(b.hourly_used));
+        let d_used = snap.map_or(b.daily_used, |s| s.used_last_day.max(b.daily_used));
+        let h_cap = if b.hourly_cap > 0 {
+            b.hourly_cap
+        } else {
+            snap.and_then(|s| s.envelope.max_requests_per_hour)
+                .unwrap_or(0)
+        };
+        let d_cap = if b.daily_cap > 0 {
+            b.daily_cap
+        } else {
+            snap.and_then(|s| s.envelope.max_requests_per_day)
+                .unwrap_or(0)
+        };
+        (h_used, h_cap, d_used, d_cap)
+    } else if let Some(s) = snap {
+        (
+            s.used_last_hour,
+            s.envelope.max_requests_per_hour.unwrap_or(0),
+            s.used_last_day,
+            s.envelope.max_requests_per_day.unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+pub(super) fn browser_profile_tooltip(ctx: &FabricTooltipContext<'_>, now: u64) -> String {
+    use super::store::fmt_fabric_remaining;
+    let mut lines = vec!["Browser ACP Budget Profile".to_owned()];
+    if let Some(t) = ctx.browser_plan_tier.and_then(fmt_browser_plan_tier_label) {
+        lines.push(format!("Detected plan tier: {t}"));
+    }
+    if let Some(pr) = ctx
+        .browser_budget_preset
+        .and_then(fmt_browser_budget_preset_label)
+    {
+        lines.push(format!("Effective budget preset: {pr}"));
+    }
+    if let Some(b) = ctx.browser_budget {
+        lines.push(format!(
+            "Rolling usage: {}/{} /hr · {}/{} /day",
+            b.hourly_used, b.hourly_cap, b.daily_used, b.daily_cap
+        ));
+        let spacing = u64::from(b.min_spacing_secs);
+        if spacing > 0 {
+            lines.push(format!(
+                "Min launch spacing: {}",
+                fmt_fabric_remaining(spacing)
+            ));
+        }
+        if let Some(slot_ts) = b.next_budget_slot_unix.filter(|&ts| ts > now) {
+            lines.push(format!(
+                "Next budget slot: in {}",
+                fmt_fabric_remaining(slot_ts.saturating_sub(now))
+            ));
+        } else if let Some(allow_ts) = b.next_allowed_unix.filter(|&ts| ts > now) {
+            lines.push(format!(
+                "Next allowed launch: in {}",
+                fmt_fabric_remaining(allow_ts.saturating_sub(now))
+            ));
+        }
+        if let Some(br_ts) = b.breaker_until_unix.filter(|&ts| ts > now) {
+            let reason = b
+                .breaker_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("active circuit breaker");
+            lines.push(format!(
+                "Circuit breaker ({} left): {reason}",
+                fmt_fabric_remaining(br_ts.saturating_sub(now))
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(super) fn surface_safety_tooltip(
+    snap: &ai_personas::fabric::SurfaceSafetySnapshot,
+    ctx: &FabricTooltipContext<'_>,
+    now: u64,
+) -> String {
+    use super::store::{fabric_surface_display_name, fmt_fabric_remaining};
+    use ai_personas::fabric::{PoolHealthState, PoolSurfaceKind};
+
+    let name = fabric_surface_display_name(snap.surface);
+    let mut lines = vec![format!(
+        "{name} ({}) · {}/{} in-flight",
+        snap.surface_slug, snap.active_inflight, snap.envelope.max_concurrent_inflight
+    )];
+    if let Some(strat) = ctx.routing_strategy {
+        lines.push(format!(
+            "Routing strategy: {}",
+            fmt_routing_strategy_label(strat)
+        ));
+    }
+    if snap.surface == PoolSurfaceKind::GeminiWebTasks {
+        if let Some(pair) =
+            fmt_browser_tier_preset_pair(ctx.browser_plan_tier, ctx.browser_budget_preset)
+        {
+            lines.push(format!("Browser ACP profile: {pair}"));
+        }
+    }
+    let mut vel = Vec::new();
+    if let Some(rpm) = snap.envelope.max_requests_per_minute {
+        vel.push(format!("{}/{rpm} RPM", snap.used_last_minute));
+    } else if snap.used_last_minute > 0 {
+        vel.push(format!("{} RPM", snap.used_last_minute));
+    }
+    if snap.surface == PoolSurfaceKind::GeminiWebTasks {
+        let (h_used, h_cap, d_used, d_cap) = browser_budget_counts(Some(snap), ctx.browser_budget);
+        if h_cap > 0 {
+            vel.push(format!("{h_used}/{h_cap} /hr"));
+        } else if h_used > 0 {
+            vel.push(format!("{h_used} /hr"));
+        }
+        if d_cap > 0 {
+            vel.push(format!("{d_used}/{d_cap} /day"));
+        } else if d_used > 0 {
+            vel.push(format!("{d_used} /day"));
+        }
+    } else {
+        if let Some(rph) = snap.envelope.max_requests_per_hour {
+            vel.push(format!("{}/{rph} /hr", snap.used_last_hour));
+        } else if snap.used_last_hour > 0 {
+            vel.push(format!("{} /hr", snap.used_last_hour));
+        }
+        if let Some(rpd) = snap.envelope.max_requests_per_day {
+            vel.push(format!("{}/{rpd} /day", snap.used_last_day));
+        } else if snap.used_last_day > 0 {
+            vel.push(format!("{} /day", snap.used_last_day));
+        }
+    }
+    if !vel.is_empty() {
+        lines.push(format!("Velocity: {}", vel.join(" · ")));
+    }
+    if snap.surface == PoolSurfaceKind::GeminiWebTasks {
+        let spacing_secs = ctx
+            .browser_budget
+            .map(|b| u64::from(b.min_spacing_secs))
+            .filter(|&s| s > 0)
+            .or_else(|| {
+                let s = snap.envelope.min_launch_spacing_ms / 1000;
+                (s > 0).then_some(s)
+            });
+        if let Some(sp) = spacing_secs {
+            lines.push(format!("Min spacing: {}", fmt_fabric_remaining(sp)));
+        }
+        if let Some(b) = ctx.browser_budget {
+            if let Some(slot_ts) = b.next_budget_slot_unix.filter(|&ts| ts > now) {
+                lines.push(format!(
+                    "Next budget slot: in {}",
+                    fmt_fabric_remaining(slot_ts.saturating_sub(now))
+                ));
+            } else if let Some(allow_ts) = b.next_allowed_unix.filter(|&ts| ts > now) {
+                lines.push(format!(
+                    "Next allowed launch: in {}",
+                    fmt_fabric_remaining(allow_ts.saturating_sub(now))
+                ));
+            }
+        }
+    }
+    if let Some(h) = snap.headroom.filter(|v| v.is_finite()) {
+        lines.push(format!(
+            "Headroom: {:.0}%",
+            (h.clamp(0.0, 1.0) * 100.0).round()
+        ));
+    }
+    if let (Some(rem), Some(tot)) = (snap.remaining_units, snap.total_units) {
+        if rem.is_finite() && tot.is_finite() && tot > 0.0 {
+            lines.push(format!("Units remaining: {rem:.1}/{tot:.1}"));
+        }
+    }
+    if let Some((total, active)) = ctx.delegated_counts {
+        if total > 0 {
+            lines.push(format!(
+                "Delegated workcells in scope: {total} ({active} active)"
+            ));
+        }
+    }
+    if let Some(cb) = &snap.circuit_breaker {
+        if cb.requires_manual_reset || cb.reset_at_unix > now {
+            let rem = (cb.reset_at_unix > now)
+                .then(|| fmt_fabric_remaining(cb.reset_at_unix.saturating_sub(now)));
+            let mut b = format!("CIRCUIT BREAKER ({}×): {}", cb.trip_count.max(1), cb.reason);
+            if let Some(r) = rem {
+                b.push_str(&format!(" · {r} left"));
+            }
+            if cb.requires_manual_reset {
+                b.push_str(" · manual reset required");
+            }
+            lines.push(b);
+        }
+    } else {
+        match &snap.health {
+            PoolHealthState::CircuitOpen {
+                reset_at_unix,
+                trip_count,
+                requires_manual_reset,
+                reason,
+                ..
+            } if *requires_manual_reset || *reset_at_unix > now => {
+                let rem = (*reset_at_unix > now)
+                    .then(|| fmt_fabric_remaining(reset_at_unix.saturating_sub(now)));
+                let mut b = format!("CIRCUIT BREAKER ({}×): {reason}", (*trip_count).max(1));
+                if let Some(r) = rem {
+                    b.push_str(&format!(" · {r} left"));
+                }
+                if *requires_manual_reset {
+                    b.push_str(" · manual reset required");
+                }
+                lines.push(b);
+            }
+            PoolHealthState::Cooldown {
+                reset_at_unix,
+                reason,
+            } if *reset_at_unix > now => {
+                let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                lines.push(format!("COOLDOWN ({r}): {reason}"));
+            }
+            PoolHealthState::RateLimited { retry_after_unix } if *retry_after_unix > now => {
+                let r = fmt_fabric_remaining(retry_after_unix.saturating_sub(now));
+                lines.push(format!("RATE LIMITED ({r} remaining)"));
+            }
+            PoolHealthState::Exhausted { reset_at_unix } if *reset_at_unix > now => {
+                let r = fmt_fabric_remaining(reset_at_unix.saturating_sub(now));
+                lines.push(format!("EXHAUSTED ({r} until reset)"));
+            }
+            PoolHealthState::Disconnected { reason, .. } => {
+                lines.push(format!("OFFLINE: {reason}"));
+            }
+            PoolHealthState::Unauthenticated => {
+                lines.push("UNAUTHENTICATED: sign in required".to_owned());
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+/// Append compact classic `badge()` safety & quota pills (`inflight/cap`, `RPM`, `headroom%`,
+/// `COOLDOWN`, `BREAKER`) inside an existing horizontal row.
+pub(super) fn paint_surface_safety_badges(
+    ui: &mut Ui,
+    snap: &ai_personas::fabric::SurfaceSafetySnapshot,
+    ctx: &FabricTooltipContext<'_>,
+    p: theme::Palette,
+) {
+    use super::store::fmt_fabric_remaining;
+    use ai_personas::fabric::{PoolHealthState, PoolSurfaceKind};
+
+    let now = now_unix();
+    let tip = surface_safety_tooltip(snap, ctx, now);
+
+    // 1. In-flight / concurrency cap
+    let cap = snap.envelope.max_concurrent_inflight;
+    let slot_tone = if snap.active_inflight >= cap && cap > 0 {
+        p.amber
+    } else if snap.active_inflight > 0 {
+        p.teal
+    } else {
+        p.muted
+    };
+    badge(ui, &format!("{}/{cap}", snap.active_inflight), slot_tone, p).on_hover_text(&tip);
+
+    // 2. Velocity (hourly + daily budget for Browser ACP; RPM for other surfaces)
+    if snap.surface == PoolSurfaceKind::GeminiWebTasks {
+        let (h_used, h_cap, d_used, d_cap) = browser_budget_counts(Some(snap), ctx.browser_budget);
+        let budget_lbl = match (h_cap > 0, d_cap > 0) {
+            (true, true) => Some(format!("{h_used}/{h_cap}h · {d_used}/{d_cap}d")),
+            (true, false) => Some(format!("{h_used}/{h_cap}h")),
+            (false, true) => Some(format!("{d_used}/{d_cap}d")),
+            (false, false) => None,
+        };
+        if let Some(lbl) = budget_lbl {
+            let is_healthy = snap.health.is_routable_at(now);
+            let at_cap = (h_cap > 0 && h_used >= h_cap) || (d_cap > 0 && d_used >= d_cap);
+            let near_cap = (h_cap > 0 && h_used.saturating_mul(5) >= h_cap.saturating_mul(4))
+                || (d_cap > 0 && d_used.saturating_mul(5) >= d_cap.saturating_mul(4));
+            let tone = if at_cap {
+                if is_healthy { p.amber } else { p.coral }
+            } else if near_cap {
+                p.amber
+            } else if h_used > 0 || d_used > 0 {
+                p.teal
+            } else {
+                p.muted
+            };
+            badge(ui, &lbl, tone, p).on_hover_text(&tip);
+        }
+        if let Some(pair) =
+            fmt_browser_tier_preset_pair(ctx.browser_plan_tier, ctx.browser_budget_preset)
+        {
+            badge(ui, &pair, p.purple, p).on_hover_text(&tip);
+        }
+    } else {
+        let is_healthy = snap.health.is_routable_at(now);
+        if let Some(rpm) = snap.envelope.max_requests_per_minute.filter(|&v| v > 0) {
+            let tone = if snap.used_last_minute >= rpm {
+                if is_healthy { p.amber } else { p.coral }
+            } else if snap.used_last_minute.saturating_mul(5) >= rpm.saturating_mul(4) {
+                p.amber
+            } else {
+                p.muted
+            };
+            badge(ui, &format!("{}/{rpm} RPM", snap.used_last_minute), tone, p).on_hover_text(&tip);
+        }
+        if let Some(rph) = snap.envelope.max_requests_per_hour.filter(|&v| v > 0) {
+            let tone = if snap.used_last_hour >= rph {
+                if is_healthy { p.amber } else { p.coral }
+            } else if snap.used_last_hour.saturating_mul(5) >= rph.saturating_mul(4) {
+                p.amber
+            } else if snap.used_last_hour > 0 {
+                p.teal
+            } else {
+                p.muted
+            };
+            badge(ui, &format!("{}/{rph}h", snap.used_last_hour), tone, p).on_hover_text(&tip);
+        }
+    }
+
+    // 3. Live quota headroom %
+    if let Some(h) = snap.headroom.filter(|v| v.is_finite()) {
+        let pct = (h.clamp(0.0, 1.0) * 100.0).round();
+        let h_tone = if pct >= 50.0 {
+            p.teal
+        } else if pct >= 20.0 {
+            p.amber
+        } else {
+            p.coral
+        };
+        badge(ui, &format!("{pct:.0}%"), h_tone, p).on_hover_text(&tip);
+    }
+
+    // 4. Breaker / Cooldown / Health alert pill
+    let active_cb = snap
+        .circuit_breaker
+        .as_ref()
+        .filter(|cb| cb.requires_manual_reset || cb.reset_at_unix > now);
+    if let Some(cb) = active_cb {
+        let lbl = if cb.reset_at_unix > now {
+            format!(
+                "BREAKER · {}",
+                fmt_fabric_remaining(cb.reset_at_unix.saturating_sub(now))
+            )
+        } else {
+            "BREAKER".to_owned()
+        };
+        badge(ui, &lbl, p.coral, p).on_hover_text(&tip);
+    } else {
+        match &snap.health {
+            PoolHealthState::CircuitOpen {
+                reset_at_unix,
+                requires_manual_reset,
+                ..
+            } if *requires_manual_reset || *reset_at_unix > now => {
+                let lbl = if *reset_at_unix > now {
+                    format!(
+                        "BREAKER · {}",
+                        fmt_fabric_remaining(reset_at_unix.saturating_sub(now))
+                    )
+                } else {
+                    "BREAKER".to_owned()
+                };
+                badge(ui, &lbl, p.coral, p).on_hover_text(&tip);
+            }
+            PoolHealthState::Exhausted { reset_at_unix } if *reset_at_unix > now => {
+                badge(
+                    ui,
+                    &format!(
+                        "EXHAUSTED · {}",
+                        fmt_fabric_remaining(reset_at_unix.saturating_sub(now))
+                    ),
+                    p.coral,
+                    p,
+                )
+                .on_hover_text(&tip);
+            }
+            PoolHealthState::Cooldown { reset_at_unix, .. } if *reset_at_unix > now => {
+                badge(
+                    ui,
+                    &format!(
+                        "COOLDOWN {}",
+                        fmt_fabric_remaining(reset_at_unix.saturating_sub(now))
+                    ),
+                    p.amber,
+                    p,
+                )
+                .on_hover_text(&tip);
+            }
+            PoolHealthState::RateLimited { retry_after_unix } if *retry_after_unix > now => {
+                badge(
+                    ui,
+                    &format!(
+                        "COOLDOWN {}",
+                        fmt_fabric_remaining(retry_after_unix.saturating_sub(now))
+                    ),
+                    p.amber,
+                    p,
+                )
+                .on_hover_text(&tip);
+            }
+            PoolHealthState::Unauthenticated => {
+                badge(ui, "UNAUTH", p.coral, p).on_hover_text(&tip);
+            }
+            PoolHealthState::Disconnected { .. } => {
+                badge(ui, "OFFLINE", p.amber, p).on_hover_text(&tip);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn time_window_short_label(w: TimeWindow) -> &'static str {

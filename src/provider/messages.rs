@@ -97,6 +97,119 @@ fn image_blocks(images: &[ImageInput]) -> Result<Vec<Value>, Failure> {
     Ok(blocks)
 }
 
+fn chunk_contains_top_level_key(chunk: &str, start: &str, comma: &str, brace: &str) -> bool {
+    chunk.starts_with(start) || chunk.contains(comma) || chunk.contains(brace)
+}
+
+fn find_pre_shared_commission_chunk(chunks: &[&str], prefix_chunk_count: usize) -> Option<usize> {
+    if prefix_chunk_count == 0 {
+        return None;
+    }
+    let sc_idx = chunks
+        .iter()
+        .position(|c| {
+            chunk_contains_top_level_key(
+                c,
+                "\"shared_commission\":",
+                ",\"shared_commission\":",
+                "{\"shared_commission\":",
+            )
+        })
+        .or_else(|| {
+            chunks.iter().position(|c| {
+                chunk_contains_top_level_key(
+                    c,
+                    "\"tray_2_commission\":",
+                    ",\"tray_2_commission\":",
+                    "{\"tray_2_commission\":",
+                )
+            })
+        });
+    if let Some(k) = sc_idx {
+        if k > 0 {
+            return Some((k - 1).min(prefix_chunk_count - 1));
+        }
+    }
+    None
+}
+
+fn pick_best_midpoint_chunk(
+    chunks: &[&str],
+    lo_inclusive: usize,
+    hi_exclusive: usize,
+    excluded: &BTreeSet<usize>,
+) -> Option<usize> {
+    if lo_inclusive >= hi_exclusive {
+        return None;
+    }
+    let total_bytes: usize = chunks[lo_inclusive..hi_exclusive]
+        .iter()
+        .map(|c| c.len())
+        .sum();
+    let target = total_bytes / 2;
+    let mut cumulative: usize = 0;
+    let mut best: Option<(usize, usize, usize)> = None;
+    for idx in lo_inclusive..hi_exclusive {
+        cumulative = cumulative.saturating_add(chunks[idx].len());
+        if excluded.contains(&idx) {
+            continue;
+        }
+        let dist = cumulative.abs_diff(target);
+        let candidate = (dist, usize::MAX - chunks[idx].len(), idx);
+        if best.is_none_or(|b| candidate < b) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, idx)| idx)
+}
+
+fn select_cache_breakpoint_indices(
+    chunks: &[&str],
+    prefix_chunk_count: usize,
+    remaining: usize,
+) -> BTreeSet<usize> {
+    let mut cached_indices = BTreeSet::new();
+    if remaining == 0 || prefix_chunk_count == 0 {
+        return cached_indices;
+    }
+    if remaining >= prefix_chunk_count {
+        cached_indices.extend(0..prefix_chunk_count);
+        return cached_indices;
+    }
+    let tray_3_end = find_pre_shared_commission_chunk(chunks, prefix_chunk_count);
+    let last_stable = prefix_chunk_count - 1;
+    if remaining == 1 {
+        cached_indices.insert(tray_3_end.unwrap_or(last_stable));
+        return cached_indices;
+    }
+    // Always keep chunk 0 (`core_tool_cards` / cross-persona work-static header),
+    // then prioritize the `tray_3_chosen_pages` end checkpoint (immediately before
+    // volatile `shared_commission`), plus the final stable chunk when budget permits.
+    cached_indices.insert(0);
+    if let Some(t3) = tray_3_end {
+        cached_indices.insert(t3);
+    }
+    if cached_indices.len() < remaining {
+        cached_indices.insert(last_stable);
+    }
+    let pre_sc_hi = tray_3_end.unwrap_or(last_stable);
+    while cached_indices.len() < remaining {
+        if let Some(idx) = pick_best_midpoint_chunk(chunks, 1, pre_sc_hi, &cached_indices)
+            .or_else(|| pick_best_midpoint_chunk(chunks, 1, last_stable, &cached_indices))
+            .or_else(|| {
+                (0..prefix_chunk_count)
+                    .rev()
+                    .find(|i| !cached_indices.contains(i))
+            })
+        {
+            cached_indices.insert(idx);
+        } else {
+            break;
+        }
+    }
+    cached_indices
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
     boundary: Option<usize>, stable_user_prefix_bytes: Option<usize>,
@@ -180,16 +293,8 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
         } else {
             let prefix_chunk_count = chunks.len() - 1;
             let remaining = MAX_CACHE_BREAKPOINTS.saturating_sub(breakpoints);
-            let mut cached_indices = BTreeSet::new();
-            if remaining >= prefix_chunk_count {
-                cached_indices.extend(0..prefix_chunk_count);
-            } else if remaining == 1 {
-                cached_indices.insert(prefix_chunk_count - 1);
-            } else if remaining >= 2 {
-                cached_indices.insert(0);
-                let tail_count = remaining - 1;
-                cached_indices.extend((prefix_chunk_count - tail_count)..prefix_chunk_count);
-            }
+            let cached_indices =
+                select_cache_breakpoint_indices(&chunks, prefix_chunk_count, remaining);
             for (idx, chunk) in chunks.iter().enumerate() {
                 if cached_indices.contains(&idx) && breakpoints < MAX_CACHE_BREAKPOINTS {
                     current_content.push(json!({
@@ -1152,5 +1257,90 @@ impl Messages {
             pub_reply.terminal(&selected);
         }
         Ok(selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{json_object_schema, AccessMode, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS};
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn anthropic_breakpoint_selection_prioritizes_tray_3_before_shared_commission() {
+        let contract = "HOST_CONTRACT_AND_SCHEMA";
+        let work_static = "\n{\"host_working_directory\":\"/repo\",\"work\":{\"id\":\"w1\"},\"core_tool_cards\":[{\"name\":\"workspace.open\"}],";
+        let identity_t1 = "\"identity\":{\"id\":\"alice\"},\"tray_1_compass\":{\"goal\":\"ship\"},";
+        let tray_3 = "\"tray_3_chosen_pages\":{\"selected_resources\":[{\"id\":\"r1\",\"text\":\"large_pinned_doc\"}],\"available_tools\":[]},";
+        let shared_comm_a = "\"shared_commission\":{\"controls\":{},\"outcomes\":[{\"id\":\"o1\"}],";
+        let shared_comm_b_t2_stable = "\"recent_web_evidence\":[],\"workspace_file_heads\":[]},\"tray_2_commission\":{\"persona_control\":{},";
+        let volatile_tail = "\"participation\":{\"turn\":7},\"invocation\":\"inv-1\",\"now_unix\":1766670000}}";
+
+        let prompt = format!(
+            "{contract}{work_static}{identity_t1}{tray_3}{shared_comm_a}{shared_comm_b_t2_stable}{volatile_tail}"
+        );
+        let b_contract = contract.len();
+        let b_work = b_contract + work_static.len();
+        let b_id_t1 = b_work + identity_t1.len();
+        let b_tray3 = b_id_t1 + tray_3.len();
+        let b_sc_a = b_tray3 + shared_comm_a.len();
+        let b_stable = b_sc_a + shared_comm_b_t2_stable.len();
+
+        let checkpoints = [b_work, b_id_t1, b_tray3, b_sc_a, b_stable];
+        let payload = body(
+            &AccessMode::AnthropicApiKey.wire_profile(),
+            "claude-sonnet-4-5",
+            "medium",
+            &prompt,
+            Some(b_contract),
+            Some(b_stable),
+            &checkpoints,
+            &[],
+            None,
+            &json_object_schema(),
+            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        )
+        .unwrap();
+
+        let sys_bps = payload["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b.get("cache_control").is_some())
+            .count();
+        assert_eq!(sys_bps, 1);
+
+        let blocks = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 6);
+        // Chunk 0 (`core_tool_cards`), chunk 2 (`tray_3_chosen_pages` right before `shared_commission`),
+        // and chunk 4 (final stable chunk) get breakpoints; chunk 3 (after `shared_commission`) does NOT.
+        assert!(blocks[0].get("cache_control").is_some());
+        assert!(blocks[1].get("cache_control").is_none());
+        assert!(blocks[2].get("cache_control").is_some());
+        assert!(blocks[2]["text"].as_str().unwrap().contains("tray_3_chosen_pages"));
+        assert!(blocks[3]["text"].as_str().unwrap().starts_with("\"shared_commission\":"));
+        assert!(blocks[3].get("cache_control").is_none());
+        assert!(blocks[4].get("cache_control").is_some());
+        assert!(blocks[5].get("cache_control").is_none());
+
+        let user_bps = blocks
+            .iter()
+            .filter(|b| b.get("cache_control").is_some())
+            .count();
+        assert_eq!(sys_bps + user_bps, MAX_CACHE_BREAKPOINTS);
+    }
+
+    #[test]
+    fn anthropic_breakpoint_selection_with_two_remaining_skips_post_shared_commission() {
+        let chunks = [
+            "work_static_core_tool_cards,",
+            "\"identity\":{\"id\":\"alice\"},\"tray_1_compass\":{},",
+            "\"tray_3_chosen_pages\":{\"selected_resources\":[]},",
+            "\"shared_commission\":{\"outcomes\":[]},",
+            "\"tray_2_commission\":{\"persona_control\":{},",
+            "\"participation\":{}}",
+        ];
+        let selected = select_cache_breakpoint_indices(&chunks, 5, 2);
+        assert_eq!(selected, BTreeSet::from([0, 2]));
     }
 }

@@ -7,7 +7,8 @@ use super::{
     drawer_message_markdown, drawer_scroll_body, editorial_card, format_elapsed_ms,
     hairline_divider, heading, heading_with_link, humanize_token, humanize_tool_name,
     live_dock_action_label, micro_source_tag, mono_badge, non_empty, outcome_row,
-    revision_source_description, revision_source_tag, sanitize_diagnostic_text, secondary_link,
+    request_bottom_panel_convergence, revision_source_description, revision_source_tag,
+    sanitize_diagnostic_text, secondary_link,
     section, section_with_meta, status_pill, subtle_expand_button, timeline_entry_index,
     timeline_list, work_chip, workcell_hover_tooltip, workcell_status_tone,
     workcell_surface_name, DirectionalPeerRow, DrawerOutputStreamTab, DrawerPassFilter,
@@ -286,11 +287,7 @@ fn paint_persona_epoch_badge(
     p: theme::Palette,
     dark: bool,
 ) {
-    let lbl = if epoch == 0 {
-        "E0".to_owned()
-    } else {
-        format!("M{}", epoch - 1)
-    };
+    let lbl = format!("E{epoch}");
     let tone = if epoch == 0 || epoch > 1 { p.amber } else { hue };
     let fill = dual_wash(p, dark, tone);
     let ink = p.ink_on(tone, fill);
@@ -323,8 +320,10 @@ fn paint_persona_epoch_badge(
     );
     let tip = if epoch == 0 {
         "Unborn seed (Epoch 0) — compass not yet adopted".to_owned()
+    } else if epoch == 1 {
+        "Epoch 1 — initial adopted compass".to_owned()
     } else {
-        format!("Adopted compass M{} (Epoch {})", epoch - 1, epoch)
+        format!("Epoch {epoch} — revised compass")
     };
     resp.on_hover_text(tip);
 }
@@ -747,7 +746,7 @@ pub(super) fn persona(
                     .map(String::as_str)
                     .find(|wid| model.work(wid).is_some_and(|w| w.is_open()))
             });
-        let avail_before_composer = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let avail_before_composer = ui.available_rect_before_wrap();
         let est_composer_h = if person.state == NowState::Retired {
             60.0_f32
         } else if target_work.is_some() {
@@ -864,12 +863,12 @@ pub(super) fn persona(
                         });
                     }
                 });
-        let composer_rect = composer_panel.response.rect;
-        if composer_rect.height() <= avail_before_composer.height() + 0.5_f32
-            && (composer_rect.bottom() - avail_before_composer.bottom()).abs() > 1.0_f32
-        {
-            ui.ctx().request_repaint();
-        }
+        request_bottom_panel_convergence(
+            ui.ctx(),
+            egui::Id::new("drawer-persona-composer-conv"),
+            composer_panel.response.rect,
+            avail_before_composer,
+        );
     }
 
     let banner_pause_reason = if routine_pause_ribbon.is_some()
@@ -2134,9 +2133,9 @@ fn paint_persona_chapter_voice_now(
                         .gamma_multiply(if dark { 0.65_f32 } else { 0.55_f32 });
                     let badge_ink = p.ink_on(amethyst, p.wash(amethyst));
                     let max_r_h = if live_speech.is_some() {
-                        78.0_f32
+                        130.0_f32
                     } else {
-                        144.0_f32
+                        220.0_f32
                     };
                     egui::Frame::new()
                         .fill(well_fill)
@@ -2158,20 +2157,44 @@ fn paint_persona_chapter_voice_now(
                                     design::mono_bold("THINKING", 9.5_f32).color(badge_ink),
                                 );
                             });
-                            egui::ScrollArea::vertical()
-                                .id_salt(("drawer-persona-live-reasoning", id))
+                            let salt_id = egui::Id::new(("drawer-persona-live-reasoning", id));
+                            let follow_id = ui.make_persistent_id(salt_id).with("follow");
+                            let text_w = ui.available_width().max(60.0_f32);
+                            let reasoning_col =
+                                p.ink_on(amethyst, well_fill).gamma_multiply(0.86_f32);
+                            let galley = egui::WidgetText::from(
+                                design::italic(reasoning, 11.6_f32).color(reasoning_col),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Wrap),
+                                text_w,
+                                egui::TextStyle::Body,
+                            );
+                            let content_h = galley.size().y;
+                            let following_live = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(follow_id))
+                                .unwrap_or(true);
+                            let target_offset = (content_h - max_r_h).max(0.0_f32);
+                            let mut scroll = egui::ScrollArea::vertical()
+                                .id_salt(salt_id)
                                 .max_height(max_r_h)
-                                .auto_shrink([false, true])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            design::italic(reasoning, 11.6_f32)
-                                                .color(p.ink_on(amethyst, well_fill).gamma_multiply(0.86_f32)),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                                .auto_shrink([false, true]);
+                            if following_live && target_offset > 0.0_f32 {
+                                scroll = scroll.vertical_scroll_offset(target_offset);
+                            }
+                            let scroll_out = scroll.show(ui, |ui| {
+                                ui.set_width(text_w);
+                                ui.add(egui::Label::new(galley));
+                            });
+                            let actual_max = (scroll_out.content_size.y
+                                - scroll_out.inner_rect.height())
+                            .max(0.0_f32);
+                            let at_bottom = actual_max <= 0.5_f32
+                                || scroll_out.state.offset.y
+                                    >= actual_max - 2.0_f32.min(actual_max * 0.5_f32);
+                            ui.ctx().data_mut(|d| d.insert_temp(follow_id, at_bottom));
                         });
                     if live_speech.is_some() {
                         ui.add_space(5.0_f32);
@@ -2187,9 +2210,9 @@ fn paint_persona_chapter_voice_now(
                         time,
                         0.0_f32,
                         if live_reasoning.is_some() {
-                            136.0_f32
+                            240.0_f32
                         } else {
-                            172.0_f32
+                            280.0_f32
                         },
                         p,
                         dark,
@@ -2204,7 +2227,7 @@ fn paint_persona_chapter_voice_now(
                     hue,
                     time,
                     0.0_f32,
-                    172.0_f32,
+                    280.0_f32,
                     p,
                     dark,
                 );
@@ -2650,7 +2673,7 @@ fn paint_persona_idle_voice_fallback(
             .map(|(r, _)| r);
         if let Some(del_ref) = latest_delivery {
             section(ui, "Latest delivery");
-            delivery_card(ui, view, del_ref, focus, false);
+            delivery_card(ui, view, del_ref, focus, actions, false);
         } else if painted_voice_chars == 0 {
             let latest_outcome = person
                 .outcomes
@@ -2802,7 +2825,7 @@ fn paint_persona_chapter_work_deltas(
                 owned_deliveries.as_slice()
             };
             for r in visible_deliveries {
-                delivery_card(ui, view, r, focus, false);
+                delivery_card(ui, view, r, focus, actions, false);
             }
             if truncate_deliveries {
                 let label = format!("Show all {} deliveries", owned_deliveries.len());
@@ -2856,7 +2879,7 @@ fn paint_persona_chapter_mind_peers(
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
             mono_badge(ui, basis_label, basis_tone);
             if person.epoch > 0 {
-                let epoch_tag = format!("M{} · Epoch {}", person.epoch.saturating_sub(1), person.epoch);
+                let epoch_tag = format!("Epoch {}", person.epoch);
                 mono_badge(ui, &epoch_tag, hue);
             }
         });

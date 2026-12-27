@@ -100,7 +100,7 @@ pub struct Browse {
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
     /// Bypass cached browse responses and perform a live browser load (default false).
-    #[serde(default)]
+    #[serde(default, alias = "force_refresh")]
     pub fresh: bool,
     /// Optional focus query to rank inline text windows and inline links around matching terms (full unfiltered page and links are always retained in reference and links_reference).
     #[serde(default)]
@@ -154,30 +154,147 @@ impl Browse {
     }
 }
 
+fn is_tracking_query_param(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid" | "gclid" | "mc_cid" | "mc_eid" | "ref_src"
+        )
+}
+
+pub(crate) fn normalize_cache_url(raw: &str) -> Option<String> {
+    let mut parsed = crate::http_fetch::parse_url(raw).ok()?;
+    parsed.set_fragment(None);
+    let path = parsed.path().to_owned();
+    if path.len() > 1 && path.ends_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        parsed.set_path(if trimmed.is_empty() { "/" } else { trimmed });
+    }
+    if parsed.query().is_some() {
+        let mut kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_tracking_query_param(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            kept.sort();
+            parsed
+                .query_pairs_mut()
+                .clear()
+                .extend_pairs(kept.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+    }
+    Some(parsed.as_str().to_owned())
+}
+
+fn normalize_selector(selector: Option<&str>) -> Option<String> {
+    selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_cache_key(
+    normalized_url: &str,
+    selector: Option<&str>,
+    extract_links: bool,
+    screenshot: bool,
+    full_page: bool,
+) -> Option<String> {
+    let canonical = json!({
+        "url": normalized_url,
+        "selector": normalize_selector(selector),
+        "extract_links": extract_links,
+        "screenshot": screenshot,
+        "full_page": screenshot && full_page,
+    });
+    let bytes = serde_json::to_vec(&canonical).ok()?;
+    let digest = crate::store::sha256_bytes(&bytes);
+    Some(format!("web.browse:v2:{digest}"))
+}
+
+pub(crate) fn cache_key_for_url(normalized_url: &str, input: &Browse) -> Option<String> {
+    if !input.actions.is_empty() {
+        return None;
+    }
+    let normalized = normalize_cache_url(normalized_url)?;
+    build_cache_key(
+        &normalized,
+        input.selector.as_deref(),
+        input.extract_links,
+        input.screenshot,
+        input.full_page,
+    )
+}
+
 pub fn cache_key(input: &Browse) -> Option<String> {
     if input.fresh || !input.actions.is_empty() {
         return None;
     }
-    let mut parsed_url = crate::http_fetch::parse_url(&input.url).ok()?;
-    parsed_url.set_fragment(None);
-    let norm_opt = |opt: &Option<String>| {
-        opt.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    cache_key_for_url(&input.url, input)
+}
+
+pub(crate) fn lookup_cache_keys(input: &Browse) -> Vec<String> {
+    if input.fresh || !input.actions.is_empty() {
+        return Vec::new();
+    }
+    let Some(normalized_url) = normalize_cache_url(&input.url) else {
+        return Vec::new();
     };
+    let sel = input.selector.as_deref();
+    let eff_full_page = input.screenshot && input.full_page;
+    let specs: &[(bool, bool, bool)] =
+        match (input.extract_links, input.screenshot, eff_full_page) {
+            (true, true, true) => &[(true, true, true)],
+            (true, true, false) => &[(true, true, false), (true, true, true)],
+            (true, false, false) => &[
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+            ],
+            (false, true, true) => &[(false, true, true), (true, true, true)],
+            (false, true, false) => &[
+                (false, true, false),
+                (true, true, false),
+                (false, true, true),
+                (true, true, true),
+            ],
+            (false, false, false) => &[
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+            ],
+            (_, false, true) => unreachable!(),
+        };
+    let mut keys = Vec::with_capacity(specs.len());
+    for &(links, shot, full) in specs {
+        if let Some(k) = build_cache_key(&normalized_url, sel, links, shot, full) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
+pub(crate) fn singleflight_key(input: &Browse) -> Option<String> {
+    if input.fresh || !input.actions.is_empty() {
+        return None;
+    }
+    let normalized_url = normalize_cache_url(&input.url)?;
     let canonical = json!({
-        "url": parsed_url.as_str(),
-        "wait_selector": norm_opt(&input.wait_selector),
-        "wait_ms": input.wait_ms.unwrap_or(1500),
-        "extract_links": input.extract_links,
-        "selector": norm_opt(&input.selector),
+        "url": normalized_url,
+        "selector": normalize_selector(input.selector.as_deref()),
         "screenshot": input.screenshot,
         "full_page": input.screenshot && input.full_page,
     });
     let bytes = serde_json::to_vec(&canonical).ok()?;
     let digest = crate::store::sha256_bytes(&bytes);
-    Some(format!("web.browse:v1:{digest}"))
+    Some(format!("web.browse.sf:v2:{digest}"))
 }
 
 pub(super) struct Output {
@@ -1205,11 +1322,13 @@ fn select_inline_links(
     (selected, complete, None)
 }
 
-pub(super) fn reproject_cached_receipt(
+fn reproject_cached_receipt_inner(
     db: &rusqlite::Connection,
     receipt: &mut Value,
     query: Option<&str>,
     link_filter: Option<&str>,
+    include_links: bool,
+    include_screenshot: bool,
 ) -> Result<()> {
     let worker_text_truncated = receipt["worker_text_truncated"] == true;
     let worker_links_truncated = receipt["worker_links_truncated"] == true;
@@ -1220,11 +1339,6 @@ pub(super) fn reproject_cached_receipt(
     let title_truncated = receipt["title_truncated"] == true;
 
     let text_bytes = receipt["reference"]
-        .as_str()
-        .and_then(|r| r.strip_prefix("object:"))
-        .map(|digest| super::store::bytes(db, digest))
-        .transpose()?;
-    let links_bytes = receipt["links_reference"]
         .as_str()
         .and_then(|r| r.strip_prefix("object:"))
         .map(|digest| super::store::bytes(db, digest))
@@ -1252,28 +1366,59 @@ pub(super) fn reproject_cached_receipt(
         }
     }
 
-    let mut links_complete = receipt["links_complete"] == true;
-    if let Some(bytes) = links_bytes {
-        if let Ok(links) = serde_json::from_slice::<Vec<Value>>(&bytes) {
-            let (inline_links, inline_links_complete, matched_link_count) =
-                select_inline_links(&links, link_filter, query);
-            links_complete = inline_links_complete
-                && !worker_links_truncated
-                && !link_labels_truncated
-                && links_dropped_over_limit == 0;
-            receipt["links"] = json!(inline_links);
-            receipt["links_complete"] = json!(links_complete);
-            receipt["links_truncated"] = json!(!links_complete);
-            if let Some(obj) = receipt.as_object_mut() {
-                match matched_link_count {
-                    Some(matched) => {
-                        obj.insert("matched_link_count".into(), json!(matched));
-                    }
-                    None => {
-                        obj.remove("matched_link_count");
+    let mut links_complete = if include_links {
+        receipt["links_complete"] == true
+    } else {
+        true
+    };
+    if include_links {
+        let links_bytes = receipt["links_reference"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("object:"))
+            .map(|digest| super::store::bytes(db, digest))
+            .transpose()?;
+        if let Some(bytes) = links_bytes {
+            if let Ok(links) = serde_json::from_slice::<Vec<Value>>(&bytes) {
+                let (inline_links, inline_links_complete, matched_link_count) =
+                    select_inline_links(&links, link_filter, query);
+                links_complete = inline_links_complete
+                    && !worker_links_truncated
+                    && !link_labels_truncated
+                    && links_dropped_over_limit == 0;
+                receipt["links"] = json!(inline_links);
+                receipt["links_complete"] = json!(links_complete);
+                receipt["links_truncated"] = json!(!links_complete);
+                if let Some(obj) = receipt.as_object_mut() {
+                    match matched_link_count {
+                        Some(matched) => {
+                            obj.insert("matched_link_count".into(), json!(matched));
+                        }
+                        None => {
+                            obj.remove("matched_link_count");
+                        }
                     }
                 }
             }
+        }
+    } else {
+        receipt["links"] = json!([]);
+        receipt["link_count"] = json!(0);
+        receipt["links_complete"] = json!(true);
+        receipt["links_truncated"] = json!(false);
+        receipt["links_dropped_over_limit"] = json!(0);
+        if let Some(obj) = receipt.as_object_mut() {
+            obj.remove("links_reference");
+            obj.remove("matched_link_count");
+            obj.remove("worker_links_truncated");
+            obj.remove("raw_link_count");
+            obj.remove("link_labels_truncated");
+        }
+    }
+
+    if !include_screenshot {
+        if let Some(obj) = receipt.as_object_mut() {
+            obj.remove("screenshot_reference");
+            obj.remove("screenshot_bytes");
         }
     }
 
@@ -1284,6 +1429,21 @@ pub(super) fn reproject_cached_receipt(
         || title_truncated;
     receipt["lead_only_not_full_read"] = json!(lead_only_not_full_read);
     Ok(())
+}
+
+pub(crate) fn reproject_cached_receipt_for_browse(
+    db: &rusqlite::Connection,
+    receipt: &mut Value,
+    input: &Browse,
+) -> Result<()> {
+    reproject_cached_receipt_inner(
+        db,
+        receipt,
+        input.query.as_deref(),
+        input.link_filter.as_deref(),
+        input.extract_links,
+        input.screenshot,
+    )
 }
 
 fn initial_receipt(input: &Browse, started: i64) -> Value {
@@ -1590,4 +1750,221 @@ where
         automatic_retry,
         started_instant,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_browse(url: &str) -> Browse {
+        Browse {
+            url: url.to_owned(),
+            wait_selector: None,
+            wait_ms: None,
+            actions: Vec::new(),
+            extract_links: true,
+            selector: None,
+            screenshot: false,
+            full_page: false,
+            timeout_seconds: None,
+            fresh: false,
+            query: None,
+            link_filter: None,
+        }
+    }
+
+    #[test]
+    fn normalize_cache_url_handles_trailing_slash_tracking_and_query_sort() {
+        assert_eq!(
+            normalize_cache_url(
+                "https://Example.COM/docs/guide/?b=2&utm_source=twitter&a=1&fbclid=xyz#top"
+            ),
+            Some("https://example.com/docs/guide?a=1&b=2".to_owned())
+        );
+        assert_eq!(
+            normalize_cache_url("https://example.com/docs/guide/"),
+            normalize_cache_url("https://example.com/docs/guide")
+        );
+        assert_eq!(
+            normalize_cache_url("https://example.com/"),
+            normalize_cache_url("https://example.com")
+        );
+        assert_eq!(
+            normalize_cache_url(
+                "https://example.com/page/?utm_campaign=launch&gclid=1&mc_cid=2&mc_eid=3&ref_src=4"
+            ),
+            Some("https://example.com/page".to_owned())
+        );
+        assert_eq!(
+            normalize_cache_url("https://example.com/page?"),
+            Some("https://example.com/page".to_owned())
+        );
+        assert_eq!(
+            normalize_cache_url("https://example.com/page?UTM_MEDIUM=email&z=9&a=1"),
+            Some("https://example.com/page?a=1&z=9".to_owned())
+        );
+        assert_eq!(normalize_cache_url("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn cache_key_ignores_wait_ms_and_wait_selector_and_uses_v2() {
+        let mut base = sample_browse("https://example.com/repo/");
+        let k_none = cache_key(&base).expect("v2 key");
+        assert!(k_none.starts_with("web.browse:v2:"));
+
+        for wait_ms in [0u64, 1500, 2000, 3000] {
+            let mut other = sample_browse("https://example.com/repo?utm_source=feed#readme");
+            other.wait_ms = Some(wait_ms);
+            other.wait_selector = Some("main article".to_owned());
+            assert_eq!(
+                cache_key(&other).as_deref(),
+                Some(k_none.as_str()),
+                "wait_ms={wait_ms} must not fragment cache_key"
+            );
+        }
+
+        // Redirect alias key matches direct cache_key even if fresh=true.
+        base.fresh = true;
+        assert!(cache_key(&base).is_none());
+        assert!(lookup_cache_keys(&base).is_empty());
+        assert!(singleflight_key(&base).is_none());
+        assert_eq!(
+            cache_key_for_url("https://example.com/repo", &base).as_deref(),
+            Some(k_none.as_str())
+        );
+
+        // Non-empty actions remain uncacheable.
+        let mut interactive = sample_browse("https://example.com/repo");
+        interactive.actions.push(Action::Scroll { delta_y: 400 });
+        assert!(cache_key(&interactive).is_none());
+        assert!(cache_key_for_url("https://example.com/repo", &interactive).is_none());
+        assert!(lookup_cache_keys(&interactive).is_empty());
+        assert!(singleflight_key(&interactive).is_none());
+    }
+
+    #[test]
+    fn force_refresh_alias_deserializes_to_fresh() {
+        let parsed: Browse = serde_json::from_value(json!({
+            "url": "https://example.com/docs",
+            "force_refresh": true
+        }))
+        .expect("force_refresh alias accepted");
+        assert!(parsed.fresh);
+
+        let parsed_fresh: Browse = serde_json::from_value(json!({
+            "url": "https://example.com/docs",
+            "fresh": true
+        }))
+        .expect("fresh accepted");
+        assert!(parsed_fresh.fresh);
+
+        let unknown = serde_json::from_value::<Browse>(json!({
+            "url": "https://example.com/docs",
+            "bogus_param": true
+        }));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn lookup_cache_keys_includes_valid_supersets_and_singleflight_coalesces() {
+        let mut req_no_links = sample_browse("https://example.com/docs/");
+        req_no_links.extract_links = false;
+        req_no_links.screenshot = false;
+
+        let mut sup_links = sample_browse("https://example.com/docs");
+        sup_links.extract_links = true;
+        sup_links.screenshot = false;
+
+        let mut sup_shot = sample_browse("https://example.com/docs");
+        sup_shot.extract_links = true;
+        sup_shot.screenshot = true;
+        sup_shot.full_page = false;
+
+        let mut sup_full = sample_browse("https://example.com/docs");
+        sup_full.extract_links = true;
+        sup_full.screenshot = true;
+        sup_full.full_page = true;
+
+        let exact_no_links = cache_key(&req_no_links).unwrap();
+        let k_links = cache_key(&sup_links).unwrap();
+        let k_shot = cache_key(&sup_shot).unwrap();
+        let k_full = cache_key(&sup_full).unwrap();
+
+        let keys_no_links = lookup_cache_keys(&req_no_links);
+        assert!(keys_no_links.len() <= 4);
+        assert_eq!(keys_no_links[0], exact_no_links);
+        assert!(keys_no_links.contains(&k_links));
+        assert!(keys_no_links.contains(&k_shot));
+        assert!(keys_no_links.contains(&k_full));
+
+        let keys_links = lookup_cache_keys(&sup_links);
+        assert_eq!(keys_links, vec![k_links.clone(), k_shot.clone(), k_full.clone()]);
+
+        let keys_shot = lookup_cache_keys(&sup_shot);
+        assert_eq!(keys_shot, vec![k_shot.clone(), k_full.clone()]);
+
+        let keys_full = lookup_cache_keys(&sup_full);
+        assert_eq!(keys_full, vec![k_full.clone()]);
+
+        // Singleflight coalesces concurrent peers with different wait_ms or extract_links,
+        // while distinguishing screenshot/full_page/selector.
+        let mut peer_a = sample_browse("https://example.com/docs/");
+        peer_a.wait_ms = Some(1500);
+        peer_a.extract_links = true;
+        let mut peer_b = sample_browse("https://example.com/docs?utm_source=x");
+        peer_b.wait_ms = Some(3000);
+        peer_b.extract_links = false;
+        assert_eq!(singleflight_key(&peer_a), singleflight_key(&peer_b));
+        assert_ne!(singleflight_key(&peer_a), singleflight_key(&sup_shot));
+        assert_ne!(singleflight_key(&sup_shot), singleflight_key(&sup_full));
+    }
+
+    #[test]
+    fn reproject_cached_receipt_for_browse_strips_unsolicited_superset_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::neural::store::Store::create(dir.path(), |_| Ok(())).expect("store");
+        let text_digest =
+            crate::neural::store::put_bytes(&store.db, "text/plain; charset=utf-8", b"Hello world")
+                .expect("put text");
+        let links_bytes =
+            serde_json::to_vec(&json!([{"text": "Docs", "href": "https://example.com/docs"}]))
+                .unwrap();
+        let links_digest =
+            crate::neural::store::put_bytes(&store.db, "application/json", &links_bytes)
+                .expect("put links");
+
+        let mut receipt = json!({
+            "reference": format!("object:{text_digest}"),
+            "links_reference": format!("object:{links_digest}"),
+            "screenshot_reference": "object:deadbeef",
+            "screenshot_bytes": 12345,
+            "links": [{"text": "Docs", "href": "https://example.com/docs"}],
+            "link_count": 1,
+            "links_complete": false,
+            "links_truncated": true,
+            "links_dropped_over_limit": 2,
+            "worker_links_truncated": true,
+            "raw_link_count": 500,
+            "body_complete": true,
+            "lead_only_not_full_read": true,
+        });
+
+        let mut req = sample_browse("https://example.com/docs");
+        req.extract_links = false;
+        req.screenshot = false;
+
+        reproject_cached_receipt_for_browse(&store.db, &mut receipt, &req)
+            .expect("reproject superset receipt");
+        assert_eq!(receipt["links"], json!([]));
+        assert_eq!(receipt["link_count"], json!(0));
+        assert_eq!(receipt["links_complete"], json!(true));
+        assert_eq!(receipt["links_truncated"], json!(false));
+        assert_eq!(receipt["links_dropped_over_limit"], json!(0));
+        assert!(receipt.get("links_reference").is_none());
+        assert!(receipt.get("worker_links_truncated").is_none());
+        assert!(receipt.get("raw_link_count").is_none());
+        assert!(receipt.get("screenshot_reference").is_none());
+        assert!(receipt.get("screenshot_bytes").is_none());
+        assert_eq!(receipt["lead_only_not_full_read"], json!(false));
+    }
 }

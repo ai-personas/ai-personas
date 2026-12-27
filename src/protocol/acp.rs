@@ -906,12 +906,22 @@ pub fn scan_installed_acp_agents_in_dirs(
     } else {
         let codex_bin = env_bin_or("CODEX_BIN", "codex");
         let codex_path = resolve_binary_in_dirs(&codex_bin, dirs);
+        let display_name = if codex_path.is_some() {
+            "Codex (codex app-server)".to_owned()
+        } else {
+            "OpenAI Codex (codex-acp)".to_owned()
+        };
         results.push(AcpAgentDescriptor {
             id: "codex".to_owned(),
-            display_name: "OpenAI Codex (codex app-server)".to_owned(),
+            display_name,
             transport: AcpTransport::CodexAppServer,
             bin: codex_bin,
-            args: vec!["app-server".to_owned()],
+            args: vec![
+                "app-server".to_owned(),
+                "--stdio".to_owned(),
+                "-c".to_owned(),
+                "features.apps=false".to_owned(),
+            ],
             installed: codex_path.is_some(),
             resolved_path: codex_path,
             custom: false,
@@ -1053,21 +1063,50 @@ pub fn build_session_cancel_notification(session_id: &str) -> Value {
     })
 }
 
-pub fn build_session_prompt_request(id: u64, session_id: &str, prompt: &str) -> Value {
+pub fn build_session_prompt_blocks_request(id: u64, session_id: &str, blocks: &[Value]) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/prompt",
         "params": {
             "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": prompt }]
+            "prompt": blocks
         }
     })
+}
+
+pub fn build_session_prompt_request(id: u64, session_id: &str, prompt: &str) -> Value {
+    build_session_prompt_blocks_request(id, session_id, &[json!({ "type": "text", "text": prompt })])
 }
 
 const DEFAULT_MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACP_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const MAX_ACP_READ_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Permission policy for server->client `session/request_permission` and `fs/read_text_file`
+/// requests inside a `StdioAcpSession`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpPermissionPolicy {
+    /// Default delegated workcell policy: confined to `worktree_root` and allowlisted
+    /// `ai-personas` MCP tools.
+    #[default]
+    ScopedWorktree,
+    /// Strictly toolless, side-effect-free inference policy (for stateless persona brain turns):
+    /// denies all `session/request_permission` prompts and disables `fs/read_text_file`.
+    DenyAll,
+}
+
+/// Prompt input capabilities advertised by the ACP agent in `initialize`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPromptCapabilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct StdioAcpSessionConfig {
@@ -1075,15 +1114,34 @@ pub struct StdioAcpSessionConfig {
     pub client_version: String,
     pub request_timeout: std::time::Duration,
     pub prompt_timeout: std::time::Duration,
+    /// Optional hard cap for activity-extended `prompt_timeout`. When `Some(cap)` with
+    /// `cap > prompt_timeout`, actively streaming substantive updates extend the effective
+    /// prompt deadline in `prompt_active_extension` increments up to `cap` (default: `None`).
+    pub prompt_timeout_hard_cap: Option<std::time::Duration>,
+    /// Increment added to the effective prompt deadline when `prompt_timeout_hard_cap` is
+    /// configured and substantive updates are actively arriving (default: 120s).
+    pub prompt_active_extension: std::time::Duration,
     /// Maximum duration to wait for the first progress update from `session/prompt`
     /// before cancelling the turn as stalled (default: 40s).
     pub first_progress_timeout: std::time::Duration,
+    /// Maximum duration to wait between updates after progress has started before
+    /// sending `session/cancel` and failing as stalled (default: 90s).
+    pub idle_stream_timeout: std::time::Duration,
     pub max_line_bytes: usize,
     /// When `false` (default, matching `clientCapabilities.fs.readTextFile: false`),
     /// `fs/read_text_file` server->client calls return JSON-RPC `-32601`.
     pub allow_fs_read: bool,
+    /// Permission policy applied to `session/request_permission` and `fs/read_text_file`.
+    pub permission_policy: AcpPermissionPolicy,
     /// Optional cooperative cancellation flag polled during prompt execution.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Optional shared atomic populated with the live child PID on spawn and cleared to `0`
+    /// on `shutdown()` / `Drop` so external watchdogs can kill orphaned process groups.
+    pub active_child_pid: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Optional early-completion flag (e.g. flipped by `personas_complete_task`). Once `true`,
+    /// the reader grants a 5s grace window for the agent to finish naturally, then cancels the
+    /// turn and returns a clean `end_turn` outcome with `"completed_via_mcp": true`.
+    pub completed_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for StdioAcpSessionConfig {
@@ -1093,10 +1151,16 @@ impl Default for StdioAcpSessionConfig {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             request_timeout: std::time::Duration::from_secs(45),
             prompt_timeout: std::time::Duration::from_secs(900),
+            prompt_timeout_hard_cap: None,
+            prompt_active_extension: std::time::Duration::from_secs(120),
             first_progress_timeout: std::time::Duration::from_secs(40),
+            idle_stream_timeout: std::time::Duration::from_secs(90),
             max_line_bytes: DEFAULT_MAX_ACP_LINE_BYTES,
             allow_fs_read: false,
+            permission_policy: AcpPermissionPolicy::ScopedWorktree,
             cancel_flag: None,
+            active_child_pid: None,
+            completed_flag: None,
         }
     }
 }
@@ -1200,6 +1264,127 @@ fn is_location_safe_for_worktree(worktree_root: &Path, raw_path: &str) -> bool {
     !crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
 }
 
+fn is_ai_personas_mcp_server_name(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm == "ai-personas" {
+        return true;
+    }
+    norm.strip_prefix("ai-personas_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_allowed_acp_mcp_schema_path_in_home(home: &Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let rest_path = Path::new(rest);
+        if rest_path.is_absolute() {
+            return false;
+        }
+        home.join(rest_path)
+    } else {
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return false;
+        }
+        p.to_path_buf()
+    };
+    for comp in candidate.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return false;
+        }
+    }
+    // Reject symlinks at the target file or its server directory before canonicalizing.
+    if std::fs::symlink_metadata(&candidate)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    if let Some(parent) = candidate.parent() {
+        if std::fs::symlink_metadata(parent)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    let mcp_root = home.join(".gemini").join("antigravity-cli").join("mcp");
+    let Ok(canonical_mcp_root) = std::fs::canonicalize(&mcp_root) else {
+        return false;
+    };
+    if !canonical_mcp_root.is_dir() {
+        return false;
+    }
+    let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if !canonical_target.is_file() {
+        return false;
+    }
+    let Ok(rel) = canonical_target.strip_prefix(&canonical_mcp_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let (
+        Some(std::path::Component::Normal(server_dir_os)),
+        Some(std::path::Component::Normal(file_name_os)),
+        None,
+    ) = (comps.next(), comps.next(), comps.next())
+    else {
+        return false;
+    };
+    let Some(server_dir) = server_dir_os.to_str() else {
+        return false;
+    };
+    if !is_ai_personas_mcp_server_name(server_dir) {
+        return false;
+    }
+    let Some(file_name) = file_name_os.to_str() else {
+        return false;
+    };
+    if file_name.is_empty() || file_name.starts_with('.') {
+        return false;
+    }
+    let file_low = file_name.to_ascii_lowercase();
+    if file_low == "instructions.md" {
+        return true;
+    }
+    if let Some(stem) = file_low.strip_suffix(".json") {
+        return !stem.is_empty()
+            && !matches!(
+                stem,
+                "oauth_creds" | "settings" | "credentials" | "mcp_config"
+            );
+    }
+    false
+}
+
+fn is_allowed_acp_mcp_schema_path(raw_path: &str) -> bool {
+    let Some(home) = crate::platform::home_dir() else {
+        return false;
+    };
+    is_allowed_acp_mcp_schema_path_in_home(&home, raw_path)
+}
+
+fn is_http_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
 const ALLOWLISTED_AI_PERSONAS_MCP_TOOLS: &[&str] = &[
     "personas_claim_delegated_task",
     "personas_claim_task",
@@ -1228,7 +1413,8 @@ fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase());
         if let (Some(srv), Some(t)) = (server, tool) {
-            return srv == "ai-personas" && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
+            return is_ai_personas_mcp_server_name(&srv)
+                && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
         }
     }
     for payload_key in ["rawInput", "raw_input", "args"] {
@@ -1249,6 +1435,11 @@ fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &
             .or_else(|| payload.get("serverName"))
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(ref srv) = server {
+            if !is_ai_personas_mcp_server_name(srv) {
+                return false;
+            }
+        }
         let tool = payload
             .get("ToolName")
             .or_else(|| payload.get("tool_name"))
@@ -1257,13 +1448,44 @@ fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &
             .map(|s| s.trim().to_ascii_lowercase());
         if let Some(ref t) = tool {
             let server_ok = if name_low == "call_mcp_tool" {
-                server.as_deref() == Some("ai-personas")
+                server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
             } else {
-                server.as_deref().is_none_or(|s| s == "ai-personas")
+                server.as_deref().is_none_or(is_ai_personas_mcp_server_name)
             };
-            if server_ok && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str()) {
+            return server_ok && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
+        } else {
+            let is_mcp_resource_call = if !name_low.is_empty() {
+                matches!(name_low.as_str(), "list_resources" | "read_resource")
+            } else {
+                title_low == "list_resources"
+                    || title_low == "read_resource"
+                    || title_low.starts_with("list_resources(")
+                    || title_low.starts_with("read_resource(")
+                    || title_low
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|tok| matches!(tok, "list_resources" | "read_resource"))
+            };
+            if is_mcp_resource_call
+                && server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
+            {
                 return true;
             }
+        }
+    }
+    if let Some(rest) = name_low.strip_prefix("mcp__") {
+        if let Some((srv, tool_part)) = rest.split_once("__") {
+            if is_ai_personas_mcp_server_name(srv)
+                && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part)
+            {
+                return true;
+            }
+        }
+    }
+    if let Some((srv, tool_part)) = name_low.split_once('/') {
+        if is_ai_personas_mcp_server_name(srv)
+            && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part)
+        {
+            return true;
         }
     }
     for &allowed in ALLOWLISTED_AI_PERSONAS_MCP_TOOLS {
@@ -1315,6 +1537,14 @@ fn extract_patch_text_paths(patch: &str) -> Option<Vec<String>> {
 }
 
 fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool {
+    evaluate_acp_permission_with(params, worktree_root, is_allowed_acp_mcp_schema_path)
+}
+
+fn evaluate_acp_permission_with(
+    params: Option<&Value>,
+    worktree_root: &Path,
+    allow_mcp_schema_read: impl Fn(&str) -> bool,
+) -> bool {
     let Some(tool_call) = params.and_then(|p| p.get("toolCall").or_else(|| p.get("tool_call")))
     else {
         return false;
@@ -1358,17 +1588,40 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
         return true;
     }
 
+    // 2b. Fail closed on any remaining MCP tool/resource wrapper targeting another server or
+    // non-allowlisted tool, even if the agent labeled it `read`/`search`/`other`.
+    if matches!(
+        tool_name.as_str(),
+        "call_mcp_tool" | "list_resources" | "read_resource"
+    ) || tool_call.pointer("/_meta/gemini-cli/mcp").is_some()
+        || ["rawInput", "raw_input", "args"].iter().any(|k| {
+            tool_call.get(*k).is_some_and(|p| {
+                p.get("ServerName").is_some()
+                    || p.get("server_name").is_some()
+                    || p.get("serverName").is_some()
+                    || p.get("ToolName").is_some()
+                    || p.get("tool_name").is_some()
+                    || p.get("toolName").is_some()
+            })
+        })
+    {
+        return false;
+    }
+
     // 3. Deny any remaining `execute` kind (shell/unknown execution).
     if kind == "execute" {
         return false;
     }
 
-    // 3. Collect & verify every declared file path strictly inside `worktree_root` and out of sensitive dirs.
+    // 4. Collect & verify every declared file path strictly inside `worktree_root` and out of sensitive dirs.
     let mut extracted_paths: Vec<String> = Vec::new();
     if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
         for loc in locs {
             if let Some(p) = loc.get("path").and_then(Value::as_str) {
-                extracted_paths.push(p.to_owned());
+                let clean = p.strip_prefix("file://").unwrap_or(p);
+                if !clean.trim().is_empty() {
+                    extracted_paths.push(clean.to_owned());
+                }
             }
         }
     }
@@ -1378,12 +1631,15 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
             "file_path",
             "filePath",
             "filepath",
+            "FilePath",
             "target_file",
             "TargetFile",
             "Path",
             "dir_path",
             "directory",
+            "Directory",
             "DirectoryPath",
+            "TargetDirectory",
             "SearchDirectory",
             "SearchPath",
             "absolute_path",
@@ -1392,6 +1648,7 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
             "notebook_path",
             "uri",
             "Uri",
+            "AbsoluteUri",
         ] {
             if let Some(p) = raw_input.get(key).and_then(Value::as_str) {
                 let clean = p.strip_prefix("file://").unwrap_or(p);
@@ -1420,9 +1677,19 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
     }
 
     for p in &extracted_paths {
-        if !is_location_safe_for_worktree(worktree_root, p) {
+        if is_http_uri(p) {
+            if matches!(kind.as_str(), "fetch" | "web_search") {
+                continue;
+            }
             return false;
         }
+        if is_location_safe_for_worktree(worktree_root, p) {
+            continue;
+        }
+        if kind == "read" && allow_mcp_schema_read(p) {
+            continue;
+        }
+        return false;
     }
 
     // Fail closed for file read/edit/write calls that declare zero verifiable paths.
@@ -1436,6 +1703,201 @@ fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool
     )
 }
 
+fn select_acp_permission_option<'a>(options: Option<&'a [Value]>, allow: bool) -> Option<&'a str> {
+    let arr = options?;
+    let chosen = if allow {
+        arr.iter()
+            .find(|o| {
+                matches!(
+                    o.get("kind").and_then(Value::as_str),
+                    Some("allow_once" | "allow")
+                )
+            })
+            .or_else(|| {
+                arr.iter()
+                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("allow_always"))
+            })
+    } else {
+        arr.iter()
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
+            .or_else(|| {
+                arr.iter()
+                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject"))
+            })
+            .or_else(|| {
+                arr.iter()
+                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_always"))
+            })
+    };
+    chosen.and_then(|o| {
+        o.get("optionId")
+            .or_else(|| o.get("option_id"))
+            .and_then(Value::as_str)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcpRetryNotice {
+    is_quota_or_429: bool,
+    backoff_secs: Option<u64>,
+    summary: String,
+}
+
+fn has_bracket_retry_tag(low: &str) -> bool {
+    let mut rest = low;
+    while let Some(idx) = rest.find("[retry") {
+        let after = &rest[idx + "[retry".len()..];
+        let trimmed = after.trim_start();
+        let mut chars = trimmed.chars().peekable();
+        let mut n_digits = 0usize;
+        while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+            chars.next();
+            n_digits += 1;
+        }
+        if n_digits > 0 && chars.next() == Some('/') {
+            let mut m_digits = 0usize;
+            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                chars.next();
+                m_digits += 1;
+            }
+            if m_digits > 0 && chars.next() == Some(']') {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn parse_retrying_in_secs(low: &str) -> Option<u64> {
+    let mut rest = low;
+    while let Some(idx) = rest.find("retrying in") {
+        let after = &rest[idx + "retrying in".len()..];
+        let trimmed = after.trim_start();
+        let num_len = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        if num_len > 0 {
+            if let Ok(num) = trimmed[..num_len].parse::<f64>() {
+                if num.is_finite() && num >= 0.0 {
+                    let unit_part = trimmed[num_len..].trim_start();
+                    let unit: String = unit_part
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphabetic())
+                        .collect();
+                    let secs = match unit.as_str() {
+                        "ms" | "msec" | "millisecond" | "milliseconds" => {
+                            (num / 1000.0).floor() as u64
+                        }
+                        "m" | "min" | "mins" | "minute" | "minutes" => {
+                            (num * 60.0).floor() as u64
+                        }
+                        "" | "s" | "sec" | "secs" | "second" | "seconds" => num.floor() as u64,
+                        _ => {
+                            rest = after;
+                            continue;
+                        }
+                    };
+                    return Some(secs);
+                }
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn has_quota_or_429_signal(low: &str) -> bool {
+    let has_429 = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "429");
+    has_429
+        || low.contains("quota")
+        || low.contains("resource_exhausted")
+        || low.contains("limit: 0")
+        || low.contains("limit:0")
+        || low.contains("rate limit")
+        || low.contains("rate-limit")
+        || low.contains("too many requests")
+        || low.contains("usage limit")
+        || low.contains("free_tier")
+        || low.contains("usagelimitexceeded")
+        || low.contains("ratelimitexceeded")
+        || low.contains("sessionbudgetexceeded")
+}
+
+fn detect_acp_retry_notice(msg: &Value) -> Option<AcpRetryNotice> {
+    let chunk = extract_acp_update_chunk(msg)?;
+    if !chunk.is_thought || chunk.is_tool_status {
+        return None;
+    }
+    let trimmed = chunk.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let has_tag = has_bracket_retry_tag(&low);
+    let backoff_secs = parse_retrying_in_secs(&low);
+    if !has_tag && backoff_secs.is_none() {
+        return None;
+    }
+    let is_quota_or_429 = has_quota_or_429_signal(&low);
+    let single_line: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let summary = if single_line.chars().count() > 240 {
+        let prefix: String = single_line.chars().take(240).collect();
+        format!("{prefix}...")
+    } else {
+        single_line
+    };
+    Some(AcpRetryNotice {
+        is_quota_or_429,
+        backoff_secs,
+        summary,
+    })
+}
+
+pub const ACP_ATTEMPT_RESET_NOTIFICATION_METHOD: &str = "ai_personas/attempt_reset";
+
+pub fn is_acp_attempt_reset_notification(notification: &Value) -> bool {
+    notification.get("method").and_then(Value::as_str)
+        == Some(ACP_ATTEMPT_RESET_NOTIFICATION_METHOD)
+}
+
+fn is_opencode_agent_id(agent_id: &str) -> bool {
+    matches!(
+        agent_id.trim().to_ascii_lowercase().as_str(),
+        "opencode" | "opencode_acp" | "opencode-acp"
+    )
+}
+
+fn is_substantive_acp_update(msg: &Value) -> bool {
+    let su = msg
+        .pointer("/params/update/sessionUpdate")
+        .or_else(|| msg.pointer("/params/update/session_update"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match su {
+        ""
+        | "tool_call"
+        | "tool_call_update"
+        | "plan"
+        | "user_message_chunk"
+        | "current_mode_update"
+        | "available_commands_update"
+        | "config_option_update"
+        | "session_info_update"
+        | "usage_update" => false,
+        "agent_thought_chunk"
+        | "thought_chunk"
+        | "thinking"
+        | "agent_message_chunk"
+        | "message_chunk"
+        | "text" => extract_acp_update_chunk(msg).is_some_and(|c| !c.text.trim().is_empty()),
+        _ => true,
+    }
+}
+
 /// Async JSON-RPC 2.0 stdio client session for any `AcpAgentDescriptor` (`agy acp`, `codex-acp`, `claude-agent-acp`, `opencode acp`).
 pub struct StdioAcpSession {
     child: tokio::process::Child,
@@ -1447,19 +1909,24 @@ pub struct StdioAcpSession {
     next_id: u64,
     session_id: Option<String>,
     agent_version: Option<String>,
+    prompt_capabilities: AcpPromptCapabilities,
     models: AcpSessionModels,
     config: StdioAcpSessionConfig,
 }
 
 impl Drop for StdioAcpSession {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child_pid {
-            if pid > 0 {
-                // SAFETY: negative pid targets the isolated process group created with process_group(0).
-                unsafe {
-                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
+        if let Some(pid) = self.child_pid.take() {
+            if pid > 1 {
+                crate::platform::kill_process_group_by_pid(pid);
+            }
+            if let Some(ref slot) = self.config.active_child_pid {
+                let _ = slot.compare_exchange(
+                    pid,
+                    0,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         }
         let _ = self.child.start_kill();
@@ -1487,6 +1954,11 @@ impl StdioAcpSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if matches!(config.permission_policy, AcpPermissionPolicy::DenyAll)
+            && is_opencode_agent_id(&descriptor.id)
+        {
+            cmd.env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
+        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -1524,6 +1996,9 @@ impl StdioAcpSession {
                 }
             });
         }
+        if let Some(ref slot) = config.active_child_pid {
+            slot.store(child_pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        }
         Ok(Self {
             child,
             child_pid,
@@ -1534,6 +2009,7 @@ impl StdioAcpSession {
             next_id: 1,
             session_id: None,
             agent_version: None,
+            prompt_capabilities: AcpPromptCapabilities::default(),
             models: AcpSessionModels::default(),
             config,
         })
@@ -1541,6 +2017,27 @@ impl StdioAcpSession {
 
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub fn prompt_capabilities(&self) -> AcpPromptCapabilities {
+        self.prompt_capabilities
+    }
+
+    pub fn set_prompt_timeouts(
+        &mut self,
+        prompt_timeout: std::time::Duration,
+        first_progress_timeout: std::time::Duration,
+        idle_stream_timeout: std::time::Duration,
+    ) {
+        self.config.prompt_timeout = prompt_timeout;
+        self.config.first_progress_timeout = first_progress_timeout;
+        self.config.idle_stream_timeout = idle_stream_timeout;
+    }
+
+    pub fn clear_stderr_tail(&self) {
+        if let Ok(mut buf) = self.stderr_tail.lock() {
+            buf.clear();
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1575,35 +2072,51 @@ impl StdioAcpSession {
             .unwrap_or_default()
     }
 
+    async fn send_session_cancel_bounded(&mut self) {
+        if let Some(cancel_frame) = self
+            .session_id
+            .as_deref()
+            .map(build_session_cancel_notification)
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.write_frame(&cancel_frame),
+            )
+            .await;
+        }
+    }
+
     async fn read_response(
         &mut self,
         expected_id: u64,
         limit: std::time::Duration,
     ) -> Result<(Value, Vec<Value>), String> {
-        self.read_response_with_updates(expected_id, limit, None, |_| {})
+        self.read_response_with_updates(expected_id, limit, None, None, None, false, |_| {})
             .await
     }
 
-    async fn read_response_with_updates<F>(
+    async fn drain_cancelled_prompt_response<F>(
         &mut self,
         expected_id: u64,
-        limit: std::time::Duration,
-        first_progress_timeout: Option<std::time::Duration>,
-        mut on_update: F,
-    ) -> Result<(Value, Vec<Value>), String>
+        drain_limit: std::time::Duration,
+        mut partial_line: Vec<u8>,
+        on_update: &mut F,
+        notifications: &mut Vec<Value>,
+    ) -> Option<Result<Value, String>>
     where
         F: FnMut(&Value),
     {
         use tokio::io::AsyncBufReadExt;
         let max_bytes = self.config.max_line_bytes.max(1024);
-        let mut notifications = Vec::new();
-        let mut raw = Vec::new();
-        let started_at = tokio::time::Instant::now();
-        let mut saw_progress = false;
-        let res = tokio::time::timeout(limit, async {
+        let mut raw = if !partial_line.is_empty() && partial_line.last() != Some(&b'\n') {
+            std::mem::take(&mut partial_line)
+        } else {
+            Vec::new()
+        };
+        let fut = async {
             loop {
-                raw.clear();
-                let mut total = 0usize;
+                let mut total = raw.len();
+                let mut got_any = total > 0;
                 loop {
                     if self
                         .config
@@ -1611,152 +2124,343 @@ impl StdioAcpSession {
                         .as_ref()
                         .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
                     {
-                        if let Some(ref sid) = self.session_id {
-                            let _ = self.write_frame(&build_session_cancel_notification(sid)).await;
-                        }
-                        return Err("ACP workcell cancelled by persona/operator".to_owned());
-                    }
-                    if !saw_progress
-                        && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
-                    {
-                        if let Some(ref sid) = self.session_id {
-                            let _ = self.write_frame(&build_session_cancel_notification(sid)).await;
-                        }
-                        return Err(format!(
-                            "ACP prompt stalled before first update ({}s)",
-                            first_progress_timeout.unwrap().as_secs()
-                        ));
+                        return None;
                     }
                     let fill_res = tokio::select! {
                         r = self.stdout.fill_buf() => Some(r),
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => None,
                     };
                     let Some(fill_res) = fill_res else {
                         continue;
                     };
-                    let chunk = fill_res.map_err(|e| format!("ACP read failed: {e}"))?;
+                    let Ok(chunk) = fill_res else {
+                        return None;
+                    };
                     if chunk.is_empty() {
                         break;
                     }
                     let pos = chunk.iter().position(|&b| b == b'\n');
                     let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
                     if total + take > max_bytes {
-                        return Err(format!(
-                            "ACP JSON-RPC frame exceeded max_line_bytes={max_bytes} waiting for id={expected_id}"
-                        ));
+                        return None;
                     }
                     raw.extend_from_slice(&chunk[..take]);
                     total += take;
+                    got_any = true;
                     self.stdout.consume(take);
                     if pos.is_some() {
                         break;
                     }
                 }
-                if total == 0 {
-                    let status_note = match self.child.try_wait() {
-                        Ok(Some(st)) => format!(" (exit {st})"),
-                        _ => String::new(),
-                    };
-                    let stderr_note = self.format_stderr_tail();
-                    let suffix = if stderr_note.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {stderr_note}")
-                    };
-                    return Err(format!(
-                        "ACP agent closed stdout before id={expected_id}{status_note}{suffix}"
-                    ));
+                if !got_any {
+                    return None;
                 }
-                let line = std::str::from_utf8(&raw)
-                    .map_err(|e| format!("non-UTF-8 ACP JSON-RPC frame: {e}"))?;
+                let line_bytes = std::mem::take(&mut raw);
+                let Ok(line) = std::str::from_utf8(&line_bytes) else {
+                    continue;
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: Value = match serde_json::from_str(trimmed) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        // Ignore non-JSON CLI banners/warnings on stdout rather than aborting the session.
-                        if let Ok(mut buf) = self.stderr_tail.lock() {
-                            buf.extend_from_slice(trimmed.as_bytes());
-                            buf.push(b'\n');
-                            if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
-                                let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
-                                buf.drain(..drop_len);
-                            }
-                        }
-                        continue;
-                    }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
                 };
-                if self
-                    .config
-                    .cancel_flag
-                    .as_ref()
-                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                {
-                    return Err("ACP workcell cancelled by persona/operator".to_owned());
-                }
                 if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
                     && msg.get("method").is_none()
                 {
                     if let Some(err) = msg.get("error") {
-                        return Err(format!("ACP RPC error (id={expected_id}): {err}"));
+                        let code = err.get("code").and_then(Value::as_i64);
+                        let msg_low = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if code == Some(-32800) || msg_low.contains("cancel") {
+                            return Some(Ok(json!({
+                                "stopReason": "cancelled",
+                                "timed_out": true
+                            })));
+                        }
+                        return Some(Err(format!("ACP RPC error (id={expected_id}): {err}")));
                     }
-                    return Ok((msg.get("result").cloned().unwrap_or(Value::Null), notifications));
+                    let mut result = msg.get("result").cloned().unwrap_or_else(|| json!({}));
+                    if let Value::Object(ref mut map) = result {
+                        let sr = map
+                            .get("stopReason")
+                            .or_else(|| map.get("stop_reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if sr.is_empty() {
+                            map.insert("stopReason".to_owned(), json!("cancelled"));
+                            map.insert("timed_out".to_owned(), json!(true));
+                        } else if sr.eq_ignore_ascii_case("cancelled")
+                            || sr.eq_ignore_ascii_case("canceled")
+                        {
+                            map.insert("timed_out".to_owned(), json!(true));
+                        }
+                    }
+                    return Some(Ok(result));
                 }
                 if let (Some(req_id), Some(method)) = (
                     msg.get("id").filter(|v| !v.is_null()).cloned(),
                     msg.get("method").and_then(Value::as_str),
                 ) {
-                    // Handle server->client ACP JSON-RPC requests strictly under scoped policy.
-                    saw_progress = true;
+                    let reply = if method == "session/request_permission" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "outcome": { "outcome": "cancelled" } }
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32800,
+                                "message": "turn cancelled after prompt_timeout"
+                            }
+                        })
+                    };
+                    if self.write_frame(&reply).await.is_err() {
+                        return None;
+                    }
+                    continue;
+                }
+                on_update(&msg);
+                notifications.push(msg);
+            }
+        };
+        tokio::time::timeout(drain_limit, fut).await.ok().flatten()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_response_with_updates<F>(
+        &mut self,
+        expected_id: u64,
+        limit: std::time::Duration,
+        prompt_hard_cap: Option<std::time::Duration>,
+        first_progress_timeout: Option<std::time::Duration>,
+        idle_stream_timeout: Option<std::time::Duration>,
+        watch_completed_flag: bool,
+        mut on_update: F,
+    ) -> Result<(Value, Vec<Value>), String>
+    where
+        F: FnMut(&Value),
+    {
+        use tokio::io::AsyncBufReadExt;
+        const COMPLETED_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+        const CANCEL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        enum ReadLoopError {
+            TimedOut,
+            Fatal(String),
+        }
+
+        let max_bytes = self.config.max_line_bytes.max(1024);
+        let mut notifications = Vec::new();
+        let mut raw = Vec::new();
+        let started_at = tokio::time::Instant::now();
+        let mut last_update_at = started_at;
+        let mut last_substantive_update_at: Option<tokio::time::Instant> = None;
+        let mut effective_limit = limit;
+        let hard_cap = prompt_hard_cap.filter(|&cap| cap > limit).unwrap_or(limit);
+        let mut saw_progress = false;
+        let mut saw_substantive_output = false;
+        let mut consecutive_quota_retries: usize = 0;
+        let mut completed_at: Option<tokio::time::Instant> = None;
+
+        let res = {
+            let fut = async {
+                loop {
+                    raw.clear();
+                    let mut total = 0usize;
+                    loop {
+                        if self
+                            .config
+                            .cancel_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                        {
+                            self.send_session_cancel_bounded().await;
+                            return Err(ReadLoopError::Fatal(
+                                "ACP workcell cancelled by persona/operator".to_owned(),
+                            ));
+                        }
+                        if watch_completed_flag
+                            && self
+                                .config
+                                .completed_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            let since =
+                                *completed_at.get_or_insert_with(tokio::time::Instant::now);
+                            if since.elapsed() >= COMPLETED_GRACE_PERIOD {
+                                self.send_session_cancel_bounded().await;
+                                return Ok(json!({
+                                    "stopReason": "end_turn",
+                                    "completed_via_mcp": true
+                                }));
+                            }
+                        }
+                        if completed_at.is_none()
+                            && !saw_progress
+                            && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
+                        {
+                            self.send_session_cancel_bounded().await;
+                            return Err(ReadLoopError::Fatal(format!(
+                                "ACP prompt stalled before first update ({}s)",
+                                first_progress_timeout.unwrap().as_secs()
+                            )));
+                        }
+                        if completed_at.is_none()
+                            && saw_progress
+                            && idle_stream_timeout.is_some_and(|t| last_update_at.elapsed() >= t)
+                        {
+                            self.send_session_cancel_bounded().await;
+                            return Err(ReadLoopError::Fatal(format!(
+                                "ACP stream stalled after progress ({}s without updates)",
+                                idle_stream_timeout.unwrap().as_secs()
+                            )));
+                        }
+                        let elapsed = started_at.elapsed();
+                        if elapsed >= effective_limit {
+                            let active_recency = idle_stream_timeout
+                                .map_or(std::time::Duration::from_secs(30), |t| {
+                                    t.min(std::time::Duration::from_secs(30))
+                                })
+                                .max(std::time::Duration::from_millis(50));
+                            let ext = self.config.prompt_active_extension;
+                            if saw_substantive_output
+                                && !ext.is_zero()
+                                && last_substantive_update_at
+                                    .is_some_and(|t| t.elapsed() < active_recency)
+                                && effective_limit < hard_cap
+                                && elapsed < hard_cap
+                            {
+                                effective_limit =
+                                    effective_limit.saturating_add(ext).min(hard_cap);
+                            } else {
+                                return Err(ReadLoopError::TimedOut);
+                            }
+                        }
+                        let poll_sleep = std::time::Duration::from_millis(250).min(
+                            effective_limit
+                                .saturating_sub(started_at.elapsed())
+                                .max(std::time::Duration::from_millis(1)),
+                        );
+                        let fill_res = tokio::select! {
+                            r = self.stdout.fill_buf() => Some(r),
+                            _ = tokio::time::sleep(poll_sleep) => None,
+                        };
+                        let Some(fill_res) = fill_res else {
+                            continue;
+                        };
+                        let chunk = fill_res
+                            .map_err(|e| ReadLoopError::Fatal(format!("ACP read failed: {e}")))?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let pos = chunk.iter().position(|&b| b == b'\n');
+                        let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
+                        if total + take > max_bytes {
+                            return Err(ReadLoopError::Fatal(format!(
+                                "ACP JSON-RPC frame exceeded max_line_bytes={max_bytes} waiting for id={expected_id}"
+                            )));
+                        }
+                        raw.extend_from_slice(&chunk[..take]);
+                        total += take;
+                        self.stdout.consume(take);
+                        if pos.is_some() {
+                            break;
+                        }
+                    }
+                    if total == 0 {
+                        let status_note = match self.child.try_wait() {
+                            Ok(Some(st)) => format!(" (exit {st})"),
+                            _ => String::new(),
+                        };
+                        let stderr_note = self.format_stderr_tail();
+                        let suffix = if stderr_note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {stderr_note}")
+                        };
+                        return Err(ReadLoopError::Fatal(format!(
+                            "ACP agent closed stdout before id={expected_id}{status_note}{suffix}"
+                        )));
+                    }
+                    let line = std::str::from_utf8(&raw).map_err(|e| {
+                        ReadLoopError::Fatal(format!("non-UTF-8 ACP JSON-RPC frame: {e}"))
+                    })?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            // Ignore non-JSON CLI banners/warnings on stdout rather than aborting the session.
+                            if let Ok(mut buf) = self.stderr_tail.lock() {
+                                buf.extend_from_slice(trimmed.as_bytes());
+                                buf.push(b'\n');
+                                if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                                    let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                                    buf.drain(..drop_len);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if self
+                        .config
+                        .cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        self.send_session_cancel_bounded().await;
+                        return Err(ReadLoopError::Fatal(
+                            "ACP workcell cancelled by persona/operator".to_owned(),
+                        ));
+                    }
+                    if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
+                        && msg.get("method").is_none()
+                    {
+                        if let Some(err) = msg.get("error") {
+                            return Err(ReadLoopError::Fatal(format!(
+                                "ACP RPC error (id={expected_id}): {err}"
+                            )));
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    if let (Some(req_id), Some(method)) = (
+                        msg.get("id").filter(|v| !v.is_null()).cloned(),
+                        msg.get("method").and_then(Value::as_str),
+                    ) {
+                        // Handle server->client ACP JSON-RPC requests strictly under scoped policy.
+                        // Under `DenyAll`, refused tool permission requests do NOT count as progress
+                        // or substantive output (never resetting idle_stream_timeout or prompt_timeout).
+                        if self.config.permission_policy != AcpPermissionPolicy::DenyAll {
+                            saw_progress = true;
+                            saw_substantive_output = true;
+                            last_update_at = tokio::time::Instant::now();
+                            consecutive_quota_retries = 0;
+                        }
                     let reply = match method {
                         "session/request_permission" => {
-                            let allow = evaluate_acp_permission(
-                                msg.get("params"),
-                                &self.worktree_root,
-                            );
+                            let allow = match self.config.permission_policy {
+                                AcpPermissionPolicy::DenyAll => false,
+                                AcpPermissionPolicy::ScopedWorktree => {
+                                    evaluate_acp_permission(msg.get("params"), &self.worktree_root)
+                                }
+                            };
                             let options = msg
                                 .get("params")
                                 .and_then(|p| p.get("options"))
-                                .and_then(Value::as_array);
-                            let chosen = if allow {
-                                options.and_then(|arr| {
-                                    arr.iter()
-                                        .find(|o| {
-                                            matches!(
-                                                o.get("kind").and_then(Value::as_str),
-                                                Some("allow_once" | "allow")
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            arr.iter().find(|o| {
-                                                o.get("kind").and_then(Value::as_str)
-                                                    == Some("allow_always")
-                                            })
-                                        })
-                                        .and_then(|o| {
-                                            o.get("optionId")
-                                                .or_else(|| o.get("option_id"))
-                                                .and_then(Value::as_str)
-                                        })
-                                })
-                            } else {
-                                options.and_then(|arr| {
-                                    arr.iter()
-                                        .find(|o| {
-                                            matches!(
-                                                o.get("kind").and_then(Value::as_str),
-                                                Some("reject_once" | "reject_always" | "reject")
-                                            )
-                                        })
-                                        .and_then(|o| {
-                                            o.get("optionId")
-                                                .or_else(|| o.get("option_id"))
-                                                .and_then(Value::as_str)
-                                        })
-                                })
-                            };
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice);
+                            let chosen = select_acp_permission_option(options, allow);
                             if let Some(opt_id) = chosen {
                                 json!({
                                     "jsonrpc": "2.0",
@@ -1781,7 +2485,9 @@ impl StdioAcpSession {
                             }
                         }
                         "fs/read_text_file" => {
-                            if !self.config.allow_fs_read {
+                            if !self.config.allow_fs_read
+                                || self.config.permission_policy == AcpPermissionPolicy::DenyAll
+                            {
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": req_id,
@@ -1890,30 +2596,95 @@ impl StdioAcpSession {
                             }
                         }),
                     };
-                    self.write_frame(&reply).await?;
+                    self.write_frame(&reply)
+                        .await
+                        .map_err(ReadLoopError::Fatal)?;
                     continue;
                 }
-                if !saw_progress {
-                    let su = msg
-                        .pointer("/params/update/sessionUpdate")
-                        .or_else(|| msg.pointer("/params/update/session_update"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !matches!(
-                        su,
-                        "" | "available_commands_update" | "session_info_update" | "usage_update"
-                    ) {
-                        saw_progress = true;
+                if let Some(notice) = detect_acp_retry_notice(&msg) {
+                    // Do NOT flip `saw_progress = true` or `last_substantive_update_at` on pure retry-status notices.
+                    let is_quota_or_429 = notice.is_quota_or_429
+                        || has_quota_or_429_signal(&self.format_stderr_tail().to_ascii_lowercase());
+                    if is_quota_or_429 {
+                        consecutive_quota_retries += 1;
+                        let long_initial_backoff = !saw_substantive_output
+                            && notice.backoff_secs.is_some_and(|secs| secs >= 20);
+                        if consecutive_quota_retries >= 2 || long_initial_backoff {
+                            self.send_session_cancel_bounded().await;
+                            return Err(ReadLoopError::Fatal(format!(
+                                "ACP agent stuck in 429/quota retry loop: {}",
+                                notice.summary
+                            )));
+                        }
                     }
+                    last_update_at = tokio::time::Instant::now();
+                    on_update(&msg);
+                    notifications.push(msg);
+                    continue;
+                }
+                if is_substantive_acp_update(&msg) {
+                    let now = tokio::time::Instant::now();
+                    saw_progress = true;
+                    saw_substantive_output = true;
+                    consecutive_quota_retries = 0;
+                    last_update_at = now;
+                    last_substantive_update_at = Some(now);
                 }
                 on_update(&msg);
                 notifications.push(msg);
-            }
-        })
-        .await;
+                }
+            };
+            tokio::time::timeout(
+                hard_cap.saturating_add(std::time::Duration::from_secs(5)),
+                fut,
+            )
+            .await
+        };
         match res {
-            Ok(inner) => inner,
-            Err(_) => {
+            Ok(Ok(val)) => Ok((val, notifications)),
+            Ok(Err(ReadLoopError::Fatal(e))) => Err(e),
+            Ok(Err(ReadLoopError::TimedOut)) | Err(_) => {
+                if watch_completed_flag
+                    && self
+                        .config
+                        .completed_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    self.send_session_cancel_bounded().await;
+                    return Ok((
+                        json!({
+                            "stopReason": "end_turn",
+                            "completed_via_mcp": true
+                        }),
+                        notifications,
+                    ));
+                }
+                let cancelled_by_user = self
+                    .config
+                    .cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+                self.send_session_cancel_bounded().await;
+                if watch_completed_flag
+                    && self.config.completed_flag.is_some()
+                    && saw_progress
+                    && !cancelled_by_user
+                    && self.session_id.is_some()
+                {
+                    if let Some(drained) = self
+                        .drain_cancelled_prompt_response(
+                            expected_id,
+                            CANCEL_DRAIN_TIMEOUT,
+                            raw,
+                            &mut on_update,
+                            &mut notifications,
+                        )
+                        .await
+                    {
+                        return drained.map(|v| (v, notifications));
+                    }
+                }
                 let stderr_note = self.format_stderr_tail();
                 let suffix = if stderr_note.is_empty() {
                     String::new()
@@ -1929,11 +2700,13 @@ impl StdioAcpSession {
 
     pub async fn initialize(&mut self) -> Result<Value, String> {
         let id = self.alloc_id();
+        let allow_fs_read =
+            self.config.allow_fs_read && self.config.permission_policy != AcpPermissionPolicy::DenyAll;
         let req = build_initialize_request_with_caps(
             id,
             &self.config.client_name,
             &self.config.client_version,
-            self.config.allow_fs_read,
+            allow_fs_read,
         );
         self.write_frame(&req).await?;
         let (res, _) = self.read_response(id, self.config.request_timeout).await?;
@@ -1944,6 +2717,30 @@ impl StdioAcpSession {
             .and_then(|ai| ai.get("version"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let prompt_caps = res
+            .get("agentCapabilities")
+            .or_else(|| res.get("agent_capabilities"))
+            .and_then(|ac| {
+                ac.get("promptCapabilities")
+                    .or_else(|| ac.get("prompt_capabilities"))
+            });
+        self.prompt_capabilities = AcpPromptCapabilities {
+            image: prompt_caps
+                .and_then(|pc| pc.get("image"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            audio: prompt_caps
+                .and_then(|pc| pc.get("audio"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            embedded_context: prompt_caps
+                .and_then(|pc| {
+                    pc.get("embeddedContext")
+                        .or_else(|| pc.get("embedded_context"))
+                })
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
         Ok(res)
     }
 
@@ -2068,17 +2865,35 @@ impl StdioAcpSession {
     where
         F: FnMut(&Value),
     {
+        let blocks = [json!({ "type": "text", "text": prompt })];
+        self.prompt_blocks_with_updates(&blocks, on_update).await
+    }
+
+    pub async fn prompt_blocks_with_updates<F>(
+        &mut self,
+        blocks: &[Value],
+        on_update: F,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+    {
         let sid = self.session_id.clone().ok_or_else(|| "no active ACP session".to_owned())?;
         let id = self.alloc_id();
-        let req = build_session_prompt_request(id, &sid, prompt);
+        let req = build_session_prompt_blocks_request(id, &sid, blocks);
         self.write_frame(&req).await?;
         let first_timeout = (!self.config.first_progress_timeout.is_zero())
             .then_some(self.config.first_progress_timeout);
+        let idle_timeout = (!self.config.idle_stream_timeout.is_zero())
+            .then_some(self.config.idle_stream_timeout);
+        let watch_completed_flag = self.config.completed_flag.is_some();
         let (result, notifications) = self
             .read_response_with_updates(
                 id,
                 self.config.prompt_timeout,
+                self.config.prompt_timeout_hard_cap,
                 first_timeout,
+                idle_timeout,
+                watch_completed_flag,
                 on_update,
             )
             .await?;
@@ -2164,6 +2979,115 @@ impl StdioAcpSession {
         effort: Option<&str>,
         prompt: &str,
         config: StdioAcpSessionConfig,
+        on_update: F,
+        on_model_active: M,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let blocks = [json!({ "type": "text", "text": prompt })];
+        Self::run_single_turn_blocks_with_callbacks(
+            descriptor,
+            worktree_dir,
+            Some(local_mcp_url),
+            lease_token,
+            model,
+            effort,
+            &blocks,
+            config,
+            on_update,
+            on_model_active,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_and_prompt_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt_blocks: &[Value],
+        config: StdioAcpSessionConfig,
+        on_update: F,
+        on_model_active: M,
+    ) -> Result<(Self, AcpPromptOutcome), String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let mut session = Self::spawn(descriptor, worktree_dir, config.clone())?;
+        let outcome = Self::prompt_with_model_fallback(
+            &mut session,
+            descriptor,
+            worktree_dir,
+            local_mcp_url,
+            lease_token,
+            model,
+            effort,
+            prompt_blocks,
+            &config,
+            on_update,
+            on_model_active,
+        )
+        .await;
+        match outcome {
+            Ok(ok) => Ok((session, ok)),
+            Err(err) => {
+                session.shutdown().await;
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_turn_blocks_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt_blocks: &[Value],
+        config: StdioAcpSessionConfig,
+        on_update: F,
+        on_model_active: M,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let (mut session, outcome) = Self::connect_and_prompt_with_callbacks(
+            descriptor,
+            worktree_dir,
+            local_mcp_url,
+            lease_token,
+            model,
+            effort,
+            prompt_blocks,
+            config,
+            on_update,
+            on_model_active,
+        )
+        .await?;
+        session.shutdown().await;
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prompt_with_model_fallback<F, M>(
+        session: &mut Self,
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt_blocks: &[Value],
+        config: &StdioAcpSessionConfig,
         mut on_update: F,
         mut on_model_active: M,
     ) -> Result<AcpPromptOutcome, String>
@@ -2171,129 +3095,239 @@ impl StdioAcpSession {
         F: FnMut(&Value),
         M: FnMut(&str, Option<&str>, &AcpSessionModels),
     {
-        let mut session = Self::spawn(descriptor, worktree_dir, config.clone())?;
-        let outcome = async {
-            session.initialize().await?;
-            session.new_session(worktree_dir, local_mcp_url, lease_token).await?;
-            // Model and effort overrides are best-effort hints: never abort the entire ACP
-            // turn when an agent uses different model IDs or omits `session/set_config_option`.
-            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                let _ = session.set_model(m).await;
-            } else if descriptor.id == "gemini_cli"
-                && session
+        let image_block_count = prompt_blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+            .count();
+        session.initialize().await?;
+        if image_block_count > 0 && !session.prompt_capabilities().image {
+            return Err(format!(
+                "ACP agent `{}` does not advertise image prompt capability (`promptCapabilities.image == false`); refusing to drop {image_block_count} image input(s)",
+                descriptor.id
+            ));
+        }
+        session
+            .new_session_opt(worktree_dir, local_mcp_url, lease_token)
+            .await?;
+        // Model and effort overrides are best-effort hints: never abort the entire ACP
+        // turn when an agent uses different model IDs or omits `session/set_config_option`.
+        if descriptor.id == "gemini_cli" && is_gemini_cli_auto_request(model) {
+            // Normalize None / "auto" / "auto-gemini-*" onto a concrete non-Pro Flash model
+            // unified with `fabric.rs` (`gemini-3-flash-preview` / `gemini-2.5-flash` fallback list)
+            // so gemini-cli doesn't wrap onto `gemini-3.1-pro-preview-customtools` (free-tier limit 0).
+            let preferred_flash =
+                pick_preferred_gemini_cli_flash_model(&session.models.available).or_else(|| {
+                    (session.models.available.is_empty()
+                        && session
+                            .models
+                            .current_model_id
+                            .as_deref()
+                            .is_none_or(is_acp_auto_model_alias))
+                    .then(|| GEMINI_CLI_PREFERRED_FLASH_MODELS[0].to_owned())
+                });
+            if let Some(preferred_flash) = preferred_flash {
+                if !session
                     .models
                     .current_model_id
                     .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("auto"))
-            {
-                // Avoid Gemini CLI's `"auto"` router stalling on free-tier Pro 429 retries;
-                // default to an explicit concrete Flash model when no override was requested.
-                if let Some(preferred_flash) = session
-                    .models
-                    .available
-                    .iter()
-                    .find(|m| m.id.eq_ignore_ascii_case("gemini-3-flash-preview"))
-                    .or_else(|| {
-                        session.models.available.iter().find(|m| {
-                            let low = m.id.to_ascii_lowercase();
-                            low.contains("flash") && !low.contains("lite")
-                        })
-                    })
-                    .map(|m| m.id.clone())
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&preferred_flash))
                 {
                     let _ = session.set_model(&preferred_flash).await;
                 }
             }
-            if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
-                let _ = session.set_effort_or_speed("effort", e).await;
-            }
-            if let Some(cur) = session.models.current_model_id.clone() {
-                let name = session.models.display_name_for(&cur);
-                on_model_active(&cur, name.as_deref(), &session.models);
-            }
-            match session.prompt_with_updates(prompt, &mut on_update).await {
-                Ok(ok) => {
-                    if let Some(ref rm) = ok.resolved_model {
-                        on_model_active(rm, ok.resolved_model_name.as_deref(), &session.models);
-                    }
-                    Ok(ok)
+        } else if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            let _ = session.set_model(m).await;
+        }
+        if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+            let _ = session.set_effort_or_speed("effort", e).await;
+        }
+        if let Some(cur) = session.models.current_model_id.clone() {
+            let name = session.models.display_name_for(&cur);
+            on_model_active(&cur, name.as_deref(), &session.models);
+        }
+        session.clear_stderr_tail();
+        let wall_started = tokio::time::Instant::now();
+        let wall_cap = config
+            .prompt_timeout_hard_cap
+            .filter(|&cap| cap > config.prompt_timeout)
+            .unwrap_or(config.prompt_timeout);
+        match session
+            .prompt_blocks_with_updates(prompt_blocks, &mut on_update)
+            .await
+        {
+            Ok(ok) => {
+                if let Some(ref rm) = ok.resolved_model {
+                    on_model_active(rm, ok.resolved_model_name.as_deref(), &session.models);
                 }
-                Err(first_err)
-                    if descriptor.id != "browser_acp"
-                        && is_acp_retryable_model_or_auth_error(&first_err) =>
-                {
-                    let skip_same_provider = is_acp_provider_auth_error(&first_err);
-                    let candidates = pick_fallback_models(
-                        &session.models.available,
-                        session.models.current_model_id.as_deref(),
-                        skip_same_provider,
-                    );
-                    let mut last_err = first_err;
-                    for candidate in candidates {
-                        if last_err.to_ascii_lowercase().contains("stalled before first update") {
-                            session.shutdown().await;
-                            session = Self::spawn(descriptor, worktree_dir, config.clone())?;
-                            session.initialize().await?;
-                            session
-                                .new_session(worktree_dir, local_mcp_url, lease_token)
-                                .await?;
+                Ok(ok)
+            }
+            Err(first_err)
+                if descriptor.id != "browser_acp"
+                    && is_acp_retryable_model_or_auth_error(&first_err) =>
+            {
+                let skip_same_provider = is_acp_provider_auth_error(&first_err);
+                let candidates = pick_fallback_models(
+                    &session.models.available,
+                    session.models.current_model_id.as_deref(),
+                    skip_same_provider,
+                );
+                let mut last_err = first_err;
+                for candidate in candidates {
+                    if config
+                        .cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        last_err = "ACP workcell cancelled by persona/operator".to_owned();
+                        break;
+                    }
+                    let Some(remaining_wall) = wall_cap.checked_sub(wall_started.elapsed()) else {
+                        break;
+                    };
+                    if remaining_wall < std::time::Duration::from_millis(50) {
+                        break;
+                    }
+                    let mut attempt_cfg = config.clone();
+                    attempt_cfg.request_timeout = config.request_timeout.min(remaining_wall);
+                    attempt_cfg.prompt_timeout = config.prompt_timeout.min(remaining_wall);
+                    attempt_cfg.prompt_timeout_hard_cap = config
+                        .prompt_timeout_hard_cap
+                        .map(|cap| cap.min(remaining_wall));
+                    let mut respawned = false;
+                    if needs_acp_session_respawn(&last_err) {
+                        session.shutdown().await;
+                        *session = Self::spawn(descriptor, worktree_dir, attempt_cfg.clone())?;
+                        session.initialize().await?;
+                        if image_block_count > 0 && !session.prompt_capabilities().image {
+                            last_err = format!(
+                                "ACP agent `{}` does not advertise image prompt capability (`promptCapabilities.image == false`); refusing to drop {image_block_count} image input(s)",
+                                descriptor.id
+                            );
+                            break;
                         }
-                        if session.set_model(&candidate).await.is_err() {
-                            continue;
+                        session
+                            .new_session_opt(worktree_dir, local_mcp_url, lease_token)
+                            .await?;
+                        respawned = true;
+                    } else {
+                        session.config.request_timeout = attempt_cfg.request_timeout;
+                        session.config.prompt_timeout = attempt_cfg.prompt_timeout;
+                        session.config.prompt_timeout_hard_cap = attempt_cfg.prompt_timeout_hard_cap;
+                    }
+                    session.clear_stderr_tail();
+                    if let Err(set_err) = session.set_model(&candidate).await {
+                        if config
+                            .cancel_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                            || set_err.contains("cancelled by persona/operator")
+                        {
+                            last_err =
+                                "ACP workcell cancelled by persona/operator".to_owned();
+                            break;
                         }
-                        if let Some(cur) = session.models.current_model_id.clone() {
-                            let name = session.models.display_name_for(&cur);
-                            on_model_active(&cur, name.as_deref(), &session.models);
+                        if needs_acp_session_respawn(&set_err) {
+                            last_err = set_err;
                         }
-                        match session.prompt_with_updates(prompt, &mut on_update).await {
-                            Ok(ok) => {
-                                if let Some(ref rm) = ok.resolved_model {
-                                    on_model_active(
-                                        rm,
-                                        ok.resolved_model_name.as_deref(),
-                                        &session.models,
-                                    );
-                                }
-                                return Ok(ok);
-                            }
-                            Err(next_err) => {
-                                let retryable = is_acp_retryable_model_or_auth_error(&next_err);
-                                last_err = next_err;
-                                if !retryable {
+                        continue;
+                    }
+                    if respawned {
+                        if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+                            if let Err(eff_err) = session.set_effort_or_speed("effort", e).await {
+                                if config.cancel_flag.as_ref().is_some_and(|f| {
+                                    f.load(std::sync::atomic::Ordering::Relaxed)
+                                }) || eff_err.contains("cancelled by persona/operator")
+                                {
+                                    last_err =
+                                        "ACP workcell cancelled by persona/operator".to_owned();
                                     break;
                                 }
                             }
                         }
                     }
-                    Err(last_err)
+                    let Some(rem_before_prompt) = wall_cap.checked_sub(wall_started.elapsed())
+                    else {
+                        break;
+                    };
+                    if rem_before_prompt < std::time::Duration::from_millis(50) {
+                        break;
+                    }
+                    session.config.prompt_timeout = config.prompt_timeout.min(rem_before_prompt);
+                    session.config.prompt_timeout_hard_cap = config
+                        .prompt_timeout_hard_cap
+                        .map(|cap| cap.min(rem_before_prompt));
+                    if let Some(cur) = session.models.current_model_id.clone() {
+                        let name = session.models.display_name_for(&cur);
+                        on_model_active(&cur, name.as_deref(), &session.models);
+                    }
+                    on_update(&json!({
+                        "jsonrpc": "2.0",
+                        "method": ACP_ATTEMPT_RESET_NOTIFICATION_METHOD,
+                        "params": {
+                            "candidateModel": candidate
+                        }
+                    }));
+                    session.clear_stderr_tail();
+                    match session
+                        .prompt_blocks_with_updates(prompt_blocks, &mut on_update)
+                        .await
+                    {
+                        Ok(ok) => {
+                            session.config.request_timeout = config.request_timeout;
+                            session.config.prompt_timeout = config.prompt_timeout;
+                            session.config.prompt_timeout_hard_cap = config.prompt_timeout_hard_cap;
+                            if let Some(ref rm) = ok.resolved_model {
+                                on_model_active(
+                                    rm,
+                                    ok.resolved_model_name.as_deref(),
+                                    &session.models,
+                                );
+                            }
+                            return Ok(ok);
+                        }
+                        Err(next_err) => {
+                            let retryable = is_acp_retryable_model_or_auth_error(&next_err);
+                            last_err = next_err;
+                            if !retryable {
+                                break;
+                            }
+                        }
+                    }
                 }
-                Err(err) => Err(err),
+                session.config.request_timeout = config.request_timeout;
+                session.config.prompt_timeout = config.prompt_timeout;
+                session.config.prompt_timeout_hard_cap = config.prompt_timeout_hard_cap;
+                Err(last_err)
             }
+            Err(err) => Err(err),
         }
-        .await;
-        session.shutdown().await;
-        outcome
     }
 
     pub async fn shutdown(&mut self) {
         self.stdin.take();
+        let pid = self.child_pid.take();
         if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
             .await
             .is_err()
         {
-            #[cfg(unix)]
-            if let Some(pid) = self.child_pid {
-                if pid > 0 {
-                    // SAFETY: negative pid kills the isolated process group created by process_group(0).
-                    unsafe {
-                        let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
+            if let Some(pid) = pid {
+                if pid > 1 {
+                    crate::platform::kill_process_group_by_pid(pid);
                 }
             }
             let _ = self.child.start_kill();
             let _ = self.child.wait().await;
         }
-        self.child_pid = None;
+        if let Some(pid) = pid {
+            if let Some(ref slot) = self.config.active_child_pid {
+                let _ = slot.compare_exchange(
+                    pid,
+                    0,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
     }
 }
 
@@ -2385,23 +3419,13 @@ pub fn extract_acp_update_chunk(notification: &Value) -> Option<AcpPreviewChunk>
                 text: format!("\n[{title}: {status}] "),
             })
         }
-        "plan" => {
-            let entries: Vec<&str> = update
-                .get("entries")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|e| e.get("content").and_then(Value::as_str))
-                .take(5)
-                .collect();
-            if entries.is_empty() {
-                return None;
-            }
-            Some(AcpPreviewChunk {
-                is_thought: true,
-                is_tool_status: true,
-                text: format!("\nPlan: {}\n", entries.join(" · ")),
-            })
-        }
+        "user_message_chunk"
+        | "plan"
+        | "current_mode_update"
+        | "available_commands_update"
+        | "config_option_update"
+        | "session_info_update"
+        | "usage_update" => None,
         _ => extract_content_text(update).map(|text| AcpPreviewChunk {
             is_thought: false,
             is_tool_status: false,
@@ -2498,6 +3522,44 @@ pub fn extract_claude_stream_chunk(val: &Value) -> Option<AcpPreviewChunk> {
 /// so Studio's live stream cards can render real-time ACP reasoning, tokens, and tool progress.
 pub fn extract_acp_update_preview(notification: &Value) -> Option<(bool, String)> {
     extract_acp_update_chunk(notification).map(|c| (c.is_thought, c.text))
+}
+
+/// Extract non-empty fallback assistant text directly from a `session/prompt` result payload
+/// (`result.text`, `result.output`, `result.message`, or `result.content` string/object/array)
+/// when an ACP agent omits incremental `agent_message_chunk` notifications.
+pub fn extract_acp_result_fallback_text(result: &Value) -> Option<String> {
+    for key in ["text", "output", "message"] {
+        if let Some(s) = result.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    if let Some(content) = result.get("content") {
+        if let Some(s) = content.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s.to_owned());
+        }
+        if let Some(s) = content
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(s.to_owned());
+        }
+        if let Some(arr) = content.as_array() {
+            let joined: String = arr
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("text").and_then(Value::as_str))
+                })
+                .collect();
+            if !joined.trim().is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    None
 }
 
 /// Parse BOTH `configOptions` (flat & grouped) AND legacy/dual `models` (`currentModelId`,
@@ -2682,18 +3744,94 @@ fn is_acp_provider_auth_error(err: &str) -> bool {
             && (low.contains("auth") || low.contains("api key") || low.contains("unauthorized")))
 }
 
+fn is_acp_auto_model_alias(model_id: &str) -> bool {
+    let low = model_id.trim().to_ascii_lowercase();
+    low == "auto" || low.starts_with("auto-")
+}
+
+fn is_gemini_cli_auto_request(requested: Option<&str>) -> bool {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let low = raw.to_ascii_lowercase();
+    low == "auto" || low.starts_with("auto-gemini-")
+}
+
+/// Unified preferred Flash model fallback order for `gemini_cli` ACP sessions,
+/// keeping `protocol::acp` and `fabric` discovery in sync.
+pub const GEMINI_CLI_PREFERRED_FLASH_MODELS: &[&str] = &[
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+];
+
+pub fn pick_preferred_gemini_cli_flash_model(available: &[AcpModelInfo]) -> Option<String> {
+    for &wanted in GEMINI_CLI_PREFERRED_FLASH_MODELS {
+        if let Some(found) = available
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(wanted))
+        {
+            return Some(found.id.clone());
+        }
+    }
+    if let Some(found) = available.iter().find(|m| {
+        let low = m.id.to_ascii_lowercase();
+        !is_acp_auto_model_alias(&low)
+            && low.contains("flash")
+            && !low.contains("lite")
+            && !low.contains("pro")
+            && !low.contains("customtools")
+    }) {
+        return Some(found.id.clone());
+    }
+    available
+        .iter()
+        .find(|m| {
+            let low = m.id.to_ascii_lowercase();
+            !is_acp_auto_model_alias(&low)
+                && low.contains("flash")
+                && !low.contains("pro")
+                && !low.contains("customtools")
+        })
+        .map(|m| m.id.clone())
+}
+
+fn needs_acp_session_respawn(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("stalled before first update")
+        || low.contains("acp stream stalled")
+        || low.contains("retry loop")
+        || low.contains("timed out")
+        || low.contains("acp agent closed stdout")
+        || low.contains("closed stdout")
+        || low.contains("stdin closed")
+        || low.contains("acp write failed")
+        || low.contains("acp flush failed")
+        || low.contains("acp read failed")
+        || low.contains("no active acp session")
+        || low.contains("session not found")
+        || low.contains("session closed")
+        || low.contains("session expired")
+        || low.contains("invalid session")
+}
+
 fn is_acp_retryable_model_or_auth_error(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    if low.contains("cancelled") || low.contains("timed out") {
+    if low.contains("cancelled") || (low.contains("timed out") && !low.contains("retry loop")) {
         return false;
     }
     is_acp_provider_auth_error(err)
         || low.contains("model_not_found")
         || low.contains("is not supported when using")
         || low.contains("provider.invalid-request")
+        || low.contains("provider.quota")
         || low.contains("model not found")
         || low.contains("no longer available")
         || low.contains("stalled before first update")
+        || low.contains("acp stream stalled")
+        || low.contains("acp agent closed stdout")
         || low.contains("\"code\":429")
         || low.contains("\"code\":503")
         || low.contains("high demand")
@@ -2702,10 +3840,20 @@ fn is_acp_retryable_model_or_auth_error(err: &str) -> bool {
         || low.contains("overloaded")
         || low.contains("quota exceeded")
         || low.contains("exhausted your daily quota")
+        || low.contains("usage limit")
+        || low.contains("limit: 0")
+        || low.contains("free_tier")
+        || low.contains("quota retry loop")
+        || low.contains("retry loop")
         || low.contains("rate limit")
         || low.contains("rate-limits")
         || low.contains("resource_exhausted")
         || low.contains("too many requests")
+        || low.contains("usagelimitexceeded")
+        || low.contains("sessionbudgetexceeded")
+        || low.contains("ratelimitexceeded")
+        || low.contains("policycapacityunavailable")
+        || low.contains("flexunavailable")
 }
 
 fn pick_fallback_models(
@@ -2724,12 +3872,17 @@ fn pick_fallback_models(
         let mut seen_paid = std::collections::BTreeSet::new();
         let mut seen_free = std::collections::BTreeSet::new();
         for info in available {
-            if current.is_some_and(|c| c.eq_ignore_ascii_case(&info.id)) {
+            if current.is_some_and(|c| c.eq_ignore_ascii_case(&info.id))
+                || is_acp_auto_model_alias(&info.id)
+            {
                 continue;
             }
             let Some((prov, model_name)) = info.id.split_once('/') else {
                 continue;
             };
+            if is_acp_auto_model_alias(model_name) {
+                continue;
+            }
             let prov_low = prov.to_ascii_lowercase();
             if failed_provider.as_deref() == Some(prov_low.as_str()) {
                 if !skip_same_provider && same_provider_alt.len() < 2 {
@@ -2767,23 +3920,33 @@ fn pick_fallback_models(
             .iter()
             .filter(|m| {
                 !current.is_some_and(|c| c.eq_ignore_ascii_case(&m.id))
-                    && !m.id.eq_ignore_ascii_case("auto")
+                    && !is_acp_auto_model_alias(&m.id)
                     && !(has_gemini_3 && m.id.eq_ignore_ascii_case("gemini-2.5-pro"))
             })
             .map(|m| m.id.clone())
             .collect();
         candidates.sort_by_key(|id| {
             let low = id.to_ascii_lowercase();
-            if low.contains("gemini-3") && low.contains("flash") && !low.contains("lite") {
+            let is_customtools = low.contains("customtools");
+            let is_pro_preview = low.contains("pro") && low.contains("preview");
+            if is_customtools {
+                8
+            } else if is_pro_preview {
+                7
+            } else if low == "gemini-3.5-flash" {
                 0
-            } else if low.contains("flash") && !low.contains("lite") {
+            } else if low == "gemini-2.5-flash" {
                 1
-            } else if low.contains("flash-lite") {
+            } else if low.contains("flash") && !low.contains("lite") && !low.contains("preview") {
                 2
-            } else if low.contains("gemini-2.5") {
-                4
-            } else {
+            } else if low.contains("flash") && !low.contains("lite") {
                 3
+            } else if low == "gemini-3.5-flash-lite" {
+                4
+            } else if low == "gemini-2.5-flash-lite" || low.contains("flash-lite") {
+                5
+            } else {
+                6
             }
         });
         candidates.truncate(4);
@@ -2845,7 +4008,2163 @@ pub fn cache_acp_models(desc: &AcpAgentDescriptor, models: AcpSessionModels) {
     }
 }
 
-/// Zero-token ACP model discovery probe (`initialize` -> `session/new(mcpServers: [])` -> `shutdown`).
+fn build_codex_request(id: u64, method: &str, params: Value) -> Value {
+    json!({
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+}
+
+fn build_codex_notification(method: &str, params: Option<Value>) -> Value {
+    match params {
+        Some(p) => json!({ "method": method, "params": p }),
+        None => json!({ "method": method }),
+    }
+}
+
+fn build_codex_response(id: Value, result: Value) -> Value {
+    json!({
+        "id": id,
+        "result": result,
+    })
+}
+
+fn build_codex_error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn build_codex_initialize_request(id: u64) -> Value {
+    build_codex_request(
+        id,
+        "initialize",
+        json!({
+            "clientInfo": {
+                "name": "ai-personas",
+                "title": "Personas Workcell",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": false
+            }
+        }),
+    )
+}
+
+fn build_synthetic_acp_text_update(session_id: &str, session_update: &str, text: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": session_update,
+                "content": {
+                    "type": "text",
+                    "text": text,
+                }
+            }
+        }
+    })
+}
+
+fn build_synthetic_acp_tool_update(
+    session_id: &str,
+    session_update: &str,
+    title: &str,
+    status: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": session_update,
+                "title": title,
+                "status": status,
+            }
+        }
+    })
+}
+
+fn extract_codex_rate_limits_resets_at(val: &Value) -> Option<i64> {
+    let rl = val.get("rateLimits").unwrap_or(val);
+    rl.pointer("/primary/resetsAt")
+        .or_else(|| rl.pointer("/primary/resets_at"))
+        .or_else(|| rl.pointer("/secondary/resetsAt"))
+        .or_else(|| rl.pointer("/secondary/resets_at"))
+        .and_then(Value::as_i64)
+}
+
+fn check_codex_rate_limits_exhausted(res: &Value) -> Option<String> {
+    let ordinary_allowed = res
+        .get("ordinaryUsageAllowed")
+        .or_else(|| res.get("ordinary_usage_allowed"))
+        .and_then(Value::as_bool);
+    let rl = res.get("rateLimits").unwrap_or(res);
+    let reached_type = rl
+        .get("rateLimitReachedType")
+        .or_else(|| rl.get("rate_limit_reached_type"))
+        .filter(|v| !v.is_null());
+    let spend_control = rl
+        .get("spendControlReached")
+        .or_else(|| rl.get("spend_control_reached"))
+        .or_else(|| res.get("spendControlReached"))
+        .and_then(Value::as_bool);
+    let primary_pct = rl
+        .pointer("/primary/usedPercent")
+        .or_else(|| rl.pointer("/primary/used_percent"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let has_credits = rl
+        .pointer("/credits/hasCredits")
+        .or_else(|| rl.pointer("/credits/has_credits"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unlimited = rl
+        .pointer("/credits/unlimited")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let exhausted = ordinary_allowed == Some(false)
+        || reached_type.is_some()
+        || spend_control == Some(true)
+        || (primary_pct >= 100 && !has_credits && !unlimited);
+
+    if !exhausted {
+        return None;
+    }
+
+    let resets_at = extract_codex_rate_limits_resets_at(res);
+    Some(match resets_at {
+        Some(ts) => format!(
+            "Codex usage limit exceeded (usageLimitExceeded, resets_at={ts}): free/plan rate limit reached"
+        ),
+        None => "Codex usage limit exceeded (usageLimitExceeded): free/plan rate limit reached"
+            .to_owned(),
+    })
+}
+
+fn extract_codex_error_code_and_status(turn_error: Option<&Value>) -> (Option<&str>, Option<u16>) {
+    let Some(err) = turn_error else {
+        return (None, None);
+    };
+    let direct_status = err
+        .get("httpStatusCode")
+        .or_else(|| err.get("http_status_code"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let Some(info) = err
+        .get("codexErrorInfo")
+        .or_else(|| err.get("codex_error_info"))
+    else {
+        return (None, direct_status);
+    };
+    if let Some(s) = info.as_str() {
+        return (Some(s), direct_status);
+    }
+    if let Some(obj) = info.as_object() {
+        if let Some((k, v)) = obj.iter().next() {
+            let nested_status = v
+                .get("httpStatusCode")
+                .or_else(|| v.get("http_status_code"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            return (Some(k.as_str()), nested_status.or(direct_status));
+        }
+    }
+    (None, direct_status)
+}
+
+fn is_codex_quota_or_429_error(turn_error: Option<&Value>, stderr_low: &str) -> bool {
+    let (code, http_status) = extract_codex_error_code_and_status(turn_error);
+    if http_status == Some(429) {
+        return true;
+    }
+    if let Some(c) = code {
+        if matches!(
+            c,
+            "usageLimitExceeded"
+                | "sessionBudgetExceeded"
+                | "rateLimitExceeded"
+                | "policyCapacityUnavailable"
+                | "flexUnavailable"
+                | "serverOverloaded"
+        ) {
+            return true;
+        }
+    }
+    let msg_low = turn_error
+        .and_then(|e| e.get("message").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    has_quota_or_429_signal(&msg_low) || has_quota_or_429_signal(stderr_low)
+}
+
+fn format_codex_turn_error(turn_error: Option<&Value>, resets_at: Option<i64>) -> String {
+    let (code, http_status) = extract_codex_error_code_and_status(turn_error);
+    let msg = turn_error
+        .and_then(|e| e.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let extra = turn_error
+        .and_then(|e| {
+            e.get("additionalDetails")
+                .or_else(|| e.get("additional_details"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = match (msg, extra) {
+        (Some(m), Some(ex)) if !m.contains(ex) => format!("{m} ({ex})"),
+        (Some(m), _) => m.to_owned(),
+        (None, Some(ex)) => ex.to_owned(),
+        (None, None) => "unknown Codex app-server turn failure".to_owned(),
+    };
+    let effective_resets_at = turn_error
+        .and_then(|e| {
+            e.get("resetsAt")
+                .or_else(|| e.get("resets_at"))
+                .and_then(Value::as_i64)
+        })
+        .or(resets_at);
+    let resets_suffix = effective_resets_at
+        .map(|ts| format!(", resets_at={ts}"))
+        .unwrap_or_default();
+
+    match (code, http_status) {
+        (Some("usageLimitExceeded"), _) => {
+            format!("Codex usage limit exceeded (usageLimitExceeded{resets_suffix}): {detail}")
+        }
+        (Some("sessionBudgetExceeded"), _) => {
+            format!("Codex session budget exceeded (sessionBudgetExceeded{resets_suffix}): {detail}")
+        }
+        (Some("rateLimitExceeded"), _) => {
+            format!("Codex rate limit exceeded (rateLimitExceeded{resets_suffix}): {detail}")
+        }
+        (code_opt, Some(429)) => {
+            let tag = code_opt.unwrap_or("rateLimitExceeded");
+            format!(
+                "Codex HTTP 429 rate limit exceeded ({tag}, \"code\":429{resets_suffix}): {detail}"
+            )
+        }
+        (Some("serverOverloaded"), _) => {
+            format!("Codex server overloaded (serverOverloaded{resets_suffix}): {detail}")
+        }
+        (Some("policyCapacityUnavailable"), _) => {
+            format!(
+                "Codex capacity unavailable (policyCapacityUnavailable{resets_suffix}): {detail}"
+            )
+        }
+        (Some("flexUnavailable"), _) => {
+            format!("Codex flex capacity unavailable (flexUnavailable{resets_suffix}): {detail}")
+        }
+        (Some("unauthorized"), _) | (_, Some(401)) => {
+            format!("Codex authentication required (unauthorized): {detail}")
+        }
+        (Some("modelNotFound"), _) => {
+            format!("Codex model not found (modelNotFound): {detail}")
+        }
+        (Some(other_code), Some(st)) => {
+            format!("Codex app-server error ({other_code}, HTTP {st}{resets_suffix}): {detail}")
+        }
+        (Some(other_code), None) => {
+            format!("Codex app-server error ({other_code}{resets_suffix}): {detail}")
+        }
+        (None, Some(st)) => {
+            format!("Codex app-server error (HTTP {st}{resets_suffix}): {detail}")
+        }
+        (None, None) => format!("Codex app-server error: {detail}"),
+    }
+}
+
+fn format_codex_rpc_error(expected_id: u64, err: &Value, resets_at: Option<i64>) -> String {
+    if let Some(data) = err.get("data").filter(|v| v.is_object()) {
+        if data.get("codexErrorInfo").is_some()
+            || data.get("codex_error_info").is_some()
+            || data.get("httpStatusCode").is_some()
+        {
+            let mut merged = data.clone();
+            if let Value::Object(ref mut map) = merged {
+                if !map.contains_key("message") {
+                    if let Some(m) = err.get("message").and_then(Value::as_str) {
+                        map.insert("message".to_owned(), json!(m));
+                    }
+                }
+            }
+            return format_codex_turn_error(Some(&merged), resets_at);
+        }
+    }
+    let resets_suffix = resets_at
+        .map(|ts| format!(" (resets_at={ts})"))
+        .unwrap_or_default();
+    format!("Codex app-server RPC error (id={expected_id}){resets_suffix}: {err}")
+}
+
+fn resolve_codex_model(
+    requested: Option<&str>,
+    available: &[AcpModelInfo],
+    default_model: Option<&str>,
+) -> Option<String> {
+    let fallback_default = || {
+        default_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| available.first().map(|m| m.id.clone()))
+    };
+    let Some(req) = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_acp_auto_model_alias(s))
+    else {
+        return fallback_default();
+    };
+    if available.is_empty() {
+        return Some(req.to_owned());
+    }
+    if let Some(exact) = available.iter().find(|m| m.id == req) {
+        return Some(exact.id.clone());
+    }
+    if let Some(ci) = available.iter().find(|m| m.id.eq_ignore_ascii_case(req)) {
+        return Some(ci.id.clone());
+    }
+    if let Some(by_name) = available
+        .iter()
+        .find(|m| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(req)))
+    {
+        return Some(by_name.id.clone());
+    }
+    if let Some((_, tail)) = req.rsplit_once('/') {
+        if let Some(m) = available.iter().find(|m| m.id.eq_ignore_ascii_case(tail)) {
+            return Some(m.id.clone());
+        }
+    }
+    let suffix_matches: Vec<&AcpModelInfo> = available
+        .iter()
+        .filter(|m| {
+            m.id.rsplit_once('/')
+                .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(req))
+        })
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Some(suffix_matches[0].id.clone());
+    }
+    fallback_default()
+}
+
+fn map_acp_blocks_to_codex_inputs(blocks: &[Value]) -> Result<Vec<Value>, String> {
+    let mut inputs = Vec::with_capacity(blocks.len().max(1));
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                inputs.push(json!({
+                    "type": "text",
+                    "text": text,
+                    "text_elements": [],
+                }));
+            }
+            "image" => {
+                if let Some(url) = block
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    inputs.push(json!({
+                        "type": "image",
+                        "url": url,
+                    }));
+                } else if let Some(data) = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mime = block
+                        .get("mimeType")
+                        .or_else(|| block.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image/png");
+                    inputs.push(json!({
+                        "type": "image",
+                        "url": format!("data:{mime};base64,{data}"),
+                    }));
+                } else {
+                    return Err("Codex app-server image input block missing url/data".to_owned());
+                }
+            }
+            other => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    inputs.push(json!({
+                        "type": "text",
+                        "text": text,
+                        "text_elements": [],
+                    }));
+                } else {
+                    return Err(format!(
+                        "Codex app-server does not support prompt block type `{other}`"
+                    ));
+                }
+            }
+        }
+    }
+    if inputs.is_empty() {
+        inputs.push(json!({
+            "type": "text",
+            "text": "",
+            "text_elements": [],
+        }));
+    }
+    Ok(inputs)
+}
+
+fn build_codex_turn_sandbox_policy(policy: AcpPermissionPolicy, cwd_str: &str) -> Value {
+    if policy == AcpPermissionPolicy::DenyAll {
+        json!({
+            "type": "readOnly",
+            "networkAccess": false
+        })
+    } else {
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [cwd_str],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false
+        })
+    }
+}
+
+fn is_codex_grant_root_safe(params: Option<&Value>, worktree_root: &Path) -> bool {
+    let Some(raw) = params.and_then(|p| p.get("grantRoot").or_else(|| p.get("grant_root"))) else {
+        return true;
+    };
+    if raw.is_null() {
+        return true;
+    }
+    raw.as_str()
+        .is_some_and(|s| is_location_safe_for_worktree(worktree_root, s))
+}
+
+fn validate_codex_file_changes(
+    params: Option<&Value>,
+    worktree_root: &Path,
+    pending_file_changes: &std::collections::HashMap<String, Vec<Value>>,
+) -> bool {
+    if !is_codex_grant_root_safe(params, worktree_root) {
+        return false;
+    }
+    let Some(item_id) = params
+        .and_then(|p| p.get("itemId").or_else(|| p.get("item_id")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(changes) = pending_file_changes.get(item_id) else {
+        return false;
+    };
+    if changes.is_empty() {
+        return false;
+    }
+    for change in changes {
+        let Some(path) = change.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        if !is_location_safe_for_worktree(worktree_root, path) {
+            return false;
+        }
+        let kind = change.get("kind");
+        let kind_type = kind
+            .and_then(|k| k.get("type").or_else(|| k.as_str().map(|_| k)))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match kind_type {
+            "add" => {}
+            "update" => {
+                if let Some(move_val) = kind
+                    .and_then(|k| k.get("move_path").or_else(|| k.get("movePath")))
+                    .filter(|v| !v.is_null())
+                {
+                    let Some(move_path) = move_val.as_str() else {
+                        return false;
+                    };
+                    if !is_location_safe_for_worktree(worktree_root, move_path) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn validate_legacy_codex_apply_patch(params: Option<&Value>, worktree_root: &Path) -> bool {
+    if !is_codex_grant_root_safe(params, worktree_root) {
+        return false;
+    }
+    let Some(file_changes) = params
+        .and_then(|p| p.get("fileChanges").or_else(|| p.get("file_changes")))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if file_changes.is_empty() {
+        return false;
+    }
+    for (path, change) in file_changes {
+        if !is_location_safe_for_worktree(worktree_root, path) {
+            return false;
+        }
+        let change_type = change.get("type").and_then(Value::as_str).unwrap_or("");
+        match change_type {
+            "add" => {}
+            "update" => {
+                if let Some(move_val) = change
+                    .get("move_path")
+                    .or_else(|| change.get("movePath"))
+                    .filter(|v| !v.is_null())
+                {
+                    let Some(move_path) = move_val.as_str() else {
+                        return false;
+                    };
+                    if !is_location_safe_for_worktree(worktree_root, move_path) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn handle_codex_server_request(
+    req_id: Value,
+    method: &str,
+    params: Option<&Value>,
+    policy: AcpPermissionPolicy,
+    worktree_root: &Path,
+    pending_file_changes: &std::collections::HashMap<String, Vec<Value>>,
+) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" => {
+            build_codex_response(req_id, json!({ "decision": "decline" }))
+        }
+        "item/fileChange/requestApproval" => {
+            let allow = match policy {
+                AcpPermissionPolicy::DenyAll => false,
+                AcpPermissionPolicy::ScopedWorktree => {
+                    validate_codex_file_changes(params, worktree_root, pending_file_changes)
+                }
+            };
+            let decision = if allow { "accept" } else { "decline" };
+            build_codex_response(req_id, json!({ "decision": decision }))
+        }
+        "item/permissions/requestApproval" => build_codex_response(
+            req_id,
+            json!({
+                "permissions": {},
+                "scope": "turn"
+            }),
+        ),
+        "item/tool/requestUserInput" => {
+            build_codex_response(req_id, json!({ "answers": {} }))
+        }
+        "mcpServer/elicitation/request" => build_codex_response(
+            req_id,
+            json!({
+                "action": "decline",
+                "content": null,
+                "_meta": null
+            }),
+        ),
+        "item/tool/call" => build_codex_response(
+            req_id,
+            json!({
+                "contentItems": [],
+                "success": false
+            }),
+        ),
+        "execCommandApproval" => {
+            build_codex_response(req_id, json!({ "decision": "denied" }))
+        }
+        "applyPatchApproval" => {
+            let allow = match policy {
+                AcpPermissionPolicy::DenyAll => false,
+                AcpPermissionPolicy::ScopedWorktree => {
+                    validate_legacy_codex_apply_patch(params, worktree_root)
+                }
+            };
+            let decision = if allow { "approved" } else { "denied" };
+            build_codex_response(req_id, json!({ "decision": decision }))
+        }
+        _ => build_codex_error_response(
+            req_id,
+            -32601,
+            &format!("unsupported Codex app-server client method: {method}"),
+        ),
+    }
+}
+
+fn cache_codex_file_change_item(
+    pending_file_changes: &mut std::collections::HashMap<String, Vec<Value>>,
+    method: &str,
+    params: &Value,
+) {
+    match method {
+        "item/started" | "item/completed" => {
+            if let Some(item) = params.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("fileChange") {
+                    if let (Some(id), Some(changes)) = (
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                        item.get("changes").and_then(Value::as_array),
+                    ) {
+                        pending_file_changes.insert(id.to_owned(), changes.clone());
+                    }
+                }
+            }
+        }
+        "item/fileChange/patchUpdated" => {
+            if let (Some(id), Some(changes)) = (
+                params
+                    .get("itemId")
+                    .or_else(|| params.get("item_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                params.get("changes").and_then(Value::as_array),
+            ) {
+                pending_file_changes.insert(id.to_owned(), changes.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn codex_item_tool_title(item: &Value) -> Option<String> {
+    match item.get("type").and_then(Value::as_str)? {
+        "fileChange" => {
+            let first_path = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            Some(match first_path {
+                Some(p) => format!("fileChange({p})"),
+                None => "fileChange".to_owned(),
+            })
+        }
+        "mcpToolCall" => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
+            if server.is_empty() {
+                Some(tool.to_owned())
+            } else {
+                Some(format!("{server}/{tool}"))
+            }
+        }
+        "commandExecution" => Some("commandExecution".to_owned()),
+        "webSearch" => Some("webSearch".to_owned()),
+        "dynamicToolCall" => Some(
+            item.get("tool")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("dynamicToolCall")
+                .to_owned(),
+        ),
+        "collabAgentToolCall" => Some("collabAgentToolCall".to_owned()),
+        "imageView" => Some("imageView".to_owned()),
+        "imageGeneration" => Some("imageGeneration".to_owned()),
+        _ => None,
+    }
+}
+
+/// Native async stdio client session for `codex app-server --stdio` (Codex JSON-RPC NDJSON
+/// omitting `"jsonrpc": "2.0"`), providing zero-token rate-limit preflight, zero-token model
+/// discovery, fail-closed `ServerRequest` approvals, and ACP-compatible streaming updates.
+pub struct CodexAppServerSession {
+    child: tokio::process::Child,
+    child_pid: Option<u32>,
+    worktree_root: std::path::PathBuf,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    next_id: u64,
+    thread_id: Option<String>,
+    agent_version: Option<String>,
+    models: AcpSessionModels,
+    default_model_id: Option<String>,
+    latest_resets_at: Option<i64>,
+    has_lease_token: bool,
+    pending_file_changes: std::collections::HashMap<String, Vec<Value>>,
+    buffered_notifications: std::collections::VecDeque<Value>,
+    config: StdioAcpSessionConfig,
+}
+
+impl Drop for CodexAppServerSession {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child_pid.take() {
+            if pid > 1 {
+                crate::platform::kill_process_group_by_pid(pid);
+            }
+            if let Some(ref slot) = self.config.active_child_pid {
+                let _ = slot.compare_exchange(
+                    pid,
+                    0,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+impl CodexAppServerSession {
+    pub fn spawn(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        config: StdioAcpSessionConfig,
+    ) -> Result<Self, String> {
+        let program = descriptor
+            .resolved_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&descriptor.bin));
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(&descriptor.args)
+            .current_dir(worktree_dir)
+            .env_clear()
+            .envs(scoped_acp_command_env_for_descriptor(descriptor))
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
+            .env_remove("AI_PERSONAS_MCP_LEASE_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut has_lease_token = false;
+        if local_mcp_url.is_some_and(|u| !u.trim().is_empty())
+            && config.permission_policy != AcpPermissionPolicy::DenyAll
+        {
+            if let Some(tok) = lease_token.map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.env("AI_PERSONAS_MCP_LEASE_TOKEN", tok);
+                has_lease_token = true;
+            }
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        crate::platform::configure_tokio_no_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to spawn Codex app-server `{}`: {e}",
+                descriptor.id
+            )
+        })?;
+        let child_pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("failed to capture stdin for `{}`", descriptor.id))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("failed to capture stdout for `{}`", descriptor.id))?;
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = std::sync::Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut buf) = tail.lock() {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                            let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                            buf.drain(..drop_len);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(ref slot) = config.active_child_pid {
+            slot.store(child_pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        }
+        Ok(Self {
+            child,
+            child_pid,
+            worktree_root: worktree_dir.to_path_buf(),
+            stdin: Some(stdin),
+            stdout: tokio::io::BufReader::new(stdout),
+            stderr_tail,
+            next_id: 1,
+            thread_id: None,
+            agent_version: None,
+            models: AcpSessionModels::default(),
+            default_model_id: None,
+            latest_resets_at: None,
+            has_lease_token,
+            pending_file_changes: std::collections::HashMap::new(),
+            buffered_notifications: std::collections::VecDeque::new(),
+            config,
+        })
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+
+    pub fn session_models(&self) -> &AcpSessionModels {
+        &self.models
+    }
+
+    pub fn set_prompt_timeouts(
+        &mut self,
+        prompt_timeout: std::time::Duration,
+        first_progress_timeout: std::time::Duration,
+        idle_stream_timeout: std::time::Duration,
+    ) {
+        self.config.prompt_timeout = prompt_timeout;
+        self.config.first_progress_timeout = first_progress_timeout;
+        self.config.idle_stream_timeout = idle_stream_timeout;
+    }
+
+    pub fn clear_stderr_tail(&self) {
+        if let Ok(mut buf) = self.stderr_tail.lock() {
+            buf.clear();
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    async fn write_frame(&mut self, msg: &Value) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "Codex app-server stdin closed".to_owned())?;
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| format!("Codex app-server encode error: {e}"))?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Codex app-server write failed: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Codex app-server flush failed: {e}"))
+    }
+
+    fn format_stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    async fn read_rpc_response_inner(
+        &mut self,
+        expected_id: u64,
+        limit: std::time::Duration,
+        buffer_notifications: bool,
+    ) -> Result<Value, String> {
+        use tokio::io::AsyncBufReadExt;
+        let max_bytes = self.config.max_line_bytes.max(1024);
+        let mut raw = Vec::new();
+        let fut = async {
+            loop {
+                raw.clear();
+                let mut total = 0usize;
+                loop {
+                    if self
+                        .config
+                        .cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err("ACP workcell cancelled by persona/operator".to_owned());
+                    }
+                    let fill_res = tokio::select! {
+                        r = self.stdout.fill_buf() => Some(r),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                    };
+                    let Some(fill_res) = fill_res else {
+                        continue;
+                    };
+                    let chunk =
+                        fill_res.map_err(|e| format!("Codex app-server read failed: {e}"))?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let pos = chunk.iter().position(|&b| b == b'\n');
+                    let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
+                    if total + take > max_bytes {
+                        return Err(format!(
+                            "Codex app-server NDJSON frame exceeded max_line_bytes={max_bytes} waiting for id={expected_id}"
+                        ));
+                    }
+                    raw.extend_from_slice(&chunk[..take]);
+                    total += take;
+                    self.stdout.consume(take);
+                    if pos.is_some() {
+                        break;
+                    }
+                }
+                if total == 0 {
+                    let status_note = match self.child.try_wait() {
+                        Ok(Some(st)) => format!(" (exit {st})"),
+                        _ => String::new(),
+                    };
+                    let stderr_note = self.format_stderr_tail();
+                    let suffix = if stderr_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr_note}")
+                    };
+                    return Err(format!(
+                        "Codex app-server closed stdout before id={expected_id}{status_note}{suffix}"
+                    ));
+                }
+                let line = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("non-UTF-8 Codex app-server frame: {e}"))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let msg: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if let Ok(mut buf) = self.stderr_tail.lock() {
+                            buf.extend_from_slice(trimmed.as_bytes());
+                            buf.push(b'\n');
+                            if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                                let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                                buf.drain(..drop_len);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if msg.get("method").is_none()
+                    && msg.get("id").and_then(Value::as_u64) == Some(expected_id)
+                {
+                    if let Some(err) = msg.get("error") {
+                        return Err(format_codex_rpc_error(
+                            expected_id,
+                            err,
+                            self.latest_resets_at,
+                        ));
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+                if let (Some(req_id), Some(method)) = (
+                    msg.get("id").filter(|v| !v.is_null()).cloned(),
+                    msg.get("method").and_then(Value::as_str),
+                ) {
+                    let reply = handle_codex_server_request(
+                        req_id,
+                        method,
+                        msg.get("params"),
+                        self.config.permission_policy,
+                        &self.worktree_root,
+                        &self.pending_file_changes,
+                    );
+                    self.write_frame(&reply).await?;
+                    continue;
+                }
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    if let Some(params) = msg.get("params") {
+                        if method == "account/rateLimits/updated" {
+                            if let Some(ts) = extract_codex_rate_limits_resets_at(params) {
+                                self.latest_resets_at = Some(ts);
+                            }
+                        }
+                        cache_codex_file_change_item(&mut self.pending_file_changes, method, params);
+                    }
+                    if buffer_notifications {
+                        self.buffered_notifications.push_back(msg);
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(limit, fut).await {
+            Ok(inner) => inner,
+            Err(_) => {
+                let stderr_note = self.format_stderr_tail();
+                let suffix = if stderr_note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_note}")
+                };
+                Err(format!(
+                    "Codex app-server RPC timed out waiting for id={expected_id}{suffix}"
+                ))
+            }
+        }
+    }
+
+    async fn interrupt_and_drain(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        drain_limit: std::time::Duration,
+    ) -> Option<Value> {
+        use tokio::io::AsyncBufReadExt;
+        let id = self.alloc_id();
+        let req = build_codex_request(
+            id,
+            "turn/interrupt",
+            json!({
+                "threadId": thread_id,
+                "turnId": turn_id,
+            }),
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.write_frame(&req))
+            .await;
+        let max_bytes = self.config.max_line_bytes.max(1024);
+        let mut raw = Vec::new();
+        let fut = async {
+            loop {
+                raw.clear();
+                let mut total = 0usize;
+                loop {
+                    let fill_res = tokio::select! {
+                        r = self.stdout.fill_buf() => Some(r),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => None,
+                    };
+                    let Some(fill_res) = fill_res else {
+                        continue;
+                    };
+                    let Ok(chunk) = fill_res else {
+                        return None;
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let pos = chunk.iter().position(|&b| b == b'\n');
+                    let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
+                    if total + take > max_bytes {
+                        return None;
+                    }
+                    raw.extend_from_slice(&chunk[..take]);
+                    total += take;
+                    self.stdout.consume(take);
+                    if pos.is_some() {
+                        break;
+                    }
+                }
+                if total == 0 {
+                    return None;
+                }
+                let Ok(line) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let (Some(req_id), Some(method)) = (
+                    msg.get("id").filter(|v| !v.is_null()).cloned(),
+                    msg.get("method").and_then(Value::as_str),
+                ) {
+                    let reply = handle_codex_server_request(
+                        req_id,
+                        method,
+                        msg.get("params"),
+                        AcpPermissionPolicy::DenyAll,
+                        &self.worktree_root,
+                        &self.pending_file_changes,
+                    );
+                    if self.write_frame(&reply).await.is_err() {
+                        return None;
+                    }
+                    continue;
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("turn/completed") {
+                    if let Some(params) = msg.get("params") {
+                        let tid_ok = params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t == thread_id);
+                        let turn_ok = params
+                            .pointer("/turn/id")
+                            .or_else(|| params.get("turnId"))
+                            .and_then(Value::as_str)
+                            == Some(turn_id);
+                        if tid_ok && turn_ok {
+                            return Some(params.clone());
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(drain_limit, fut).await.ok().flatten()
+    }
+
+    pub async fn initialize(&mut self) -> Result<Value, String> {
+        let id = self.alloc_id();
+        let req = build_codex_initialize_request(id);
+        self.write_frame(&req).await?;
+        let res = self
+            .read_rpc_response_inner(id, self.config.request_timeout, false)
+            .await?;
+        self.agent_version = res
+            .get("userAgent")
+            .or_else(|| res.pointer("/serverInfo/version"))
+            .or_else(|| res.get("version"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let init_notif = build_codex_notification("initialized", None);
+        self.write_frame(&init_notif).await?;
+        Ok(res)
+    }
+
+    pub async fn preflight_rate_limits(&mut self) -> Result<(), String> {
+        let id = self.alloc_id();
+        let req = build_codex_request(
+            id,
+            "account/rateLimits/read",
+            json!({ "excludeResetCreditDetails": true }),
+        );
+        self.write_frame(&req).await?;
+        match self
+            .read_rpc_response_inner(id, self.config.request_timeout, false)
+            .await
+        {
+            Ok(res) => {
+                if let Some(ts) = extract_codex_rate_limits_resets_at(&res) {
+                    self.latest_resets_at = Some(ts);
+                }
+                if let Some(exhausted_err) = check_codex_rate_limits_exhausted(&res) {
+                    return Err(exhausted_err);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let low = err.to_ascii_lowercase();
+                if low.contains("cancelled by persona/operator")
+                    || low.contains("closed stdout")
+                    || low.contains("read failed")
+                    || low.contains("write failed")
+                    || low.contains("flush failed")
+                    || low.contains("timed out")
+                    || has_quota_or_429_signal(&low)
+                    || low.contains("usagelimitexceeded")
+                    || low.contains("ratelimitexceeded")
+                    || low.contains("sessionbudgetexceeded")
+                {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub async fn list_models(&mut self) -> Result<AcpSessionModels, String> {
+        let mut available: Vec<AcpModelInfo> = Vec::new();
+        let mut default_model: Option<String> = None;
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..5 {
+            let id = self.alloc_id();
+            let mut params = serde_json::Map::new();
+            params.insert("includeHidden".to_owned(), json!(false));
+            if let Some(ref c) = cursor {
+                params.insert("cursor".to_owned(), json!(c));
+            }
+            let req = build_codex_request(id, "model/list", Value::Object(params));
+            self.write_frame(&req).await?;
+            let res = self
+                .read_rpc_response_inner(id, self.config.request_timeout, false)
+                .await?;
+            if let Some(items) = res.get("data").and_then(Value::as_array) {
+                for item in items {
+                    let Some(mid) = item
+                        .get("model")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let name = item
+                        .get("displayName")
+                        .or_else(|| item.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if item
+                        .get("isDefault")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        && default_model.is_none()
+                    {
+                        default_model = Some(mid.to_owned());
+                    }
+                    if !available.iter().any(|m| m.id == mid) {
+                        available.push(AcpModelInfo {
+                            id: mid.to_owned(),
+                            name,
+                            description,
+                        });
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        if default_model.is_none() {
+            default_model = available.first().map(|m| m.id.clone());
+        }
+        self.default_model_id = default_model.clone();
+        self.models = AcpSessionModels {
+            current_model_id: default_model,
+            available,
+            config_option_id: None,
+            has_legacy_models: false,
+            agent_version: self.agent_version.clone(),
+        };
+        Ok(self.models.clone())
+    }
+
+    pub async fn start_thread(
+        &mut self,
+        cwd: &Path,
+        local_mcp_url: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<String, String> {
+        let canonical_cwd =
+            crate::platform::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let cwd_str = canonical_cwd.to_string_lossy().into_owned();
+        let sandbox = if self.config.permission_policy == AcpPermissionPolicy::DenyAll {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
+        let mut mcp_servers = serde_json::Map::new();
+        if self.config.permission_policy != AcpPermissionPolicy::DenyAll {
+            if let Some(url) = local_mcp_url.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut srv = serde_json::Map::new();
+                srv.insert("url".to_owned(), json!(url));
+                if self.has_lease_token {
+                    srv.insert(
+                        "bearer_token_env_var".to_owned(),
+                        json!("AI_PERSONAS_MCP_LEASE_TOKEN"),
+                    );
+                }
+                srv.insert("enabled".to_owned(), json!(true));
+                srv.insert("required".to_owned(), json!(false));
+                mcp_servers.insert("ai-personas".to_owned(), Value::Object(srv));
+            }
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("cwd".to_owned(), json!(cwd_str));
+        params.insert("ephemeral".to_owned(), json!(true));
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert("model".to_owned(), json!(m));
+        }
+        params.insert("approvalPolicy".to_owned(), json!("untrusted"));
+        params.insert("approvalsReviewer".to_owned(), json!("user"));
+        params.insert("sandbox".to_owned(), json!(sandbox));
+        params.insert(
+            "config".to_owned(),
+            json!({ "mcp_servers": mcp_servers }),
+        );
+
+        let id = self.alloc_id();
+        let req = build_codex_request(id, "thread/start", Value::Object(params));
+        self.write_frame(&req).await?;
+        let res = self
+            .read_rpc_response_inner(id, self.config.request_timeout, false)
+            .await?;
+        let tid = res
+            .pointer("/thread/id")
+            .or_else(|| res.get("threadId"))
+            .or_else(|| res.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Codex app-server thread/start missing thread.id: {res}"))?
+            .to_owned();
+        if let Some(m) = res
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.models.current_model_id = Some(m.to_owned());
+        } else if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            self.models.current_model_id = Some(m.to_owned());
+        }
+        self.thread_id = Some(tid.clone());
+        Ok(tid)
+    }
+
+    pub async fn prompt_with_updates<F>(
+        &mut self,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        on_update: F,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+    {
+        let blocks = [json!({ "type": "text", "text": prompt })];
+        self.prompt_blocks_with_updates(&blocks, model, effort, on_update)
+            .await
+    }
+
+    pub async fn prompt_blocks_with_updates<F>(
+        &mut self,
+        blocks: &[Value],
+        model: Option<&str>,
+        effort: Option<&str>,
+        mut on_update: F,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+    {
+        use tokio::io::AsyncBufReadExt;
+        const COMPLETED_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+        const INTERRUPT_DRAIN_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(1500);
+
+        let tid = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| "no active Codex app-server thread".to_owned())?;
+        let inputs = map_acp_blocks_to_codex_inputs(blocks)?;
+        let canonical_cwd = crate::platform::canonicalize(&self.worktree_root)
+            .unwrap_or_else(|_| self.worktree_root.clone());
+        let cwd_str = canonical_cwd.to_string_lossy().into_owned();
+        let sandbox_policy =
+            build_codex_turn_sandbox_policy(self.config.permission_policy, &cwd_str);
+        let effective_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.models.current_model_id.as_deref())
+            .map(str::to_owned);
+
+        let mut start_params = serde_json::Map::new();
+        start_params.insert("threadId".to_owned(), json!(tid));
+        start_params.insert("input".to_owned(), Value::Array(inputs));
+        start_params.insert("cwd".to_owned(), json!(cwd_str));
+        if let Some(ref m) = effective_model {
+            start_params.insert("model".to_owned(), json!(m));
+        }
+        if let Some(e) = effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        {
+            start_params.insert("effort".to_owned(), json!(e));
+        }
+        start_params.insert("approvalPolicy".to_owned(), json!("untrusted"));
+        start_params.insert("approvalsReviewer".to_owned(), json!("user"));
+        start_params.insert("sandboxPolicy".to_owned(), sandbox_policy);
+
+        self.buffered_notifications.clear();
+        let start_id = self.alloc_id();
+        let start_req = build_codex_request(start_id, "turn/start", Value::Object(start_params));
+        self.write_frame(&start_req).await?;
+        let start_res = self
+            .read_rpc_response_inner(start_id, self.config.request_timeout, true)
+            .await?;
+        let turn_id = start_res
+            .pointer("/turn/id")
+            .or_else(|| start_res.get("turnId"))
+            .or_else(|| start_res.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Codex app-server turn/start missing turn.id: {start_res}"))?
+            .to_owned();
+
+        let first_progress_timeout = (!self.config.first_progress_timeout.is_zero())
+            .then_some(self.config.first_progress_timeout);
+        let idle_stream_timeout = (!self.config.idle_stream_timeout.is_zero())
+            .then_some(self.config.idle_stream_timeout);
+        let prompt_timeout = self.config.prompt_timeout;
+        let max_bytes = self.config.max_line_bytes.max(1024);
+
+        let mut notifications: Vec<Value> = Vec::new();
+        let mut raw: Vec<u8> = Vec::new();
+        let started_at = tokio::time::Instant::now();
+        let mut last_update_at = started_at;
+        let mut saw_progress = false;
+        let mut saw_delta_text = false;
+        let mut delta_seen_item_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut last_agent_message_text: Option<String> = None;
+        let mut last_non_retry_error: Option<String> = None;
+        let mut consecutive_quota_retries: usize = 0;
+        let mut completed_at: Option<tokio::time::Instant> = None;
+        let mut rerouted_model: Option<String> = None;
+
+        let res = {
+            let fut = async {
+                loop {
+                    if self
+                        .config
+                        .cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let _ = self
+                            .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                            .await;
+                        return Err("ACP workcell cancelled by persona/operator".to_owned());
+                    }
+                    if self
+                        .config
+                        .completed_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        let since = *completed_at.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= COMPLETED_GRACE_PERIOD {
+                            let _ = self
+                                .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                .await;
+                            return Ok(json!({
+                                "stopReason": "end_turn",
+                                "completed_via_mcp": true,
+                                "turnId": turn_id,
+                            }));
+                        }
+                    }
+
+                    let msg: Value = if let Some(buffered) = self.buffered_notifications.pop_front()
+                    {
+                        buffered
+                    } else {
+                        raw.clear();
+                        let mut total = 0usize;
+                        loop {
+                            if self
+                                .config
+                                .cancel_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                            {
+                                let _ = self
+                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .await;
+                                return Err("ACP workcell cancelled by persona/operator".to_owned());
+                            }
+                            if self
+                                .config
+                                .completed_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                            {
+                                let since =
+                                    *completed_at.get_or_insert_with(tokio::time::Instant::now);
+                                if since.elapsed() >= COMPLETED_GRACE_PERIOD {
+                                    let _ = self
+                                        .interrupt_and_drain(
+                                            &tid,
+                                            &turn_id,
+                                            INTERRUPT_DRAIN_TIMEOUT,
+                                        )
+                                        .await;
+                                    return Ok(json!({
+                                        "stopReason": "end_turn",
+                                        "completed_via_mcp": true,
+                                        "turnId": turn_id,
+                                    }));
+                                }
+                            }
+                            if completed_at.is_none()
+                                && !saw_progress
+                                && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
+                            {
+                                let _ = self
+                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .await;
+                                return Err(format!(
+                                    "ACP prompt stalled before first update ({}s)",
+                                    first_progress_timeout.unwrap().as_secs()
+                                ));
+                            }
+                            if completed_at.is_none()
+                                && saw_progress
+                                && idle_stream_timeout.is_some_and(|t| last_update_at.elapsed() >= t)
+                            {
+                                let _ = self
+                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .await;
+                                return Err(format!(
+                                    "ACP stream stalled after progress ({}s without updates)",
+                                    idle_stream_timeout.unwrap().as_secs()
+                                ));
+                            }
+                            let fill_res = tokio::select! {
+                                r = self.stdout.fill_buf() => Some(r),
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                            };
+                            let Some(fill_res) = fill_res else {
+                                continue;
+                            };
+                            let chunk = fill_res
+                                .map_err(|e| format!("Codex app-server read failed: {e}"))?;
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            let pos = chunk.iter().position(|&b| b == b'\n');
+                            let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
+                            if total + take > max_bytes {
+                                return Err(format!(
+                                    "Codex app-server NDJSON frame exceeded max_line_bytes={max_bytes}"
+                                ));
+                            }
+                            raw.extend_from_slice(&chunk[..take]);
+                            total += take;
+                            self.stdout.consume(take);
+                            if pos.is_some() {
+                                break;
+                            }
+                        }
+                        if total == 0 {
+                            let status_note = match self.child.try_wait() {
+                                Ok(Some(st)) => format!(" (exit {st})"),
+                                _ => String::new(),
+                            };
+                            let stderr_note = self.format_stderr_tail();
+                            let suffix = if stderr_note.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {stderr_note}")
+                            };
+                            return Err(format!(
+                                "Codex app-server closed stdout before turn/completed{status_note}{suffix}"
+                            ));
+                        }
+                        let line = std::str::from_utf8(&raw)
+                            .map_err(|e| format!("non-UTF-8 Codex app-server frame: {e}"))?;
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                if let Ok(mut buf) = self.stderr_tail.lock() {
+                                    buf.extend_from_slice(trimmed.as_bytes());
+                                    buf.push(b'\n');
+                                    if buf.len() > MAX_ACP_STDERR_TAIL_BYTES {
+                                        let drop_len = buf.len() - MAX_ACP_STDERR_TAIL_BYTES;
+                                        buf.drain(..drop_len);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    };
+
+                    if let (Some(req_id), Some(method)) = (
+                        msg.get("id").filter(|v| !v.is_null()).cloned(),
+                        msg.get("method").and_then(Value::as_str),
+                    ) {
+                        let reply = handle_codex_server_request(
+                            req_id,
+                            method,
+                            msg.get("params"),
+                            self.config.permission_policy,
+                            &self.worktree_root,
+                            &self.pending_file_changes,
+                        );
+                        saw_progress = true;
+                        last_update_at = tokio::time::Instant::now();
+                        consecutive_quota_retries = 0;
+                        self.write_frame(&reply).await?;
+                        continue;
+                    }
+
+                    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let empty_params = Value::Null;
+                    let params = msg.get("params").unwrap_or(&empty_params);
+
+                    if method == "account/rateLimits/updated" {
+                        if let Some(ts) = extract_codex_rate_limits_resets_at(params) {
+                            self.latest_resets_at = Some(ts);
+                        }
+                        continue;
+                    }
+
+                    if let Some(ntid) = params.get("threadId").and_then(Value::as_str) {
+                        if ntid != tid {
+                            continue;
+                        }
+                    }
+
+                    if method == "turn/completed" {
+                        let completed_turn_id = params
+                            .pointer("/turn/id")
+                            .or_else(|| params.get("turnId"))
+                            .and_then(Value::as_str);
+                        if completed_turn_id != Some(turn_id.as_str()) {
+                            continue;
+                        }
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        match status {
+                            "completed" => {
+                                let mut result = json!({
+                                    "stopReason": "end_turn",
+                                    "turnId": turn_id,
+                                    "status": status,
+                                });
+                                if let Some(ref text) = last_agent_message_text {
+                                    if !text.trim().is_empty() {
+                                        result["text"] = json!(text);
+                                    }
+                                }
+                                return Ok(result);
+                            }
+                            "failed" => {
+                                let turn_err = params
+                                    .pointer("/turn/error")
+                                    .filter(|v| !v.is_null());
+                                let err_msg = if turn_err.is_some() {
+                                    format_codex_turn_error(turn_err, self.latest_resets_at)
+                                } else if let Some(prev) = last_non_retry_error.take() {
+                                    prev
+                                } else {
+                                    format_codex_turn_error(None, self.latest_resets_at)
+                                };
+                                return Err(err_msg);
+                            }
+                            "interrupted" => {
+                                if completed_at.is_some() {
+                                    return Ok(json!({
+                                        "stopReason": "end_turn",
+                                        "completed_via_mcp": true,
+                                        "turnId": turn_id,
+                                    }));
+                                }
+                                let turn_err = params
+                                    .pointer("/turn/error")
+                                    .filter(|v| !v.is_null());
+                                if turn_err.is_some() {
+                                    return Err(format_codex_turn_error(
+                                        turn_err,
+                                        self.latest_resets_at,
+                                    ));
+                                }
+                                return Ok(json!({
+                                    "stopReason": "cancelled",
+                                    "turnId": turn_id,
+                                    "status": "interrupted",
+                                }));
+                            }
+                            _ => {
+                                return Ok(json!({
+                                    "stopReason": "end_turn",
+                                    "turnId": turn_id,
+                                    "status": status,
+                                }));
+                            }
+                        }
+                    }
+
+                    if let Some(nturn) = params.get("turnId").and_then(Value::as_str) {
+                        if nturn != turn_id {
+                            continue;
+                        }
+                    }
+
+                    match method {
+                        "item/agentMessage/delta" => {
+                            let delta = params
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !delta.is_empty() {
+                                saw_delta_text = true;
+                                if let Some(item_id) =
+                                    params.get("itemId").and_then(Value::as_str)
+                                {
+                                    if !item_id.is_empty() {
+                                        delta_seen_item_ids.insert(item_id.to_owned());
+                                    }
+                                }
+                                if !delta.trim().is_empty() {
+                                    saw_progress = true;
+                                    last_update_at = tokio::time::Instant::now();
+                                    consecutive_quota_retries = 0;
+                                }
+                                let synth = build_synthetic_acp_text_update(
+                                    &tid,
+                                    "agent_message_chunk",
+                                    delta,
+                                );
+                                on_update(&synth);
+                                notifications.push(synth);
+                            }
+                        }
+                        "item/reasoning/summaryTextDelta"
+                        | "item/reasoning/textDelta"
+                        | "item/plan/delta" => {
+                            let delta = params
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !delta.is_empty() {
+                                if !delta.trim().is_empty() {
+                                    saw_progress = true;
+                                    last_update_at = tokio::time::Instant::now();
+                                    consecutive_quota_retries = 0;
+                                }
+                                let synth = build_synthetic_acp_text_update(
+                                    &tid,
+                                    "agent_thought_chunk",
+                                    delta,
+                                );
+                                on_update(&synth);
+                                notifications.push(synth);
+                            }
+                        }
+                        "item/fileChange/patchUpdated" => {
+                            cache_codex_file_change_item(
+                                &mut self.pending_file_changes,
+                                method,
+                                params,
+                            );
+                        }
+                        "item/started" => {
+                            cache_codex_file_change_item(
+                                &mut self.pending_file_changes,
+                                method,
+                                params,
+                            );
+                            if let Some(item) = params.get("item") {
+                                if let Some(title) = codex_item_tool_title(item) {
+                                    saw_progress = true;
+                                    last_update_at = tokio::time::Instant::now();
+                                    consecutive_quota_retries = 0;
+                                    let synth = build_synthetic_acp_tool_update(
+                                        &tid,
+                                        "tool_call",
+                                        &title,
+                                        "running",
+                                    );
+                                    on_update(&synth);
+                                    notifications.push(synth);
+                                }
+                            }
+                        }
+                        "item/completed" => {
+                            cache_codex_file_change_item(
+                                &mut self.pending_file_changes,
+                                method,
+                                params,
+                            );
+                            if let Some(item) = params.get("item") {
+                                let item_type =
+                                    item.get("type").and_then(Value::as_str).unwrap_or("");
+                                if item_type == "agentMessage" {
+                                    if let Some(text) =
+                                        item.get("text").and_then(Value::as_str)
+                                    {
+                                        if !text.is_empty() {
+                                            last_agent_message_text = Some(text.to_owned());
+                                            let item_id = item
+                                                .get("id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            let already_streamed = if !item_id.is_empty() {
+                                                delta_seen_item_ids.contains(item_id)
+                                            } else {
+                                                saw_delta_text
+                                            };
+                                            if !already_streamed {
+                                                if !text.trim().is_empty() {
+                                                    saw_progress = true;
+                                                    last_update_at = tokio::time::Instant::now();
+                                                    consecutive_quota_retries = 0;
+                                                }
+                                                let synth = build_synthetic_acp_text_update(
+                                                    &tid,
+                                                    "agent_message_chunk",
+                                                    text,
+                                                );
+                                                on_update(&synth);
+                                                notifications.push(synth);
+                                            }
+                                        }
+                                    }
+                                } else if let Some(title) = codex_item_tool_title(item) {
+                                    let status = item
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("completed");
+                                    saw_progress = true;
+                                    last_update_at = tokio::time::Instant::now();
+                                    consecutive_quota_retries = 0;
+                                    let synth = build_synthetic_acp_tool_update(
+                                        &tid,
+                                        "tool_call_update",
+                                        &title,
+                                        status,
+                                    );
+                                    on_update(&synth);
+                                    notifications.push(synth);
+                                }
+                            }
+                        }
+                        "model/rerouted" => {
+                            if let Some(to_model) = params
+                                .get("toModel")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                self.models.current_model_id = Some(to_model.to_owned());
+                                rerouted_model = Some(to_model.to_owned());
+                            }
+                        }
+                        "error" => {
+                            let will_retry = params
+                                .get("willRetry")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let turn_error = params.get("error");
+                            if will_retry {
+                                let stderr_low = self.format_stderr_tail().to_ascii_lowercase();
+                                if is_codex_quota_or_429_error(turn_error, &stderr_low) {
+                                    consecutive_quota_retries += 1;
+                                    if consecutive_quota_retries >= 2 {
+                                        let formatted = format_codex_turn_error(
+                                            turn_error,
+                                            self.latest_resets_at,
+                                        );
+                                        let _ = self
+                                            .interrupt_and_drain(
+                                                &tid,
+                                                &turn_id,
+                                                INTERRUPT_DRAIN_TIMEOUT,
+                                            )
+                                            .await;
+                                        return Err(formatted);
+                                    }
+                                }
+                            } else {
+                                last_non_retry_error = Some(format_codex_turn_error(
+                                    turn_error,
+                                    self.latest_resets_at,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(prompt_timeout, fut).await
+        };
+
+        let result = match res {
+            Ok(Ok(val)) => val,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if self
+                    .config
+                    .completed_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    let _ = self
+                        .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                        .await;
+                    json!({
+                        "stopReason": "end_turn",
+                        "completed_via_mcp": true,
+                        "turnId": turn_id,
+                    })
+                } else {
+                    let drained = self
+                        .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                        .await;
+                    if drained
+                        .as_ref()
+                        .and_then(|p| p.pointer("/turn/status").and_then(Value::as_str))
+                        == Some("completed")
+                    {
+                        let mut r = json!({
+                            "stopReason": "end_turn",
+                            "turnId": turn_id,
+                            "status": "completed",
+                        });
+                        if let Some(ref text) = last_agent_message_text {
+                            if !text.trim().is_empty() {
+                                r["text"] = json!(text);
+                            }
+                        }
+                        r
+                    } else {
+                        let stderr_note = self.format_stderr_tail();
+                        let suffix = if stderr_note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {stderr_note}")
+                        };
+                        return Err(format!(
+                            "Codex app-server turn timed out after {}s{suffix}",
+                            prompt_timeout.as_secs()
+                        ));
+                    }
+                }
+            }
+        };
+
+        let resolved_model = rerouted_model
+            .or(effective_model)
+            .or_else(|| self.models.current_model_id.clone());
+        let resolved_model_name = resolved_model
+            .as_deref()
+            .and_then(|m| self.models.display_name_for(m));
+        Ok(AcpPromptOutcome {
+            session_id: tid,
+            result,
+            notifications,
+            resolved_model,
+            resolved_model_name,
+            available_models: self.models.available.clone(),
+        })
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(tid) = self.thread_id.take() {
+            let id = self.alloc_id();
+            let req = build_codex_request(id, "thread/unsubscribe", json!({ "threadId": tid }));
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                self.write_frame(&req),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+            {
+                let _ = self
+                    .read_rpc_response_inner(id, std::time::Duration::from_millis(500), false)
+                    .await;
+            }
+        }
+        self.stdin.take();
+        let pid = self.child_pid.take();
+        if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+            .await
+            .is_err()
+        {
+            if let Some(pid) = pid {
+                if pid > 1 {
+                    crate::platform::kill_process_group_by_pid(pid);
+                }
+            }
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+        if let Some(pid) = pid {
+            if let Some(ref slot) = self.config.active_child_pid {
+                let _ = slot.compare_exchange(
+                    pid,
+                    0,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_and_prompt_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt_blocks: &[Value],
+        config: StdioAcpSessionConfig,
+        on_update: F,
+        mut on_model_active: M,
+    ) -> Result<(Self, AcpPromptOutcome), String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let mut session =
+            Self::spawn(descriptor, worktree_dir, local_mcp_url, lease_token, config)?;
+        let outcome = async {
+            session.initialize().await?;
+            session.preflight_rate_limits().await?;
+            match session.list_models().await {
+                Ok(discovered) => {
+                    if !discovered.available.is_empty() {
+                        cache_acp_models(descriptor, discovered);
+                    }
+                }
+                Err(e) if e.contains("-32601") => {}
+                Err(e) => return Err(e),
+            }
+            let resolved_model = resolve_codex_model(
+                model,
+                &session.models.available,
+                session.default_model_id.as_deref(),
+            );
+            session
+                .start_thread(worktree_dir, local_mcp_url, resolved_model.as_deref())
+                .await?;
+            if let Some(active) = resolved_model
+                .as_deref()
+                .or(session.models.current_model_id.as_deref())
+                .map(str::to_owned)
+            {
+                let display_name = session.models.display_name_for(&active);
+                on_model_active(&active, display_name.as_deref(), &session.models);
+            }
+            session.clear_stderr_tail();
+            let outcome = session
+                .prompt_blocks_with_updates(
+                    prompt_blocks,
+                    resolved_model.as_deref(),
+                    effort,
+                    on_update,
+                )
+                .await?;
+            if let Some(ref rm) = outcome.resolved_model {
+                on_model_active(rm, outcome.resolved_model_name.as_deref(), &session.models);
+            }
+            Ok::<AcpPromptOutcome, String>(outcome)
+        }
+        .await;
+        match outcome {
+            Ok(ok) => Ok((session, ok)),
+            Err(err) => {
+                session.shutdown().await;
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_turn_blocks_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: Option<&str>,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt_blocks: &[Value],
+        config: StdioAcpSessionConfig,
+        on_update: F,
+        on_model_active: M,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let (mut session, outcome) = Self::connect_and_prompt_with_callbacks(
+            descriptor,
+            worktree_dir,
+            local_mcp_url,
+            lease_token,
+            model,
+            effort,
+            prompt_blocks,
+            config,
+            on_update,
+            on_model_active,
+        )
+        .await?;
+        session.shutdown().await;
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_turn_with_callbacks<F, M>(
+        descriptor: &AcpAgentDescriptor,
+        worktree_dir: &Path,
+        local_mcp_url: &str,
+        lease_token: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt: &str,
+        config: StdioAcpSessionConfig,
+        on_update: F,
+        on_model_active: M,
+    ) -> Result<AcpPromptOutcome, String>
+    where
+        F: FnMut(&Value),
+        M: FnMut(&str, Option<&str>, &AcpSessionModels),
+    {
+        let blocks = [json!({ "type": "text", "text": prompt })];
+        Self::run_single_turn_blocks_with_callbacks(
+            descriptor,
+            worktree_dir,
+            Some(local_mcp_url),
+            lease_token,
+            model,
+            effort,
+            &blocks,
+            config,
+            on_update,
+            on_model_active,
+        )
+        .await
+    }
+}
+
+/// Zero-token ACP model discovery probe (`initialize` -> `session/new(mcpServers: [])` -> `shutdown`,
+/// or `initialize` -> `model/list` -> `shutdown` for `AcpTransport::CodexAppServer`).
 pub fn probe_acp_agent_models_blocking(
     desc: &AcpAgentDescriptor,
     timeout: std::time::Duration,
@@ -2853,9 +6172,12 @@ pub fn probe_acp_agent_models_blocking(
     if !desc.installed {
         return Err(format!("ACP agent `{}` is not installed", desc.id));
     }
-    if desc.transport != AcpTransport::StdioAcp {
+    if !matches!(
+        desc.transport,
+        AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+    ) {
         return Err(format!(
-            "ACP model probe only supports StdioAcp transport (got {:?})",
+            "ACP model probe only supports StdioAcp and CodexAppServer transports (got {:?})",
             desc.transport
         ));
     }
@@ -2867,17 +6189,31 @@ pub fn probe_acp_agent_models_blocking(
     let mut cfg = StdioAcpSessionConfig::default();
     cfg.request_timeout = timeout;
     cfg.prompt_timeout = timeout;
-    let res = rt.block_on(async {
-        let mut session = StdioAcpSession::spawn(desc, &cwd, cfg)?;
-        let out = async {
-            session.initialize().await?;
-            session.new_session_opt(&cwd, None, None).await?;
-            Ok::<AcpSessionModels, String>(session.session_models().clone())
-        }
-        .await;
-        session.shutdown().await;
-        out
-    });
+    cfg.permission_policy = AcpPermissionPolicy::DenyAll;
+    let res = match desc.transport {
+        AcpTransport::StdioAcp => rt.block_on(async {
+            let mut session = StdioAcpSession::spawn(desc, &cwd, cfg)?;
+            let out = async {
+                session.initialize().await?;
+                session.new_session_opt(&cwd, None, None).await?;
+                Ok::<AcpSessionModels, String>(session.session_models().clone())
+            }
+            .await;
+            session.shutdown().await;
+            out
+        }),
+        AcpTransport::CodexAppServer => rt.block_on(async {
+            let mut session = CodexAppServerSession::spawn(desc, &cwd, None, None, cfg)?;
+            let out = async {
+                session.initialize().await?;
+                session.list_models().await
+            }
+            .await;
+            session.shutdown().await;
+            out
+        }),
+        AcpTransport::ClaudeHeadless => unreachable!(),
+    };
     if let Ok(ref models) = res {
         cache_acp_models(desc, models.clone());
     }
@@ -2891,7 +6227,12 @@ pub fn get_or_probe_acp_models(
     allow_probe: bool,
     timeout: std::time::Duration,
 ) -> Option<Result<AcpSessionModels, String>> {
-    if !desc.installed || desc.transport != AcpTransport::StdioAcp {
+    if !desc.installed
+        || !matches!(
+            desc.transport,
+            AcpTransport::StdioAcp | AcpTransport::CodexAppServer
+        )
+    {
         return None;
     }
     let fp = descriptor_fingerprint(desc);
@@ -3015,7 +6356,7 @@ mod acp_failover_tests {
             "toolCall": {
                 "kind": "execute",
                 "name": "run_command",
-                "title": "Run rm -rf /home/dev/.local/share/ai-personas/workspaces/demo"
+                "title": "Run rm -rf /home/tester/.local/share/ai-personas/workspaces/demo"
             }
         });
         assert!(!evaluate_acp_permission(Some(&shell_call), dir.path()));
@@ -3161,11 +6502,11 @@ mod acp_failover_tests {
         );
         parent.insert(
             "AWS_SECRET_ACCESS_KEY".to_owned(),
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            "aws-test-secret-placeholder-not-real".to_owned(),
         );
         parent.insert(
             "GITHUB_TOKEN".to_owned(),
-            "ghp_1234567890abcdef1234567890abcdef1234".to_owned(),
+            "ghp_test_placeholder_token_not_real".to_owned(),
         );
         parent.insert(
             "ARBITRARY_SECRET".to_owned(),
@@ -3375,5 +6716,1547 @@ mod acp_failover_tests {
             assert!(found.installed);
             assert_eq!(found.resolved_path.as_deref(), Some(fake_bin.as_path()));
         }
+    }
+
+    #[test]
+    fn mcp_schema_read_allowlist_and_fetch_permission_policy() {
+        let worktree = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let gemini_dir = fake_home.path().join(".gemini");
+        let mcp_base = gemini_dir.join("antigravity-cli").join("mcp");
+        let ap_dir = mcp_base.join("ai-personas");
+        let ap_hex_dir = mcp_base.join("ai-personas_361ff488");
+        let gh_dir = mcp_base.join("github");
+        std::fs::create_dir_all(&ap_dir).unwrap();
+        std::fs::create_dir_all(&ap_hex_dir).unwrap();
+        std::fs::create_dir_all(&gh_dir).unwrap();
+
+        let schema_path = ap_dir.join("personas_claim_delegated_task.json");
+        let instructions_path = ap_hex_dir.join("instructions.md");
+        let github_schema = gh_dir.join("issue_read.json");
+        let oauth_creds = gemini_dir.join("oauth_creds.json");
+        let settings_path = gemini_dir.join("settings.json");
+        std::fs::write(&schema_path, "{}").unwrap();
+        std::fs::write(&instructions_path, "# instructions").unwrap();
+        std::fs::write(&github_schema, "{}").unwrap();
+        std::fs::write(&oauth_creds, "{\"token\":\"secret\"}").unwrap();
+        std::fs::write(&settings_path, "{}").unwrap();
+
+        let eval = |call: &Value| {
+            evaluate_acp_permission_with(Some(call), worktree.path(), |p| {
+                is_allowed_acp_mcp_schema_path_in_home(fake_home.path(), p)
+            })
+        };
+
+        // Helper direct checks (both absolute and `~/` forms).
+        assert!(is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &schema_path.to_string_lossy()
+        ));
+        assert!(is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            "~/.gemini/antigravity-cli/mcp/ai-personas/personas_claim_delegated_task.json"
+        ));
+        assert!(is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &instructions_path.to_string_lossy()
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &oauth_creds.to_string_lossy()
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            "~/.gemini/oauth_creds.json"
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &settings_path.to_string_lossy()
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &github_schema.to_string_lossy()
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            &format!(
+                "{}/../../../oauth_creds.json",
+                ap_dir.to_string_lossy()
+            )
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path_in_home(
+            fake_home.path(),
+            "~/.gemini/antigravity-cli/mcp/ai-personas/../github/issue_read.json"
+        ));
+        assert!(!is_allowed_acp_mcp_schema_path("~/.gemini/oauth_creds.json"));
+
+        #[cfg(unix)]
+        {
+            let escaped_link = ap_dir.join("escaped.json");
+            std::os::unix::fs::symlink(&oauth_creds, &escaped_link).unwrap();
+            assert!(!is_allowed_acp_mcp_schema_path_in_home(
+                fake_home.path(),
+                &escaped_link.to_string_lossy()
+            ));
+        }
+
+        // `kind: "read"` allowed on `~/.gemini/antigravity-cli/mcp/ai-personas/personas_claim_delegated_task.json`.
+        let read_schema = json!({
+            "toolCall": {
+                "kind": "read",
+                "name": "read_file",
+                "rawInput": {
+                    "FilePath": "~/.gemini/antigravity-cli/mcp/ai-personas/personas_claim_delegated_task.json"
+                }
+            }
+        });
+        assert!(eval(&read_schema));
+
+        // `kind: "write"` / `"edit"` / `"execute"` strictly denied on the same schema path.
+        for bad_kind in ["write", "edit", "execute"] {
+            let write_schema = json!({
+                "toolCall": {
+                    "kind": bad_kind,
+                    "rawInput": {
+                        "Path": schema_path.to_string_lossy()
+                    }
+                }
+            });
+            assert!(!eval(&write_schema), "kind `{bad_kind}` must be denied");
+        }
+
+        // `~/.gemini/oauth_creds.json` and `../` traversal denied even on `kind: "read"`.
+        let read_oauth = json!({
+            "toolCall": {
+                "kind": "read",
+                "rawInput": { "Path": "~/.gemini/oauth_creds.json" }
+            }
+        });
+        assert!(!eval(&read_oauth));
+        let read_traversal = json!({
+            "toolCall": {
+                "kind": "read",
+                "rawInput": {
+                    "Path": "~/.gemini/antigravity-cli/mcp/ai-personas/../../../oauth_creds.json"
+                }
+            }
+        });
+        assert!(!eval(&read_traversal));
+
+        // `http(s)://` URIs allowed on `fetch` and `web_search`; local `file://` outside worktree denied.
+        let fetch_https = json!({
+            "toolCall": {
+                "kind": "fetch",
+                "rawInput": { "AbsoluteUri": "https://example.com/report" }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&fetch_https), worktree.path()));
+        let web_search_http = json!({
+            "toolCall": {
+                "kind": "web_search",
+                "rawInput": { "uri": "http://example.com/search?q=test" }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&web_search_http), worktree.path()));
+        let fetch_file_escape = json!({
+            "toolCall": {
+                "kind": "fetch",
+                "rawInput": { "uri": "file:///etc/passwd" }
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&fetch_file_escape), worktree.path()));
+        let read_http_denied = json!({
+            "toolCall": {
+                "kind": "read",
+                "rawInput": { "uri": "https://example.com/report" }
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&read_http_denied), worktree.path()));
+
+        // `ai-personas_<hex>` server and `list_resources` / `read_resource` scoping.
+        let hex_mcp = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {
+                    "ServerName": "ai-personas_361ff488",
+                    "ToolName": "personas_report_progress"
+                }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&hex_mcp), worktree.path()));
+        let list_res_ok = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "list_resources",
+                "rawInput": { "ServerName": "ai-personas_361ff488" }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&list_res_ok), worktree.path()));
+        let read_res_ok = json!({
+            "toolCall": {
+                "kind": "read",
+                "name": "read_resource",
+                "rawInput": { "ServerName": "ai-personas", "Uri": "personas://brief" }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&read_res_ok), worktree.path()));
+        let list_res_other = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "list_resources",
+                "rawInput": { "ServerName": "github" }
+            }
+        });
+        assert!(!evaluate_acp_permission(Some(&list_res_other), worktree.path()));
+        let list_res_other_search = json!({
+            "toolCall": {
+                "kind": "search",
+                "name": "list_resources",
+                "rawInput": { "ServerName": "github" }
+            }
+        });
+        assert!(!evaluate_acp_permission(
+            Some(&list_res_other_search),
+            worktree.path()
+        ));
+
+        // Permission option selection prefers `reject_once` ahead of `reject_always`.
+        let opts = vec![
+            json!({"optionId": "deny-forever", "kind": "reject_always"}),
+            json!({"optionId": "deny-once", "kind": "reject_once"}),
+        ];
+        assert_eq!(
+            select_acp_permission_option(Some(&opts), false),
+            Some("deny-once")
+        );
+    }
+
+    #[test]
+    fn gemini_fallback_ranking_and_retryable_quota_errors() {
+        let gemini_models = vec![
+            AcpModelInfo { id: "auto".into(), name: None, description: None },
+            AcpModelInfo { id: "auto-gemini-3".into(), name: None, description: None },
+            AcpModelInfo { id: "auto-gemini-2.5".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-3.1-pro-preview-customtools".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-3.1-pro-preview".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-2.5-flash-lite".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-2.5-flash".into(), name: None, description: None },
+        ];
+        let fb = pick_fallback_models(&gemini_models, Some("gemini-3-flash-preview"), false);
+        assert!(!fb.iter().any(|m| m.starts_with("auto")));
+        assert_eq!(fb[0], "gemini-2.5-flash");
+        assert_eq!(fb[1], "gemini-2.5-flash-lite");
+        let idx_pro_preview = fb
+            .iter()
+            .position(|m| m == "gemini-3.1-pro-preview")
+            .expect("pro preview present");
+        let idx_customtools = fb
+            .iter()
+            .position(|m| m == "gemini-3.1-pro-preview-customtools")
+            .expect("customtools present");
+        assert!(idx_pro_preview > 1);
+        assert!(idx_customtools > idx_pro_preview);
+
+        // Concrete Flash preference for gemini_cli aligns with fabric.rs
+        // (`gemini-3-flash-preview` -> `gemini-2.5-flash` fallback list).
+        assert_eq!(
+            pick_preferred_gemini_cli_flash_model(&gemini_models).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        let lite_and_preview = vec![
+            AcpModelInfo { id: "auto-gemini-3".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-3-flash-preview".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-2.5-flash-lite".into(), name: None, description: None },
+            AcpModelInfo { id: "gemini-3.1-pro-preview-customtools".into(), name: None, description: None },
+        ];
+        assert_eq!(
+            pick_preferred_gemini_cli_flash_model(&lite_and_preview).as_deref(),
+            Some("gemini-3-flash-preview")
+        );
+        assert!(is_gemini_cli_auto_request(None));
+        assert!(is_gemini_cli_auto_request(Some("auto")));
+        assert!(is_gemini_cli_auto_request(Some("AUTO-GEMINI-3")));
+        assert!(!is_gemini_cli_auto_request(Some("gemini-2.5-flash")));
+
+        // Retryable quota / limit / retry-loop / stall / EOF errors.
+        assert!(is_acp_retryable_model_or_auth_error(
+            "ACP RPC error: provider.quota exhausted"
+        ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            "Quota exceeded for metric free_tier_requests, limit: 0"
+        ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            "You have reached your usage limit for this model"
+        ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            "ACP agent stuck in 429/quota retry loop: [Retry 2/5] Retrying in 25s..."
+        ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            "ACP stream stalled after progress (90s without updates)"
+        ));
+        assert!(is_acp_retryable_model_or_auth_error(
+            "ACP agent closed stdout before id=4 (exit 1)"
+        ));
+        assert!(!is_acp_retryable_model_or_auth_error(
+            "ACP workcell cancelled by persona/operator"
+        ));
+        assert!(!is_acp_retryable_model_or_auth_error(
+            "ACP RPC timed out waiting for id=4"
+        ));
+        assert!(needs_acp_session_respawn("ACP RPC timed out waiting for id=4"));
+        assert!(needs_acp_session_respawn("ACP stream stalled after progress (90s without updates)"));
+        assert!(needs_acp_session_respawn("ACP agent closed stdout before id=3"));
+        assert!(needs_acp_session_respawn("ACP RPC error: session not found"));
+        assert!(!needs_acp_session_respawn("ACP RPC error: provider.quota exhausted"));
+    }
+
+    #[test]
+    fn codex_app_server_is_enabled_when_codex_binary_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_codex = dir.path().join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let scanned = scan_installed_acp_agents_in_dirs(&[dir.path().to_path_buf()], &[]);
+        let codex = scanned
+            .iter()
+            .find(|a| a.id == "codex")
+            .expect("codex descriptor present");
+        assert_eq!(codex.transport, AcpTransport::CodexAppServer);
+        assert_eq!(
+            codex.args,
+            vec![
+                "app-server".to_owned(),
+                "--stdio".to_owned(),
+                "-c".to_owned(),
+                "features.apps=false".to_owned(),
+            ]
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                codex.installed,
+                "codex app-server should be enabled when codex binary is present"
+            );
+            assert_eq!(codex.resolved_path.as_deref(), Some(fake_codex.as_path()));
+            assert_eq!(codex.display_name, "Codex (codex app-server)");
+        }
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_scan = scan_installed_acp_agents_in_dirs(&[empty_dir.path().to_path_buf()], &[]);
+        let codex_absent = empty_scan
+            .iter()
+            .find(|a| a.id == "codex")
+            .expect("codex descriptor present when absent");
+        assert_eq!(codex_absent.transport, AcpTransport::CodexAppServer);
+        assert!(!codex_absent.installed);
+        assert!(codex_absent.resolved_path.is_none());
+
+        let cfg = StdioAcpSessionConfig::default();
+        assert_eq!(cfg.idle_stream_timeout, std::time::Duration::from_secs(90));
+        assert_eq!(cfg.permission_policy, AcpPermissionPolicy::ScopedWorktree);
+        assert!(cfg.active_child_pid.is_none());
+        assert!(cfg.completed_flag.is_none());
+    }
+
+    #[test]
+    fn codex_app_server_framing_error_formatting_and_fallback_text() {
+        let init_req = build_codex_initialize_request(1);
+        assert!(init_req.get("jsonrpc").is_none());
+        assert_eq!(init_req["id"], json!(1));
+        assert_eq!(init_req["method"], json!("initialize"));
+        assert_eq!(init_req["params"]["clientInfo"]["name"], json!("ai-personas"));
+        assert_eq!(
+            init_req["params"]["clientInfo"]["title"],
+            json!("Personas Workcell")
+        );
+        assert_eq!(init_req["params"]["capabilities"]["experimentalApi"], json!(false));
+
+        let init_notif = build_codex_notification("initialized", None);
+        assert!(init_notif.get("jsonrpc").is_none());
+        assert!(init_notif.get("id").is_none());
+        assert_eq!(init_notif["method"], json!("initialized"));
+
+        let str_resp = build_codex_response(json!("srv-req-42"), json!({"decision": "decline"}));
+        assert!(str_resp.get("jsonrpc").is_none());
+        assert_eq!(str_resp["id"], json!("srv-req-42"));
+        assert_eq!(str_resp["result"]["decision"], json!("decline"));
+
+        let err_resp = build_codex_error_response(json!(9), -32601, "unsupported");
+        assert!(err_resp.get("jsonrpc").is_none());
+        assert_eq!(err_resp["id"], json!(9));
+        assert_eq!(err_resp["error"]["code"], json!(-32601));
+
+        // Canonical Codex error formatting + camelCase retryability tokens.
+        let usage_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "You hit your plan limit",
+                "codexErrorInfo": "usageLimitExceeded"
+            })),
+            Some(1_735_000_000),
+        );
+        assert!(usage_err.contains("usageLimitExceeded"));
+        assert!(usage_err.contains("resets_at=1735000000"));
+        assert!(is_acp_retryable_model_or_auth_error(&usage_err));
+
+        let budget_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "Budget spent",
+                "codexErrorInfo": "sessionBudgetExceeded"
+            })),
+            None,
+        );
+        assert!(budget_err.contains("sessionBudgetExceeded"));
+        assert!(is_acp_retryable_model_or_auth_error(&budget_err));
+
+        let rate_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "Slow down",
+                "codexErrorInfo": "rateLimitExceeded"
+            })),
+            Some(1_735_000_999),
+        );
+        assert!(rate_err.contains("rateLimitExceeded"));
+        assert!(rate_err.contains("resets_at=1735000999"));
+        assert!(is_acp_retryable_model_or_auth_error(&rate_err));
+
+        let http_429_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "Too many requests",
+                "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 429 } }
+            })),
+            Some(1_735_001_234),
+        );
+        assert!(http_429_err.contains("429"));
+        assert!(http_429_err.contains("resets_at=1735001234"));
+        assert!(is_acp_retryable_model_or_auth_error(&http_429_err));
+
+        let overloaded_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "Upstream overloaded",
+                "codexErrorInfo": "serverOverloaded"
+            })),
+            None,
+        );
+        assert!(overloaded_err.contains("serverOverloaded"));
+        assert!(is_acp_retryable_model_or_auth_error(&overloaded_err));
+
+        let unauth_err = format_codex_turn_error(
+            Some(&json!({
+                "message": "Token expired",
+                "codexErrorInfo": "unauthorized"
+            })),
+            None,
+        );
+        assert!(unauth_err.contains("unauthorized"));
+        assert!(is_acp_provider_auth_error(&unauth_err));
+        assert!(is_acp_retryable_model_or_auth_error(&unauth_err));
+
+        assert!(is_acp_retryable_model_or_auth_error(
+            "policyCapacityUnavailable"
+        ));
+        assert!(is_acp_retryable_model_or_auth_error("flexUnavailable"));
+
+        // `extract_acp_result_fallback_text` coverage.
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"text": "hello"})).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"output": "out"})).as_deref(),
+            Some("out")
+        );
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"message": "msg"})).as_deref(),
+            Some("msg")
+        );
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"content": "raw"})).as_deref(),
+            Some("raw")
+        );
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"content": [{"text": "a"}, {"text": "b"}]}))
+                .as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            extract_acp_result_fallback_text(&json!({"text": "   "})),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_rate_limit_preflight_formatting_checks_all_conditions() {
+        let disallowed = json!({
+            "ordinaryUsageAllowed": false,
+            "rateLimits": {
+                "primary": { "usedPercent": 80, "resetsAt": 1735001111 },
+                "credits": { "hasCredits": false, "unlimited": false }
+            }
+        });
+        assert_eq!(
+            check_codex_rate_limits_exhausted(&disallowed).as_deref(),
+            Some("Codex usage limit exceeded (usageLimitExceeded, resets_at=1735001111): free/plan rate limit reached")
+        );
+
+        let reached = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "rateLimitReachedType": "primary",
+                "primary": { "usedPercent": 100, "resetsAt": 1735002222 }
+            }
+        });
+        assert_eq!(
+            check_codex_rate_limits_exhausted(&reached).as_deref(),
+            Some("Codex usage limit exceeded (usageLimitExceeded, resets_at=1735002222): free/plan rate limit reached")
+        );
+
+        let spend_ctrl = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "spendControlReached": true,
+                "primary": { "usedPercent": 42 }
+            }
+        });
+        assert_eq!(
+            check_codex_rate_limits_exhausted(&spend_ctrl).as_deref(),
+            Some("Codex usage limit exceeded (usageLimitExceeded): free/plan rate limit reached")
+        );
+
+        let full_no_credits = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "primary": { "usedPercent": 100, "resetsAt": 1735003333 },
+                "credits": { "hasCredits": false, "unlimited": false }
+            }
+        });
+        assert!(check_codex_rate_limits_exhausted(&full_no_credits)
+            .is_some_and(|e| e.contains("resets_at=1735003333")));
+
+        let full_with_credits = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "primary": { "usedPercent": 100, "resetsAt": 1735003333 },
+                "credits": { "hasCredits": true, "unlimited": false }
+            }
+        });
+        assert!(check_codex_rate_limits_exhausted(&full_with_credits).is_none());
+
+        let full_unlimited = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "primary": { "usedPercent": 100 },
+                "credits": { "hasCredits": false, "unlimited": true }
+            }
+        });
+        assert!(check_codex_rate_limits_exhausted(&full_unlimited).is_none());
+
+        let healthy = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "rateLimitReachedType": null,
+                "spendControlReached": false,
+                "primary": { "usedPercent": 15, "resetsAt": 1735004444 },
+                "credits": { "hasCredits": false, "unlimited": false }
+            }
+        });
+        assert!(check_codex_rate_limits_exhausted(&healthy).is_none());
+    }
+
+    #[test]
+    fn codex_server_request_approval_validation_deny_all_and_scoped_worktree() {
+        let worktree = tempfile::tempdir().unwrap();
+        let src_dir = worktree.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let safe_file = src_dir.join("lib.rs");
+        std::fs::write(&safe_file, "pub fn ok() {}\n").unwrap();
+
+        let mut cache: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        cache.insert(
+            "fc_safe".to_owned(),
+            vec![
+                json!({
+                    "path": "src/lib.rs",
+                    "kind": { "type": "update", "move_path": "src/lib_v2.rs" },
+                    "diff": "+// ok"
+                }),
+                json!({
+                    "path": "src/new_file.rs",
+                    "kind": { "type": "add" },
+                    "diff": "+pub fn added() {}"
+                }),
+            ],
+        );
+        cache.insert(
+            "fc_delete".to_owned(),
+            vec![json!({
+                "path": "src/lib.rs",
+                "kind": { "type": "delete" },
+                "diff": ""
+            })],
+        );
+        cache.insert(
+            "fc_escape".to_owned(),
+            vec![json!({
+                "path": "../outside.txt",
+                "kind": { "type": "add" },
+                "diff": ""
+            })],
+        );
+        cache.insert(
+            "fc_bad_move".to_owned(),
+            vec![json!({
+                "path": "src/lib.rs",
+                "kind": { "type": "update", "move_path": "../escape.rs" },
+                "diff": ""
+            })],
+        );
+        cache.insert(
+            "fc_sensitive".to_owned(),
+            vec![json!({
+                "path": ".env",
+                "kind": { "type": "add" },
+                "diff": "SECRET=1"
+            })],
+        );
+        cache.insert("fc_empty".to_owned(), vec![]);
+
+        // Command execution is always declined (both integer & string request IDs).
+        let cmd_reply = handle_codex_server_request(
+            json!(7),
+            "item/commandExecution/requestApproval",
+            Some(&json!({"command": "echo hi"})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert!(cmd_reply.get("jsonrpc").is_none());
+        assert_eq!(cmd_reply["id"], json!(7));
+        assert_eq!(cmd_reply["result"]["decision"], json!("decline"));
+
+        // Permissions / userInput / elicitation / dynamic tool call / legacy exec fail closed.
+        let perm_reply = handle_codex_server_request(
+            json!("req-perm"),
+            "item/permissions/requestApproval",
+            Some(&json!({})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(perm_reply["id"], json!("req-perm"));
+        assert_eq!(
+            perm_reply["result"],
+            json!({"permissions": {}, "scope": "turn"})
+        );
+
+        let ui_reply = handle_codex_server_request(
+            json!(8),
+            "item/tool/requestUserInput",
+            Some(&json!({})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(ui_reply["result"], json!({"answers": {}}));
+
+        let elic_reply = handle_codex_server_request(
+            json!(9),
+            "mcpServer/elicitation/request",
+            Some(&json!({})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(
+            elic_reply["result"],
+            json!({"action": "decline", "content": null, "_meta": null})
+        );
+
+        let tool_reply = handle_codex_server_request(
+            json!(10),
+            "item/tool/call",
+            Some(&json!({})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(
+            tool_reply["result"],
+            json!({"contentItems": [], "success": false})
+        );
+
+        let legacy_exec = handle_codex_server_request(
+            json!(11),
+            "execCommandApproval",
+            Some(&json!({})),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(legacy_exec["result"]["decision"], json!("denied"));
+
+        // Unknown method -> -32601 with matching string id.
+        let unknown = handle_codex_server_request(
+            json!("unk-1"),
+            "custom/unknownMethod",
+            None,
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(unknown["id"], json!("unk-1"));
+        assert_eq!(unknown["error"]["code"], json!(-32601));
+
+        // `item/fileChange/requestApproval`: DenyAll declines even safe worktree edits.
+        let fc_deny_all = handle_codex_server_request(
+            json!(12),
+            "item/fileChange/requestApproval",
+            Some(&json!({"itemId": "fc_safe"})),
+            AcpPermissionPolicy::DenyAll,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(fc_deny_all["result"]["decision"], json!("decline"));
+
+        // ScopedWorktree accepts safe changes with safe grantRoot, declines all unsafe variants.
+        let fc_accept = handle_codex_server_request(
+            json!(13),
+            "item/fileChange/requestApproval",
+            Some(&json!({
+                "itemId": "fc_safe",
+                "grantRoot": worktree.path().to_string_lossy()
+            })),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(fc_accept["result"]["decision"], json!("accept"));
+
+        let fc_bad_grant = handle_codex_server_request(
+            json!(14),
+            "item/fileChange/requestApproval",
+            Some(&json!({
+                "itemId": "fc_safe",
+                "grantRoot": "/etc"
+            })),
+            AcpPermissionPolicy::ScopedWorktree,
+            worktree.path(),
+            &cache,
+        );
+        assert_eq!(fc_bad_grant["result"]["decision"], json!("decline"));
+
+        for bad_id in [
+            "fc_missing",
+            "fc_empty",
+            "fc_delete",
+            "fc_escape",
+            "fc_bad_move",
+            "fc_sensitive",
+        ] {
+            let reply = handle_codex_server_request(
+                json!(15),
+                "item/fileChange/requestApproval",
+                Some(&json!({"itemId": bad_id})),
+                AcpPermissionPolicy::ScopedWorktree,
+                worktree.path(),
+                &cache,
+            );
+            assert_eq!(
+                reply["result"]["decision"],
+                json!("decline"),
+                "expected decline for `{bad_id}`"
+            );
+        }
+
+        // Legacy `applyPatchApproval` honors DenyAll and ScopedWorktree checks.
+        let legacy_ok_params = json!({
+            "callId": "c1",
+            "conversationId": "conv1",
+            "fileChanges": {
+                "src/lib.rs": { "type": "update", "unified_diff": "+ok" }
+            }
+        });
+        assert_eq!(
+            handle_codex_server_request(
+                json!(16),
+                "applyPatchApproval",
+                Some(&legacy_ok_params),
+                AcpPermissionPolicy::DenyAll,
+                worktree.path(),
+                &cache
+            )["result"]["decision"],
+            json!("denied")
+        );
+        assert_eq!(
+            handle_codex_server_request(
+                json!(17),
+                "applyPatchApproval",
+                Some(&legacy_ok_params),
+                AcpPermissionPolicy::ScopedWorktree,
+                worktree.path(),
+                &cache
+            )["result"]["decision"],
+            json!("approved")
+        );
+        let legacy_del_params = json!({
+            "callId": "c2",
+            "conversationId": "conv1",
+            "fileChanges": {
+                "src/lib.rs": { "type": "delete", "content": "" }
+            }
+        });
+        assert_eq!(
+            handle_codex_server_request(
+                json!(18),
+                "applyPatchApproval",
+                Some(&legacy_del_params),
+                AcpPermissionPolicy::ScopedWorktree,
+                worktree.path(),
+                &cache
+            )["result"]["decision"],
+            json!("denied")
+        );
+    }
+
+    #[test]
+    fn substantive_only_idle_stream_timeout_ignores_non_substantive_heartbeats() {
+        let usage_update = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": { "sessionUpdate": "usage_update", "used": 100 }
+            }
+        });
+        let avail_cmds = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": { "sessionUpdate": "available_commands_update", "commands": [] }
+            }
+        });
+        let empty_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "   " }
+                }
+            }
+        });
+        let real_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "real token" }
+                }
+            }
+        });
+        assert!(!is_substantive_acp_update(&usage_update));
+        assert!(!is_substantive_acp_update(&avail_cmds));
+        assert!(!is_substantive_acp_update(&empty_chunk));
+        assert!(is_substantive_acp_update(&real_chunk));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let mock_bin = dir.path().join("mock-stalled-acp");
+            let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_idle_1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_idle_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"started"}}}}\n'
+      i=0
+      while [ "$i" -lt 18 ]; do
+        sleep 0.1
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_idle_1","update":{"sessionUpdate":"usage_update","used":10}}}\n'
+        i=$((i + 1))
+      done
+      ;;
+  esac
+done
+"#;
+            std::fs::write(&mock_bin, script).unwrap();
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut desc = AcpAgentDescriptor::custom(
+                "mock_idle",
+                "Mock Idle ACP",
+                mock_bin.to_string_lossy(),
+                Vec::new(),
+                AcpTransport::StdioAcp,
+            );
+            desc.resolved_path = Some(mock_bin);
+            desc.installed = true;
+
+            let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let mut cfg = StdioAcpSessionConfig::default();
+            cfg.first_progress_timeout = std::time::Duration::from_secs(2);
+            cfg.idle_stream_timeout = std::time::Duration::from_secs(1);
+            cfg.prompt_timeout = std::time::Duration::from_secs(6);
+            cfg.active_child_pid = Some(std::sync::Arc::clone(&pid_slot));
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let err = rt
+                .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+                    &desc,
+                    dir.path(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[json!({"type": "text", "text": "hello"})],
+                    cfg,
+                    |_| {},
+                    |_, _, _| {},
+                ))
+                .expect_err("non-substantive usage_update heartbeats must not defeat idle_stream_timeout");
+            assert!(
+                err.contains("ACP stream stalled after progress"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                pid_slot.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "active_child_pid must be cleared to 0 after shutdown"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_app_server_session_end_to_end_turn_probe_and_rate_limit_preflight() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bin = dir.path().join("mock-codex-app-server");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"codex-mock/0.171"}}\n' "$req_id"
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      if [ -f "$PWD/exhausted.flag" ]; then
+        printf '{"id":%s,"result":{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1735009999},"credits":{"hasCredits":false,"unlimited":false}}}}\n' "$req_id"
+      else
+        printf '{"id":%s,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":12,"resetsAt":1735009999},"credits":{"hasCredits":false,"unlimited":false}}}}\n' "$req_id"
+      fi
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"id":%s,"result":{"data":[{"id":"gpt-5.4-codex","model":"gpt-5.4-codex","displayName":"GPT-5.4 Codex","description":"Default","isDefault":true,"hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[]}],"nextCursor":null}}\n' "$req_id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"thr_mock_1"},"model":"gpt-5.4-codex"}}\n' "$req_id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"turn_mock_1"}}}\n' "$req_id"
+      printf '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thr_mock_1","turnId":"turn_mock_1","itemId":"r1","delta":"thinking"}}\n'
+      printf '{"id":"srv-cmd-1","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_mock_1","turnId":"turn_mock_1","itemId":"c1"}}\n'
+      IFS= read -r approval_reply
+      case "$approval_reply" in
+        *'"srv-cmd-1"'*'"decline"'*)
+          printf '{"method":"item/agentMessage/delta","params":{"threadId":"thr_mock_1","turnId":"turn_mock_1","itemId":"m1","delta":"final answer"}}\n'
+          printf '{"method":"turn/completed","params":{"threadId":"thr_mock_1","turn":{"id":"turn_mock_1","status":"completed"}}}\n'
+          ;;
+        *)
+          printf '{"method":"turn/completed","params":{"threadId":"thr_mock_1","turn":{"id":"turn_mock_1","status":"failed","error":{"message":"expected decline"}}}}\n'
+          ;;
+      esac
+      ;;
+    *'"method":"thread/unsubscribe"'*)
+      printf '{"id":%s,"result":{}}\n' "$req_id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut desc = AcpAgentDescriptor::custom(
+            "codex_mock_e2e",
+            "Codex (codex app-server)",
+            mock_bin.to_string_lossy(),
+            Vec::new(),
+            AcpTransport::CodexAppServer,
+        );
+        desc.resolved_path = Some(mock_bin);
+        desc.installed = true;
+
+        // 1. Zero-token model discovery probe via `probe_acp_agent_models_blocking`.
+        let probed = probe_acp_agent_models_blocking(&desc, std::time::Duration::from_secs(5))
+            .expect("CodexAppServer model probe should succeed");
+        assert_eq!(probed.current_model_id.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(probed.available.len(), 1);
+        assert_eq!(
+            probed.display_name_for("gpt-5.4-codex").as_deref(),
+            Some("GPT-5.4 Codex")
+        );
+
+        // 2. Full single turn with stale requested model fallback to `isDefault: true`,
+        //    synthetic ACP streaming notifications, and fail-closed ServerRequest handling.
+        let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut cfg = StdioAcpSessionConfig::default();
+        cfg.request_timeout = std::time::Duration::from_secs(5);
+        cfg.prompt_timeout = std::time::Duration::from_secs(10);
+        cfg.active_child_pid = Some(std::sync::Arc::clone(&pid_slot));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut chunks: Vec<AcpPreviewChunk> = Vec::new();
+        let mut active_models: Vec<String> = Vec::new();
+        let outcome = rt
+            .block_on(CodexAppServerSession::run_single_turn_with_callbacks(
+                &desc,
+                dir.path(),
+                "http://127.0.0.1:19999/mcp",
+                Some("lease_tok_123"),
+                Some("stale-model-from-config"),
+                Some("medium"),
+                "hello codex",
+                cfg.clone(),
+                |notif| {
+                    if let Some(c) = extract_acp_update_chunk(notif) {
+                        chunks.push(c);
+                    }
+                },
+                |mid, _, _| active_models.push(mid.to_owned()),
+            ))
+            .expect("CodexAppServer turn should succeed");
+        assert_eq!(outcome.session_id, "thr_mock_1");
+        assert_eq!(outcome.resolved_model.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(outcome.result["stopReason"], json!("end_turn"));
+        assert!(active_models.iter().any(|m| m == "gpt-5.4-codex"));
+        assert!(chunks.iter().any(|c| c.is_thought && c.text == "thinking"));
+        assert!(chunks.iter().any(|c| !c.is_thought && c.text == "final answer"));
+        assert_eq!(pid_slot.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // 3. Zero-token rate-limit preflight short-circuits before thread/start or turn/start.
+        std::fs::write(dir.path().join("exhausted.flag"), "1").unwrap();
+        let preflight_err = rt
+            .block_on(CodexAppServerSession::run_single_turn_with_callbacks(
+                &desc,
+                dir.path(),
+                "http://127.0.0.1:19999/mcp",
+                Some("lease_tok_123"),
+                None,
+                None,
+                "should not spend tokens",
+                cfg,
+                |_| {},
+                |_, _, _| {},
+            ))
+            .expect_err("rate-limit preflight must short-circuit");
+        assert_eq!(
+            preflight_err,
+            "Codex usage limit exceeded (usageLimitExceeded, resets_at=1735009999): free/plan rate limit reached"
+        );
+        assert_eq!(pid_slot.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn detects_gemini_cli_retry_loop_notices_without_false_positives() {
+        let retry_long = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "[Retry 1/5] 429 RESOURCE_EXHAUSTED (limit: 0). Retrying in 25s..."
+                    }
+                }
+            }
+        });
+        let parsed = detect_acp_retry_notice(&retry_long).expect("should detect retry notice");
+        assert!(parsed.is_quota_or_429);
+        assert_eq!(parsed.backoff_secs, Some(25));
+
+        let retry_short = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "Quota exceeded. Retrying in 8 seconds..."
+                    }
+                }
+            }
+        });
+        let parsed_short =
+            detect_acp_retry_notice(&retry_short).expect("should detect retrying-in notice");
+        assert!(parsed_short.is_quota_or_429);
+        assert_eq!(parsed_short.backoff_secs, Some(8));
+
+        let normal_thought = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "Investigating how 429 quota limits and RESOURCE_EXHAUSTED are handled."
+                    }
+                }
+            }
+        });
+        assert!(detect_acp_retry_notice(&normal_thought).is_none());
+
+        let assistant_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "[Retry 1/5] 429 quota exceeded. Retrying in 30s..."
+                    }
+                }
+            }
+        });
+        assert!(detect_acp_retry_notice(&assistant_msg).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stateless_prompt_timeout_returns_err_instead_of_cancelled_ok_when_no_completed_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bin = dir.path().join("mock-timeout-cancel-acp");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_timeout_1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_timeout_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"version\":5,\"invocation\":\"inv-1\",\"reply\":\"truncated"}}}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut desc = AcpAgentDescriptor::custom(
+            "mock_timeout_cancel",
+            "Mock Timeout Cancel ACP",
+            mock_bin.to_string_lossy(),
+            Vec::new(),
+            AcpTransport::StdioAcp,
+        );
+        desc.resolved_path = Some(mock_bin);
+        desc.installed = true;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Stateless ACP brain turn (`completed_flag: None`): prompt timeout MUST return `Err`
+        // containing `"timed out"` instead of draining `Ok({"stopReason":"cancelled","timed_out":true})`.
+        let mut stateless_cfg = StdioAcpSessionConfig::default();
+        stateless_cfg.request_timeout = std::time::Duration::from_secs(5);
+        stateless_cfg.first_progress_timeout = std::time::Duration::from_secs(5);
+        stateless_cfg.idle_stream_timeout = std::time::Duration::from_secs(5);
+        stateless_cfg.prompt_timeout = std::time::Duration::from_millis(450);
+        stateless_cfg.completed_flag = None;
+
+        let stateless_err = rt
+            .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": "hello"})],
+                stateless_cfg,
+                |_| {},
+                |_, _, _| {},
+            ))
+            .expect_err("stateless prompt timeout must return Err instead of cancelled Ok");
+        assert!(
+            stateless_err.to_ascii_lowercase().contains("timed out"),
+            "expected stateless timeout error containing `timed out`, got: {stateless_err}"
+        );
+
+        // Workcell turn (`completed_flag: Some(...)`): preserves existing cancel-drain behavior
+        // returning `Ok({"stopReason":"cancelled","timed_out":true})`.
+        let completed_flag = Arc::new(AtomicBool::new(false));
+        let mut workcell_cfg = StdioAcpSessionConfig::default();
+        workcell_cfg.request_timeout = std::time::Duration::from_secs(5);
+        workcell_cfg.first_progress_timeout = std::time::Duration::from_secs(5);
+        workcell_cfg.idle_stream_timeout = std::time::Duration::from_secs(5);
+        workcell_cfg.prompt_timeout = std::time::Duration::from_millis(450);
+        workcell_cfg.completed_flag = Some(Arc::clone(&completed_flag));
+
+        let workcell_outcome = rt
+            .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": "hello workcell"})],
+                workcell_cfg,
+                |_| {},
+                |_, _, _| {},
+            ))
+            .expect("workcell prompt timeout with completed_flag should preserve cancel-drain Ok");
+        assert!(!completed_flag.load(Ordering::Acquire));
+        assert_eq!(workcell_outcome.result["stopReason"], json!("cancelled"));
+        assert_eq!(workcell_outcome.result["timed_out"], json!(true));
+    }
+
+    #[test]
+    fn non_substantive_tool_and_user_updates_are_excluded_from_substantive_and_text_chunks() {
+        let mk_update = |kind: &str, extra: Value| {
+            let mut update = json!({ "sessionUpdate": kind });
+            if let (Some(dst), Some(src)) = (update.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "s1", "update": update }
+            })
+        };
+
+        let tool_call = mk_update(
+            "tool_call",
+            json!({ "title": "read", "status": "running" }),
+        );
+        let tool_call_update = mk_update(
+            "tool_call_update",
+            json!({ "title": "grep", "status": "completed" }),
+        );
+        let plan = mk_update(
+            "plan",
+            json!({ "entries": [{ "content": "read repo" }] }),
+        );
+        let user_msg = mk_update(
+            "user_message_chunk",
+            json!({ "content": { "type": "text", "text": "echoed user prompt" } }),
+        );
+        let current_mode = mk_update(
+            "current_mode_update",
+            json!({ "text": "agent_mode" }),
+        );
+        let avail_cmds = mk_update(
+            "available_commands_update",
+            json!({ "text": "commands" }),
+        );
+        let cfg_opt = mk_update(
+            "config_option_update",
+            json!({ "text": "config" }),
+        );
+        let session_info = mk_update(
+            "session_info_update",
+            json!({ "text": "info" }),
+        );
+        let usage_update = mk_update(
+            "usage_update",
+            json!({ "text": "usage", "used": 42 }),
+        );
+        let msg_chunk = mk_update(
+            "agent_message_chunk",
+            json!({ "content": { "type": "text", "text": "{\"version\":5}" } }),
+        );
+        let thought_chunk = mk_update(
+            "agent_thought_chunk",
+            json!({ "content": { "type": "text", "text": "reasoning step" } }),
+        );
+
+        for non_sub in [
+            &tool_call,
+            &tool_call_update,
+            &plan,
+            &user_msg,
+            &current_mode,
+            &avail_cmds,
+            &cfg_opt,
+            &session_info,
+            &usage_update,
+        ] {
+            assert!(
+                !is_substantive_acp_update(non_sub),
+                "expected non-substantive update: {non_sub}"
+            );
+        }
+        assert!(is_substantive_acp_update(&msg_chunk));
+        assert!(is_substantive_acp_update(&thought_chunk));
+
+        for excluded in [
+            &user_msg,
+            &plan,
+            &current_mode,
+            &avail_cmds,
+            &cfg_opt,
+            &session_info,
+            &usage_update,
+        ] {
+            assert!(
+                extract_acp_update_chunk(excluded).is_none(),
+                "expected None chunk for non-assistant update: {excluded}"
+            );
+        }
+
+        let tc = extract_acp_update_chunk(&tool_call).expect("tool_call status preview");
+        assert!(tc.is_tool_status);
+        let mc = extract_acp_update_chunk(&msg_chunk).expect("message chunk");
+        assert!(!mc.is_thought && !mc.is_tool_status && mc.text == "{\"version\":5}");
+        let th = extract_acp_update_chunk(&thought_chunk).expect("thought chunk");
+        assert!(th.is_thought && !th.is_tool_status && th.text == "reasoning step");
+
+        let reset_notif = json!({
+            "jsonrpc": "2.0",
+            "method": ACP_ATTEMPT_RESET_NOTIFICATION_METHOD,
+            "params": { "candidateModel": "fallback-model" }
+        });
+        assert!(is_acp_attempt_reset_notification(&reset_notif));
+        assert!(extract_acp_update_chunk(&reset_notif).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activity_extended_prompt_timeout_extends_while_streaming_and_stops_at_hard_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bin = dir.path().join("mock-active-ext-acp");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_ext_1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'finish_after_ext'*)
+          i=0
+          while [ "$i" -lt 8 ]; do
+            sleep 0.1
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ext_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tok"}}}}\n'
+            i=$((i + 1))
+          done
+          printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+          ;;
+        *'stream_forever'*)
+          i=0
+          while [ "$i" -lt 60 ]; do
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ext_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tok"}}}}\n'
+            sleep 0.08
+            i=$((i + 1))
+          done
+          ;;
+        *'echo_opencode_perm'*)
+          if [ "$OPENCODE_PERMISSION" = '{"*":"deny"}' ]; then
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ext_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OPENCODE_PERMISSION_DENY_ALL"}}}}\n'
+          else
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ext_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OPENCODE_PERMISSION_UNSET"}}}}\n'
+          fi
+          printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut desc = AcpAgentDescriptor::custom(
+            "opencode",
+            "Mock OpenCode ACP",
+            mock_bin.to_string_lossy(),
+            Vec::new(),
+            AcpTransport::StdioAcp,
+        );
+        desc.resolved_path = Some(mock_bin);
+        desc.installed = true;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Streams substantive chunks past `prompt_timeout` (500ms) and finishes cleanly under `hard_cap` (3500ms).
+        let mut ext_ok_cfg = StdioAcpSessionConfig::default();
+        ext_ok_cfg.request_timeout = std::time::Duration::from_secs(5);
+        ext_ok_cfg.first_progress_timeout = std::time::Duration::from_secs(3);
+        ext_ok_cfg.idle_stream_timeout = std::time::Duration::from_secs(3);
+        ext_ok_cfg.prompt_timeout = std::time::Duration::from_millis(500);
+        ext_ok_cfg.prompt_timeout_hard_cap = Some(std::time::Duration::from_millis(3500));
+        ext_ok_cfg.prompt_active_extension = std::time::Duration::from_millis(700);
+
+        let mut ok_chunks = 0usize;
+        let outcome = rt
+            .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": "finish_after_ext"})],
+                ext_ok_cfg,
+                |notif| {
+                    if let Some(c) = extract_acp_update_chunk(notif) {
+                        if !c.text.is_empty() {
+                            ok_chunks += 1;
+                        }
+                    }
+                },
+                |_, _, _| {},
+            ))
+            .expect("actively streaming prompt should extend past prompt_timeout and finish cleanly");
+        assert_eq!(outcome.result["stopReason"], json!("end_turn"));
+        assert_eq!(ok_chunks, 8);
+
+        // 2. Indefinite stream extends past `prompt_timeout` (600ms) and stops cleanly at `hard_cap` (1500ms).
+        let mut cap_cfg = StdioAcpSessionConfig::default();
+        cap_cfg.request_timeout = std::time::Duration::from_secs(5);
+        cap_cfg.first_progress_timeout = std::time::Duration::from_secs(3);
+        cap_cfg.idle_stream_timeout = std::time::Duration::from_secs(3);
+        cap_cfg.prompt_timeout = std::time::Duration::from_millis(600);
+        cap_cfg.prompt_timeout_hard_cap = Some(std::time::Duration::from_millis(1500));
+        cap_cfg.prompt_active_extension = std::time::Duration::from_millis(500);
+
+        let (cap_err, elapsed) = rt.block_on(async {
+            let mut session = StdioAcpSession::spawn(&desc, dir.path(), cap_cfg)
+                .expect("spawn hard_cap mock");
+            session.initialize().await.expect("initialize");
+            session
+                .new_session_opt(dir.path(), None, None)
+                .await
+                .expect("new_session");
+            let t0 = std::time::Instant::now();
+            let err = session
+                .prompt_blocks_with_updates(
+                    &[json!({"type": "text", "text": "stream_forever"})],
+                    |_| {},
+                )
+                .await
+                .expect_err("indefinite stream must stop at prompt_timeout_hard_cap");
+            let elapsed = t0.elapsed();
+            session.shutdown().await;
+            (err, elapsed)
+        });
+        assert!(
+            cap_err.to_ascii_lowercase().contains("timed out"),
+            "expected timed out error at hard_cap, got: {cap_err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1300),
+            "expected extension past 600ms prompt_timeout up to ~1500ms hard_cap, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(3200),
+            "expected hard_cap stop well before 4800ms stream end, elapsed={elapsed:?}"
+        );
+
+        // 3. OpenCode under `DenyAll` receives `OPENCODE_PERMISSION={"*":"deny"}` on child Command only,
+        //    and does NOT receive it under `ScopedWorktree`.
+        let mut deny_cfg = StdioAcpSessionConfig::default();
+        deny_cfg.request_timeout = std::time::Duration::from_secs(5);
+        deny_cfg.prompt_timeout = std::time::Duration::from_secs(5);
+        deny_cfg.permission_policy = AcpPermissionPolicy::DenyAll;
+
+        let mut seen_deny = String::new();
+        rt.block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+            &desc,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            &[json!({"type": "text", "text": "echo_opencode_perm"})],
+            deny_cfg,
+            |notif| {
+                if let Some(c) = extract_acp_update_chunk(notif) {
+                    seen_deny.push_str(&c.text);
+                }
+            },
+            |_, _, _| {},
+        ))
+        .expect("opencode DenyAll env probe should succeed");
+        assert_eq!(seen_deny, "OPENCODE_PERMISSION_DENY_ALL");
+
+        let mut scoped_cfg = StdioAcpSessionConfig::default();
+        scoped_cfg.request_timeout = std::time::Duration::from_secs(5);
+        scoped_cfg.prompt_timeout = std::time::Duration::from_secs(5);
+        scoped_cfg.permission_policy = AcpPermissionPolicy::ScopedWorktree;
+
+        let mut seen_scoped = String::new();
+        rt.block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+            &desc,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            &[json!({"type": "text", "text": "echo_opencode_perm"})],
+            scoped_cfg,
+            |notif| {
+                if let Some(c) = extract_acp_update_chunk(notif) {
+                    seen_scoped.push_str(&c.text);
+                }
+            },
+            |_, _, _| {},
+        ))
+        .expect("opencode ScopedWorktree env probe should succeed");
+        assert_eq!(seen_scoped, "OPENCODE_PERMISSION_UNSET");
     }
 }

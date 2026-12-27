@@ -20,7 +20,9 @@ use eframe::egui::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{Hash, Hasher},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -57,134 +59,157 @@ struct LivePeerIntent<'a> {
     snippet: Option<&'a str>,
 }
 
-/// Detect ALL live in-flight peer communication intents directly from active `PersonaNow`
-/// telemetry so every interacting pair lights up immediately with simultaneous comets.
-fn detect_live_peer_intents<'a>(
-    view: &View<'a>,
-    scoped_personas: &[&'a PersonaNow],
-    visible_ids: &HashSet<&str>,
-) -> Vec<LivePeerIntent<'a>> {
-    let model = view.model;
-    let mut out: Vec<LivePeerIntent<'a>> = Vec::new();
-    for &person in scoped_personas {
-        if !person.state.is_live() {
-            continue;
-        }
-        // Top-level `live_reply` takes precedence over preserved `live_peer_target` /
-        // `live_peer_text` (see `provider.rs::withdraw_live_preview_for_reply`); do NOT emit
-        // a stale live peer comet once a persona has transitioned from `peer.message` → `reply`.
-        if person
-            .live_reply
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            continue;
-        }
-        let pid = person.id.as_str();
-        let non_empty = |opt: &'a Option<String>| {
-            opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        };
-        let snippet = non_empty(&person.live_peer_text)
-            .or_else(|| non_empty(&person.live_draft))
-            .or_else(|| non_empty(&person.draft));
-        let work_hint = view.scope_work.or(person.work.as_deref());
-        let mut matched_to: Option<&'a str> = None;
+struct LeftGutterWidthCache {
+    root: PathBuf,
+    records_generation: u64,
+    timeline_generation: u64,
+    flow_generation: u64,
+    scope_work: Option<String>,
+    dark: bool,
+    galley_epoch: u64,
+    scoped_len: usize,
+    scoped_fingerprint: u64,
+    active_peer_intent_count: usize,
+    gutter_w: f32,
+}
 
-        // 0. Typed `live_peer_target` channel from in-flight peer message / invitation
+/// Zero-allocation detector for a single live persona's in-flight peer intent.
+fn live_peer_intent_target<'a, F: Fn(&str) -> bool>(
+    view: &View<'a>,
+    person: &'a PersonaNow,
+    scoped_personas: &[&'a PersonaNow],
+    is_visible: &F,
+) -> Option<LivePeerIntent<'a>> {
+    if !person.state.is_live() {
+        return None;
+    }
+    // Top-level `live_reply` takes precedence over preserved `live_peer_target` /
+    // `live_peer_text` (see `provider.rs::withdraw_live_preview_for_reply`); do NOT emit
+    // a stale live peer comet once a persona has transitioned from `peer.message` → `reply`.
+    if person
+        .live_reply
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    let model = view.model;
+    let pid = person.id.as_str();
+    let non_empty = |opt: &'a Option<String>| {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    };
+    let snippet = non_empty(&person.live_peer_text)
+        .or_else(|| non_empty(&person.live_draft))
+        .or_else(|| non_empty(&person.draft));
+    let work_hint = view.scope_work.or(person.work.as_deref());
+    let mut matched_to: Option<&'a str> = None;
+
+    // 0. Typed `live_peer_target` channel from in-flight peer message / invitation
+    if let Some(target) = person
+        .live_peer_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user") && *s != "*")
+    {
+        if let Some(&peer) = scoped_personas.iter().find(|other| {
+            other.id.as_str() != pid
+                && is_visible(other.id.as_str())
+                && (other.id.eq_ignore_ascii_case(target)
+                    || other.label.eq_ignore_ascii_case(target))
+        }) {
+            matched_to = Some(peer.id.as_str());
+        }
+    }
+
+    // 1. Explicit peer message / reply tool target matching a visible peer
+    if matched_to.is_none() {
         if let Some(target) = person
-            .live_peer_target
+            .tool_target
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("user") && *s != "*")
+            .filter(|s| !s.is_empty())
         {
-            if let Some(&peer) = scoped_personas.iter().find(|other| {
-                other.id.as_str() != pid
-                    && visible_ids.contains(other.id.as_str())
-                    && (other.id.eq_ignore_ascii_case(target)
-                        || other.label.eq_ignore_ascii_case(target))
-            }) {
-                matched_to = Some(peer.id.as_str());
-            }
-        }
-
-        // 1. Explicit peer message / reply tool target matching a visible peer
-        if matched_to.is_none() {
-            if let Some(target) = person
-                .tool_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let tool_is_peer = person.tool.as_deref().is_some_and(|t| {
-                    let tl = t.to_ascii_lowercase();
-                    tl.contains("message") || tl.contains("peer") || tl.contains("reply")
-                });
-                if tool_is_peer {
-                    if let Some(&peer) = scoped_personas.iter().find(|other| {
-                        other.id.as_str() != pid
-                            && visible_ids.contains(other.id.as_str())
-                            && (other.id.eq_ignore_ascii_case(target)
-                                || other.label.eq_ignore_ascii_case(target))
-                    }) {
-                        matched_to = Some(peer.id.as_str());
-                    }
+            let tool_is_peer = person.tool.as_deref().is_some_and(|t| {
+                let tl = t.to_ascii_lowercase();
+                tl.contains("message") || tl.contains("peer") || tl.contains("reply")
+            });
+            if tool_is_peer {
+                if let Some(&peer) = scoped_personas.iter().find(|other| {
+                    other.id.as_str() != pid
+                        && is_visible(other.id.as_str())
+                        && (other.id.eq_ignore_ascii_case(target)
+                            || other.label.eq_ignore_ascii_case(target))
+                }) {
+                    matched_to = Some(peer.id.as_str());
                 }
             }
         }
+    }
 
-        // 2. Present-tense `doing` explicitly addressing a visible peer (`→ Name` / `to Name`)
-        if matched_to.is_none() {
-            let doing_trimmed = person.doing.trim();
-            if !doing_trimmed.is_empty() {
-                let doing_lower = doing_trimmed.to_ascii_lowercase();
-                let looks_peer_directed = doing_trimmed.contains('→')
-                    || doing_lower.contains("message to ")
-                    || doing_lower.contains("replying to ")
-                    || doing_lower.contains("messaging ")
-                    || doing_lower.contains("asking ");
-                if looks_peer_directed {
-                    if let Some(&peer) = scoped_personas.iter().find(|other| {
-                        other.id.as_str() != pid
-                            && visible_ids.contains(other.id.as_str())
-                            && !other.label.trim().is_empty()
-                            && doing_lower.contains(&other.label.trim().to_ascii_lowercase())
-                    }) {
-                        matched_to = Some(peer.id.as_str());
-                    }
+    // 2. Present-tense `doing` explicitly addressing a visible peer (`→ Name` / `to Name`)
+    if matched_to.is_none() {
+        let doing_trimmed = person.doing.trim();
+        if !doing_trimmed.is_empty() {
+            let doing_lower = doing_trimmed.to_ascii_lowercase();
+            let looks_peer_directed = doing_trimmed.contains('→')
+                || doing_lower.contains("message to ")
+                || doing_lower.contains("replying to ")
+                || doing_lower.contains("messaging ")
+                || doing_lower.contains("asking ");
+            if looks_peer_directed {
+                if let Some(&peer) = scoped_personas.iter().find(|other| {
+                    other.id.as_str() != pid
+                        && is_visible(other.id.as_str())
+                        && !other.label.trim().is_empty()
+                        && doing_lower.contains(&other.label.trim().to_ascii_lowercase())
+                }) {
+                    matched_to = Some(peer.id.as_str());
                 }
             }
         }
+    }
 
-        // 3. Streaming/composing response inside a 2-member visible social room -> the other member is the peer
-        if matched_to.is_none()
-            && (matches!(
-                person.active_phase_detail.as_deref(),
-                Some("Streaming response" | "Composing" | "To Peer")
-            ) || person.live_kind == Some(LivePreviewKind::PeerMessage))
-        {
-            if let Some(wid) = work_hint {
-                if let Some(work) = model.work(wid).filter(|w| w.is_social()) {
-                    let other_members: Vec<&'a str> = work
-                        .members
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|&m| m != pid && visible_ids.contains(m))
-                        .collect();
-                    if other_members.len() == 1 {
-                        matched_to = Some(other_members[0]);
-                    }
+    // 3. Streaming/composing response inside a 2-member visible social room -> the other member is the peer
+    if matched_to.is_none()
+        && (matches!(
+            person.active_phase_detail.as_deref(),
+            Some("Streaming response" | "Composing" | "To Peer")
+        ) || person.live_kind == Some(LivePreviewKind::PeerMessage))
+    {
+        if let Some(wid) = work_hint {
+            if let Some(work) = model.work(wid).filter(|w| w.is_social()) {
+                let mut other_iter = work
+                    .members
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&m| m != pid && is_visible(m));
+                if let (Some(only_other), None) = (other_iter.next(), other_iter.next()) {
+                    matched_to = Some(only_other);
                 }
             }
         }
+    }
 
-        if let Some(to_id) = matched_to {
-            if !out.iter().any(|x| x.from == pid && x.to == to_id) {
-                out.push(LivePeerIntent {
-                    from: pid,
-                    to: to_id,
-                    work_id: work_hint,
-                    snippet,
-                });
+    matched_to.map(|to_id| LivePeerIntent {
+        from: pid,
+        to: to_id,
+        work_id: work_hint,
+        snippet,
+    })
+}
+
+/// Detect ALL live in-flight peer communication intents directly from active `PersonaNow`
+/// telemetry so every interacting pair lights up immediately with simultaneous comets.
+fn detect_live_peer_intents<'a, F: Fn(&str) -> bool>(
+    view: &View<'a>,
+    scoped_personas: &[&'a PersonaNow],
+    is_visible: F,
+) -> Vec<LivePeerIntent<'a>> {
+    let mut out: Vec<LivePeerIntent<'a>> = Vec::new();
+    for &person in scoped_personas {
+        if let Some(intent) = live_peer_intent_target(view, person, scoped_personas, &is_visible) {
+            if !out.iter().any(|x| x.from == intent.from && x.to == intent.to) {
+                out.push(intent);
             }
         }
     }
@@ -202,7 +227,52 @@ pub(super) fn required_left_gutter_width(
     if scoped_personas.is_empty() {
         return 12.0_f32;
     }
-    let visible_ids: HashSet<&str> = scoped_personas.iter().map(|p| p.id.as_str()).collect();
+    let is_visible = |id: &str| scoped_personas.iter().any(|p| p.id.as_str() == id);
+    let active_peer_intent_count = if scoped_personas.len() >= 2 {
+        scoped_personas
+            .iter()
+            .filter(|&&person| {
+                live_peer_intent_target(view, person, scoped_personas, &is_visible).is_some()
+            })
+            .count()
+    } else {
+        0
+    };
+
+    let records_generation = view.model.records_generation;
+    let timeline_generation = view.model.timeline_generation;
+    let flow_generation = view.flow.generation;
+    let scope_work = view.scope_work;
+    let dark = ui.visuals().dark_mode;
+    let galley_epoch = theme::galley_epoch(ui.ctx());
+    let scoped_len = scoped_personas.len();
+    let scoped_fingerprint = {
+        let mut hasher = DefaultHasher::new();
+        for &p in scoped_personas {
+            p.id.hash(&mut hasher);
+            p.work.as_deref().hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    let cache_id = ui.id().with("stage-canvas-left-gutter-width");
+    if let Some(cached) = ui.ctx().data(|d| {
+        d.get_temp::<Arc<LeftGutterWidthCache>>(cache_id)
+            .filter(|c| {
+                c.root.as_path() == view.root
+                    && c.records_generation == records_generation
+                    && c.timeline_generation == timeline_generation
+                    && c.flow_generation == flow_generation
+                    && c.scope_work.as_deref() == scope_work
+                    && c.dark == dark
+                    && c.galley_epoch == galley_epoch
+                    && c.scoped_len == scoped_len
+                    && c.scoped_fingerprint == scoped_fingerprint
+                    && c.active_peer_intent_count == active_peer_intent_count
+            })
+    }) {
+        return cached.gutter_w;
+    }
+
     let mut has_peer_arc = false;
     let mut has_live_intent = false;
     let mut max_count: u32 = 0;
@@ -212,7 +282,7 @@ pub(super) fn required_left_gutter_width(
             for link in &person.peers {
                 if link.count > 0
                     && link.peer.as_str() != person.id.as_str()
-                    && visible_ids.contains(link.peer.as_str())
+                    && is_visible(link.peer.as_str())
                 {
                     has_peer_arc = true;
                     if link.count > max_count {
@@ -221,18 +291,15 @@ pub(super) fn required_left_gutter_width(
                 }
             }
         }
-        if let Some(h) = view.flow.hottest_peer_handoff_for(view.scope_work) {
-            if h.from != h.to
-                && visible_ids.contains(h.from.as_str())
-                && visible_ids.contains(h.to.as_str())
-            {
+        if let Some(h) = view.flow.hottest_peer_handoff_for(scope_work) {
+            if h.from != h.to && is_visible(h.from.as_str()) && is_visible(h.to.as_str()) {
                 has_peer_arc = true;
                 if max_count == 0 {
                     max_count = 1;
                 }
             }
         }
-        if !detect_live_peer_intents(view, scoped_personas, &visible_ids).is_empty() {
+        if active_peer_intent_count > 0 {
             has_peer_arc = true;
             has_live_intent = true;
             if max_count == 0 {
@@ -241,7 +308,7 @@ pub(super) fn required_left_gutter_width(
         }
     }
 
-    if has_peer_arc {
+    let gutter_w = if has_peer_arc {
         // Measure spacious dual-dot pill: `[4px dot] W ↔ [4px dot] W · N`
         // (or `[ring dot] W → [4px dot] W · N·live` when live peer intent exists).
         let sample_l = "W ↔ ";
@@ -269,24 +336,44 @@ pub(super) fn required_left_gutter_width(
         let max_pill_w_needed =
             wl + wr + (PEER_DOT_DIAM + 2.5_f32) * 2.0_f32 + live_ring_pad + 11.0_f32;
         let max_gutter = if has_live_intent { 116.0_f32 } else { 110.0_f32 };
-        return (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 13.0_f32).clamp(86.0_f32, max_gutter);
-    }
-
-    let has_self_loop = scoped_personas.iter().any(|person| {
-        let eff_work = view.scope_work.or(person.work.as_deref());
-        view.flow.persona_for_scope(&person.id, eff_work).is_some_and(|fp| {
-            fp.self_iteration_streak >= 2
-                || fp
-                    .last_passed_to
-                    .as_ref()
-                    .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }))
-        })
-    });
-    if has_self_loop {
-        24.0_f32
+        (PEER_GUTTER_LEFT_PAD + max_pill_w_needed + 13.0_f32).clamp(86.0_f32, max_gutter)
     } else {
-        14.0_f32
-    }
+        let has_self_loop = scoped_personas.iter().any(|person| {
+            let eff_work = scope_work.or(person.work.as_deref());
+            view.flow.persona_for_scope(&person.id, eff_work).is_some_and(|fp| {
+                fp.self_iteration_streak >= 2
+                    || fp
+                        .last_passed_to
+                        .as_ref()
+                        .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }))
+            })
+        });
+        if has_self_loop {
+            24.0_f32
+        } else {
+            14.0_f32
+        }
+    };
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            Arc::new(LeftGutterWidthCache {
+                root: view.root.to_path_buf(),
+                records_generation,
+                timeline_generation,
+                flow_generation,
+                scope_work: scope_work.map(str::to_owned),
+                dark,
+                galley_epoch,
+                scoped_len,
+                scoped_fingerprint,
+                active_peer_intent_count,
+                gutter_w,
+            }),
+        );
+    });
+    gutter_w
 }
 
 fn layout_is_slim_rail(layout: &LayoutMetrics) -> bool {
@@ -739,31 +826,31 @@ fn paint_gradient_bezier_ribbon(
         return;
     }
     let steps = segments.max(10);
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.reserve((steps + 1) * 2);
-    mesh.indices.reserve(steps * 6);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let pt = cubic_bezier_point(ctrl, t);
-        let tang = cubic_bezier_tangent(ctrl, t);
-        let len = tang.length();
-        let normal = if len > 1e-4_f32 {
-            vec2(-tang.y / len, tang.x / len)
-        } else {
-            vec2(0.0_f32, 1.0_f32)
-        };
-        let half_w = width * (0.44_f32 + 0.14_f32 * t);
-        let col = col_start.lerp_to_gamma(col_end, t);
-        mesh.colored_vertex(pt + normal * half_w, col);
-        mesh.colored_vertex(pt - normal * half_w, col);
-    }
-    for i in 0..steps as u32 {
-        let r0 = i * 2;
-        let r1 = r0 + 2;
-        mesh.add_triangle(r0, r0 + 1, r1 + 1);
-        mesh.add_triangle(r0, r1 + 1, r1);
-    }
-    painter.add(Shape::mesh(mesh));
+    design::paint_pooled_mesh(painter, (steps + 1) * 2, steps * 2, |mesh| {
+        mesh.reserve_vertices((steps + 1) * 2);
+        mesh.reserve_triangles(steps * 2);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let pt = cubic_bezier_point(ctrl, t);
+            let tang = cubic_bezier_tangent(ctrl, t);
+            let len = tang.length();
+            let normal = if len > 1e-4_f32 {
+                vec2(-tang.y / len, tang.x / len)
+            } else {
+                vec2(0.0_f32, 1.0_f32)
+            };
+            let half_w = width * (0.44_f32 + 0.14_f32 * t);
+            let col = col_start.lerp_to_gamma(col_end, t);
+            mesh.colored_vertex(pt + normal * half_w, col);
+            mesh.colored_vertex(pt - normal * half_w, col);
+        }
+        for i in 0..steps as u32 {
+            let r0 = i * 2;
+            let r1 = r0 + 2;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+        }
+    });
 }
 
 /// Single-draw-call tapered comet packet + recipient rim-ripple flash on arrival.
@@ -835,34 +922,34 @@ fn paint_bezier_comet(
 
     // Build ONE tapered ribbon `egui::Mesh` over 10 segments (zero wraparound teleport)
     const SEGS: usize = 10;
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.reserve((SEGS + 1) * 2);
-    mesh.indices.reserve(SEGS * 6);
-    for i in 0..=SEGS {
-        let frac = i as f32 / SEGS as f32; // 0 = tail tip, 1 = comet head
-        let u = egui::lerp(tail_u..=head_u, frac);
-        let t = map_t(u);
-        let pt = cubic_bezier_point(ctrl, t);
-        let tang = cubic_bezier_tangent(ctrl, t);
-        let len = tang.length();
-        let normal = if len > 1e-4_f32 {
-            vec2(-tang.y / len, tang.x / len)
-        } else {
-            vec2(0.0_f32, 1.0_f32)
-        };
-        let half_w = 0.25_f32 + 2.45_f32 * frac * frac;
-        let alpha = (frac * frac) * 0.92_f32 * intensity;
-        let col = col_start.lerp_to_gamma(col_end, u).gamma_multiply(alpha);
-        mesh.colored_vertex(pt + normal * half_w, col);
-        mesh.colored_vertex(pt - normal * half_w, col);
-    }
-    for i in 0..SEGS as u32 {
-        let r0 = i * 2;
-        let r1 = r0 + 2;
-        mesh.add_triangle(r0, r0 + 1, r1 + 1);
-        mesh.add_triangle(r0, r1 + 1, r1);
-    }
-    painter.add(Shape::mesh(mesh));
+    design::paint_pooled_mesh(painter, (SEGS + 1) * 2, SEGS * 2, |mesh| {
+        mesh.reserve_vertices((SEGS + 1) * 2);
+        mesh.reserve_triangles(SEGS * 2);
+        for i in 0..=SEGS {
+            let frac = i as f32 / SEGS as f32; // 0 = tail tip, 1 = comet head
+            let u = egui::lerp(tail_u..=head_u, frac);
+            let t = map_t(u);
+            let pt = cubic_bezier_point(ctrl, t);
+            let tang = cubic_bezier_tangent(ctrl, t);
+            let len = tang.length();
+            let normal = if len > 1e-4_f32 {
+                vec2(-tang.y / len, tang.x / len)
+            } else {
+                vec2(0.0_f32, 1.0_f32)
+            };
+            let half_w = 0.25_f32 + 2.45_f32 * frac * frac;
+            let alpha = (frac * frac) * 0.92_f32 * intensity;
+            let col = col_start.lerp_to_gamma(col_end, u).gamma_multiply(alpha);
+            mesh.colored_vertex(pt + normal * half_w, col);
+            mesh.colored_vertex(pt - normal * half_w, col);
+        }
+        for i in 0..SEGS as u32 {
+            let r0 = i * 2;
+            let r1 = r0 + 2;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+        }
+    });
 
     // Crisp core bead at head while in flight:
     // Obsidian Dark uses an incandescent ivory pinpoint; Paper Light uses a dark-inked jewel
@@ -988,12 +1075,28 @@ fn paint_clash_diamond(painter: &egui::Painter, center: Pos2, p: theme::Palette,
     );
 }
 
+#[inline]
+fn find_scoped_persona<'a>(
+    scoped_personas: &[&'a PersonaNow],
+    id: &str,
+) -> Option<&'a PersonaNow> {
+    scoped_personas.iter().copied().find(|pr| pr.id.as_str() == id)
+}
+
+#[inline]
+fn find_visible_persona(persona_order: &[(&str, Rect)], id: &str) -> Option<(usize, Rect)> {
+    persona_order
+        .iter()
+        .enumerate()
+        .find_map(|(i, &(vid, rect))| (vid == id).then_some((i, rect)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_self_iteration_loops(
     painter: &egui::Painter,
     view: &View,
     layout: &LayoutMetrics,
-    scoped_by_id: &BTreeMap<&str, &PersonaNow>,
+    scoped_personas: &[&PersonaNow],
     persona_order: &[(&str, Rect)],
     active_lit: &LitSet,
     time: f64,
@@ -1003,7 +1106,7 @@ fn paint_self_iteration_loops(
 ) {
     let soft_gl = design::is_software_gl();
     for &(pid, rect) in persona_order {
-        let person = scoped_by_id.get(pid).copied();
+        let person = find_scoped_persona(scoped_personas, pid);
         let eff_work = view
             .scope_work
             .or_else(|| person.and_then(|pr| pr.work.as_deref()));
@@ -1100,16 +1203,12 @@ pub(super) fn paint_peer_arcs(
     p: theme::Palette,
     dark: bool,
 ) {
-    let scoped_by_id: BTreeMap<&str, &PersonaNow> = scoped_personas
-        .iter()
-        .map(|&pr| (pr.id.as_str(), pr))
-        .collect();
     if persona_order.len() < 2 {
         paint_self_iteration_loops(
             painter,
             view,
             layout,
-            &scoped_by_id,
+            scoped_personas,
             persona_order,
             active_lit,
             time,
@@ -1121,23 +1220,17 @@ pub(super) fn paint_peer_arcs(
     }
     let soft_gl = design::is_software_gl();
     let model = view.model;
-    let visible_idx: BTreeMap<&str, (usize, Rect)> = persona_order
-        .iter()
-        .enumerate()
-        .map(|(i, &(id, rect))| (id, (i, rect)))
-        .collect();
-    let visible_ids: HashSet<&str> = visible_idx.keys().copied().collect();
 
     let mut arcs: Vec<PeerArc<'_>> = Vec::new();
     for (i, &(id_a, rect_a)) in persona_order.iter().enumerate() {
-        let Some(&person_a) = scoped_by_id.get(id_a) else {
+        let Some(person_a) = find_scoped_persona(scoped_personas, id_a) else {
             continue;
         };
         for link in &person_a.peers {
             if link.count == 0 {
                 continue;
             }
-            let Some(&(j, rect_b)) = visible_idx.get(link.peer.as_str()) else {
+            let Some((j, rect_b)) = find_visible_persona(persona_order, link.peer.as_str()) else {
                 continue;
             };
             if j <= i {
@@ -1166,11 +1259,14 @@ pub(super) fn paint_peer_arcs(
 
     // Collect ALL live in-flight peer intents so multiple interacting pairs light up
     // immediately with simultaneous traveling comets.
-    let live_intents = detect_live_peer_intents(view, scoped_personas, &visible_ids);
+    let live_intents = detect_live_peer_intents(view, scoped_personas, |id: &str| {
+        find_visible_persona(persona_order, id).is_some()
+    });
     for intent in &live_intents {
-        if let (Some(&(i_from, r_from)), Some(&(i_to, r_to))) =
-            (visible_idx.get(intent.from), visible_idx.get(intent.to))
-        {
+        if let (Some((i_from, r_from)), Some((i_to, r_to))) = (
+            find_visible_persona(persona_order, intent.from),
+            find_visible_persona(persona_order, intent.to),
+        ) {
             let (idx_a, idx_b, id_a, id_b, rect_a, rect_b) = if i_from < i_to {
                 (
                     i_from,
@@ -1211,9 +1307,9 @@ pub(super) fn paint_peer_arcs(
     let flow_hottest = view.flow.hottest_peer_handoff_for(view.scope_work);
     if let Some(h) = flow_hottest {
         if h.from != h.to {
-            if let (Some(&(i_from, r_from)), Some(&(i_to, r_to))) = (
-                visible_idx.get(h.from.as_str()),
-                visible_idx.get(h.to.as_str()),
+            if let (Some((i_from, r_from)), Some((i_to, r_to))) = (
+                find_visible_persona(persona_order, h.from.as_str()),
+                find_visible_persona(persona_order, h.to.as_str()),
             ) {
                 let (idx_a, idx_b, id_a, id_b, rect_a, rect_b) = if i_from < i_to {
                     (
@@ -1257,7 +1353,7 @@ pub(super) fn paint_peer_arcs(
             painter,
             view,
             layout,
-            &scoped_by_id,
+            scoped_personas,
             persona_order,
             active_lit,
             time,
@@ -1354,7 +1450,7 @@ pub(super) fn paint_peer_arcs(
     for (pid, mut list) in ports_by_persona {
         list.sort_by_key(|&(arc_idx, target_idx)| (target_idx, arc_idx));
         let n = list.len();
-        let rect_h = visible_idx.get(pid).map_or(48.0_f32, |(_, r)| r.height());
+        let rect_h = find_visible_persona(persona_order, pid).map_or(48.0_f32, |(_, r)| r.height());
         let spread = if rect_h <= 1.0_f32 {
             8.0_f32
         } else {
@@ -1444,8 +1540,8 @@ pub(super) fn paint_peer_arcs(
         let depth = (max_excursion * frac) / 0.75_f32;
         let ctrl = [p0, pos2(p0.x - depth, p0.y), pos2(p3.x - depth, p3.y), p3];
 
-        let person_a = scoped_by_id.get(arc.id_a).copied();
-        let person_b = scoped_by_id.get(arc.id_b).copied();
+        let person_a = find_scoped_persona(scoped_personas, arc.id_a);
+        let person_b = find_scoped_persona(scoped_personas, arc.id_b);
         let both_paused = person_a.is_some_and(|pr| pr.state == NowState::Paused)
             && person_b.is_some_and(|pr| pr.state == NowState::Paused);
         let bloom_dampen = if both_paused { 0.50_f32 } else { 1.0_f32 };
@@ -1686,7 +1782,7 @@ pub(super) fn paint_peer_arcs(
         painter,
         view,
         layout,
-        &scoped_by_id,
+        scoped_personas,
         persona_order,
         active_lit,
         time,

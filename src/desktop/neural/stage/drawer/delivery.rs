@@ -3,7 +3,8 @@
 use super::{
     compact_action_button, count_label, delivery_verdict, drawer_message_markdown,
     drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
-    non_empty, persona_chip, quick_peek::paint_quick_peek_card, secondary_link, section,
+    non_empty, persona_chip, quick_peek::paint_quick_peek_card, request_bottom_panel_convergence,
+    secondary_link, section,
     section_with_meta, status_pill, timeline_section_if_any, work_chip, State, CORAL, TEAL,
 };
 use super::super::{
@@ -68,7 +69,11 @@ pub(super) fn delivery(
         state.peek_ref = if collapse_peek {
             None
         } else {
-            d.artifacts.first().map(|a| a.reference.clone())
+            d.artifacts
+                .get(crate::desktop::neural::stage::model::primary_report_artifact_index(
+                    &d.artifacts,
+                ))
+                .map(|a| a.reference.clone())
         };
     }
 
@@ -130,8 +135,8 @@ pub(super) fn delivery(
     }
 
     // Bottom-pinned Review Action Bar BEFORE `drawer_scroll_body` so [Accept], [Return…],
-    // and [Delivery desk ↗] stay immediately accessible above the fold regardless of quick-peek.
-    let avail_before_bar = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    // [Read full delivery], and [Delivery desk ↗] stay immediately accessible above the fold.
+    let avail_before_bar = ui.available_rect_before_wrap();
     let est_bar_h = if state.return_open && inline_review_allowed {
         136.0_f32
     } else if inline_guard.is_some() {
@@ -198,6 +203,18 @@ pub(super) fn delivery(
                 };
                 if return_resp.clicked() {
                     state.return_open = !state.return_open;
+                }
+
+                if theme::primary_btn(ui, "Read full delivery")
+                    .on_hover_text(
+                        "Open full delivery reader to read the primary report and attached files",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::OpenDeliveryReader {
+                        reference: d.reference.clone(),
+                        artifact: None,
+                    });
                 }
 
                 if compact_action_button(ui, "Delivery desk ↗", p.accent, true)
@@ -272,12 +289,12 @@ pub(super) fn delivery(
                 }
             }
         });
-    let bar_rect = action_panel.response.rect;
-    if bar_rect.height() <= avail_before_bar.height() + 0.5_f32
-        && (bar_rect.bottom() - avail_before_bar.bottom()).abs() > 1.0_f32
-    {
-        ui.ctx().request_repaint();
-    }
+    request_bottom_panel_convergence(
+        ui.ctx(),
+        egui::Id::new("drawer-delivery-actions-conv"),
+        action_panel.response.rect,
+        avail_before_bar,
+    );
 
     drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 16, |ui| {
     // Row 1: Verdict + Owner + right-aligned `v{rev} · N files` (no stranded `for`!)

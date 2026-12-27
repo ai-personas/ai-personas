@@ -6,18 +6,441 @@ use super::{
         badge, billing_color, clip_str, colab_cu_balance_tone, fmt_cache_pct,
         fmt_market_equiv_usd, fmt_raw_bytes_summary, fmt_row_billed, fmt_tokens_with_unknown,
         format_call_subcounts, is_colab_disconnect_call, mini_metric_bar,
-        normalize_colab_hw_label, plural, section_card,
+        normalize_colab_hw_label, plural, section_card, show_section_card,
     },
-    fmt_int, fmt_usd_short,
+    fmt_int, fmt_usd, fmt_usd_short,
 };
 use super::super::{
     pricing::{now_unix, BillingMode},
-    store::{fmt_relative_age, fmt_span, fmt_utc_datetime, TrackerRollup, TrackerScope},
+    store::{
+        fabric_surface_display_name, fmt_fabric_remaining, fmt_relative_age, fmt_span,
+        fmt_utc_datetime, is_subscription_surface, AccountRow, EnrolledSubscriptionSummary,
+        TrackerRollup, TrackerScope,
+    },
     TrackerController, TrackerTab,
 };
 use crate::desktop::{design, theme};
-use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui};
-use std::path::PathBuf;
+use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke, Ui};
+use std::{collections::BTreeSet, path::PathBuf};
+
+fn account_surface_kind(acct: &AccountRow) -> Option<ai_personas::fabric::PoolSurfaceKind> {
+    use ai_personas::fabric::PoolSurfaceKind;
+    let low = acct.provider_label.trim().to_ascii_lowercase();
+    if low.contains("antigravity") || low.contains("agy") {
+        Some(PoolSurfaceKind::Antigravity)
+    } else if low.contains("gemini cli")
+        || low.contains("gemini_cli")
+        || low.contains("gemini-cli")
+    {
+        Some(PoolSurfaceKind::GeminiCli)
+    } else if low.contains("gemini browser")
+        || low.contains("gemini_web")
+        || low.contains("browser_acp")
+        || low.contains("browser acp")
+    {
+        Some(PoolSurfaceKind::GeminiWebTasks)
+    } else if low.contains("opencode") {
+        Some(PoolSurfaceKind::OpenCode)
+    } else if low.contains("acp") && low.contains("claude") {
+        Some(PoolSurfaceKind::ClaudeSubscription)
+    } else if low.contains("acp") && low.contains("codex") {
+        Some(PoolSurfaceKind::CodexAcp)
+    } else if low.contains("chatgpt") || low.contains("openai oauth") {
+        Some(PoolSurfaceKind::ChatgptCodexResponses)
+    } else if low.contains("colab") || acct.billing_mode == BillingMode::ColabCompute {
+        Some(PoolSurfaceKind::ColabCu)
+    } else {
+        None
+    }
+}
+
+fn clean_enrolled_plan_label(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if matches!(
+        norm.as_str(),
+        "" | "consumer_plan"
+            | "paid_api_zero_retention"
+            | "self_hosted_private"
+            | "unknown"
+            | "auto"
+            | "colab_cli"
+    ) {
+        return None;
+    }
+    Some(
+        raw.split(['_', '-'])
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!(
+                        "{}{}",
+                        first.to_ascii_uppercase(),
+                        chars.as_str().to_ascii_lowercase()
+                    ),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn show_fabric_subscription_portfolio_card(
+    ui: &mut Ui,
+    r: &TrackerRollup,
+    now: u64,
+    p: theme::Palette,
+) -> bool {
+    use ai_personas::fabric::{PoolSurfaceKind, SurfaceSafetySnapshot};
+
+    let represented_surfaces: BTreeSet<PoolSurfaceKind> = r
+        .accounts
+        .iter()
+        .filter_map(|acct| {
+            super::match_fabric_surface(&r.fabric_surfaces, &acct.provider_label, acct.billing_mode)
+                .map(|s| s.surface)
+                .or_else(|| account_surface_kind(acct))
+        })
+        .collect();
+
+    const ORDERED_SURFACES: [PoolSurfaceKind; 8] = [
+        PoolSurfaceKind::GeminiWebTasks,
+        PoolSurfaceKind::Antigravity,
+        PoolSurfaceKind::OpenCode,
+        PoolSurfaceKind::GeminiCli,
+        PoolSurfaceKind::CodexAcp,
+        PoolSurfaceKind::ClaudeSubscription,
+        PoolSurfaceKind::ColabCu,
+        PoolSurfaceKind::ChatgptCodexResponses,
+    ];
+
+    let mut rows: Vec<(
+        PoolSurfaceKind,
+        Option<&EnrolledSubscriptionSummary>,
+        Option<&SurfaceSafetySnapshot>,
+        (u64, u64),
+    )> = Vec::new();
+
+    for kind in ORDERED_SURFACES {
+        if !is_subscription_surface(kind) || represented_surfaces.contains(&kind) {
+            continue;
+        }
+        let slug = kind.surface_slug();
+        let enrolled_match = r
+            .enrolled_subscriptions
+            .iter()
+            .find(|s| s.surface == kind && s.enabled)
+            .or_else(|| r.enrolled_subscriptions.iter().find(|s| s.surface == kind));
+        let safety_match = r.fabric_surfaces.iter().find(|s| s.surface == kind);
+        let delegated = r.delegated_by_surface.get(slug).copied().unwrap_or((0, 0));
+
+        let is_active_or_enrolled = enrolled_match.is_some_and(|e| e.enabled)
+            || safety_match.is_some_and(|s| {
+                !s.explicitly_disabled || s.active_inflight > 0 || s.used_last_day > 0
+            })
+            || delegated.0 > 0
+            || (kind == PoolSurfaceKind::GeminiWebTasks
+                && r.browser_budget.as_ref().is_some_and(|b| {
+                    b.hourly_used > 0
+                        || b.daily_used > 0
+                        || b.breaker_until_unix.is_some_and(|ts| ts > now)
+                        || r.browser_plan_tier.is_some()
+                        || r.browser_budget_preset.is_some()
+                }))
+            || (kind == PoolSurfaceKind::ColabCu && r.colab_summary.live_balance_cu.is_some());
+
+        if is_active_or_enrolled {
+            rows.push((kind, enrolled_match, safety_match, delegated));
+        }
+    }
+
+    let browser_pair = super::fmt_browser_tier_preset_pair(
+        r.browser_plan_tier.as_deref(),
+        r.browser_budget_preset.as_deref(),
+    );
+    let port = &r.subscription_portfolio;
+    let should_show = !rows.is_empty()
+        || port.verified_monthly_usd > 0.0
+        || r.fabric_routing_strategy.is_some()
+        || browser_pair.is_some()
+        || r.browser_budget
+            .as_ref()
+            .is_some_and(|b| b.hourly_used > 0 || b.daily_used > 0);
+    if !should_show {
+        return false;
+    }
+
+    show_section_card(ui, p, Some(p.purple), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.label(
+                design::semibold("Subscription Portfolio & Fabric Surfaces", 15.0_f32)
+                    .color(p.text),
+            );
+            if port.active_subscription_surfaces > 0 {
+                badge(
+                    ui,
+                    &format!(
+                        "{} active {}",
+                        port.active_subscription_surfaces,
+                        plural(
+                            port.active_subscription_surfaces as u64,
+                            "surface",
+                            "surfaces"
+                        )
+                    ),
+                    p.teal,
+                    p,
+                );
+            }
+            if let Some(strat) = r.fabric_routing_strategy.as_deref() {
+                let strat_lbl = super::fmt_routing_strategy_label(strat);
+                let strat_norm = strat.trim().to_ascii_lowercase().replace('-', "_");
+                let strat_tone = match strat_norm.as_str() {
+                    "zero_retention" | "zeroretention" | "private_only" | "confidential" => {
+                        p.purple
+                    }
+                    "max_value" | "maxvalue" => p.teal,
+                    _ => p.blue,
+                };
+                badge(ui, &format!("Route: {strat_lbl}"), strat_tone, p)
+                    .on_hover_text("Active Fabric routing strategy persisted in fabric.sqlite.");
+            }
+            if let Some(pair) = &browser_pair {
+                let br_ctx =
+                    super::fabric_tooltip_ctx(r, PoolSurfaceKind::GeminiWebTasks.surface_slug());
+                badge(ui, &format!("Browser: {pair}"), p.purple, p)
+                    .on_hover_text(super::browser_profile_tooltip(&br_ctx, now));
+            }
+            if port.verified_monthly_usd > 0.0 {
+                let mo_str = fmt_usd_short(port.verified_monthly_usd);
+                let port_lbl = if let Some(mult) = port.portfolio_value_multiplier {
+                    format!(
+                        "Portfolio · {mult:.1}× ({}/{mo_str}/mo)",
+                        fmt_usd_short(port.portfolio_market_equiv_usd),
+                    )
+                } else {
+                    format!("Portfolio · {mo_str}/mo")
+                };
+                let port_tip = format!(
+                    "Verified monthly subscription spend: {}/mo\nCommercial API market equivalent in scope: {}\nUnpriced plans are excluded (never fabricated).",
+                    fmt_usd(port.verified_monthly_usd),
+                    fmt_usd(port.portfolio_market_equiv_usd),
+                );
+                badge(ui, &port_lbl, p.purple, p).on_hover_text(port_tip);
+            }
+        });
+
+        if !rows.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Active/enrolled Fabric subscription surfaces & workcell safety envelopes not already listed as direct API account rows below.",
+                )
+                .size(11.0)
+                .color(p.muted),
+            );
+            ui.add_space(6.0);
+
+            for (idx, (kind, enrolled_opt, safety_opt, delegated)) in rows.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(4.0);
+                }
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            let name = fabric_surface_display_name(*kind);
+                            let name_resp =
+                                ui.label(design::semibold(name, 12.5_f32).color(p.text));
+                            if let Some(sub) = enrolled_opt {
+                                let mut sub_tip = format!("{} ({})", sub.label, sub.vendor);
+                                if !sub.account_hint.trim().is_empty() {
+                                    sub_tip.push_str(&format!("\nAccount: {}", sub.account_hint));
+                                }
+                                name_resp.on_hover_text(sub_tip);
+                            }
+
+                            if let Some(sub) = enrolled_opt {
+                                let clean_plan = sub
+                                    .plan_slug
+                                    .as_deref()
+                                    .and_then(clean_enrolled_plan_label);
+                                match (clean_plan, sub.monthly_list_usd) {
+                                    (Some(pl), Some(m)) => {
+                                        badge(
+                                            ui,
+                                            &format!("{pl} ({}/mo)", fmt_usd_short(m)),
+                                            p.purple,
+                                            p,
+                                        );
+                                    }
+                                    (None, Some(m)) => {
+                                        badge(
+                                            ui,
+                                            &format!("{}/mo", fmt_usd_short(m)),
+                                            p.purple,
+                                            p,
+                                        );
+                                    }
+                                    (Some(pl), None) => {
+                                        badge(ui, &pl, p.teal, p);
+                                    }
+                                    (None, None) => {}
+                                }
+                                let hint_clean = sub.account_hint.trim();
+                                if !hint_clean.is_empty()
+                                    && !matches!(
+                                        hint_clean.to_ascii_lowercase().as_str(),
+                                        "local" | "default" | "auto"
+                                    )
+                                {
+                                    badge(ui, &clip_str(hint_clean, 24), p.muted, p)
+                                        .on_hover_text(format!("Enrolled pool hint: {hint_clean}"));
+                                }
+                                if let Some(model) = sub
+                                    .default_model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    badge(ui, &clip_str(model, 28), p.muted, p)
+                                        .on_hover_text(format!("Default model: {model}"));
+                                }
+                            }
+
+                            if *kind == PoolSurfaceKind::ColabCu {
+                                let rem_opt = safety_opt
+                                    .and_then(|s| s.remaining_units)
+                                    .filter(|v| v.is_finite())
+                                    .or_else(|| {
+                                        r.colab_summary
+                                            .live_balance_cu
+                                            .filter(|v| v.is_finite())
+                                    });
+                                let inc_opt = safety_opt
+                                    .and_then(|s| s.total_units)
+                                    .filter(|v| v.is_finite() && *v > 0.0)
+                                    .or_else(|| {
+                                        r.colab_summary
+                                            .included_monthly_cu
+                                            .filter(|v| v.is_finite() && *v > 0.0)
+                                    })
+                                    .or_else(|| enrolled_opt.and_then(|s| s.included_units));
+                                let is_free = r
+                                    .colab_summary
+                                    .plan_monthly_usd
+                                    .is_some_and(|m| m <= 0.0);
+                                if let Some(rem) = rem_opt {
+                                    let cu_txt = match inc_opt {
+                                        Some(inc) => format!("{rem:.0}/{inc:.0} CU"),
+                                        None => format!("{rem:.1} CU left"),
+                                    };
+                                    badge(ui, &cu_txt, colab_cu_balance_tone(rem, is_free, p), p)
+                                        .on_hover_text("Live Google Colab Compute Units balance.");
+                                } else if let Some(inc) = inc_opt {
+                                    badge(ui, &format!("{inc:.0} CU incl."), p.blue, p);
+                                }
+                            } else if let Some(inc) = enrolled_opt.and_then(|s| s.included_units) {
+                                badge(ui, &format!("{inc:.0} units"), p.muted, p);
+                            }
+
+                            if let Some(snap) = safety_opt {
+                                let tip_ctx = super::fabric_tooltip_ctx(r, &snap.surface_slug);
+                                super::paint_surface_safety_badges(ui, snap, &tip_ctx, p);
+                            } else if *kind == PoolSurfaceKind::GeminiWebTasks {
+                                if let Some(b) = r.browser_budget.as_ref() {
+                                    let br_ctx = super::fabric_tooltip_ctx(
+                                        r,
+                                        PoolSurfaceKind::GeminiWebTasks.surface_slug(),
+                                    );
+                                    let tip = super::browser_profile_tooltip(&br_ctx, now);
+                                    let at_cap = (b.hourly_cap > 0 && b.hourly_used >= b.hourly_cap)
+                                        || (b.daily_cap > 0 && b.daily_used >= b.daily_cap);
+                                    let near_cap = (b.hourly_cap > 0
+                                        && b.hourly_used.saturating_mul(5)
+                                            >= b.hourly_cap.saturating_mul(4))
+                                        || (b.daily_cap > 0
+                                            && b.daily_used.saturating_mul(5)
+                                                >= b.daily_cap.saturating_mul(4));
+                                    let tone = if at_cap {
+                                        p.coral
+                                    } else if near_cap {
+                                        p.amber
+                                    } else if b.hourly_used > 0 || b.daily_used > 0 {
+                                        p.teal
+                                    } else {
+                                        p.muted
+                                    };
+                                    badge(
+                                        ui,
+                                        &format!(
+                                            "{}/{}h · {}/{}d",
+                                            b.hourly_used, b.hourly_cap, b.daily_used, b.daily_cap
+                                        ),
+                                        tone,
+                                        p,
+                                    )
+                                    .on_hover_text(&tip);
+                                    if let Some(pair) = &browser_pair {
+                                        badge(ui, pair, p.purple, p).on_hover_text(&tip);
+                                    }
+                                    if let Some(br_ts) =
+                                        b.breaker_until_unix.filter(|&ts| ts > now)
+                                    {
+                                        badge(
+                                            ui,
+                                            &format!(
+                                                "BREAKER · {}",
+                                                fmt_fabric_remaining(br_ts.saturating_sub(now))
+                                            ),
+                                            p.coral,
+                                            p,
+                                        )
+                                        .on_hover_text(&tip);
+                                    }
+                                }
+                            }
+
+                            if delegated.0 > 0 {
+                                let wc_lbl = if delegated.1 > 0 {
+                                    format!(
+                                        "{} {} ({} active)",
+                                        delegated.0,
+                                        plural(delegated.0, "workcell", "workcells"),
+                                        delegated.1,
+                                    )
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        delegated.0,
+                                        plural(delegated.0, "workcell", "workcells"),
+                                    )
+                                };
+                                badge(
+                                    ui,
+                                    &wc_lbl,
+                                    if delegated.1 > 0 { p.teal } else { p.muted },
+                                    p,
+                                )
+                                .on_hover_text(format!(
+                                    "Delegated workcells routed to {name} in scope: {} total ({} active)",
+                                    delegated.0, delegated.1
+                                ));
+                            }
+                        });
+                    });
+            }
+        }
+    });
+    true
+}
 
 pub(super) fn show_accounts_and_purposes_tab(
     ui: &mut Ui,
@@ -37,14 +460,21 @@ pub(super) fn show_accounts_and_purposes_tab(
     );
     ui.add_space(8.0);
 
+    let showed_fabric_portfolio = show_fabric_subscription_portfolio_card(ui, r, now, p);
+    if showed_fabric_portfolio {
+        ui.add_space(8.0);
+    }
+
     if r.accounts.is_empty() {
-        design::state_card(
-            ui,
-            design::StateKind::Empty,
-            "No accounts observed",
-            "No API keys, OAuth accounts, or local endpoints have logged invocations in this scope and time window.",
-            |_| {},
-        );
+        if !showed_fabric_portfolio {
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No accounts observed",
+                "No API keys, OAuth accounts, or local endpoints have logged invocations in this scope and time window.",
+                |_| {},
+            );
+        }
         return;
     }
 
@@ -125,9 +555,22 @@ pub(super) fn show_accounts_and_purposes_tab(
                     },
                 );
 
+                let matched_safety = super::match_fabric_surface(
+                    &r.fabric_surfaces,
+                    &acct.provider_label,
+                    acct.billing_mode,
+                );
+                let matched_surface_slug = matched_safety
+                    .map(|s| s.surface_slug.as_str())
+                    .or_else(|| account_surface_kind(acct).map(|k| k.surface_slug()));
+                let delegated_counts = matched_surface_slug
+                    .and_then(|slug| r.delegated_by_surface.get(slug).copied())
+                    .filter(|&(total, _)| total > 0);
                 let has_meta_pills = acct.verified_plan_label.is_some()
                     || acct.verified_remaining_cu.is_some()
                     || !acct.colab_accelerators.is_empty()
+                    || matched_safety.is_some()
+                    || delegated_counts.is_some()
                     || is_true_quota_block
                     || latest_is_colab_dc
                     || acct.metrics.colab_disconnects > 0;
@@ -221,6 +664,29 @@ pub(super) fn show_accounts_and_purposes_tab(
                             .on_hover_text(
                                 "Google Colab runtime/bridge disconnect (HTTP 502) — not a 429 rate limit.",
                             );
+                        }
+                        if let Some(snap) = matched_safety {
+                            let tip_ctx = super::fabric_tooltip_ctx(r, &snap.surface_slug);
+                            super::paint_surface_safety_badges(ui, snap, &tip_ctx, p);
+                        }
+                        if let Some((total, active)) = delegated_counts {
+                            let wc_lbl = if active > 0 {
+                                format!(
+                                    "{total} {} ({active} active)",
+                                    plural(total, "workcell", "workcells"),
+                                )
+                            } else {
+                                format!("{total} {}", plural(total, "workcell", "workcells"))
+                            };
+                            badge(
+                                ui,
+                                &wc_lbl,
+                                if active > 0 { p.teal } else { p.muted },
+                                p,
+                            )
+                            .on_hover_text(format!(
+                                "Delegated workcells routed to this surface in scope: {total} total ({active} active)"
+                            ));
                         }
                     });
                 }

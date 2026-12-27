@@ -32,6 +32,7 @@ mod overview;
 mod home_live;
 mod home_navigation;
 mod delivery_desk;
+mod delivery_reader;
 mod pdf_pages;
 mod print_preview;
 mod file_history;
@@ -77,6 +78,15 @@ use stage::{Focus, Tool};
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
+
+/// Process-global monotonic generation counter so reopening the same workspace
+/// in-process never collides with static caches keyed by `(canonical_root, snapshot_generation)`.
+static NEXT_SNAPSHOT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_snapshot_generation() -> u64 {
+    NEXT_SNAPSHOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Layout {
@@ -123,6 +133,7 @@ pub(in crate::desktop::neural) fn access_mode_route_badge(
         AccessMode::ColabCli => "Google Colab",
         AccessMode::GeminiApiKey => "Gemini API",
         AccessMode::RemoteEndpoint => "Remote",
+        AccessMode::Acp => "ACP",
     }
 }
 fn format_connection_notice(
@@ -360,16 +371,49 @@ impl RunnerSig {
         }
     }
 }
-#[derive(PartialEq, Eq)]
-struct StreamSigEntry {
+#[derive(Debug, PartialEq, Eq)]
+enum TextSig {
+    Exact(String),
+    TailHash(u64),
+}
+
+fn fnv1a_tail_chars(text: &str, max_chars: usize) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let start_byte = text
+        .char_indices()
+        .rev()
+        .nth(max_chars.saturating_sub(1))
+        .map_or(0, |(idx, _)| idx);
+    let mut h = FNV_OFFSET;
+    for &b in text[start_byte..].as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn quantize_sw_stream_bytes(bytes: u64, is_4k: bool) -> u64 {
+    let small_step = if is_4k { 256 } else { 64 };
+    let large_step = if is_4k { 512 } else { 102 };
+    if bytes < 1024 {
+        bytes / small_step
+    } else {
+        (1024 / small_step) + (bytes - 1024) / large_step
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StreamSigEntry {
     id: String,
     stream_bytes: u64,
-    observed_at: i64,
-    reply_draft: Option<(String, bool)>,
-    live_preview: Option<String>,
-    live_reasoning: Option<String>,
+    is_recent_5s: bool,
+    is_fresh_30s: bool,
+    reply_draft: Option<(TextSig, bool)>,
+    live_preview: Option<TextSig>,
+    live_reasoning: Option<TextSig>,
     live_peer_target: Option<String>,
-    live_peer_text: Option<String>,
+    live_peer_text: Option<TextSig>,
     live_kind: Option<ai_personas::neural::live::LivePreviewKind>,
     workcell_model: Option<String>,
     workcell_model_name: Option<String>,
@@ -377,28 +421,50 @@ struct StreamSigEntry {
     workcell_execution_transport: Option<String>,
     workcell_failover_reason: Option<String>,
 }
-type StreamSig = Vec<StreamSigEntry>;
-fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
+pub(crate) type StreamSig = Vec<StreamSigEntry>;
+pub(crate) fn stream_sigs(
+    streams: &BTreeMap<String, ai_personas::neural::live::Progress>,
+    now_ts: i64,
+) -> StreamSig {
+    let sw_gl = design::is_software_gl();
+    let is_4k = sw_gl && design::framebuffer_pixels() >= 6_000_000;
     streams
         .iter()
-        .map(|(id, p)| StreamSigEntry {
-            id: id.clone(),
-            stream_bytes: p.stream_bytes,
-            observed_at: p.observed_at,
-            reply_draft: p
-                .reply_draft
-                .as_ref()
-                .map(|d| (d.text.clone(), d.truncated)),
-            live_preview: p.live_preview.clone(),
-            live_reasoning: p.live_reasoning.clone(),
-            live_peer_target: p.live_peer_target.clone(),
-            live_peer_text: p.live_peer_text.clone(),
-            live_kind: p.live_kind,
-            workcell_model: p.workcell_model.clone(),
-            workcell_model_name: p.workcell_model_name.clone(),
-            workcell_execution_surface: p.workcell_execution_surface.clone(),
-            workcell_execution_transport: p.workcell_execution_transport.clone(),
-            workcell_failover_reason: p.workcell_failover_reason.clone(),
+        .map(|(id, p)| {
+            let age = now_ts.saturating_sub(p.observed_at);
+            let stream_bytes = if sw_gl {
+                quantize_sw_stream_bytes(p.stream_bytes, is_4k)
+            } else {
+                p.stream_bytes
+            };
+            let encode_str = |s: &str| {
+                if sw_gl {
+                    TextSig::TailHash(fnv1a_tail_chars(s, 320))
+                } else {
+                    TextSig::Exact(s.to_owned())
+                }
+            };
+            let encode_text = |opt: &Option<String>| opt.as_deref().map(encode_str);
+            StreamSigEntry {
+                id: id.clone(),
+                stream_bytes,
+                is_recent_5s: p.observed_at > 0 && age <= 5,
+                is_fresh_30s: p.observed_at > 0 && age <= 30,
+                reply_draft: p
+                    .reply_draft
+                    .as_ref()
+                    .map(|d| (encode_str(&d.text), d.truncated)),
+                live_preview: encode_text(&p.live_preview),
+                live_reasoning: encode_text(&p.live_reasoning),
+                live_peer_target: p.live_peer_target.clone(),
+                live_peer_text: encode_text(&p.live_peer_text),
+                live_kind: p.live_kind,
+                workcell_model: p.workcell_model.clone(),
+                workcell_model_name: p.workcell_model_name.clone(),
+                workcell_execution_surface: p.workcell_execution_surface.clone(),
+                workcell_execution_transport: p.workcell_execution_transport.clone(),
+                workcell_failover_reason: p.workcell_failover_reason.clone(),
+            }
         })
         .collect()
 }
@@ -419,6 +485,7 @@ pub struct App {
     operator: String,
     operator_desk: operator_desk::Launcher,
     root: PathBuf,
+    pub(in crate::desktop::neural) canonical_root: PathBuf,
     snapshot: data::Snapshot,
     pub(super) delta_ledger_worker: DeferredWorker<super::delta::ledger::LedgerWorker>,
     pub(super) delta_ledger: Arc<super::delta::FileRevisionLedger>,
@@ -436,9 +503,11 @@ pub struct App {
     home_index: Arc<home_index::Index>,
     workspace_find: workspace_find::Finder,
     delivery_desk: delivery_desk::Desk,
+    pub(in crate::desktop::neural) delivery_reader: delivery_reader::DeliveryReader,
     file_history: file_history::History,
     delivery_followups: delivery_followups::Panel,
     runner_observation: ai_personas::neural::live::RunnerObservation,
+    was_external_runner_observed: bool,
     toolchain: ai_personas::neural::context::WorkspaceToolchain,
     character_decisions: Vec<Value>,
     cursor: i64,
@@ -483,7 +552,12 @@ pub struct App {
     colab_launch_prior_started_unix: Option<u64>,
     colab_sync_last_checked: Option<Instant>,
     colab_sync_in_flight: bool,
+    has_colab_persona: bool,
     pub(in crate::desktop::neural) fabric: crate::desktop::fabric::StudioFabricState,
+    last_workcell_refresh: Option<Instant>,
+    workcell_refresh_pending: bool,
+    font_atlas_reset_for_oversize: bool,
+    last_font_atlas_reset: Option<Instant>,
     auto_bind_attempted: bool,
     last_synced_colab_session: Option<(u64, String, String)>,
     last_synced_colab_started_unix: Option<u64>,
@@ -559,8 +633,11 @@ impl App {
     ) -> Self {
         design::init_gl_renderer(gl.map(|g| &**g));
         let operator = operator.trim().to_owned();
-        let folder = root.file_name().unwrap_or_default().to_string_lossy();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{operator} · {folder} — Persona Studio")));
+        let folder = stage::workspace_name(&root);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "{operator} | {folder} - Persona Studio"
+        )));
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
         let layout = std::fs::read(root.join("desktop-layout.json"))
@@ -586,8 +663,20 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("ui-drop-reaper".into())
             .spawn(move || {
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let mut last_trim: Option<Instant> = None;
                 while let Ok(item) = drop_rx.recv() {
                     drop(item);
+                    while let Ok(more) = drop_rx.try_recv() {
+                        drop(more);
+                    }
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    if last_trim.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        last_trim = Some(Instant::now());
+                    }
                 }
             });
         let (layout_save_tx, layout_save_rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
@@ -616,6 +705,7 @@ impl App {
             operator,
             operator_desk: Default::default(),
             root: root.clone(),
+            canonical_root,
             snapshot: Default::default(),
             delta_ledger_worker: DeferredWorker::new(delta_ledger_worker),
             delta_ledger,
@@ -625,7 +715,7 @@ impl App {
             flow_details,
             drop_tx,
             layout_save_tx,
-            snapshot_generation: 0,
+            snapshot_generation: next_snapshot_generation(),
             requested_activities_sigils: None,
             persona_sigil_cache: Default::default(),
             exiting_to_workspace_or_library: false,
@@ -633,9 +723,11 @@ impl App {
             home_index: Arc::new(Default::default()),
             workspace_find: Default::default(),
             delivery_desk: delivery_desk::Desk::new(gl),
+            delivery_reader: delivery_reader::DeliveryReader::new(root.clone()),
             file_history: Default::default(),
             delivery_followups: Default::default(),
             runner_observation: Default::default(),
+            was_external_runner_observed: false,
             toolchain: Default::default(),
             character_decisions: vec![],
             cursor: 0,
@@ -680,16 +772,17 @@ impl App {
             colab_launch_prior_started_unix: None,
             colab_sync_last_checked: None,
             colab_sync_in_flight: false,
+            has_colab_persona: false,
             fabric: {
                 let mut f = crate::desktop::fabric::StudioFabricState::default();
                 f.set_workspace_root(root.clone());
-                if let Ok(ep) = ai_personas::neural::mcp_gateway::ensure_workspace_mcp_gateway(&root) {
-                    f.set_mcp_gateway(ep.port, ep.lease_token);
-                    f.set_mcp_gateway_live(true);
-                }
                 f.refresh_async();
                 f
             },
+            last_workcell_refresh: None,
+            workcell_refresh_pending: false,
+            font_atlas_reset_for_oversize: false,
+            last_font_atlas_reset: None,
             auto_bind_attempted: false,
             last_synced_colab_session: None,
             last_synced_colab_started_unix: None,
@@ -761,12 +854,15 @@ impl App {
             // workspace state (`data_version`/cursor/controls, runner observation, live streams,
             // toolchain, or error state) changes — achieving true 0.0 Hz UI idle on static workspaces.
             std::thread::spawn(move || {
-                let wake_ctx = ctx.clone();
+                let wake_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let wake_queued_cb = Arc::clone(&wake_queued);
                 ai_personas::neural::live::register_studio_wakeup(
                     &root,
                     std::sync::Arc::new(move || {
-                        if wake_tx.send(PollSignal::WakeNow).is_ok() {
-                            wake_ctx.request_repaint();
+                        if !wake_queued_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            && wake_tx.send(PollSignal::WakeNow).is_err()
+                        {
+                            wake_queued_cb.store(false, std::sync::atomic::Ordering::Release);
                         }
                     }),
                 );
@@ -789,10 +885,12 @@ impl App {
                 let mut last_error: Option<String> = None;
 
                 loop {
+                    wake_queued.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let last_refresh_at = Instant::now();
                     let result = monitor
                         .refresh(&root, after, &known_decisions, &active)
                         .map_err(|e| e.to_string());
-                    let sleep_dur = match result {
+                    let (sleep_dur, wake_pace_interval) = match result {
                         Ok(mut fresh) => {
                             if let Some(snap) = fresh.snapshot.as_ref() {
                                 after = after.max(snap.cursor);
@@ -807,8 +905,9 @@ impl App {
                                     }
                                 }
                             }
+                            let now_ts = ai_personas::neural::now();
                             let runner_sig = RunnerSig::from_obs(&fresh.runner);
-                            let streams_sig = stream_sigs(&fresh.streams);
+                            let streams_sig = stream_sigs(&fresh.streams, now_ts);
                             let toolchain_changed = match fresh.toolchain.as_ref() {
                                 Some(tc) if last_toolchain.as_ref() == Some(tc) => {
                                     fresh.toolchain = None;
@@ -820,6 +919,10 @@ impl App {
                                 }
                                 None => false,
                             };
+                            let runner_observed = matches!(
+                                &fresh.runner,
+                                ai_personas::neural::live::RunnerObservation::Observed { .. }
+                            );
                             let has_active_worker = matches!(
                                 &fresh.runner,
                                 ai_personas::neural::live::RunnerObservation::Observed {
@@ -827,34 +930,46 @@ impl App {
                                     ..
                                 } if !workers.is_empty()
                             );
-                            let has_dispatched_call = active.iter().any(|call| {
-                                matches!(
-                                    call["state"].as_str(),
-                                    Some("dispatched" | "probe_dispatched")
-                                )
-                            });
-                            let has_live_effect = active_effects.iter().any(|effect| {
-                                matches!(
-                                    effect["state"].as_str(),
-                                    Some("pending" | "dispatched")
-                                )
-                            });
-                            let now_ts = ai_personas::neural::now();
+                            let has_dispatched_call = runner_observed
+                                && active.iter().any(|call| {
+                                    matches!(
+                                        call["state"].as_str(),
+                                        Some("dispatched" | "probe_dispatched")
+                                    )
+                                });
+                            let has_live_effect = runner_observed
+                                && active_effects.iter().any(|effect| {
+                                    matches!(
+                                        effect["state"].as_str(),
+                                        Some("pending" | "dispatched")
+                                    )
+                                });
                             let has_active_workcell_stream = fresh.streams.iter().any(|(k, p)| {
                                 k.starts_with("workcell:")
                                     && p.observed_at > 0
                                     && now_ts.saturating_sub(p.observed_at) <= 5
                             });
-                            let is_live = has_active_worker
+                            let has_recent_workcell_stream = fresh.streams.iter().any(|(k, p)| {
+                                k.starts_with("workcell:")
+                                    && p.observed_at > 0
+                                    && now_ts.saturating_sub(p.observed_at) <= 30
+                            });
+                            let has_direct_stream = has_active_worker
                                 || has_dispatched_call
                                 || has_live_effect
-                                || has_active_workcell_stream;
+                                || fresh.streams.iter().any(|(k, p)| {
+                                    !k.starts_with("workcell:")
+                                        && p.observed_at > 0
+                                        && now_ts.saturating_sub(p.observed_at) <= 5
+                                });
+                            let workcell_only = !has_direct_stream && has_active_workcell_stream;
+                            let is_live = has_direct_stream || has_active_workcell_stream;
                             if is_live {
                                 fast_burst_until = None;
                             }
-                            let any_pending = !active.is_empty()
-                                || !active_effects.is_empty()
-                                || fresh.streams.keys().any(|k| k.starts_with("workcell:"));
+                            let any_pending = (runner_observed
+                                && (!active.is_empty() || !active_effects.is_empty()))
+                                || has_recent_workcell_stream;
                             let in_burst =
                                 fast_burst_until.is_some_and(|until| Instant::now() < until);
                             let err_cleared = last_error.take().is_some();
@@ -950,22 +1065,32 @@ impl App {
                                     break;
                                 }
                                 if should_repaint {
-                                    ctx.request_repaint();
+                                    design::request_data_repaint(&ctx);
                                 }
                             }
-                            Duration::from_millis(if pending_backfill {
-                                15
-                            } else if is_live || in_burst {
-                                if design::is_software_gl() {
-                                    220
+                            let sw_gl = design::is_software_gl();
+                            let pixels = design::framebuffer_pixels();
+                            let base_live = design::software_gl_stream_interval();
+                            let min_live_interval =
+                                if sw_gl && workcell_only && pixels >= 6_000_000 {
+                                    base_live.max(Duration::from_millis(1000))
                                 } else {
-                                    80
-                                }
+                                    base_live
+                                };
+                            let dur = if pending_backfill {
+                                Duration::from_millis(if sw_gl { 50 } else { 15 })
+                            } else if is_live || in_burst {
+                                min_live_interval
                             } else if any_pending {
-                                250
+                                if sw_gl {
+                                    min_live_interval.max(Duration::from_millis(350))
+                                } else {
+                                    Duration::from_millis(250)
+                                }
                             } else {
-                                1000
-                            })
+                                Duration::from_millis(2000)
+                            };
+                            (dur, min_live_interval)
                         }
                         Err(e) => {
                             let changed =
@@ -978,40 +1103,121 @@ impl App {
                                 if tx.send(Update::Status(Err(e))).is_err() {
                                     break;
                                 }
-                                ctx.request_repaint();
+                                design::request_data_repaint(&ctx);
                             }
-                            Duration::from_millis(450)
+                            (
+                                Duration::from_millis(450),
+                                design::software_gl_stream_interval(),
+                            )
                         }
                     };
-                    let handle_signal = |sig: PollSignal,
-                                         monitor: &mut data::Monitor,
-                                         fast_burst_until: &mut Option<Instant>|
-                     -> bool {
+                    let mut wake_pending = false;
+                    let mut immediate_prioritize = false;
+                    let mut stopped = false;
+                    let apply_signal = |sig: PollSignal,
+                                        monitor: &mut data::Monitor,
+                                        fast_burst_until: &mut Option<Instant>,
+                                        wake_pending: &mut bool,
+                                        immediate_prioritize: &mut bool,
+                                        stopped: &mut bool| {
                         match sig {
-                            PollSignal::Stop => return false,
+                            PollSignal::Stop => *stopped = true,
                             PollSignal::WakeNow => {
                                 *fast_burst_until =
                                     Some(Instant::now() + Duration::from_millis(400));
+                                *wake_pending = true;
                             }
                             PollSignal::Prioritize(prio) => {
                                 monitor.prioritize(prio);
+                                *immediate_prioritize = true;
                             }
                         }
-                        true
                     };
                     match signal_rx.recv_timeout(sleep_dur) {
                         Ok(sig) => {
-                            if !handle_signal(sig, &mut monitor, &mut fast_burst_until) {
-                                break;
-                            }
-                            while let Ok(next) = signal_rx.try_recv() {
-                                if !handle_signal(next, &mut monitor, &mut fast_burst_until) {
-                                    return;
+                            apply_signal(
+                                sig,
+                                &mut monitor,
+                                &mut fast_burst_until,
+                                &mut wake_pending,
+                                &mut immediate_prioritize,
+                                &mut stopped,
+                            );
+                            while !stopped {
+                                match signal_rx.try_recv() {
+                                    Ok(next) => apply_signal(
+                                        next,
+                                        &mut monitor,
+                                        &mut fast_burst_until,
+                                        &mut wake_pending,
+                                        &mut immediate_prioritize,
+                                        &mut stopped,
+                                    ),
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        stopped = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => stopped = true,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if stopped {
+                        break;
+                    }
+                    if wake_pending && !immediate_prioritize {
+                        while let Some(rem) =
+                            wake_pace_interval.checked_sub(last_refresh_at.elapsed())
+                        {
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match signal_rx.recv_timeout(rem) {
+                                Ok(sig) => {
+                                    apply_signal(
+                                        sig,
+                                        &mut monitor,
+                                        &mut fast_burst_until,
+                                        &mut wake_pending,
+                                        &mut immediate_prioritize,
+                                        &mut stopped,
+                                    );
+                                    if stopped || immediate_prioritize {
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    stopped = true;
+                                    break;
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                        while !stopped {
+                            match signal_rx.try_recv() {
+                                Ok(next) => apply_signal(
+                                    next,
+                                    &mut monitor,
+                                    &mut fast_burst_until,
+                                    &mut wake_pending,
+                                    &mut immediate_prioritize,
+                                    &mut stopped,
+                                ),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
                     }
                 }
             });
@@ -1351,14 +1557,7 @@ impl App {
         if self.snapshot.status.is_null() || self.colab_sync_in_flight {
             return;
         }
-        let has_colab_personas = self.records("personas").iter().any(|p| {
-            serde_json::from_value::<ai_personas::provider::AccessMode>(
-                p["body"]["provider"]["mode"].clone(),
-            )
-            .ok()
-                == Some(ai_personas::provider::AccessMode::ColabCli)
-        });
-        if !has_colab_personas && !boot_just_finished {
+        if !self.has_colab_persona && !boot_just_finished {
             return;
         }
         let awaiting_launch_register = self
@@ -1810,7 +2009,28 @@ impl App {
             ctx.request_repaint();
         });
     }
+    pub(in crate::desktop::neural) fn open_delivery_reader(
+        &mut self,
+        ctx: &egui::Context,
+        reference: &str,
+        artifact: Option<&str>,
+    ) {
+        let model = self.stage.model.clone();
+        if let Some(d) = model.deliveries.iter().find(|d| d.reference == reference) {
+            if self.tool.is_some() {
+                self.close_tool_sheet(ctx);
+            }
+            self.stage.palette.open = false;
+            self.set_focus(Focus::Delivery(reference.to_owned()));
+            self.delivery_reader.open(d, artifact, ctx);
+            ctx.request_repaint();
+        } else {
+            self.delivery_reader.close();
+            self.open_issued_package(ctx, reference);
+        }
+    }
     fn open_resource(&mut self, ctx: &egui::Context, reference: String) {
+        self.delivery_reader.close();
         if reference.starts_with("delivery:") {
             self.open_issued_package(ctx, &reference);
         } else {
@@ -1818,6 +2038,7 @@ impl App {
         }
     }
     fn open_named_resource(&mut self, ctx: &egui::Context, reference: String, output: Option<(String,String)>) {
+        self.delivery_reader.close();
         self.print_preview = None;
         self.delivery_desk.record_origin(self.tool == Some(Tool::Delivery), &self.layout.delivery, &self.work, &reference);
         self.preview_package = output.as_ref().filter(|(source, _)| reference.starts_with("asset:")
@@ -1858,7 +2079,14 @@ impl App {
             self.defer_drop(snapshot);
         } else {
             let prev = std::mem::replace(&mut self.snapshot, snapshot);
-            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+            self.snapshot_generation = next_snapshot_generation();
+            self.has_colab_persona = self.records("personas").iter().any(|p| {
+                serde_json::from_value::<ai_personas::provider::AccessMode>(
+                    p["body"]["provider"]["mode"].clone(),
+                )
+                .ok()
+                    == Some(ai_personas::provider::AccessMode::ColabCli)
+            });
             self.defer_drop(prev);
         }
     }
@@ -1873,33 +2101,61 @@ impl App {
         let prepend_len: usize = pending_older_events.iter().map(Vec::len).sum();
         let append_len: usize = pending_newer_events.iter().map(Vec::len).sum();
         let total_hint = std::mem::take(pending_total_events);
+        const MAX_APP_EVENTS_KEEP: usize = 600;
+        const MAX_APP_EVENTS_EVICT_THRESHOLD: usize = 750;
         if prepend_len > 0 || append_len > 0 {
-            let needed_len = self.events.len() + prepend_len + append_len;
-            let target_cap = total_hint.max(needed_len);
             if prepend_len > 0 {
                 let mut older_chunks = std::mem::take(pending_older_events);
                 let mut newer_chunks = std::mem::take(pending_newer_events);
-                if self.events.is_empty() && older_chunks.len() == 1 && newer_chunks.is_empty() {
-                    self.events = older_chunks.pop().unwrap();
-                    if target_cap > self.events.capacity() {
-                        self.events
-                            .reserve(target_cap.saturating_sub(self.events.len()));
+                let newer_total = self.events.len() + append_len;
+                if newer_total >= MAX_APP_EVENTS_KEEP {
+                    self.defer_drop(older_chunks);
+                    if append_len > 0 {
+                        let target_cap = total_hint
+                            .max(newer_total)
+                            .min(MAX_APP_EVENTS_EVICT_THRESHOLD);
+                        if target_cap > self.events.capacity() {
+                            self.events
+                                .reserve(target_cap.saturating_sub(self.events.len()));
+                        }
+                        for mut chunk in newer_chunks {
+                            self.events.append(&mut chunk);
+                        }
                     }
                 } else {
-                    let mut merged = Vec::with_capacity(target_cap);
-                    for mut chunk in older_chunks.into_iter().rev() {
-                        merged.append(&mut chunk);
-                    }
-                    merged.append(&mut self.events);
-                    for mut chunk in newer_chunks.drain(..) {
-                        merged.append(&mut chunk);
-                    }
-                    let prev_buf = std::mem::replace(&mut self.events, merged);
-                    if prev_buf.capacity() > 0 {
-                        self.defer_drop(prev_buf);
+                    let needed_len = self.events.len() + prepend_len + append_len;
+                    let target_cap = total_hint
+                        .max(needed_len)
+                        .min(MAX_APP_EVENTS_EVICT_THRESHOLD);
+                    if self.events.is_empty()
+                        && older_chunks.len() == 1
+                        && newer_chunks.is_empty()
+                    {
+                        self.events = older_chunks.pop().unwrap();
+                        if target_cap > self.events.capacity() {
+                            self.events
+                                .reserve(target_cap.saturating_sub(self.events.len()));
+                        }
+                    } else {
+                        let mut merged = Vec::with_capacity(target_cap);
+                        for mut chunk in older_chunks.into_iter().rev() {
+                            merged.append(&mut chunk);
+                        }
+                        merged.append(&mut self.events);
+                        for mut chunk in newer_chunks.drain(..) {
+                            merged.append(&mut chunk);
+                        }
+                        let prev_buf = std::mem::replace(&mut self.events, merged);
+                        if prev_buf.capacity() > 0 {
+                            self.defer_drop(prev_buf);
+                        }
                     }
                 }
             } else if append_len > 0 {
+                let needed_len = self.events.len() + append_len;
+                let target_cap = total_hint
+                    .max(needed_len)
+                    .min(MAX_APP_EVENTS_EVICT_THRESHOLD);
                 let mut chunks = std::mem::take(pending_newer_events);
                 if self.events.is_empty() && chunks.len() == 1 {
                     self.events = chunks.pop().unwrap();
@@ -1913,8 +2169,18 @@ impl App {
                     }
                 }
             }
+            if self.events.len() > MAX_APP_EVENTS_EVICT_THRESHOLD {
+                let excess = self.events.len() - MAX_APP_EVENTS_KEEP;
+                let evicted: Vec<Value> = self.events.drain(..excess).collect();
+                self.defer_drop(evicted);
+                if self.events.capacity() > MAX_APP_EVENTS_EVICT_THRESHOLD * 2 {
+                    self.events.shrink_to(MAX_APP_EVENTS_EVICT_THRESHOLD);
+                }
+            }
         }
         if !pending_decisions.is_empty() {
+            const MAX_APP_DECISIONS_KEEP: usize = 256;
+            const MAX_APP_DECISIONS_EVICT_THRESHOLD: usize = 320;
             fn decision_sort_key(d: &Value) -> (i64, i64) {
                 (
                     d["accepted"].as_i64().unwrap_or(0),
@@ -1955,14 +2221,18 @@ impl App {
                     if incoming_first >= existing_last {
                         self.character_decisions.append(&mut incoming);
                     } else if incoming_last <= existing_first {
-                        let mut merged = Vec::with_capacity(
-                            incoming.len() + self.character_decisions.len(),
-                        );
-                        merged.append(&mut incoming);
-                        merged.append(&mut self.character_decisions);
-                        let prev = std::mem::replace(&mut self.character_decisions, merged);
-                        if prev.capacity() > 0 {
-                            self.defer_drop(prev);
+                        if self.character_decisions.len() >= MAX_APP_DECISIONS_KEEP {
+                            self.defer_drop(incoming);
+                        } else {
+                            let mut merged = Vec::with_capacity(
+                                incoming.len() + self.character_decisions.len(),
+                            );
+                            merged.append(&mut incoming);
+                            merged.append(&mut self.character_decisions);
+                            let prev = std::mem::replace(&mut self.character_decisions, merged);
+                            if prev.capacity() > 0 {
+                                self.defer_drop(prev);
+                            }
                         }
                     } else {
                         let mut merged = Vec::with_capacity(
@@ -1992,6 +2262,15 @@ impl App {
                             }
                         }
                         self.character_decisions = merged;
+                    }
+                }
+                if self.character_decisions.len() > MAX_APP_DECISIONS_EVICT_THRESHOLD {
+                    let excess = self.character_decisions.len() - MAX_APP_DECISIONS_KEEP;
+                    let evicted: Vec<Value> = self.character_decisions.drain(..excess).collect();
+                    self.defer_drop(evicted);
+                    if self.character_decisions.capacity() > MAX_APP_DECISIONS_EVICT_THRESHOLD * 2 {
+                        self.character_decisions
+                            .shrink_to(MAX_APP_DECISIONS_EVICT_THRESHOLD);
                     }
                 }
             }
@@ -2098,6 +2377,7 @@ impl App {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        self.delivery_reader.drain();
         #[derive(Default)]
         struct PendingStatus {
             runner: Option<ai_personas::neural::live::RunnerObservation>,
@@ -2137,7 +2417,7 @@ impl App {
                     ai_personas::neural::live::RunnerObservation::Unavailable {
                         reason: e.clone(),
                     };
-                app.snapshot_generation = app.snapshot_generation.wrapping_add(1);
+                app.snapshot_generation = next_snapshot_generation();
                 for call in &mut app.snapshot.active {
                     if let Some(fields) = call.as_object_mut() {
                         fields.remove("reply_draft");
@@ -2153,8 +2433,31 @@ impl App {
                 pending.streams = None;
             } else {
                 if let Some(runner) = pending.runner.take() {
+                    let now_external_observed = matches!(
+                        &runner,
+                        ai_personas::neural::live::RunnerObservation::Observed { session, .. }
+                            if session.process_id != std::process::id()
+                    );
+                    if app.was_external_runner_observed
+                        && matches!(
+                            runner,
+                            ai_personas::neural::live::RunnerObservation::Unobserved
+                        )
+                    {
+                        if !app.fabric.probing {
+                            app.was_external_runner_observed = false;
+                            app.fabric.refresh_async();
+                        }
+                    } else if now_external_observed {
+                        app.was_external_runner_observed = true;
+                    } else if matches!(
+                        runner,
+                        ai_personas::neural::live::RunnerObservation::Observed { .. }
+                    ) {
+                        app.was_external_runner_observed = false;
+                    }
                     app.runner_observation = runner;
-                    app.snapshot_generation = app.snapshot_generation.wrapping_add(1);
+                    app.snapshot_generation = next_snapshot_generation();
                 }
                 if let Some(streams) = pending.streams.take() {
                     for call in &mut app.snapshot.active {
@@ -2282,7 +2585,7 @@ impl App {
                 if app.cursor != cursor_before
                     || app.stage.model.records_generation != records_gen_before
                 {
-                    app.fabric.refresh_workcell_async();
+                    app.workcell_refresh_pending = true;
                 }
             }
         };
@@ -2605,6 +2908,7 @@ impl App {
                 self.notice = if v["session"].is_string() && v["requested_by"].is_string() {
                     "Finish requested for this run".into()
                 } else if let (Some(kind), Some(work)) = (v["kind"].as_str(), v["work"].as_str()) {
+                    self.delivery_reader.close();
                     self.open_home_activity(work);
                     if let Some(invited) = v["invited"].as_array().and_then(|p|p.first()).and_then(Value::as_str) { self.persona = invited.into(); }
                     if kind == "social" { "Conversation opened".into() } else { "Task created".into() }
@@ -2810,6 +3114,7 @@ impl App {
                     "Human update recorded".into()
                 } else if let (Some(work), Some(event), Some(brief)) = (v["work"].as_str(), v["event"].as_i64(),
                     v["reference"].as_str().filter(|r| r.starts_with("work:") && v["prior_brief"].is_string())) {
+                    self.delivery_reader.close();
                     self.select_activity(work);
                     self.tool = Some(Tool::Activity);
                     self.live_board.show_event(work, event, self.cursor);
@@ -3055,6 +3360,7 @@ impl App {
         }
     }
     fn reap_workers(&mut self) {
+        self.delivery_reader.shutdown();
         if let Some(worker) = DeferredWorker::take_inner(&mut self.delta_ledger_worker) {
             self.defer_drop(worker);
         }
@@ -3081,10 +3387,37 @@ impl Drop for App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _timing = super::timings::frame(ctx, frame);
+        design::record_frame_metrics(ctx);
         self.drain(ctx);
+        if self.workcell_refresh_pending {
+            const WORKCELL_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(2500);
+            match self.last_workcell_refresh {
+                Some(last) if last.elapsed() < WORKCELL_REFRESH_MIN_INTERVAL => {
+                    let mut rem = WORKCELL_REFRESH_MIN_INTERVAL.saturating_sub(last.elapsed());
+                    if design::is_software_gl() {
+                        rem = rem.max(design::software_gl_stream_interval());
+                    }
+                    ctx.request_repaint_after(rem);
+                }
+                _ => {
+                    self.workcell_refresh_pending = false;
+                    self.last_workcell_refresh = Some(Instant::now());
+                    self.fabric.refresh_workcell_async();
+                }
+            }
+        }
         self.poll(ctx);
         self.poll_colab_boot_and_sync(ctx);
-        if self.fabric.poll() {
+        let _ = self.fabric.poll();
+        if self.was_external_runner_observed
+            && !self.fabric.probing
+            && matches!(
+                self.runner_observation,
+                ai_personas::neural::live::RunnerObservation::Unobserved
+            )
+        {
+            self.was_external_runner_observed = false;
+            self.fabric.refresh_async();
             ctx.request_repaint();
         }
         if !self.auto_bind_attempted
@@ -3124,7 +3457,8 @@ impl eframe::App for App {
                 let prev = std::mem::replace(&mut self.delta_ledger, ledger);
                 self.defer_drop(prev);
                 if advanced && DeferredWorker::is_live(&self.delta_service) {
-                    for rev in self.delta_ledger.latest_revisions(4).into_iter().rev() {
+                    let prefetch_n = if design::is_software_gl() { 1 } else { 4 };
+                    for rev in self.delta_ledger.latest_revisions(prefetch_n).into_iter().rev() {
                         self.delta_service.request(
                             rev.delta_key(),
                             super::delta::service::Priority::Prefetch,
@@ -3287,10 +3621,14 @@ impl eframe::App for App {
             if let Some(action) = action {
                 match action {
                     requested_activities::Action::Inspect(r) if r.starts_with("delivery:") => {
+                        self.delivery_reader.close();
                         self.open_issued_package(ctx, &r)
                     }
                     requested_activities::Action::Inspect(r) => self.open_choice_or_record(ctx, r),
-                    requested_activities::Action::OpenWork(id) => self.open_home_activity(&id),
+                    requested_activities::Action::OpenWork(id) => {
+                        self.delivery_reader.close();
+                        self.open_home_activity(&id)
+                    }
                 }
             }
         } else if self.requested_activities_sigils.is_some() {
@@ -3325,6 +3663,27 @@ impl eframe::App for App {
         }
         if let Some(name) = self.operator_desk.show(ctx, &self.root, &self.operator) {
             self.notice = format!("Starting another desk · {name}");
+        }
+        // Quiet-tick font atlas size guard: when idle, reclaim oversized (>12 MiB)
+        // font atlas textures once and bump `THEME_EPOCH` so galley caches clear cleanly.
+        if !self.stage_any_live() {
+            let atlas_bytes = ctx.fonts_mut(|f| {
+                let [w, h] = f.font_image_size();
+                w.saturating_mul(h).saturating_mul(4)
+            });
+            if atlas_bytes > 12 * 1024 * 1024 {
+                if !self.font_atlas_reset_for_oversize
+                    && self
+                        .last_font_atlas_reset
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                {
+                    self.font_atlas_reset_for_oversize = true;
+                    self.last_font_atlas_reset = Some(Instant::now());
+                    theme::reset_fonts_cleanly(ctx);
+                }
+            } else {
+                self.font_atlas_reset_for_oversize = false;
+            }
         }
         self.nudge_monitor_if_requested();
         self.exiting_to_workspace_or_library =

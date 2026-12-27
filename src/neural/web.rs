@@ -19,12 +19,13 @@ use std::{
 pub struct Fetch {
     /// HTTP(S) URL to retrieve. No model-provider credentials are attached.
     pub url: String,
-    /// Optionally compare the returned bytes' recognizable header with this format.
+    /// Optionally compare the returned bytes' recognizable header with this format
+    /// (`pdf|html|zip|png|jpeg|gif|webp` only; omit or null for JSON/text/APIs).
     /// A header match does not verify a document's contents.
     #[serde(default)]
     pub expect: Option<Signature>,
     /// Bypass cached responses and perform a live HTTP fetch (default false).
-    #[serde(default)]
+    #[serde(default, alias = "force_refresh")]
     pub fresh: bool,
 }
 
@@ -116,12 +117,11 @@ pub fn cache_key(input: &Fetch) -> Option<String> {
     if input.fresh {
         return None;
     }
-    let mut parsed = crate::http_fetch::parse_url(&input.url).ok()?;
-    parsed.set_fragment(None);
+    let normalized_url = super::web_browse::normalize_cache_url(&input.url)?;
     // Keep `expect` in the cache key because cached receipts are returned directly
     // without re-evaluating `expected_signature` / `signature_matches`.
     let canonical = json!({
-        "url": parsed.as_str(),
+        "url": normalized_url,
         "expect": input.expect,
     });
     let bytes = serde_json::to_vec(&canonical).ok()?;
@@ -910,4 +910,33 @@ where
         }
     };
     Ok((receipt, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_force_refresh_alias_and_cache_key_normalization() {
+        let parsed: Fetch = serde_json::from_value(json!({
+            "url": "https://example.com/report/?utm_source=x&b=2&a=1#frag",
+            "force_refresh": true
+        }))
+        .expect("force_refresh alias accepted");
+        assert!(parsed.fresh);
+        assert!(cache_key(&parsed).is_none());
+
+        let a = Fetch {
+            url: "https://example.com/report/?b=2&utm_campaign=c&a=1#sec".to_owned(),
+            expect: None,
+            fresh: false,
+        };
+        let b = Fetch {
+            url: "https://example.com/report?a=1&b=2".to_owned(),
+            expect: None,
+            fresh: false,
+        };
+        assert_eq!(cache_key(&a), cache_key(&b));
+        assert!(cache_key(&a).unwrap().starts_with("web.fetch:v1:"));
+    }
 }

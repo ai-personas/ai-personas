@@ -2920,7 +2920,7 @@ fn open_readonly(root: &Path) -> ai_personas::neural::Result<rusqlite::Connectio
     let db = rusqlite::Connection::open_with_flags(root.join("neural.sqlite"), flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=2147418112;",
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
     )?;
     let format: String =
         db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {

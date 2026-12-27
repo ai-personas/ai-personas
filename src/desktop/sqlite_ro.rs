@@ -126,9 +126,9 @@ impl Drop for ReadTxGuard<'_> {
 }
 
 /// Opens a SQLite database file in hardened read-only mode
-/// (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `busy_timeout = 1500ms`,
+/// (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `busy_timeout = 5000ms`,
 /// `query_only = ON`, `trusted_schema = OFF`, `temp_store = MEMORY`,
-/// `cache_size = -8192`, 64-slot prepared statement cache).
+/// `cache_size = -2048`, `mmap_size = 0`, 64-slot prepared statement cache).
 pub fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
     let init = |conn: Connection| -> rusqlite::Result<Connection> {
         conn.set_prepared_statement_cache_capacity(64);
@@ -137,7 +137,8 @@ pub fn open_readonly_db(path: &Path) -> rusqlite::Result<Connection> {
             "PRAGMA query_only = ON;\n\
              PRAGMA trusted_schema = OFF;\n\
              PRAGMA temp_store = MEMORY;\n\
-             PRAGMA cache_size = -8192;",
+             PRAGMA cache_size = -2048;\n\
+             PRAGMA mmap_size = 0;",
         )?;
         Ok(conn)
     };

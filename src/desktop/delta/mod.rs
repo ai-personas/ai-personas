@@ -11,8 +11,8 @@ use std::sync::Arc;
 /// Inline byte caps for `PreviewPayload` stored inside `Arc<DeltaResult>`.
 /// Larger revisions fall back to `PreviewBytes::Deferred` and are fetched on
 /// demand via `DeltaService::get_or_request_blob_state`.
-pub const PREVIEW_INLINE_AFTER_MAX_BYTES: usize = 1_536 * 1024;
-pub const PREVIEW_INLINE_BEFORE_MAX_BYTES: usize = 1_024 * 1024;
+pub const PREVIEW_INLINE_AFTER_MAX_BYTES: usize = 256 * 1024;
+pub const PREVIEW_INLINE_BEFORE_MAX_BYTES: usize = 128 * 1024;
 
 #[inline]
 pub fn revision_id_for_asset(version_rowid: i64) -> u64 {

@@ -437,6 +437,7 @@ pub fn configure_codex_cancellable(
             max_output_tokens: None,
             endpoint_url: None,
             custom_headers: Default::default(),
+            acp_agent: None,
             mode: p::AccessMode::ChatgptOAuth,
             model: model.into(),
             effort: effort.into(),

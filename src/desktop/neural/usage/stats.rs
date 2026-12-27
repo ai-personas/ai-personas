@@ -548,6 +548,8 @@ pub(super) struct CompactReceipt {
     pub(super) usage: Option<CompactUsage>,
     #[serde(default)]
     pub(super) elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) stream_progress: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -699,6 +701,8 @@ pub(super) struct CallData {
     pub(super) is_abandoned: bool,
     pub(super) http_status: Option<u16>,
     pub(super) is_colab_disconnect: bool,
+    pub(super) is_local_acp_pacing: bool,
+    pub(super) is_local_acp_velocity_pacing: bool,
     pub(super) receipt_problem: Option<String>,
     pub(super) input_evidence: &'static str,
     pub(super) images: Vec<Value>,
@@ -750,6 +754,8 @@ impl CallData {
             "is_abandoned": self.is_abandoned,
             "http_status": self.http_status,
             "is_colab_disconnect": self.is_colab_disconnect,
+            "is_local_acp_pacing": self.is_local_acp_pacing,
+            "is_local_acp_velocity_pacing": self.is_local_acp_velocity_pacing,
             "input_evidence": self.input_evidence,
             "sources": [],
             "images": self.images,

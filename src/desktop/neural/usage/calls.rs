@@ -17,6 +17,8 @@ use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+const MAX_PREFIX_DIRTY_REPAINTS: u8 = 2;
+
 #[derive(Default)]
 pub(super) struct CallFilterCache {
     report_ptr: usize,
@@ -30,6 +32,11 @@ pub(super) struct CallFilterCache {
     heights: Vec<f32>,
     prefix_y: Vec<f32>,
     prefix_dirty: bool,
+    /// `(anchor_w_bucket, rows_len, vis_start, vis_end)` epoch for bounding consecutive
+    /// `prefix_dirty` repaints without latching scroll convergence or slow resize drags.
+    prefix_retry_epoch: Option<(i32, usize, usize, usize)>,
+    prefix_retry_frame: u64,
+    prefix_retry_streak: u8,
 }
 
 fn rebuild_prefix_y(heights: &[f32], prefix_y: &mut Vec<f32>) {
@@ -92,7 +99,16 @@ fn call_state_badge(call: &Value, p: theme::Palette) -> (String, Color32) {
         "provider_failed" | "failed" | "error" | "probe_failed" => {
             let http = call["http_status"].as_u64();
             let is_dc = call["is_colab_disconnect"].as_bool().unwrap_or(false) || http == Some(502);
-            if is_dc {
+            let is_vel_pacing = call["is_local_acp_velocity_pacing"]
+                .as_bool()
+                .unwrap_or(false);
+            let is_pacing = is_vel_pacing
+                || call["is_local_acp_pacing"].as_bool().unwrap_or(false);
+            if is_vel_pacing {
+                ("ToS pacing".to_owned(), p.muted)
+            } else if is_pacing {
+                ("ACP pacing".to_owned(), p.muted)
+            } else if is_dc {
                 ("502 disconnect".to_owned(), p.amber)
             } else if http == Some(429) {
                 ("429 rate limit".to_owned(), theme::CORAL)
@@ -143,6 +159,14 @@ fn paint_call_row_tooltip(ui: &mut Ui, id: &str, call: &Value, chartable: bool) 
     {
         ui.label(format!(
             "{id}\nAbandoned before provider completion (no token usage)\nClick to inspect details"
+        ));
+    } else if call["is_local_acp_velocity_pacing"].as_bool().unwrap_or(false) {
+        ui.label(format!(
+            "{id}\nLocal ToS velocity pacing backoff (rolling request budget reached; not an upstream 429 rate limit)\nClick to inspect details"
+        ));
+    } else if call["is_local_acp_pacing"].as_bool().unwrap_or(false) {
+        ui.label(format!(
+            "{id}\nLocal ACP concurrency pacing backoff (all slots busy; not an upstream 429 rate limit)\nClick to inspect details"
         ));
     } else if call["is_colab_disconnect"].as_bool().unwrap_or(false)
         || call["http_status"].as_u64() == Some(502)
@@ -327,6 +351,9 @@ pub(super) fn call_list(
                 filter_cache.prefix_y.clear();
                 filter_cache.layout_width_bucket = -1;
                 filter_cache.prefix_dirty = false;
+                filter_cache.prefix_retry_epoch = None;
+                filter_cache.prefix_retry_frame = 0;
+                filter_cache.prefix_retry_streak = 0;
             }
 
             let total_matching = filter_cache.indices.len();
@@ -441,9 +468,10 @@ pub(super) fn call_list(
 
             // Ensure per-row height estimates & prefix sums for O(log N) viewport culling.
             let w_bucket = (inner_w / 16.0_f32).round() as i32;
+            let selection_changed = filter_cache.layout_selected != *selected_call;
             if filter_cache.heights.len() != total_matching
                 || filter_cache.layout_width_bucket != w_bucket
-                || filter_cache.layout_selected != *selected_call
+                || selection_changed
             {
                 filter_cache.heights.clear();
                 filter_cache.heights.reserve(total_matching);
@@ -461,6 +489,17 @@ pub(super) fn call_list(
                 filter_cache.layout_width_bucket = w_bucket;
                 filter_cache.layout_selected = selected_call.clone();
                 filter_cache.prefix_dirty = false;
+                let reset_retry = selection_changed
+                    || filter_cache.prefix_retry_epoch.is_some_and(
+                        |(anchor_w, plen, _, _)| {
+                            plen != total_matching || anchor_w.abs_diff(w_bucket) > 1
+                        },
+                    );
+                if reset_retry {
+                    filter_cache.prefix_retry_epoch = None;
+                    filter_cache.prefix_retry_frame = 0;
+                    filter_cache.prefix_retry_streak = 0;
+                }
             } else if filter_cache.prefix_dirty {
                 rebuild_prefix_y(&filter_cache.heights, &mut filter_cache.prefix_y);
                 filter_cache.prefix_dirty = false;
@@ -1003,9 +1042,50 @@ pub(super) fn call_list(
                             *selected_call = Some(tid);
                         }
                         filter_cache.prefix_dirty = true;
+                        filter_cache.prefix_retry_epoch = None;
+                        filter_cache.prefix_retry_frame = 0;
+                        filter_cache.prefix_retry_streak = 0;
                     }
                     if filter_cache.prefix_dirty {
-                        ui.ctx().request_repaint();
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let anchored_epoch = filter_cache.prefix_retry_epoch.filter(
+                            |&(anchor_w, plen, pvs, pve)| {
+                                plen == total_matching
+                                    && pvs == vis_start
+                                    && pve == vis_end
+                                    && anchor_w.abs_diff(w_bucket) <= 1
+                            },
+                        );
+                        let (next_epoch, streak) = match anchored_epoch {
+                            // Allow up to a 2-frame gap so a rebuild frame that toggles the
+                            // scrollbar on the following frame still counts as the same oscillation.
+                            Some(anchor_epoch)
+                                if filter_cache.prefix_retry_streak > 0
+                                    && frame
+                                        <= filter_cache.prefix_retry_frame.saturating_add(2) =>
+                            {
+                                (
+                                    anchor_epoch,
+                                    filter_cache.prefix_retry_streak.saturating_add(1),
+                                )
+                            }
+                            Some(anchor_epoch)
+                                if filter_cache.prefix_retry_streak > MAX_PREFIX_DIRTY_REPAINTS =>
+                            {
+                                (anchor_epoch, filter_cache.prefix_retry_streak)
+                            }
+                            _ => ((w_bucket, total_matching, vis_start, vis_end), 1),
+                        };
+                        filter_cache.prefix_retry_epoch = Some(next_epoch);
+                        filter_cache.prefix_retry_frame = frame;
+                        filter_cache.prefix_retry_streak =
+                            streak.min(MAX_PREFIX_DIRTY_REPAINTS.saturating_add(1));
+                        if streak <= MAX_PREFIX_DIRTY_REPAINTS {
+                            ui.ctx().request_repaint();
+                        } else {
+                            rebuild_prefix_y(&filter_cache.heights, &mut filter_cache.prefix_y);
+                            filter_cache.prefix_dirty = false;
+                        }
                     }
                 }
             }

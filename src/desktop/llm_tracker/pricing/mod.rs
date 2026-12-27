@@ -1138,7 +1138,17 @@ pub fn infer_billing_mode_for_call(
     if lower_prof.contains("colab") || lower_provider.contains("colab") {
         return BillingMode::ColabCompute;
     }
-    if lower_prof.contains("chatgpt") || lower_prof.contains("siwc") || lower_prof.contains("oauth") {
+    if lower_prof.contains("chatgpt")
+        || lower_prof.contains("siwc")
+        || lower_prof.contains("oauth")
+        || lower_prof == "acp_stdio_v1"
+        || lower_prof.starts_with("acp_")
+        || lower_prof.contains("acp_stdio")
+        || lower_provider.contains("acp cli")
+        || lower_provider.starts_with("acp ·")
+        || lower_provider.starts_with("acp ")
+        || lower_model.starts_with("acp/")
+    {
         return BillingMode::SubscriptionOAuth;
     }
     if lower_prof.contains("local")
@@ -1264,6 +1274,28 @@ pub fn resolve_market_rate(
         };
     }
 
+    // Strip leading `acp/<agent>:` prefix BEFORE any `:` suffix splitting so
+    // `acp/antigravity:gemini-4-neon-high` or `acp/opencode:openai/gpt-5` resolves
+    // the underlying model rather than truncating at the `acp/<agent>:` delimiter.
+    let clean_unwrapped = if clean.len() > 4 && clean.as_bytes()[..4].eq_ignore_ascii_case(b"acp/") {
+        clean[4..]
+            .split_once(':')
+            .map(|(_, rest)| rest.trim())
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(clean)
+    } else {
+        clean
+    };
+    if clean_unwrapped != clean {
+        if let Some(custom) = config.custom_model_rates.get(clean_unwrapped) {
+            return ResolvedRate {
+                rate: custom.clone(),
+                source: RateSource::UserCustom,
+                matched_id: clean_unwrapped.to_owned(),
+            };
+        }
+    }
+
     let lookup_paid = |id: &str, source: RateSource| -> Option<ResolvedRate> {
         let price = catalog.models.get(id)?;
         if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
@@ -1281,24 +1313,37 @@ pub fn resolve_market_rate(
     if let Some(res) = lookup_paid(clean, RateSource::LiveCatalog) {
         return res;
     }
+    if clean_unwrapped != clean {
+        if let Some(res) = lookup_paid(clean_unwrapped, RateSource::LiveCatalog) {
+            return res;
+        }
+    }
 
     // 2. Strip routing/quant suffix (`:free`, `:exacto`, `:Q4_K_M`, `:MXFP4`, etc.)
     //    and build normalized candidates (including Hugging Face / GGUF normalization).
     //    Handle `hf:<org>/<repo>:<quant>` syntax without truncating at the leading `hf:`.
-    let clean_norm: std::borrow::Cow<'_, str> = if clean.len() > 3
-        && clean.as_bytes()[..3].eq_ignore_ascii_case(b"hf:")
+    let clean_norm: std::borrow::Cow<'_, str> = if clean_unwrapped.len() > 3
+        && clean_unwrapped.as_bytes()[..3].eq_ignore_ascii_case(b"hf:")
     {
-        std::borrow::Cow::Owned(format!("hf/{}", clean[3..].trim_start_matches('/')))
+        std::borrow::Cow::Owned(format!(
+            "hf/{}",
+            clean_unwrapped[3..].trim_start_matches('/')
+        ))
     } else {
-        std::borrow::Cow::Borrowed(clean)
+        std::borrow::Cow::Borrowed(clean_unwrapped)
     };
     let base_slug = clean_norm
         .split(':')
         .next()
         .unwrap_or(clean_norm.as_ref())
         .trim();
-    let is_free_variant = clean.to_ascii_lowercase().ends_with(":free")
-        || catalog.models.get(clean).is_some_and(|p| p.is_free);
+    let is_free_variant = clean_unwrapped.to_ascii_lowercase().ends_with(":free")
+        || catalog.models.get(clean).is_some_and(|p| p.is_free)
+        || (clean_unwrapped != clean
+            && catalog
+                .models
+                .get(clean_unwrapped)
+                .is_some_and(|p| p.is_free));
     let catalog_src = if is_free_variant {
         RateSource::LiveCatalogPaidCounterpart
     } else {

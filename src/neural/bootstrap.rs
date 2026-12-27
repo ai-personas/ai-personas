@@ -61,6 +61,10 @@ pub enum SustainingBrainSource {
         label: String,
         env_key: Option<String>,
     },
+    AcpStdioHarness {
+        agent_id: String,
+        label: String,
+    },
     DegradedNoWire {
         reason: String,
     },
@@ -292,11 +296,72 @@ impl PersonaBootstrapFsm {
             });
 
         let env_api_key = detect_direct_wire_env_key();
+        let workspace_root = self.config.workspace_root.clone();
+        let isolated_fabric_db = self.config.isolated_fabric_db.clone();
+        let pools_for_filter = self.pools.clone();
+        let (confidential_workspace, acp_harness, eligible_pools) =
+            tokio::task::spawn_blocking(move || {
+                let confidential = crate::neural::store::open_inspection(&workspace_root)
+                    .ok()
+                    .and_then(|db| {
+                        crate::neural::store::head(&db, "config", "runtime")
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|rec| {
+                        rec.body
+                            .get("confidential_workspace")
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    .unwrap_or(false);
+                let registry = match isolated_fabric_db {
+                    Some(ref path) => FabricRegistry::open(path).ok(),
+                    None => FabricRegistry::open_default().ok(),
+                };
+                let strict_zero_retention = registry
+                    .as_ref()
+                    .and_then(|reg| reg.get_routing_strategy().ok())
+                    .unwrap_or_default()
+                    == crate::fabric::RoutingStrategy::StrictZeroRetention;
+                let effective_confidential = confidential || strict_zero_retention;
+                let acp = if effective_confidential {
+                    None
+                } else {
+                    let installed = crate::provider::acp::list_installed_acp_brain_agents();
+                    let enabled: Vec<_> = installed
+                        .into_iter()
+                        .filter(|desc| {
+                            !registry
+                                .as_ref()
+                                .is_some_and(|reg| reg.is_surface_explicitly_disabled(&desc.id))
+                        })
+                        .collect();
+                    crate::provider::acp::resolve_acp_brain_agent_from(&enabled, None).map(|desc| {
+                        SustainingBrainSource::AcpStdioHarness {
+                            agent_id: desc.id,
+                            label: desc.display_name,
+                        }
+                    })
+                };
+                let eligible_pools: Vec<EnrolledPool> = pools_for_filter
+                    .into_iter()
+                    .filter(|p| {
+                        !registry
+                            .as_ref()
+                            .is_some_and(|reg| reg.is_surface_explicitly_disabled(&p.surface))
+                    })
+                    .collect();
+                (effective_confidential, acp, eligible_pools)
+            })
+            .await
+            .unwrap_or_else(|_| (false, None, self.pools.clone()));
         let brain = resolve_sustaining_brain_priority(
             colab_ready,
             local_ready,
-            &self.pools,
+            &eligible_pools,
             env_api_key.as_deref(),
+            acp_harness,
+            confidential_workspace,
         );
 
         let now_unix = u64::try_from(crate::neural::now()).unwrap_or(0);
@@ -399,11 +464,29 @@ impl PersonaBootstrapFsm {
     }
 }
 
+fn is_pool_self_hosted_private(pool: &EnrolledPool) -> bool {
+    let surface_tier = crate::fabric::PoolSurfaceKind::from_slug(&pool.surface)
+        .map(crate::fabric::PoolSurfaceKind::privacy_tier);
+    let plan_tier = pool
+        .plan_slug
+        .as_deref()
+        .and_then(|s| s.parse::<crate::fabric::PrivacyTier>().ok());
+    let effective = match (surface_tier, plan_tier) {
+        (Some(s), Some(p)) => Some(s.min(p)),
+        (Some(s), None) => Some(s),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    effective == Some(crate::fabric::PrivacyTier::SelfHostedPrivate)
+}
+
 fn resolve_sustaining_brain_priority(
     colab: Option<SustainingBrainSource>,
     local: Option<SustainingBrainSource>,
     pools: &[EnrolledPool],
     env_api_key: Option<&str>,
+    acp_harness: Option<SustainingBrainSource>,
+    confidential_workspace: bool,
 ) -> SustainingBrainSource {
     if let Some(c) = colab {
         return c;
@@ -415,22 +498,32 @@ fn resolve_sustaining_brain_priority(
         p.enabled
             && p.role == ConstitutionalRole::DirectWire
             && !matches!(p.surface.as_str(), "colab_cu" | "local")
+            && (!confidential_workspace || is_pool_self_hosted_private(p))
     }) {
         return SustainingBrainSource::RemoteOrApiDirectWire {
             pool_id: Some(pool.pool_id.clone()),
             label: pool.label.clone(),
-            env_key: env_api_key.map(str::to_owned),
+            env_key: if confidential_workspace {
+                None
+            } else {
+                env_api_key.map(str::to_owned)
+            },
         };
     }
-    if let Some(key_name) = env_api_key {
-        return SustainingBrainSource::RemoteOrApiDirectWire {
-            pool_id: None,
-            label: format!("env:{key_name}"),
-            env_key: Some(key_name.to_owned()),
-        };
+    if !confidential_workspace {
+        if let Some(key_name) = env_api_key {
+            return SustainingBrainSource::RemoteOrApiDirectWire {
+                pool_id: None,
+                label: format!("env:{key_name}"),
+                env_key: Some(key_name.to_owned()),
+            };
+        }
+        if let Some(acp) = acp_harness {
+            return acp;
+        }
     }
     SustainingBrainSource::DegradedNoWire {
-        reason: "no reachable Colab (:18081), Local LLM (:18080), enrolled DirectWire, or API key".to_owned(),
+        reason: "no reachable Colab (:18081), Local LLM (:18080), enrolled DirectWire, API key, or installed StdioAcp harness".to_owned(),
     }
 }
 
@@ -549,4 +642,118 @@ pub fn resolve_ready_persona_wires(
         }
     }
     resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustaining_brain_falls_back_to_acp_stdio_harness_unless_confidential() {
+        let acp = SustainingBrainSource::AcpStdioHarness {
+            agent_id: "opencode".to_owned(),
+            label: "OpenCode ACP".to_owned(),
+        };
+        let picked = resolve_sustaining_brain_priority(
+            None,
+            None,
+            &[],
+            None,
+            Some(acp.clone()),
+            false,
+        );
+        assert_eq!(picked, acp);
+
+        let confidential = resolve_sustaining_brain_priority(
+            None,
+            None,
+            &[],
+            None,
+            Some(acp),
+            true,
+        );
+        assert!(matches!(
+            confidential,
+            SustainingBrainSource::DegradedNoWire { .. }
+        ));
+    }
+
+    #[test]
+    fn confidential_sustaining_brain_filters_cloud_pools_and_cloud_env_keys() {
+        let cloud_pool = EnrolledPool {
+            pool_id: QuotaPoolId::new("openai", "platform_api", "acct1"),
+            vendor: "openai".to_owned(),
+            surface: "platform_api".to_owned(),
+            role: ConstitutionalRole::DirectWire,
+            label: "OpenAI API".to_owned(),
+            account_hint: "acct1".to_owned(),
+            endpoint: None,
+            default_model: Some("gpt-5.4".to_owned()),
+            plan_slug: Some("paid_api_zero_retention".to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 1,
+        };
+        let consumer_remote = EnrolledPool {
+            pool_id: QuotaPoolId::new("compute", "remote", "gpu_consumer"),
+            vendor: "compute".to_owned(),
+            surface: "remote".to_owned(),
+            role: ConstitutionalRole::DirectWire,
+            label: "Consumer Remote".to_owned(),
+            account_hint: "gpu_consumer".to_owned(),
+            endpoint: Some("https://192.0.2.10:8443/v1".to_owned()),
+            default_model: None,
+            plan_slug: Some("consumer_plan".to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 1,
+        };
+        let private_remote = EnrolledPool {
+            pool_id: QuotaPoolId::new("compute", "remote", "gpu_private"),
+            vendor: "compute".to_owned(),
+            surface: "remote".to_owned(),
+            role: ConstitutionalRole::DirectWire,
+            label: "Private Remote GPU".to_owned(),
+            account_hint: "gpu_private".to_owned(),
+            endpoint: Some("https://192.0.2.11:8443/v1".to_owned()),
+            default_model: None,
+            plan_slug: Some("self_hosted_private".to_owned()),
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 1,
+        };
+
+        let degraded = resolve_sustaining_brain_priority(
+            None,
+            None,
+            &[cloud_pool.clone(), consumer_remote.clone()],
+            Some("OPENAI_API_KEY"),
+            None,
+            true,
+        );
+        assert!(matches!(
+            degraded,
+            SustainingBrainSource::DegradedNoWire { .. }
+        ));
+
+        let selected_private = resolve_sustaining_brain_priority(
+            None,
+            None,
+            &[cloud_pool, consumer_remote, private_remote.clone()],
+            Some("OPENAI_API_KEY"),
+            None,
+            true,
+        );
+        assert_eq!(
+            selected_private,
+            SustainingBrainSource::RemoteOrApiDirectWire {
+                pool_id: Some(private_remote.pool_id),
+                label: "Private Remote GPU".to_owned(),
+                env_key: None,
+            }
+        );
+    }
 }

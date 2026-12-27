@@ -3823,13 +3823,58 @@ fn slim_hairline_strip(
         design::divider_h(ui);
     });
 
-    let changed = (measured_left_w - prev_left_w).abs() > 2.0_f32
-        || (measured_right_w - prev_right_w).abs() > 2.0_f32;
-    if changed {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(strip_id, (measured_left_w, measured_right_w)));
-        if safe.top_right_inset > 0.0_f32 {
-            ui.ctx().request_repaint();
+    let conv_id = strip_id.with("layout-conv-streak");
+    let changed = measured_left_w.is_finite()
+        && measured_right_w.is_finite()
+        && ((measured_left_w - prev_left_w).abs() > 2.0_f32
+            || (measured_right_w - prev_right_w).abs() > 2.0_f32);
+    if safe.top_right_inset > 0.0_f32 {
+        if changed {
+            // Bound layout-convergence repaints to at most 2 consecutive frames per
+            // width/inset epoch so `Sides::shrink_left` vs `split_right_row` can never
+            // oscillate into an infinite repaint loop while the Find HUD is open.
+            let epoch = (
+                (avail_w / 16.0_f32).round() as i32,
+                safe.top_right_inset.round() as i32,
+            );
+            let frame = ui.ctx().cumulative_frame_nr();
+            let (prev_epoch, prev_frame, prev_streak) = ui
+                .ctx()
+                .data(|d| d.get_temp::<((i32, i32), u64, u8)>(conv_id))
+                .unwrap_or(((i32::MIN, i32::MIN), 0, 0));
+            let streak = if prev_epoch != epoch {
+                1
+            } else if prev_streak > 2 {
+                prev_streak
+            } else if prev_streak > 0 && frame <= prev_frame.saturating_add(1) {
+                prev_streak.saturating_add(1)
+            } else {
+                1
+            };
+            if streak <= 2 {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(strip_id, (measured_left_w, measured_right_w));
+                    d.insert_temp(conv_id, (epoch, frame, streak));
+                });
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(conv_id, (epoch, frame, streak.min(3))));
+            }
+        }
+    } else {
+        let has_conv = ui
+            .ctx()
+            .data(|d| d.get_temp::<((i32, i32), u64, u8)>(conv_id).is_some());
+        if changed || has_conv {
+            ui.ctx().data_mut(|d| {
+                if changed {
+                    d.insert_temp(strip_id, (measured_left_w, measured_right_w));
+                }
+                if has_conv {
+                    d.remove_temp::<((i32, i32), u64, u8)>(conv_id);
+                }
+            });
         }
     }
 }

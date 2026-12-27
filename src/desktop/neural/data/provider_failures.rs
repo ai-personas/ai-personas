@@ -59,6 +59,24 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         .and_then(crate::desktop::providers::transport_label)
         .unwrap_or("Model provider");
     let http_status = receipt["http_status"].as_u64();
+    let http_status_u16 = http_status.and_then(|s| u16::try_from(s).ok());
+    let stream_progress = receipt.get("stream_progress").filter(|v| !v.is_null());
+    let is_local_acp_pacing =
+        ai_personas::provider::acp::is_local_acp_concurrency_pacing_backoff(
+            http_status_u16,
+            stream_progress,
+        );
+    let is_local_acp_velocity_pacing = is_local_acp_pacing
+        && crate::desktop::llm_tracker::store::stream_progress_has_velocity_pacing(
+            stream_progress,
+        );
+    let local_acp_pacing_kind = if is_local_acp_velocity_pacing {
+        Some("velocity_cap")
+    } else if is_local_acp_pacing {
+        Some("concurrency")
+    } else {
+        None
+    };
     let http_msg = http["message"]
         .as_str()
         .map(str::trim)
@@ -71,26 +89,29 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
     let stream_err_lower = stream_err_msg
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let daily_free_quota = http_status == Some(429)
+    let daily_free_quota = !is_local_acp_pacing
+        && http_status == Some(429)
         && (lower_msg.contains("free-models-per-day")
             || lower_msg.contains("daily limit")
             || lower_msg.contains("per-day"));
-    let credits_quota = http_status == Some(402)
-        || (http_status.is_some_and(|s| s >= 400)
-            && (lower_msg.contains("insufficient credits")
-                || lower_msg.contains("more credits")
-                || lower_msg.contains("insufficient_quota")
-                || lower_msg.contains("quota exceeded")));
-    let rate_limited = http_status == Some(429) && !daily_free_quota;
-    let quota = daily_free_quota
-        || credits_quota
-        || (http_status.is_some_and(|s| s >= 400)
-            && http["body_complete"] == true && http["json_observed"] == true
-            && (http["error_type"] == "insufficient_quota" || http["error_code"] == "insufficient_quota"))
-        || (stream["stage"] == "event"
-            && matches!(stream["event_type"].as_str(), Some("error" | "response.error" | "response.failed"))
-            && (stream_label(stream, "remote_error_type", "insufficient_quota")
-                || stream_label(stream, "remote_error_code", "insufficient_quota")));
+    let credits_quota = !is_local_acp_pacing
+        && (http_status == Some(402)
+            || (http_status.is_some_and(|s| s >= 400)
+                && (lower_msg.contains("insufficient credits")
+                    || lower_msg.contains("more credits")
+                    || lower_msg.contains("insufficient_quota")
+                    || lower_msg.contains("quota exceeded"))));
+    let rate_limited = !is_local_acp_pacing && http_status == Some(429) && !daily_free_quota;
+    let quota = !is_local_acp_pacing
+        && (daily_free_quota
+            || credits_quota
+            || (http_status.is_some_and(|s| s >= 400)
+                && http["body_complete"] == true && http["json_observed"] == true
+                && (http["error_type"] == "insufficient_quota" || http["error_code"] == "insufficient_quota"))
+            || (stream["stage"] == "event"
+                && matches!(stream["event_type"].as_str(), Some("error" | "response.error" | "response.failed"))
+                && (stream_label(stream, "remote_error_type", "insufficient_quota")
+                    || stream_label(stream, "remote_error_code", "insufficient_quota"))));
     let is_local_stream_error = stream["stage"] == "event"
         && matches!(
             stream["event_type"].as_str(),
@@ -133,7 +154,28 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
                 .flatten()
                 .any(|c| c["io_kind"].as_str() == Some(kind))
     };
-    let summary = if daily_free_quota {
+    let velocity_retry_secs = stream_progress
+        .and_then(|p| p["retry_after_seconds"].as_u64())
+        .or_else(|| {
+            receipt["rate_limit"]["retry_after"]
+                .as_str()
+                .and_then(|s| s.trim().trim_end_matches('s').parse::<u64>().ok())
+        })
+        .filter(|&s| s > 0);
+    let summary = if is_local_acp_velocity_pacing {
+        Some(match velocity_retry_secs {
+            Some(secs) => format!(
+                "{connection}: local ToS velocity pacing backoff (retrying after {secs}s)"
+            ),
+            None => format!(
+                "{connection}: local ToS velocity pacing backoff (retrying shortly)"
+            ),
+        })
+    } else if is_local_acp_pacing {
+        Some(format!(
+            "{connection}: local concurrency pacing backoff (all slots busy; retrying shortly)"
+        ))
+    } else if daily_free_quota {
         Some(format!(
             "{connection}: daily free-model quota reached (HTTP 429)"
         ))
@@ -335,9 +377,24 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         "http_status": http_status,
         "quota": quota,
         "rate_limited": rate_limited,
+        "local_acp_pacing": is_local_acp_pacing,
+        "local_acp_pacing_kind": local_acp_pacing_kind,
         "quota_kind": quota_kind,
-        "message": http_msg.or(stream_err_msg),
-        "rate_limit": receipt.get("rate_limit").cloned().unwrap_or(Value::Null),
+        "message": http_msg.or(stream_err_msg).or_else(|| {
+            is_local_acp_pacing
+                .then(|| {
+                    stream_progress
+                        .and_then(|p| p["error"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        }),
+        "rate_limit": if is_local_acp_pacing {
+            Value::Null
+        } else {
+            receipt.get("rate_limit").cloned().unwrap_or(Value::Null)
+        },
         "summary": summary,
     }))
 }
@@ -374,9 +431,215 @@ pub(super) fn for_holds(db: &Connection, status: &mut Value) -> neural::Result<(
             latest.query_row([actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         if let Some((call, state, Some(digest))) = row {
             if state == "provider_failed" {
-                control["last_failed_call"] = failed_attempt(db, &call, &digest)?;
+                let failed = failed_attempt(db, &call, &digest)?;
+                if failed["local_acp_pacing"] != true {
+                    control["last_failed_call"] = failed;
+                }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_failure_db(call_id: &str, receipt: Value) -> (Connection, String) {
+        let db = Connection::open_in_memory().expect("open in-memory db");
+        db.execute_batch(
+            "CREATE TABLE objects (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+             CREATE TABLE invocations (
+                 id TEXT PRIMARY KEY,
+                 work TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 created INTEGER NOT NULL,
+                 updated INTEGER NOT NULL,
+                 receipt TEXT
+             );",
+        )
+        .expect("create tables");
+        let bytes = serde_json::to_vec(&receipt).expect("serialize receipt");
+        let digest = ai_personas::store::sha256_bytes(&bytes);
+        db.execute(
+            "INSERT INTO objects (digest, bytes) VALUES (?1, ?2)",
+            rusqlite::params![digest, bytes],
+        )
+        .expect("insert object");
+        db.execute(
+            "INSERT INTO invocations (id, work, actor, state, created, updated, receipt)
+             VALUES (?1, 'work-1', 'ada', 'provider_failed', 1700000000, 1700000010, ?2)",
+            rusqlite::params![call_id, digest],
+        )
+        .expect("insert invocation");
+        (db, digest)
+    }
+
+    #[test]
+    fn local_acp_pacing_429_is_not_classified_as_quota_or_rate_limit_failure() {
+        let (db, digest) = seed_failure_db(
+            "call-pacing",
+            json!({
+                "audit": {
+                    "invocation_id": "call-pacing",
+                    "transport_profile": "acp_stdio_v1"
+                },
+                "response_completed": false,
+                "http_status": 429,
+                "stream_progress": {
+                    "wire": "acp_stdio",
+                    "error": "ACP surface `antigravity` concurrency full (2/2)",
+                    "attempts": [
+                        {
+                            "agent": "antigravity",
+                            "status": "concurrency_full",
+                            "outcome": "concurrency_full"
+                        },
+                        {
+                            "agent": "opencode",
+                            "status": "skipped_degraded_overflow",
+                            "outcome": "skipped_degraded_overflow"
+                        }
+                    ]
+                }
+            }),
+        );
+
+        let classified = failed_attempt(&db, "call-pacing", &digest).expect("classify pacing");
+        assert_eq!(classified["local_acp_pacing"], true);
+        assert_eq!(classified["local_acp_pacing_kind"], "concurrency");
+        assert_eq!(classified["quota"], false);
+        assert_eq!(classified["rate_limited"], false);
+        assert!(classified["quota_kind"].is_null());
+        let summary = classified["summary"].as_str().unwrap_or("");
+        assert!(!summary.to_ascii_lowercase().contains("rate limited"));
+        assert!(!summary.contains("429"));
+
+        let mut status = json!({
+            "controls": [{
+                "scope": "persona:ada",
+                "state": "paused",
+                "origin": { "kind": "runtime" }
+            }]
+        });
+        for_holds(&db, &mut status).expect("for_holds");
+        assert!(status["controls"][0]["last_failed_call"].is_null());
+    }
+
+    #[test]
+    fn local_acp_velocity_pacing_429_emits_velocity_summary_and_kind() {
+        let (db, digest) = seed_failure_db(
+            "call-vel-pacing",
+            json!({
+                "audit": {
+                    "invocation_id": "call-vel-pacing",
+                    "transport_profile": "acp_stdio_v1"
+                },
+                "response_completed": false,
+                "http_status": 429,
+                "stream_progress": {
+                    "wire": "acp_stdio",
+                    "retry_after_seconds": 120,
+                    "error": "All installed ACP harnesses are cooling down or at velocity capacity; retrying after 120s.",
+                    "excluded": [
+                        {
+                            "agent": "antigravity",
+                            "reason": "velocity_capped",
+                            "retry_after_unix": 1700000120
+                        }
+                    ]
+                }
+            }),
+        );
+
+        let classified =
+            failed_attempt(&db, "call-vel-pacing", &digest).expect("classify velocity pacing");
+        assert_eq!(classified["local_acp_pacing"], true);
+        assert_eq!(classified["local_acp_pacing_kind"], "velocity_cap");
+        assert_eq!(classified["quota"], false);
+        assert_eq!(classified["rate_limited"], false);
+        assert!(classified["quota_kind"].is_null());
+        let summary = classified["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("local ToS velocity pacing backoff (retrying after 120s)"),
+            "unexpected summary: {summary}"
+        );
+        assert!(!summary.to_ascii_lowercase().contains("all slots busy"));
+
+        let mut status = json!({
+            "controls": [{
+                "scope": "persona:ada",
+                "state": "paused",
+                "origin": { "kind": "runtime" }
+            }]
+        });
+        for_holds(&db, &mut status).expect("for_holds");
+        assert!(status["controls"][0]["last_failed_call"].is_null());
+
+        let (db_lease, digest_lease) = seed_failure_db(
+            "call-vel-lease",
+            json!({
+                "audit": {
+                    "invocation_id": "call-vel-lease",
+                    "transport_profile": "acp_stdio_v1"
+                },
+                "response_completed": false,
+                "http_status": 429,
+                "rate_limit": { "retry_after": "45s" },
+                "stream_progress": {
+                    "wire": "acp_stdio",
+                    "error": "surface 'antigravity' velocity budget exhausted",
+                    "attempts": [
+                        {
+                            "agent": "antigravity",
+                            "status": "lease_denied",
+                            "outcome": "lease_denied",
+                            "detail": "surface 'antigravity' velocity budget exhausted (10/10h)"
+                        }
+                    ]
+                }
+            }),
+        );
+        let classified_lease =
+            failed_attempt(&db_lease, "call-vel-lease", &digest_lease).expect("classify lease vel");
+        assert_eq!(classified_lease["local_acp_pacing"], true);
+        assert_eq!(classified_lease["local_acp_pacing_kind"], "velocity_cap");
+        let summary_lease = classified_lease["summary"].as_str().unwrap_or("");
+        assert!(summary_lease.contains("local ToS velocity pacing backoff (retrying after 45s)"));
+        assert!(!summary_lease.to_ascii_lowercase().contains("all slots busy"));
+    }
+
+    #[test]
+    fn genuine_acp_429_remains_classified_as_rate_limited() {
+        let (db, digest) = seed_failure_db(
+            "call-real-429",
+            json!({
+                "audit": {
+                    "invocation_id": "call-real-429",
+                    "transport_profile": "acp_stdio_v1"
+                },
+                "response_completed": false,
+                "http_status": 429,
+                "stream_progress": {
+                    "wire": "acp_stdio",
+                    "error": "upstream HTTP 429 rate limited",
+                    "attempts": [
+                        {
+                            "agent": "gemini_cli",
+                            "status": "rate_limited",
+                            "outcome": "rate_limited",
+                            "http_status": 429
+                        }
+                    ]
+                }
+            }),
+        );
+
+        let classified = failed_attempt(&db, "call-real-429", &digest).expect("classify 429");
+        assert_eq!(classified["local_acp_pacing"], false);
+        assert!(classified["local_acp_pacing_kind"].is_null());
+        assert_eq!(classified["rate_limited"], true);
+        assert_eq!(classified["quota_kind"], "rate_limit");
+    }
 }

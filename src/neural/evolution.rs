@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_FORGE_PRS_PER_DAY: usize = 3;
 pub const MAX_FAILED_RETRIES_PER_FINGERPRINT_24H: usize = 1;
@@ -171,11 +172,10 @@ pub struct ForgeVerifyReport {
     pub active_invocations: i64,
 }
 
-/// Deterministic `ai-personas forge-verify --shadow-db <path>` verification gate.
-pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport, String> {
-    let db = Connection::open_with_flags(shadow_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+fn open_readonly_sqlite(path: &Path) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .or_else(|_| {
-            let encoded = shadow_db_path
+            let encoded = path
                 .to_string_lossy()
                 .replace('%', "%25")
                 .replace('?', "%3F")
@@ -186,8 +186,14 @@ pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )
         })
-        .map_err(|e| format!("failed to open shadow db {}: {e}", shadow_db_path.display()))?;
+        .map_err(|e| format!("failed to open shadow db {}: {e}", path.display()))?;
     let _ = db.busy_timeout(std::time::Duration::from_secs(5));
+    Ok(db)
+}
+
+/// Deterministic `ai-personas forge-verify --shadow-db <path>` verification gate.
+pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport, String> {
+    let db = open_readonly_sqlite(shadow_db_path)?;
     let quick_check: String = db
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(|e| format!("PRAGMA quick_check failed: {e}"))?;
@@ -374,19 +380,116 @@ fn move_file_atomic_cross_fs(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// Atomically swap `current_bin` -> `<current_bin>.prev` and move `new_bin` -> `current_bin`.
+static SWAP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bin");
+    let seq = SWAP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{base}.{tag}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn copy_file_with_perms_and_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(src)?;
+    let mut to = std::fs::File::create(dst)?;
+    std::io::copy(&mut from, &mut to)?;
+    let perms = from.metadata()?.permissions();
+    let _ = to.set_permissions(perms);
+    to.sync_all()?;
+    Ok(())
+}
+
+/// Stage `new_bin` to a sibling temp file in `current_bin`'s directory first, then archive
+/// `current_bin` -> `<current_bin>.prev`, and atomically rename the staged binary into
+/// `current_bin` so staging failures never clobber `.prev` and Unix never sees a missing-binary
+/// crash window.
 pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf, String> {
+    if !new_bin.is_file() {
+        return Err(format!(
+            "new binary {} does not exist or is not a regular file",
+            new_bin.display()
+        ));
+    }
     let prev_bin = prev_binary_path(current_bin);
-    if current_bin.exists() {
-        move_file_atomic_cross_fs(current_bin, &prev_bin)
-            .map_err(|e| format!("failed to archive previous binary: {e}"))?;
+
+    // Step 1: Stage `new_bin` into a sibling temp file in `current_bin`'s directory BEFORE
+    // touching `<current_bin>.prev`, so an ENOSPC or read error never clobbers a known-good backup.
+    let staged = unique_sibling_temp_path(current_bin, "stage");
+    if let Err(e) = copy_file_with_perms_and_sync(new_bin, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("failed to stage new binary: {e}"));
     }
-    if let Err(e) = move_file_atomic_cross_fs(new_bin, current_bin) {
-        if prev_bin.exists() {
-            let _ = move_file_atomic_cross_fs(&prev_bin, current_bin);
+
+    // Step 2 & 3: Archive `current_bin` -> `<current_bin>.prev` and install `staged` -> `current_bin`.
+    #[cfg(not(windows))]
+    {
+        if current_bin.exists() {
+            let prev_tmp = unique_sibling_temp_path(current_bin, "prev");
+            let archive_res = (|| -> std::io::Result<()> {
+                if std::fs::hard_link(current_bin, &prev_tmp).is_err() {
+                    copy_file_with_perms_and_sync(current_bin, &prev_tmp)?;
+                }
+                std::fs::rename(&prev_tmp, &prev_bin)?;
+                Ok(())
+            })();
+            if let Err(e) = archive_res {
+                let _ = std::fs::remove_file(&prev_tmp);
+                let _ = std::fs::remove_file(&staged);
+                return Err(format!("failed to archive previous binary: {e}"));
+            }
         }
-        return Err(format!("failed to install new binary: {e}"));
+        if let Err(e) = std::fs::rename(&staged, current_bin) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("failed to install new binary: {e}"));
+        }
     }
+
+    #[cfg(windows)]
+    {
+        let mut moved_current_to_prev = false;
+        if current_bin.exists() {
+            // On Windows, a running executable cannot be unlinked (`remove_file` fails with
+            // access denied), so rename `current_bin` aside to `.prev` before installing `staged`.
+            let move_res = std::fs::rename(current_bin, &prev_bin).or_else(|first_err| {
+                if prev_bin.exists() {
+                    let _ = std::fs::remove_file(&prev_bin);
+                    std::fs::rename(current_bin, &prev_bin)
+                } else {
+                    Err(first_err)
+                }
+            });
+            if let Err(e) = move_res {
+                let _ = std::fs::remove_file(&staged);
+                return Err(format!("failed to archive previous binary: {e}"));
+            }
+            moved_current_to_prev = true;
+        }
+        if let Err(e) = std::fs::rename(&staged, current_bin) {
+            if moved_current_to_prev {
+                let _ = std::fs::rename(&prev_bin, current_bin);
+            }
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("failed to install new binary: {e}"));
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = current_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+
+    let canon_new = std::fs::canonicalize(new_bin).unwrap_or_else(|_| new_bin.to_path_buf());
+    let canon_cur =
+        std::fs::canonicalize(current_bin).unwrap_or_else(|_| current_bin.to_path_buf());
+    if canon_new != canon_cur {
+        let _ = std::fs::remove_file(new_bin);
+    }
+
     Ok(prev_bin)
 }
 
@@ -414,14 +517,22 @@ pub struct CanaryVerifyReport {
     pub require_awake: bool,
 }
 
-fn verify_numerical_appraisal_continuity() -> Result<(String, usize, usize, String), String> {
-    use crate::persona_model::{Appraisal, FeatureContract, FeatureValue, ModelPackage, Parameter, Tensor};
+fn verify_numerical_appraisal_continuity(
+    shadow_db_path: &Path,
+) -> Result<(String, usize, usize, String), String> {
+    use crate::persona_model::{
+        Appraisal, FeatureContract, FeatureValue, ModelPackage, Parameter, Tensor,
+    };
+    use rusqlite::OptionalExtension as _;
+
     let contract = FeatureContract::standard();
     contract.validate()?;
     let inputs = contract.inputs.len();
     let outputs = contract.outputs.len();
     if inputs != 18 || outputs != 12 {
-        return Err(format!("expected 18->12 FeatureContract, got {inputs}->{outputs}"));
+        return Err(format!(
+            "expected 18->12 FeatureContract, got {inputs}->{outputs}"
+        ));
     }
     let contract_digest = contract.digest()?;
     let model = ModelPackage {
@@ -450,17 +561,213 @@ fn verify_numerical_appraisal_continuity() -> Result<(String, usize, usize, Stri
             },
         );
     }
-    let eval = model.evaluate(
-        &contract,
-        &Appraisal {
-            features,
-            reconsideration: None,
-        },
-    )?;
+    let appraisal = Appraisal {
+        features,
+        reconsideration: None,
+    };
+    let eval = model.evaluate(&contract, &appraisal)?;
     if eval.outputs.len() != outputs {
         return Err("canary evaluation output dimension mismatch".to_owned());
     }
+    for (axis_id, out) in &eval.outputs {
+        if !out.value.is_finite()
+            || !out.bias.is_finite()
+            || !out.direct.is_finite()
+            || !out.interaction.is_finite()
+        {
+            return Err(format!(
+                "canary sentinel produced non-finite output on axis '{axis_id}'"
+            ));
+        }
+    }
     let numerical_digest = model.numerical_digest(&contract)?;
+
+    // Inspect the shadow DB: enforce referential integrity and verify every active
+    // persona's ModelPackage digest, numerical_digest, and finite 12-axis forward pass.
+    let db = open_readonly_sqlite(shadow_db_path)?;
+    {
+        let mut fk_stmt = db
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|e| format!("PRAGMA foreign_key_check prepare failed: {e}"))?;
+        let violations: Vec<(String, i64, String, i64)> = fk_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                ))
+            })
+            .map_err(|e| format!("PRAGMA foreign_key_check query failed: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("PRAGMA foreign_key_check row failed: {e}"))?;
+        if !violations.is_empty() {
+            let preview: Vec<String> = violations
+                .iter()
+                .take(5)
+                .map(|(tbl, rowid, parent, fkid)| {
+                    format!("{tbl}[rowid={rowid}] -> {parent} (fkid={fkid})")
+                })
+                .collect();
+            return Err(format!(
+                "shadow db PRAGMA foreign_key_check failed ({} violation(s)): {}",
+                violations.len(),
+                preview.join(", ")
+            ));
+        }
+    }
+
+    let persona_rows: Vec<(String, Vec<u8>)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT h.id, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind = 'persona'
+                 ORDER BY h.id ASC",
+            )
+            .map_err(|e| format!("failed to query persona heads in shadow db: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .map_err(|e| format!("failed to iterate persona heads in shadow db: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("failed to read persona head row in shadow db: {e}"))?;
+        rows
+    };
+
+    for (persona_id, persona_bytes) in persona_rows {
+        let body: serde_json::Value = serde_json::from_slice(&persona_bytes).map_err(|e| {
+            format!("canary continuity failed: corrupt persona head '{persona_id}': {e}")
+        })?;
+        if body.get("lifecycle").and_then(serde_json::Value::as_str) == Some("retired") {
+            continue;
+        }
+        let Some(raw_model) = body
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let model_digest = raw_model.strip_prefix("object:").unwrap_or(raw_model);
+        let pkg_bytes: Vec<u8> = db
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest = ?1",
+                rusqlite::params![model_digest],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                format!(
+                    "canary continuity failed: active persona '{persona_id}' references missing object:{model_digest}: {e}"
+                )
+            })?;
+        let pkg: ModelPackage = serde_json::from_slice(&pkg_bytes).map_err(|e| {
+            format!(
+                "canary continuity failed: active persona '{persona_id}' model object:{model_digest} failed to parse: {e}"
+            )
+        })?;
+        pkg.validate(&contract).map_err(|e| {
+            format!(
+                "canary continuity failed: active persona '{persona_id}' model failed FeatureContract validation: {e}"
+            )
+        })?;
+        if pkg.persona != persona_id {
+            return Err(format!(
+                "canary continuity failed: active persona '{persona_id}' model belongs to '{}'",
+                pkg.persona
+            ));
+        }
+        let computed_wrapper_digest = pkg.digest().map_err(|e| {
+            format!(
+                "canary continuity failed: active persona '{persona_id}' model digest computation failed: {e}"
+            )
+        })?;
+        if computed_wrapper_digest != model_digest {
+            return Err(format!(
+                "canary continuity failed: active persona '{persona_id}' model digest mismatch (stored={model_digest}, computed={computed_wrapper_digest})"
+            ));
+        }
+        let computed_num_digest = pkg.numerical_digest(&contract).map_err(|e| {
+            format!(
+                "canary continuity failed: active persona '{persona_id}' numerical_digest failed: {e}"
+            )
+        })?;
+        if let Some(stored_num) = body
+            .get("numerical_digest")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            if stored_num != computed_num_digest {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' numerical_digest mismatch (stored={stored_num}, computed={computed_num_digest})"
+                ));
+            }
+        }
+        if let Some(epoch) = body
+            .get("epoch")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&e| e > 0)
+        {
+            let adoption_id = super::adoption::id_for(&persona_id, epoch);
+            let adoption_bytes: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest
+                     WHERE h.kind = 'adoption' AND h.id = ?1",
+                    rusqlite::params![adoption_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    format!(
+                        "canary continuity failed: adoption lookup for '{persona_id}' epoch {epoch} failed: {e}"
+                    )
+                })?;
+            if let Some(ab) = adoption_bytes {
+                let adoption: super::adoption::AdoptionRecord =
+                    serde_json::from_slice(&ab).map_err(|e| {
+                        format!(
+                            "canary continuity failed: corrupt adoption record for '{persona_id}' epoch {epoch}: {e}"
+                        )
+                    })?;
+                if adoption.wrapper_digest != model_digest {
+                    return Err(format!(
+                        "canary continuity failed: active persona '{persona_id}' epoch {epoch} wrapper digest mismatch (adoption={}, persona={model_digest})",
+                        adoption.wrapper_digest
+                    ));
+                }
+                if adoption.numerical_digest != computed_num_digest {
+                    return Err(format!(
+                        "canary continuity failed: active persona '{persona_id}' epoch {epoch} numerical_digest mismatch (adoption={}, computed={computed_num_digest})",
+                        adoption.numerical_digest
+                    ));
+                }
+            }
+        }
+        let persona_eval = pkg.evaluate(&contract, &appraisal).map_err(|e| {
+            format!(
+                "canary continuity failed: active persona '{persona_id}' forward pass failed: {e}"
+            )
+        })?;
+        if persona_eval.outputs.len() != outputs {
+            return Err(format!(
+                "canary continuity failed: active persona '{persona_id}' produced {} outputs (expected {outputs})",
+                persona_eval.outputs.len()
+            ));
+        }
+        for (axis_id, out) in &persona_eval.outputs {
+            if !out.value.is_finite()
+                || !out.bias.is_finite()
+                || !out.direct.is_finite()
+                || !out.interaction.is_finite()
+            {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' produced non-finite output on axis '{axis_id}'"
+                ));
+            }
+        }
+    }
+
     Ok((contract_digest, inputs, outputs, numerical_digest))
 }
 
@@ -483,7 +790,7 @@ pub async fn canary_verify_shadow_db_async(
     snapshot_wal_database(sqlite_path, &shadow_db)?;
     let forge = forge_verify_shadow_db(&shadow_db)?;
     let (feature_contract_digest, input_axes, output_axes, model_numerical_digest) =
-        verify_numerical_appraisal_continuity()?;
+        verify_numerical_appraisal_continuity(&shadow_db)?;
 
     let mut cfg = crate::neural::bootstrap::AtomicBootstrapConfig::for_workspace(&shadow_dir, 0);
     cfg.probe_timeout_ms = 150;
@@ -509,4 +816,134 @@ pub async fn canary_verify_shadow_db_async(
         ephemeral_mcp_port: port,
         require_awake,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persona_model::{FeatureContract, ModelPackage, Parameter, Tensor};
+
+    #[test]
+    fn atomic_swap_binary_replaces_in_place_preserves_prev_and_rolls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("personas-desktop");
+        let staged_new = dir.path().join("personas-desktop.candidate");
+        std::fs::write(&current, b"binary-v1").expect("write v1");
+        std::fs::write(&staged_new, b"binary-v2").expect("write v2");
+
+        let prev = atomic_swap_binary(&current, &staged_new).expect("atomic swap");
+        assert_eq!(std::fs::read(&current).expect("read current"), b"binary-v2");
+        assert_eq!(std::fs::read(&prev).expect("read prev"), b"binary-v1");
+
+        // Ensure no leftover staging temp files remain in directory.
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        rollback_binary(&current).expect("rollback");
+        assert_eq!(
+            std::fs::read(&current).expect("read rolled back"),
+            b"binary-v1"
+        );
+    }
+
+    #[test]
+    fn verify_numerical_appraisal_continuity_validates_active_personas_and_fks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().expect("contract digest");
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: contract_digest,
+            predecessor: None,
+            hidden_units: 1,
+            parameters: vec![Parameter {
+                tensor: Tensor::Direct,
+                row: 0,
+                column: 0,
+                value: 0.4,
+            }],
+            intent: "canary active persona model".to_owned(),
+            evidence: vec![],
+        };
+        let model_digest = pkg.digest().expect("pkg digest");
+        let num_digest = pkg.numerical_digest(&contract).expect("num digest");
+
+        let store = crate::neural::store::Store::create(dir.path(), |tx| {
+            let stored_digest = crate::neural::store::put(tx, &pkg)?;
+            assert_eq!(stored_digest, model_digest);
+            let persona_body = serde_json::json!({
+                "id": "maya",
+                "label": "Maya",
+                "seed": "careful engineer",
+                "seed_author": "operator",
+                "model": model_digest,
+                "numerical_digest": num_digest,
+                "epoch": 1,
+                "lifecycle": "active"
+            });
+            crate::neural::store::write(tx, "persona", "maya", 0, &persona_body, None)?;
+            Ok(())
+        })
+        .expect("create store");
+        drop(store);
+
+        let db_path = dir.path().join("neural.sqlite");
+        let (_, in_axes, out_axes, _) =
+            verify_numerical_appraisal_continuity(&db_path).expect("valid shadow db passes");
+        assert_eq!((in_axes, out_axes), (18, 12));
+
+        // Corrupt the stored numerical_digest on the persona head -> must fail continuity.
+        let conn = Connection::open(&db_path).expect("open db");
+        let bad_body = serde_json::json!({
+            "id": "maya",
+            "label": "Maya",
+            "seed": "careful engineer",
+            "seed_author": "operator",
+            "model": model_digest,
+            "numerical_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            "epoch": 1,
+            "lifecycle": "active"
+        });
+        let bad_bytes = serde_json::to_vec(&bad_body).expect("serialize bad body");
+        conn.execute(
+            "INSERT OR IGNORE INTO objects(digest, media, bytes) VALUES('bad_head_digest', 'application/json', ?1)",
+            rusqlite::params![bad_bytes],
+        )
+        .expect("insert bad head obj");
+        conn.execute(
+            "UPDATE heads SET digest = 'bad_head_digest' WHERE kind = 'persona' AND id = 'maya'",
+            [],
+        )
+        .expect("update head");
+        drop(conn);
+
+        let err = verify_numerical_appraisal_continuity(&db_path)
+            .expect_err("mismatched numerical_digest must fail canary continuity");
+        assert!(
+            err.contains("numerical_digest mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Introduce a foreign-key violation -> PRAGMA foreign_key_check must reject shadow db.
+        let conn = Connection::open(&db_path).expect("reopen db");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+             VALUES('w1', 'maya', 'maya', 'note', 'nonexistent_object_digest', NULL, 1);",
+        )
+        .expect("insert dangling event");
+        drop(conn);
+
+        let fk_err = verify_numerical_appraisal_continuity(&db_path)
+            .expect_err("foreign key violation must fail canary continuity");
+        assert!(
+            fk_err.contains("PRAGMA foreign_key_check failed"),
+            "unexpected fk error: {fk_err}"
+        );
+    }
 }

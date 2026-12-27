@@ -255,7 +255,7 @@ enum ColabCommand {
 enum FabricCommand {
     /// Enroll a subscription, API key, local GPU, or remote GPU quota pool into fabric.sqlite.
     Enroll {
-        /// Surface slug: gemini, colab, antigravity, gemini_tasks, chatgpt, anthropic, claude, openrouter, platform, local, remote.
+        /// Surface slug: gemini, colab, antigravity, gemini_cli, opencode, codex, gemini_tasks, gemini_web_chat, gemini_web_agent, gemini_web_notebook, chatgpt, anthropic, claude, openrouter, platform, local, remote.
         surface: String,
         /// Human-readable label for this pool (e.g. "Google AI Ultra 20x").
         #[arg(long)]
@@ -275,6 +275,18 @@ enum FabricCommand {
     },
     /// Show all enrolled quota pools in the machine-wide fabric.sqlite registry.
     Status,
+    /// View or update persistent routing strategy and browser budget preset in fabric.sqlite.
+    Config {
+        /// Persist a multi-surface routing strategy slug in fabric.sqlite (max_subscription_value|balanced_elastic|strict_zero_retention).
+        #[arg(long, value_name = "STRATEGY", conflicts_with = "reset")]
+        routing_strategy: Option<String>,
+        /// Persist a browser safety budget preset slug in fabric.sqlite (conservative|balanced_pro|power_ultra|auto).
+        #[arg(long, value_name = "PRESET", conflicts_with = "reset")]
+        browser_budget_preset: Option<String>,
+        /// Clear persisted routing strategy and browser budget preset overrides back to defaults.
+        #[arg(long, conflicts_with_all = ["routing_strategy", "browser_budget_preset"])]
+        reset: bool,
+    },
     /// Sync declarative provider manifests (*.toml / *.json) into fabric.sqlite.
     SyncManifests {
         #[arg(long)]
@@ -2847,29 +2859,281 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let pools = reg.list_pools()?;
                 if json {
                     emit(&pools)?;
-                } else if pools.is_empty() {
-                    println!("No pools enrolled in {}.", reg.path.display());
                 } else {
-                    for p in &pools {
+                    if pools.is_empty() {
+                        println!("No pools enrolled in {}.", reg.path.display());
+                    } else {
+                        for p in &pools {
+                            println!(
+                                "{}  [{}]  {}  enabled={}",
+                                p.pool_id,
+                                p.role.as_str(),
+                                p.label,
+                                p.enabled
+                            );
+                        }
+                        if let Some(ref rec) = discovery
+                            .as_ref()
+                            .and_then(|d| d.recommended_direct_wire.as_ref())
+                        {
+                            println!(
+                                "Recommended DirectWire: {} ({}) model={} — {}",
+                                rec.label,
+                                rec.access_mode,
+                                rec.default_model.as_deref().unwrap_or("default"),
+                                rec.reason
+                            );
+                        }
+                    }
+                    let now_u = ai_personas::fabric::now_unix_secs();
+                    if let (
+                        Ok((strategy, strategy_source)),
+                        Ok((preset, preset_source)),
+                        Ok(effective_preset),
+                        Ok(detected_plan),
+                        Ok(budget),
+                    ) = (
+                        reg.get_routing_strategy_with_source(),
+                        reg.get_browser_budget_preset_with_source(),
+                        reg.effective_browser_budget_preset(),
+                        reg.get_detected_browser_plan(),
+                        reg.browser_budget_snapshot(now_u),
+                    ) {
+                        let plan_label = detected_plan
+                            .map(|p| p.as_str().to_owned())
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        let breaker_note = match budget.breaker_until_unix {
+                            Some(until) if until > now_u => {
+                                format!(", breaker=OPEN({}s)", until.saturating_sub(now_u))
+                            }
+                            Some(_) => ", breaker=OPEN(manual_reset)".to_owned(),
+                            None => String::new(),
+                        };
                         println!(
-                            "{}  [{}]  {}  enabled={}",
-                            p.pool_id,
-                            p.role.as_str(),
-                            p.label,
-                            p.enabled
+                            "Routing strategy: {} (source={}) | Browser preset: {} (source={}, effective={}, plan={})",
+                            strategy.as_str(),
+                            strategy_source,
+                            preset.as_str(),
+                            preset_source,
+                            effective_preset.as_str(),
+                            plan_label,
+                        );
+                        println!(
+                            "Browser budget: hourly {}/{}, daily {}/{}, spacing={}s{}",
+                            budget.hourly_used,
+                            budget.hourly_cap,
+                            budget.daily_used,
+                            budget.daily_cap,
+                            budget.min_spacing_secs,
+                            breaker_note,
                         );
                     }
-                    if let Some(ref rec) = discovery
-                        .as_ref()
-                        .and_then(|d| d.recommended_direct_wire.as_ref())
-                    {
+                }
+            }
+            FabricCommand::Config {
+                routing_strategy,
+                browser_budget_preset,
+                reset,
+            } => {
+                let parsed_strategy = match routing_strategy.as_deref() {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err("--routing-strategy cannot be empty".into());
+                        }
+                        Some(
+                            <ai_personas::fabric::RoutingStrategy as std::str::FromStr>::from_str(
+                                trimmed,
+                            )
+                            .map_err(|e| format!("invalid --routing-strategy '{trimmed}': {e}"))?,
+                        )
+                    }
+                    None => None,
+                };
+                let parsed_preset = match browser_budget_preset.as_deref() {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err("--browser-budget-preset cannot be empty".into());
+                        }
+                        Some(
+                            <ai_personas::fabric::BrowserBudgetPreset as std::str::FromStr>::from_str(
+                                trimmed,
+                            )
+                            .map_err(|e| {
+                                format!("invalid --browser-budget-preset '{trimmed}': {e}")
+                            })?,
+                        )
+                    }
+                    None => None,
+                };
+
+                let set_strategy = parsed_strategy.is_some();
+                let set_preset = parsed_preset.is_some();
+                let mut changed = false;
+                if reset {
+                    reg.clear_routing_strategy()?;
+                    reg.clear_browser_budget_preset()?;
+                    changed = true;
+                } else {
+                    if let Some(strategy) = parsed_strategy {
+                        reg.set_routing_strategy(strategy)?;
+                        changed = true;
+                    }
+                    if let Some(preset) = parsed_preset {
+                        reg.set_browser_budget_preset(preset)?;
+                        changed = true;
+                    }
+                }
+
+                let (active_strategy, strategy_source) = reg.get_routing_strategy_with_source()?;
+                let (active_preset, preset_source) = reg.get_browser_budget_preset_with_source()?;
+                let effective_preset = reg.effective_browser_budget_preset()?;
+                let detected_plan = reg
+                    .get_detected_browser_plan()?
+                    .map(|p| p.as_str().to_owned());
+                let now_u = ai_personas::fabric::now_unix_secs();
+                let browser_budget = reg.browser_budget_snapshot(now_u)?;
+                let state_root_for_probe = cli.state_root.clone();
+                let live_bridge = tokio::task::spawn_blocking(move || {
+                    ai_personas::neural::mcp_gateway::probe_live_browser_bridge_status(
+                        state_root_for_probe.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                let extension_version = live_bridge
+                    .as_ref()
+                    .and_then(|st| st.extension_version.clone());
+                let extension_outdated = live_bridge.as_ref().is_some_and(
+                    ai_personas::neural::mcp_gateway::BrowserBridgeStatus::is_extension_outdated,
+                );
+
+                let active_strategy_str = active_strategy.as_str().to_owned();
+                let active_preset_str = active_preset.as_str().to_owned();
+                let effective_preset_str = effective_preset.as_str().to_owned();
+
+                let mut env_overrides = serde_json::Map::new();
+                for var_name in [
+                    "AI_PERSONAS_ROUTING_STRATEGY",
+                    "AI_PERSONAS_BROWSER_BUDGET_PRESET",
+                    "AI_PERSONAS_BROWSER_HOURLY_CAP",
+                    "AI_PERSONAS_BROWSER_DAILY_CAP",
+                    "AI_PERSONAS_BROWSER_COOLDOWN_SECS",
+                ] {
+                    if let Ok(val) = std::env::var(var_name) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            env_overrides.insert(
+                                var_name.to_owned(),
+                                serde_json::Value::String(trimmed.to_owned()),
+                            );
+                        }
+                    }
+                }
+
+                if json {
+                    emit(&serde_json::json!({
+                        "fabric_db": reg.path.to_string_lossy(),
+                        "changed": changed,
+                        "routing_strategy": active_strategy_str,
+                        "routing_strategy_source": strategy_source,
+                        "browser_budget_preset": active_preset_str,
+                        "browser_budget_preset_source": preset_source,
+                        "effective_browser_budget_preset": effective_preset_str,
+                        "detected_plan": detected_plan,
+                        "browser_budget": browser_budget,
+                        "expected_extension_version": ai_personas::neural::mcp_gateway::EXPECTED_BROWSER_EXTENSION_VERSION,
+                        "extension_version": extension_version,
+                        "extension_outdated": extension_outdated,
+                        "env_overrides": env_overrides,
+                    }))?;
+                } else {
+                    if reset {
                         println!(
-                            "Recommended DirectWire: {} ({}) model={} — {}",
-                            rec.label,
-                            rec.access_mode,
-                            rec.default_model.as_deref().unwrap_or("default"),
-                            rec.reason
+                            "Reset persisted routing_strategy and browser_budget_preset in {}.",
+                            reg.path.display()
                         );
+                    }
+                    println!("Fabric DB: {}", reg.path.display());
+                    println!(
+                        "Routing strategy: {} (source: {})",
+                        active_strategy_str, strategy_source
+                    );
+                    println!(
+                        "Browser budget preset: {} (source: {}, effective: {}, detected_plan: {})",
+                        active_preset_str,
+                        preset_source,
+                        effective_preset_str,
+                        detected_plan.as_deref().unwrap_or("unknown"),
+                    );
+                    let breaker_summary = match (
+                        browser_budget.breaker_until_unix,
+                        browser_budget.breaker_reason.as_deref(),
+                    ) {
+                        (Some(until), Some(reason)) if until > now_u => format!(
+                            ", breaker=OPEN({}s: {reason})",
+                            until.saturating_sub(now_u)
+                        ),
+                        (Some(_), Some(reason)) => {
+                            format!(", breaker=OPEN(manual_reset: {reason})")
+                        }
+                        (Some(until), None) if until > now_u => {
+                            format!(", breaker=OPEN({}s)", until.saturating_sub(now_u))
+                        }
+                        (Some(_), None) => ", breaker=OPEN(manual_reset)".to_owned(),
+                        (None, _) => String::new(),
+                    };
+                    let next_allowed_summary = match browser_budget.next_allowed_unix {
+                        Some(ts) if ts > now_u => {
+                            format!(", next_allowed_in={}s", ts.saturating_sub(now_u))
+                        }
+                        _ => String::new(),
+                    };
+                    println!(
+                        "Browser budget: hourly {}/{}, daily {}/{}, min_spacing={}s{}{}",
+                        browser_budget.hourly_used,
+                        browser_budget.hourly_cap,
+                        browser_budget.daily_used,
+                        browser_budget.daily_cap,
+                        browser_budget.min_spacing_secs,
+                        next_allowed_summary,
+                        breaker_summary,
+                    );
+                    if strategy_source.to_ascii_lowercase().contains("env") {
+                        if set_strategy {
+                            println!(
+                                "Note: persisted routing_strategy to fabric.sqlite, but active value is shadowed by env ({strategy_source})."
+                            );
+                        } else {
+                            println!(
+                                "Note: routing_strategy is overridden by env ({strategy_source})."
+                            );
+                        }
+                    }
+                    if preset_source.to_ascii_lowercase().contains("env") {
+                        if set_preset {
+                            println!(
+                                "Note: persisted browser_budget_preset to fabric.sqlite, but active value is shadowed by env ({preset_source})."
+                            );
+                        } else {
+                            println!(
+                                "Note: browser_budget_preset is overridden by env ({preset_source})."
+                            );
+                        }
+                    }
+                    if !env_overrides.is_empty() {
+                        let pairs: Vec<String> = env_overrides
+                            .iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
+                            .collect();
+                        if !pairs.is_empty() {
+                            println!("Env overrides: {}", pairs.join(", "));
+                        }
+                    }
+                    if let Some(note) = format_outdated_extension_cli_note(live_bridge.as_ref()) {
+                        println!("{note}");
                     }
                 }
             }
@@ -2952,6 +3216,23 @@ async fn run(cli: Cli) -> CliResult<()> {
                 .ok()
                 .flatten();
                 let pairing = ai_personas::protocol::acp::build_loopback_mcp_config(mcp_port, "<lease-token>");
+                let now_u = ai_personas::fabric::now_unix_secs();
+                let (routing_strategy, routing_strategy_source) = reg
+                    .get_routing_strategy_with_source()
+                    .ok()
+                    .map(|(s, src)| (Some(s.as_str().to_owned()), Some(src)))
+                    .unwrap_or((None, None));
+                let (browser_budget_preset, browser_budget_preset_source) = reg
+                    .get_browser_budget_preset_with_source()
+                    .ok()
+                    .map(|(p, src)| (Some(p.as_str().to_owned()), Some(src)))
+                    .unwrap_or((None, None));
+                let detected_plan = reg
+                    .get_detected_browser_plan()
+                    .ok()
+                    .flatten()
+                    .map(|p| p.as_str().to_owned());
+                let browser_budget = reg.browser_budget_snapshot(now_u).ok();
                 let report = serde_json::json!({
                     "colab_active": colab.is_some(),
                     "colab_cu_pool_id": synced_colab_pool,
@@ -2964,7 +3245,13 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "recommended_direct_wire": discovery.as_ref().and_then(|d| d.recommended_direct_wire.as_ref()),
                     "model_catalog": discovery.as_ref().map(|d| &d.model_catalog),
                     "discovery": discovery,
-                    "probed_unix": ai_personas::fabric::now_unix_secs(),
+                    "routing_strategy": routing_strategy,
+                    "routing_strategy_source": routing_strategy_source,
+                    "browser_budget_preset": browser_budget_preset,
+                    "browser_budget_preset_source": browser_budget_preset_source,
+                    "detected_plan": detected_plan,
+                    "browser_budget": browser_budget,
+                    "probed_unix": now_u,
                 });
                 if json {
                     emit(&report)?;
@@ -4049,5 +4336,75 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
             return emit(&inspected);
         }
         Command::LocalLlm { .. } | Command::Colab { .. } | Command::Fabric { .. } | Command::ForgeVerify { .. } | Command::CanaryVerify { .. } | Command::Neural { .. } => unreachable!(),
+    }
+}
+
+fn format_outdated_extension_cli_note(
+    status: Option<&ai_personas::neural::mcp_gateway::BrowserBridgeStatus>,
+) -> Option<String> {
+    let st = status?;
+    if !st.is_extension_outdated() {
+        return None;
+    }
+    let raw_ver = st
+        .extension_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let ver = raw_ver
+        .strip_prefix('v')
+        .or_else(|| raw_ver.strip_prefix('V'))
+        .unwrap_or(raw_ver);
+    let expected = ai_personas::neural::mcp_gateway::EXPECTED_BROWSER_EXTENSION_VERSION;
+    Some(format!(
+        "Note: Chrome extension v{ver} is outdated (expected v{expected}) — reload unpacked AI-Personas Gemini ACP Bridge in chrome://extensions to clear stale MV3 Service Worker cache."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_personas::neural::mcp_gateway::{
+        BrowserBridgeStatus, EXPECTED_BROWSER_EXTENSION_VERSION,
+    };
+
+    #[test]
+    fn format_outdated_extension_cli_note_handles_none_disconnected_current_newer_and_outdated() {
+        assert_eq!(format_outdated_extension_cli_note(None), None);
+
+        let disconnected = BrowserBridgeStatus {
+            connected: false,
+            extension_version: Some("0.2.2".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert_eq!(format_outdated_extension_cli_note(Some(&disconnected)), None);
+
+        let current = BrowserBridgeStatus {
+            connected: true,
+            extension_version: Some("0.2.5".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert_eq!(format_outdated_extension_cli_note(Some(&current)), None);
+
+        let newer = BrowserBridgeStatus {
+            connected: true,
+            extension_version: Some("0.10.0".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        assert_eq!(format_outdated_extension_cli_note(Some(&newer)), None);
+
+        let outdated = BrowserBridgeStatus {
+            connected: true,
+            extension_version: Some("0.2.2".to_owned()),
+            ..BrowserBridgeStatus::default()
+        };
+        let note = format_outdated_extension_cli_note(Some(&outdated))
+            .expect("outdated connected extension must emit CLI note");
+        assert_eq!(
+            note,
+            format!(
+                "Note: Chrome extension v0.2.2 is outdated (expected v{EXPECTED_BROWSER_EXTENSION_VERSION}) — reload unpacked AI-Personas Gemini ACP Bridge in chrome://extensions to clear stale MV3 Service Worker cache."
+            )
+        );
     }
 }

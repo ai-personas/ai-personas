@@ -28,7 +28,7 @@ pub(super) struct Leave {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TakeResponsibility {
-    /// An exact current unowned outcome in this activity that was supplied to you.
+    /// An exact current unowned or follow_through_gap outcome in this activity that was supplied to you.
     outcome: String,
     /// Your reason for accepting the remaining duties.
     reason: String,
@@ -277,26 +277,61 @@ pub(super) fn assume(
         || !snapshot.supplied_references.contains(&action.outcome)
     {
         return Err(failure(
-            "Accept an observed unowned outcome as a current participant and explain why",
+            "Accept an observed unowned or follow_through_gap outcome as a current participant and explain why",
         ));
     }
     let record = store::exact(db, &action.outcome)?;
     if record.reference.kind != "outcome"
         || record.reference.handle() != action.outcome
         || record.body["work"] != snapshot.work
-        || !record.body["owner"].is_null()
-        || !(record.body["released_by_departure"].is_string()
-            || record.body["released_by_dissolution"].is_string())
         || !handoff::unfinished(&record.body)
         || store::required(db, "outcome", &record.reference.id)?.reference != record.reference
     {
         return Err(failure(
-            "This exact outcome is no longer the current unowned work in this activity",
+            "This exact outcome is no longer current unfinished work in this activity",
         ));
     }
+    let explicitly_unowned = record.body["owner"].is_null()
+        && (record.body["released_by_departure"].is_string()
+            || record.body["released_by_dissolution"].is_string());
+    let gap_previous_owner: Option<String> = if explicitly_unowned {
+        None
+    } else {
+        let Some(prev_owner) = record.body["owner"].as_str() else {
+            return Err(failure(
+                "This exact outcome is no longer the current unowned work in this activity",
+            ));
+        };
+        if prev_owner == snapshot.actor {
+            return Err(failure(
+                "You already own this outcome; update or complete it directly instead of assuming it",
+            ));
+        }
+        let ownership = handoff::ownership(db, std::slice::from_ref(&record))?;
+        let is_gap = ownership
+            .get(&action.outcome)
+            .and_then(|row| row["state"].as_str())
+            == Some("follow_through_gap");
+        if !is_gap {
+            return Err(failure(
+                "This exact outcome is actively owned (not unowned or in a follow_through_gap state); use work.handoff instead",
+            ));
+        }
+        if decision_in_flight(db, &snapshot.work, prev_owner)? {
+            return Err(failure(
+                "The previous owner still has a decision in flight in this activity; wait for it to finish before assuming this outcome",
+            ));
+        }
+        Some(prev_owner.to_owned())
+    };
     let key = id("acceptance")?;
     let proof = format!("responsibility_acceptance:{key}@1");
     let mut body = record.body;
+    body["original_author"] = body
+        .get("original_author")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&body["owner"])
+        .clone();
     body["owner"] = json!(snapshot.actor);
     body["prior_outcome"] = json!(action.outcome);
     body["accepted_responsibility"] = json!(proof);
@@ -311,8 +346,50 @@ pub(super) fn assume(
         &body,
         Some(&snapshot.invocation),
     )?;
-    let evidence = json!({"work":snapshot.work,"actor":snapshot.actor,"decision":snapshot.invocation,"reason":action.reason,
-        "brief":snapshot.data["work"]["reference"],"release":body["released_by_dissolution"].as_str().or(body["released_by_departure"].as_str()),"unowned_outcome":action.outcome,"accepted_outcome":next.handle()});
+    let mut closed_offers = Vec::new();
+    for mut offer in store::in_work(db, "handoff", &snapshot.work)? {
+        if offer.body["state"] != "offered"
+            || offer.body["outcome_id"].as_str() != Some(record.reference.id.as_str())
+        {
+            continue;
+        }
+        let prior = offer.reference.handle();
+        offer.body["state"] = json!("closed_on_assumption");
+        offer.body["responsibility_acceptance"] = json!(proof);
+        let closed = store::write(
+            db,
+            "handoff",
+            &offer.reference.id,
+            offer.reference.revision,
+            &offer.body,
+            Some(&snapshot.invocation),
+        )?;
+        closed_offers.push(json!({"prior_offer": prior, "reference": closed.handle()}));
+    }
+    let release = if gap_previous_owner.is_none() {
+        body["released_by_dissolution"]
+            .as_str()
+            .or(body["released_by_departure"].as_str())
+    } else {
+        None
+    };
+    let mut evidence = json!({
+        "work": snapshot.work,
+        "actor": snapshot.actor,
+        "decision": snapshot.invocation,
+        "reason": action.reason,
+        "brief": snapshot.data["work"]["reference"],
+        "release": release,
+        "unowned_outcome": action.outcome,
+        "accepted_outcome": next.handle(),
+    });
+    if let Some(prev_owner) = gap_previous_owner.as_deref() {
+        evidence["previous_owner"] = json!(prev_owner);
+        evidence["gap_state"] = json!("follow_through_gap");
+    }
+    if !closed_offers.is_empty() {
+        evidence["closed_offers"] = json!(closed_offers);
+    }
     store::write(
         db,
         "responsibility_acceptance",
@@ -321,17 +398,41 @@ pub(super) fn assume(
         &evidence,
         Some(&snapshot.invocation),
     )?;
+    let mut notice = json!({
+        "reference": proof,
+        "unowned_outcome": action.outcome,
+        "accepted_outcome": next.handle(),
+        "reason": action.reason,
+    });
+    if let Some(prev_owner) = gap_previous_owner.as_deref() {
+        notice["previous_owner"] = json!(prev_owner);
+        notice["gap_state"] = json!("follow_through_gap");
+    }
+    if !closed_offers.is_empty() {
+        notice["closed_offers"] = json!(closed_offers);
+    }
     store::event(
         db,
         &snapshot.work,
         &snapshot.actor,
         "*",
         "responsibility_accepted",
-        &json!({"reference":proof,
-        "unowned_outcome":action.outcome,"accepted_outcome":next.handle(),"reason":action.reason}),
+        &notice,
         Some(&snapshot.invocation),
     )?;
-    Ok(json!({"reference":proof,"outcome":next.handle(),"responsible":snapshot.actor}))
+    let mut receipt = json!({
+        "reference": proof,
+        "outcome": next.handle(),
+        "responsible": snapshot.actor,
+    });
+    if let Some(prev_owner) = gap_previous_owner.as_deref() {
+        receipt["previous_owner"] = json!(prev_owner);
+        receipt["gap_state"] = json!("follow_through_gap");
+    }
+    if !closed_offers.is_empty() {
+        receipt["closed_offers"] = json!(closed_offers);
+    }
+    Ok(receipt)
 }
 
 fn unsettled_inference(db: &Connection, work: &str) -> Result<Vec<Value>> {
@@ -720,4 +821,399 @@ pub(super) fn retire_persona(
     let mut result = record_body;
     result["record"] = json!(receipt.handle());
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_participation(work: &str, persona: &str, continuation: Continuation) -> Participation {
+        Participation {
+            persona: persona.to_owned(),
+            work: work.to_owned(),
+            accepted: true,
+            declined: false,
+            departure: None,
+            closed_by_activity: None,
+            continuation,
+            peer_request_cursors: BTreeMap::new(),
+            peer_publication_bases: BTreeMap::new(),
+            pending_resume: None,
+            cursor: 0,
+            turn: 1,
+            context: Vec::new(),
+            tools: Vec::new(),
+            last_judgment: None,
+            last_evaluation: None,
+            appraisal_use: None,
+        }
+    }
+
+    fn test_snapshot(work: &str, actor: &str, invocation: &str, supplied: Vec<String>) -> Snapshot {
+        Snapshot {
+            contract_object: "object:contract".to_owned(),
+            invocation: invocation.to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            epoch: 1,
+            model: Some("model-1".to_owned()),
+            cursor: 0,
+            observation_through: 0,
+            work_delivery_head: None,
+            data: json!({"work": {"reference": format!("work:{work}@1")}}),
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: supplied,
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn assume_takes_over_follow_through_gap_preserves_author_and_closes_stale_handoff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let alice_part = test_participation(
+            "w1",
+            "alice",
+            Continuation::Stop {
+                reason: "done for now".to_owned(),
+            },
+        );
+        let bob_part = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "continuing".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/alice", 0, &alice_part, Some("inv-a1"))
+            .expect("alice part");
+        store::write(db, "participation", "w1/bob", 0, &bob_part, Some("inv-b1"))
+            .expect("bob part");
+
+        store::write(
+            db,
+            "outcome",
+            "out-1",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": "alice",
+                "description": "finish integration",
+                "state": "open",
+                "remaining": ["verify"],
+                "artifacts": []
+            }),
+            Some("inv-a1"),
+        )
+        .expect("outcome 1");
+        store::write(
+            db,
+            "handoff",
+            "offer-1",
+            0,
+            &json!({
+                "work": "w1",
+                "brief": "work:w1@1",
+                "state": "offered",
+                "outcome": "outcome:out-1@1",
+                "outcome_id": "out-1",
+                "from": "alice",
+                "to": "carol",
+                "reason": "please take"
+            }),
+            Some("inv-a1"),
+        )
+        .expect("offer 1");
+        store::write(
+            db,
+            "handoff",
+            "offer-other",
+            0,
+            &json!({
+                "work": "w1",
+                "brief": "work:w1@1",
+                "state": "offered",
+                "outcome": "outcome:out-2@1",
+                "outcome_id": "out-2",
+                "from": "alice",
+                "to": "carol",
+                "reason": "other outcome"
+            }),
+            Some("inv-a1"),
+        )
+        .expect("offer other");
+
+        let snap = test_snapshot("w1", "bob", "inv-b2", vec!["outcome:out-1@1".to_owned()]);
+        let receipt = assume(
+            db,
+            &snap,
+            &bob_part,
+            TakeResponsibility {
+                outcome: "outcome:out-1@1".to_owned(),
+                reason: "alice stopped with unfinished work".to_owned(),
+            },
+        )
+        .expect("assume follow_through_gap");
+
+        let proof = receipt["reference"].as_str().expect("proof ref");
+        assert_eq!(receipt["outcome"], json!("outcome:out-1@2"));
+        assert_eq!(receipt["responsible"], json!("bob"));
+        assert_eq!(receipt["previous_owner"], json!("alice"));
+        assert_eq!(receipt["gap_state"], json!("follow_through_gap"));
+
+        let updated = store::required(db, "outcome", "out-1").expect("updated outcome");
+        assert_eq!(updated.reference.revision, 2);
+        assert_eq!(updated.body["owner"], json!("bob"));
+        assert_eq!(updated.body["original_author"], json!("alice"));
+        assert_eq!(updated.body["accepted_responsibility"], json!(proof));
+
+        let acceptance = store::exact(db, proof).expect("acceptance record");
+        assert_eq!(acceptance.body["unowned_outcome"], json!("outcome:out-1@1"));
+        assert!(acceptance.body["release"].is_null());
+        assert_eq!(acceptance.body["previous_owner"], json!("alice"));
+        assert_eq!(acceptance.body["gap_state"], json!("follow_through_gap"));
+
+        let closed_offer = store::required(db, "handoff", "offer-1").expect("closed offer");
+        assert_eq!(closed_offer.reference.revision, 2);
+        assert_eq!(closed_offer.body["state"], json!("closed_on_assumption"));
+        assert_eq!(closed_offer.body["responsibility_acceptance"], json!(proof));
+
+        let untouched_offer =
+            store::required(db, "handoff", "offer-other").expect("untouched offer");
+        assert_eq!(untouched_offer.reference.revision, 1);
+        assert_eq!(untouched_offer.body["state"], json!("offered"));
+    }
+
+    #[test]
+    fn assume_rejects_active_owner_self_owner_and_inflight_decision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let alice_waiting = test_participation(
+            "w1",
+            "alice",
+            Continuation::Wait {
+                reason: "waiting".to_owned(),
+                wake_at_unix: None,
+                on_events: vec!["peer_message".to_owned()],
+                on_peer_settled: Vec::new(),
+                on_peer_publication: Vec::new(),
+            },
+        );
+        let bob_part = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "working".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/alice", 0, &alice_waiting, Some("inv-a1"))
+            .expect("alice waiting");
+        store::write(db, "participation", "w1/bob", 0, &bob_part, Some("inv-b1"))
+            .expect("bob ready");
+        store::write(
+            db,
+            "outcome",
+            "out-1",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": "alice",
+                "description": "active slice",
+                "state": "open",
+                "remaining": ["step 1"]
+            }),
+            Some("inv-a1"),
+        )
+        .expect("outcome");
+
+        let bob_snap = test_snapshot("w1", "bob", "inv-b2", vec!["outcome:out-1@1".to_owned()]);
+        assert!(
+            assume(
+                db,
+                &bob_snap,
+                &bob_part,
+                TakeResponsibility {
+                    outcome: "outcome:out-1@1".to_owned(),
+                    reason: "try taking active outcome".to_owned(),
+                },
+            )
+            .is_err(),
+            "waiting_owner outcome must not be assumable"
+        );
+
+        // Transition alice to Stop (follow_through_gap), but place an in-flight decision for alice.
+        let alice_stopped = test_participation(
+            "w1",
+            "alice",
+            Continuation::Stop {
+                reason: "stopped".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/alice", 1, &alice_stopped, Some("inv-a2"))
+            .expect("alice stopped");
+        let snap_digest = store::put(db, &json!({"work": "w1"})).expect("snap digest");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-a-live','w1','alice','dispatched',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inflight inv");
+
+        assert!(
+            assume(
+                db,
+                &bob_snap,
+                &bob_part,
+                TakeResponsibility {
+                    outcome: "outcome:out-1@1".to_owned(),
+                    reason: "alice still running".to_owned(),
+                },
+            )
+            .is_err(),
+            "follow_through_gap with in-flight decision must not be assumable"
+        );
+
+        // Owner cannot assume their own outcome even if follow_through_gap.
+        let alice_snap =
+            test_snapshot("w1", "alice", "inv-a3", vec!["outcome:out-1@1".to_owned()]);
+        assert!(
+            assume(
+                db,
+                &alice_snap,
+                &alice_stopped,
+                TakeResponsibility {
+                    outcome: "outcome:out-1@1".to_owned(),
+                    reason: "self assume".to_owned(),
+                },
+            )
+            .is_err(),
+            "owner cannot assume their own outcome"
+        );
+    }
+
+    #[test]
+    fn assume_chained_follow_through_gap_does_not_copy_stale_departure_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let bob_ready = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "continuing".to_owned(),
+            },
+        );
+        let carol_ready = test_participation(
+            "w1",
+            "carol",
+            Continuation::Ready {
+                purpose: "continuing".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/bob", 0, &bob_ready, Some("inv-b1"))
+            .expect("bob ready");
+        store::write(db, "participation", "w1/carol", 0, &carol_ready, Some("inv-c1"))
+            .expect("carol ready");
+
+        // Outcome released by Alice's departure (unowned).
+        store::write(
+            db,
+            "outcome",
+            "out-1",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": null,
+                "original_author": "alice",
+                "description": "finish integration",
+                "state": "open",
+                "remaining": ["verify"],
+                "artifacts": [],
+                "released_by_departure": "departure:call-a1@1"
+            }),
+            Some("inv-a1"),
+        )
+        .expect("released outcome");
+
+        // Step 1: Bob assumes the unowned outcome from Alice's departure.
+        let bob_snap = test_snapshot("w1", "bob", "inv-b2", vec!["outcome:out-1@1".to_owned()]);
+        let bob_receipt = assume(
+            db,
+            &bob_snap,
+            &bob_ready,
+            TakeResponsibility {
+                outcome: "outcome:out-1@1".to_owned(),
+                reason: "taking over after alice departed".to_owned(),
+            },
+        )
+        .expect("bob assumes departed outcome");
+        let bob_proof = bob_receipt["reference"].as_str().expect("bob proof");
+        let bob_acceptance = store::exact(db, bob_proof).expect("bob acceptance");
+        assert_eq!(bob_acceptance.body["release"], json!("departure:call-a1@1"));
+        assert!(bob_acceptance.body.get("gap_state").is_none());
+
+        // Step 2: Bob later stops without finishing, leaving a follow_through_gap.
+        let bob_stopped = test_participation(
+            "w1",
+            "bob",
+            Continuation::Stop {
+                reason: "done for now".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/bob", 1, &bob_stopped, Some("inv-b3"))
+            .expect("bob stopped");
+
+        // Step 3: Carol assumes the follow_through_gap outcome from Bob.
+        let carol_snap =
+            test_snapshot("w1", "carol", "inv-c2", vec!["outcome:out-1@2".to_owned()]);
+        let carol_receipt = assume(
+            db,
+            &carol_snap,
+            &carol_ready,
+            TakeResponsibility {
+                outcome: "outcome:out-1@2".to_owned(),
+                reason: "bob stopped with unfinished work".to_owned(),
+            },
+        )
+        .expect("carol assumes follow_through_gap outcome");
+        let carol_proof = carol_receipt["reference"].as_str().expect("carol proof");
+        assert_eq!(carol_receipt["outcome"], json!("outcome:out-1@3"));
+        assert_eq!(carol_receipt["responsible"], json!("carol"));
+        assert_eq!(carol_receipt["previous_owner"], json!("bob"));
+        assert_eq!(carol_receipt["gap_state"], json!("follow_through_gap"));
+
+        let carol_acceptance = store::exact(db, carol_proof).expect("carol acceptance");
+        assert!(
+            carol_acceptance.body["release"].is_null(),
+            "follow_through_gap takeover must not copy stale prior departure/dissolution release handle"
+        );
+        assert_eq!(carol_acceptance.body["previous_owner"], json!("bob"));
+        assert_eq!(carol_acceptance.body["gap_state"], json!("follow_through_gap"));
+
+        let updated = store::required(db, "outcome", "out-1").expect("updated outcome");
+        assert_eq!(updated.reference.revision, 3);
+        assert_eq!(updated.body["owner"], json!("carol"));
+        assert_eq!(updated.body["original_author"], json!("alice"));
+    }
 }

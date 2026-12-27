@@ -408,6 +408,17 @@ pub(super) struct Monitor {
     toolchain_result:
         Arc<Mutex<Option<(PathBuf, ai_personas::neural::context::WorkspaceToolchain)>>>,
     toolchain_in_flight: Arc<AtomicBool>,
+    workcell_stream_cache: HashMap<
+        String,
+        (
+            Option<std::time::SystemTime>,
+            u64,
+            Option<neural::live::Progress>,
+        ),
+    >,
+    workcell_byte_progress: HashMap<String, (u64, std::time::Instant)>,
+    idle_since: Option<std::time::Instant>,
+    memory_shrunk_while_idle: bool,
 }
 
 pub(super) struct Refresh {
@@ -457,8 +468,8 @@ pub(crate) fn open(root: &Path) -> neural::Result<Connection> {
         "PRAGMA trusted_schema = OFF;
          PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;
-         PRAGMA mmap_size = 2147418112;",
+         PRAGMA cache_size = -2048;
+         PRAGMA mmap_size = 0;",
     );
     db.execute_batch("BEGIN DEFERRED")?;
     let format: String = db.query_row(

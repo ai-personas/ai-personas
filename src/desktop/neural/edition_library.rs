@@ -696,7 +696,8 @@ impl App {
         let last = (count - 1) / PAGE;
         self.edition_list.page = self.edition_list.page.min(last);
         let page = self.edition_list.page;
-        let mut open = None;
+        let mut open_reader = None;
+        let mut open_desk = None;
         egui::ScrollArea::vertical()
             .id_salt(("edition-list", &self.work, page))
             .show(ui, |ui| {
@@ -719,16 +720,25 @@ impl App {
                                 let p = theme::palette(ui);
                                 ui.set_width(ui.available_width());
 
-                                // Card header: edition title + single primary Open button (no duplicate title link)
+                                // Card header: edition title + primary Open edition reader button + secondary Desk button
                                 ui.horizontal(|ui| {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                            if ui
+                                                .small_button("Desk ↗")
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(format!("Open {reference} in Delivery desk"))
+                                                .clicked()
+                                            {
+                                                open_desk = Some(row.reference.clone());
+                                            }
                                             if theme::tinted_btn(ui, "Open edition ↗", scope_tint)
                                                 .on_hover_text(reference)
                                                 .clicked()
                                             {
-                                                open = Some(row.reference.clone());
+                                                open_reader = Some(row.reference.clone());
                                             }
                                             ui.with_layout(
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -861,7 +871,7 @@ impl App {
                                         );
                                     }
                                     if click.clicked() {
-                                        open = Some(row.reference.clone());
+                                        open_reader = Some(row.reference.clone());
                                     }
                                 }
 
@@ -902,7 +912,9 @@ impl App {
                     ui.add_space(7.0_f32);
                 }
             });
-        if let Some(reference) = open {
+        if let Some(reference) = open_reader {
+            self.open_delivery_reader(ui.ctx(), &reference, None);
+        } else if let Some(reference) = open_desk {
             self.open_home_delivery(&reference, &self.work.clone());
         }
     }

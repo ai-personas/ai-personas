@@ -13,19 +13,43 @@ const EXTENSION_VERSION =
     chrome.runtime &&
     typeof chrome.runtime.getManifest === "function" &&
     chrome.runtime.getManifest().version) ||
-  "0.2.2";
+  "0.2.5";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const MCP_TIMEOUT_MS = 30000;
 const QUEUED_TASK_OPEN_DELAY_MS = 3000;
+const DISPATCH_RESERVATION_TTL_MS = 15000;
 const TAB_INTENT_STORAGE_KEY = "ap_tab_intents_v1";
+const TAB_META_STORAGE_KEY = "ap_tab_meta_v1";
 const DEDICATED_ACP_TABS_STORAGE_KEY = "ap_dedicated_acp_tab_ids_v1";
 const CIRCUIT_BREAKER_STORAGE_KEY = "ap_circuit_breaker_v1";
+const CIRCUIT_BREAKER_LOCAL_STORAGE_KEY = "ap_circuit_breaker_local_v1";
+const BROWSER_BUDGET_LOCAL_STORAGE_KEY = "ap_browser_budget_local_v1";
+const BRIDGE_ID_STORAGE_KEY = "ap_bridge_id_v1";
 const TAB_INTENT_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_MAX_BROWSER_CONCURRENCY = 1;
 const MIN_BROWSER_CONCURRENCY = 1;
-const MAX_BROWSER_CONCURRENCY = 3;
-const DEFAULT_COOLDOWN_SECS = 900;
-const UNUSUAL_TRAFFIC_URL_RE = /\/sorry\b|recaptcha|challenge\/recaptcha/i;
+const MAX_BROWSER_CONCURRENCY = 1; // Hard-locked to 1 for ToS/account safety
+const STANDARD_COOLDOWN_SECS = 21600; // 6 hours
+const SEVERE_COOLDOWN_SECS = 86400; // 24 hours
+// Immutable anti-abuse JS ceilings (never bypassable by gateway payload or local storage)
+const HARD_MIN_COOLDOWN_MS = 45_000;
+const HARD_MAX_HOURLY_CAP = 15;
+const HARD_MAX_DAILY_CAP = 75;
+const HARD_MIN_HOURLY_CAP = 1;
+const HARD_MIN_DAILY_CAP = 1;
+const DEFAULT_HOURLY_BUDGET_CAP = 6;
+const DEFAULT_DAILY_BUDGET_CAP = 20;
+const DEFAULT_MIN_COOLDOWN_MS = 60_000;
+const MAX_TASKS_PER_HOUR = DEFAULT_HOURLY_BUDGET_CAP;
+const MAX_TASKS_PER_DAY = DEFAULT_DAILY_BUDGET_CAP;
+const HOUR_WINDOW_MS = 60 * 60 * 1000;
+const DAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MIN_INTER_TASK_COOLDOWN_MS = DEFAULT_MIN_COOLDOWN_MS;
+const INTER_TASK_JITTER_MAX_MS = 30_000;
+const UNUSUAL_TRAFFIC_URL_RE =
+  /\/sorry\b|recaptcha|challenge\/recaptcha|g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:challenge|disabled|locked|suspended|signin|servicelogin|interactivelogin|accountchooser|logout|signout|verify|recovery|rejected|denied|v3\/signin))/i;
+const SEVERE_ACCOUNT_URL_RE =
+  /g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:disabled|locked|suspended|challenge|verify|rejected|denied))/i;
 
 const GEMINI_TAB_PATTERNS = [
   "https://gemini.google.com/*",
@@ -49,17 +73,37 @@ const TERMINAL_PHASES = new Set([
 const state = {
   gatewayPort: DEFAULT_PORT,
   gatewayConnected: false,
+  // Persisted in chrome.storage.session so MV3 service worker restarts preserve claimant_id
   bridgeId: "ext-" + Math.random().toString(16).slice(2, 10),
   lastHeartbeatAt: 0,
   heartbeatCount: 0,
   detectedModel: null,
+  detectedPlan: null,
+  expectedExtensionVersion: null,
+  extensionOutdated: false,
   // Bounded pool of reusable dedicated Gemini ACP tab IDs (persisted in chrome.storage.session)
   dedicatedAcpTabIds: [],
-  // Max concurrent browser tasks synced from gateway heartbeat (default 1, clamped 1..=3)
+  // Max concurrent browser tasks hard-locked to 1
   maxConcurrentBrowserTasks: DEFAULT_MAX_BROWSER_CONCURRENCY,
-  // Circuit breaker cooldown state (unusual traffic / rate limit)
+  // Circuit breaker cooldown state (persisted in chrome.storage.local across restarts)
   circuitBreakerUntilMs: 0,
   circuitBreakerReason: null,
+  circuitBreakerSeverity: null,
+  circuitBreakerTriggeredAtMs: 0,
+  // Sliding-window browser dispatch budget & pacing (persisted in chrome.storage.local across restarts)
+  browserBudget: {
+    dispatchedTasks: [], // Array<{ taskId: string, ts: number }>
+    lastFinishedAtMs: 0,
+    lastFinishedTaskId: null,
+    nextAllowedAtMs: 0,
+    lastCooldownMs: 0,
+    hourlyCap: DEFAULT_HOURLY_BUDGET_CAP,
+    dailyCap: DEFAULT_DAILY_BUDGET_CAP,
+    minCooldownMs: DEFAULT_MIN_COOLDOWN_MS,
+    planTier: null,
+    preset: null,
+    syncedAtMs: 0,
+  },
   // Number of dispatches currently in flight (awaiting sendMessage / tabs.update / tabs.create)
   dispatchingCount: 0,
   // Tab IDs currently reserved by an in-flight dispatch
@@ -80,13 +124,27 @@ const state = {
   handedOffTasks: new Map(),
   // Guards against concurrent tab creation for the same queued task
   openingTasks: new Set(),
+  // Short-lived dispatch-pending reservations: taskId -> { tabId, ts, expiresAt }
+  pendingDispatches: new Map(),
+  // Synchronous in-flight AP_CLAIM_TASK guard: taskId -> tabId
+  claimingTasks: new Map(),
   // Tasks already notified as cancelled (taskId -> ts)
   cancelledTasks: new Map(),
+  // Monotonic terminal/abort sequence per taskId (and per tabId:taskId) to guard post-await dispatch writes
+  taskTerminalSeq: new Map(),
+  tabTaskTerminalSeq: new Map(),
 };
 
+let nextTaskLifecycleSeq = 0;
 let savedPortLoaded = false;
+let persistentLocalHydrationPromise = null;
 let sessionHydrationPromise = null;
 let heartbeatInFlight = null;
+let heartbeatQueuedOptions = null;
+let heartbeatQueuedPromise = null;
+let metaSyncHeartbeatTimer = null;
+let lastMetaSyncHeartbeatAtMs = 0;
+const META_SYNC_HEARTBEAT_COOLDOWN_MS = 300;
 
 function isValidPort(port) {
   const p = Number(port);
@@ -134,13 +192,480 @@ function clampBrowserConcurrency(raw) {
   );
 }
 
+const GEMINI_FRONTIER_ULTRA_RE =
+  /\bgemini(?:\s+\d+(?:\.\d+)?)?\s+(?:carbon|neon|hydrogen)\b/i;
+
+function normalizePlanTier(raw) {
+  if (raw == null) return null;
+  const s = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+  if (!s) return null;
+  if (/\bultra\b/.test(s) || GEMINI_FRONTIER_ULTRA_RE.test(s)) return "ultra";
+  if (/\bpro\b/.test(s)) return "pro";
+  if (/\badvanced\b/.test(s) || /\bai\s+premium\b/.test(s)) return "advanced";
+  if (/\b(?:standard|free|basic)\b/.test(s)) return "standard";
+  return null;
+}
+
+function isGenericDetectedModel(rawModel) {
+  const s = String(rawModel || "").replace(/\s+/g, " ").trim();
+  if (!s) return true;
+  return /^(?:gemini(?:\s*[·•:\-|]\s*(?:chat|task|agent|notebook|app|web))?)$/i.test(s);
+}
+
+function choosePreferredModelName(existingModel, incomingModel) {
+  const incoming = String(incomingModel || "").replace(/\s+/g, " ").trim();
+  const existing = String(existingModel || "").replace(/\s+/g, " ").trim();
+  if (!incoming) return existing || null;
+  if (!existing) return incoming;
+  if (isGenericDetectedModel(incoming) && !isGenericDetectedModel(existing)) {
+    return existing;
+  }
+  return incoming;
+}
+
+function ingestDetectedModel(rawModel, tabId = null) {
+  const incoming = String(rawModel || "").replace(/\s+/g, " ").trim();
+  if (!incoming) return state.detectedModel;
+  state.detectedModel = choosePreferredModelName(state.detectedModel, incoming);
+  if (tabId != null) {
+    const cur = state.sessionsByTab.get(tabId);
+    if (cur) {
+      cur.modelName = choosePreferredModelName(cur.modelName, incoming);
+    }
+  }
+  return state.detectedModel;
+}
+
+function ingestDetectedPlan(rawPlan) {
+  const norm = normalizePlanTier(rawPlan);
+  if (norm) {
+    state.detectedPlan = norm;
+  }
+  return state.detectedPlan;
+}
+
+async function persistTabMeta() {
+  try {
+    if (
+      typeof chrome === "undefined" ||
+      !chrome.storage ||
+      !chrome.storage.session ||
+      typeof chrome.storage.session.set !== "function"
+    ) {
+      return;
+    }
+    await chrome.storage.session.set({
+      [TAB_META_STORAGE_KEY]: {
+        detectedModel: state.detectedModel || null,
+        detectedPlan: state.detectedPlan || null,
+        updatedAtMs: Date.now(),
+      },
+    });
+  } catch (_) {}
+}
+
+function clampHourlyBudgetCap(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return DEFAULT_HOURLY_BUDGET_CAP;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return DEFAULT_HOURLY_BUDGET_CAP;
+  }
+  return Math.max(
+    HARD_MIN_HOURLY_CAP,
+    Math.min(HARD_MAX_HOURLY_CAP, Math.floor(n))
+  );
+}
+
+function clampDailyBudgetCap(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return DEFAULT_DAILY_BUDGET_CAP;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return DEFAULT_DAILY_BUDGET_CAP;
+  }
+  return Math.max(
+    HARD_MIN_DAILY_CAP,
+    Math.min(HARD_MAX_DAILY_CAP, Math.floor(n))
+  );
+}
+
+function clampMinCooldownMs(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return DEFAULT_MIN_COOLDOWN_MS;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return DEFAULT_MIN_COOLDOWN_MS;
+  }
+  if (n <= 0) {
+    return HARD_MIN_COOLDOWN_MS;
+  }
+  return Math.max(HARD_MIN_COOLDOWN_MS, Math.floor(n));
+}
+
 function isCircuitBreakerActive() {
   if (!state.circuitBreakerUntilMs) return false;
   if (Date.now() < state.circuitBreakerUntilMs) return true;
   state.circuitBreakerUntilMs = 0;
   state.circuitBreakerReason = null;
+  state.circuitBreakerSeverity = null;
+  state.circuitBreakerTriggeredAtMs = 0;
   persistCircuitBreaker().catch(() => {});
   return false;
+}
+
+function pruneBrowserBudget(now = Date.now()) {
+  const cutoffDay = now - DAY_WINDOW_MS;
+  const list = Array.isArray(state.browserBudget.dispatchedTasks)
+    ? state.browserBudget.dispatchedTasks
+    : [];
+  const next = [];
+  const seen = new Set();
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const ts = Number(entry.ts) || 0;
+    const tid = entry.taskId ? String(entry.taskId) : "";
+    if (ts <= 0 || ts < cutoffDay) continue;
+    if (tid && seen.has(tid)) continue;
+    if (tid) seen.add(tid);
+    next.push({ taskId: tid, ts });
+  }
+  state.browserBudget.dispatchedTasks = next;
+  return next;
+}
+
+async function persistBrowserBudget() {
+  try {
+    if (!chrome.storage || !chrome.storage.local || typeof chrome.storage.local.set !== "function") {
+      return;
+    }
+    pruneBrowserBudget();
+    const hourlyCap = clampHourlyBudgetCap(state.browserBudget.hourlyCap);
+    const dailyCap = clampDailyBudgetCap(state.browserBudget.dailyCap);
+    const minCooldownMs = clampMinCooldownMs(state.browserBudget.minCooldownMs);
+    await chrome.storage.local.set({
+      [BROWSER_BUDGET_LOCAL_STORAGE_KEY]: {
+        dispatchedTasks: state.browserBudget.dispatchedTasks.slice(),
+        lastFinishedAtMs: state.browserBudget.lastFinishedAtMs || 0,
+        lastFinishedTaskId: state.browserBudget.lastFinishedTaskId || null,
+        nextAllowedAtMs: state.browserBudget.nextAllowedAtMs || 0,
+        lastCooldownMs: state.browserBudget.lastCooldownMs || 0,
+        hourlyCap,
+        dailyCap,
+        minCooldownMs,
+        planTier: normalizePlanTier(state.browserBudget.planTier),
+        preset:
+          typeof state.browserBudget.preset === "string" && state.browserBudget.preset.trim()
+            ? state.browserBudget.preset.trim()
+            : null,
+        syncedAtMs: Number(state.browserBudget.syncedAtMs) || 0,
+      },
+    });
+  } catch (_) {}
+}
+
+async function syncBrowserBudgetFromGateway(rawBudget) {
+  if (!rawBudget || typeof rawBudget !== "object") {
+    return false;
+  }
+  await ensurePersistentLocalStateLoaded();
+
+  const prevHourly = clampHourlyBudgetCap(state.browserBudget.hourlyCap);
+  const prevDaily = clampDailyBudgetCap(state.browserBudget.dailyCap);
+  const prevMinCooldown = clampMinCooldownMs(state.browserBudget.minCooldownMs);
+  const prevPlanTier = normalizePlanTier(state.browserBudget.planTier);
+  const prevPreset =
+    typeof state.browserBudget.preset === "string" && state.browserBudget.preset.trim()
+      ? state.browserBudget.preset.trim()
+      : null;
+
+  const rawHourly =
+    rawBudget.hourly_cap !== undefined
+      ? rawBudget.hourly_cap
+      : rawBudget.hourlyCap !== undefined
+      ? rawBudget.hourlyCap
+      : undefined;
+  const rawDaily =
+    rawBudget.daily_cap !== undefined
+      ? rawBudget.daily_cap
+      : rawBudget.dailyCap !== undefined
+      ? rawBudget.dailyCap
+      : undefined;
+
+  let rawCooldownMs;
+  if (
+    rawBudget.min_spacing_secs !== undefined &&
+    rawBudget.min_spacing_secs !== null &&
+    rawBudget.min_spacing_secs !== ""
+  ) {
+    const secs = Number(rawBudget.min_spacing_secs);
+    if (Number.isFinite(secs)) {
+      rawCooldownMs = secs * 1000;
+    }
+  } else if (
+    rawBudget.min_launch_spacing_ms !== undefined &&
+    rawBudget.min_launch_spacing_ms !== null &&
+    rawBudget.min_launch_spacing_ms !== ""
+  ) {
+    rawCooldownMs = rawBudget.min_launch_spacing_ms;
+  } else if (
+    rawBudget.min_cooldown_ms !== undefined &&
+    rawBudget.min_cooldown_ms !== null &&
+    rawBudget.min_cooldown_ms !== ""
+  ) {
+    rawCooldownMs = rawBudget.min_cooldown_ms;
+  } else if (
+    rawBudget.minCooldownMs !== undefined &&
+    rawBudget.minCooldownMs !== null &&
+    rawBudget.minCooldownMs !== ""
+  ) {
+    rawCooldownMs = rawBudget.minCooldownMs;
+  }
+
+  const hasPlanTier =
+    "plan_tier" in rawBudget ||
+    "planTier" in rawBudget ||
+    "effective_plan_tier" in rawBudget;
+  const rawPlanTier =
+    rawBudget.plan_tier !== undefined
+      ? rawBudget.plan_tier
+      : rawBudget.planTier !== undefined
+      ? rawBudget.planTier
+      : rawBudget.effective_plan_tier;
+
+  const hasPreset = "preset" in rawBudget || "budget_preset" in rawBudget;
+  const rawPreset =
+    rawBudget.preset !== undefined ? rawBudget.preset : rawBudget.budget_preset;
+
+  const nextHourly =
+    rawHourly !== undefined && rawHourly !== null
+      ? clampHourlyBudgetCap(rawHourly)
+      : prevHourly;
+  const nextDaily =
+    rawDaily !== undefined && rawDaily !== null
+      ? clampDailyBudgetCap(rawDaily)
+      : prevDaily;
+  const nextMinCooldown =
+    rawCooldownMs !== undefined ? clampMinCooldownMs(rawCooldownMs) : prevMinCooldown;
+  const nextPlanTier = hasPlanTier ? normalizePlanTier(rawPlanTier) : prevPlanTier;
+  const nextPreset = hasPreset
+    ? typeof rawPreset === "string" && rawPreset.trim()
+      ? rawPreset.trim()
+      : null
+    : prevPreset;
+
+  const changed =
+    nextHourly !== prevHourly ||
+    nextDaily !== prevDaily ||
+    nextMinCooldown !== prevMinCooldown ||
+    nextPlanTier !== prevPlanTier ||
+    nextPreset !== prevPreset ||
+    state.browserBudget.hourlyCap !== nextHourly ||
+    state.browserBudget.dailyCap !== nextDaily ||
+    state.browserBudget.minCooldownMs !== nextMinCooldown;
+
+  if (!changed) {
+    return false;
+  }
+
+  state.browserBudget.hourlyCap = nextHourly;
+  state.browserBudget.dailyCap = nextDaily;
+  state.browserBudget.minCooldownMs = nextMinCooldown;
+  state.browserBudget.planTier = nextPlanTier;
+  state.browserBudget.preset = nextPreset;
+  state.browserBudget.syncedAtMs = Date.now();
+  await persistBrowserBudget();
+  return true;
+}
+
+function getBrowserBudgetStatus(now = Date.now()) {
+  const list = pruneBrowserBudget(now);
+  const cutoffHour = now - HOUR_WINDOW_MS;
+  let hourCount = 0;
+  for (const entry of list) {
+    if (entry.ts >= cutoffHour) hourCount += 1;
+  }
+  const dayCount = list.length;
+  const maxTasksPerHour = clampHourlyBudgetCap(state.browserBudget.hourlyCap);
+  const maxTasksPerDay = clampDailyBudgetCap(state.browserBudget.dailyCap);
+  const minCooldownMs = clampMinCooldownMs(state.browserBudget.minCooldownMs);
+  const nextAllowedAtMs = Number(state.browserBudget.nextAllowedAtMs) || 0;
+  return {
+    hourCount,
+    maxTasksPerHour,
+    dayCount,
+    maxTasksPerDay,
+    minCooldownMs,
+    minSpacingSecs: Math.round(minCooldownMs / 1000),
+    planTier: normalizePlanTier(state.browserBudget.planTier || state.detectedPlan),
+    preset:
+      typeof state.browserBudget.preset === "string" && state.browserBudget.preset.trim()
+        ? state.browserBudget.preset.trim()
+        : null,
+    syncedAtMs: Number(state.browserBudget.syncedAtMs) || 0,
+    lastFinishedAtMs: Number(state.browserBudget.lastFinishedAtMs) || 0,
+    nextAllowedAtMs,
+    cooldownRemainingMs: Math.max(0, nextAllowedAtMs - now),
+    lastCooldownMs: Number(state.browserBudget.lastCooldownMs) || 0,
+  };
+}
+
+function isTaskCurrentlyInFlightOrHandedOff(taskId, tabId = null) {
+  if (!taskId) return false;
+  if (tabId != null && getHandoffFromTabId(taskId, tabId) != null) return true;
+  if (state.handedOffTasks.has(taskId)) return true;
+  if (state.pendingDispatches.has(taskId)) return true;
+  if (state.claimedTaskTabs.has(taskId)) return true;
+  for (const sess of state.sessionsByTab.values()) {
+    if (sess && sess.taskId === taskId && isSessionActive(sess)) return true;
+  }
+  for (const intent of state.tabIntents.values()) {
+    if (intent && intent.taskId === taskId && !intent.completed) return true;
+  }
+  return false;
+}
+
+function canDispatchBrowserTaskNow(taskId = null, opts = {}) {
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
+  const tabId = opts.tabId != null ? Number(opts.tabId) : null;
+  const budget = getBrowserBudgetStatus(now);
+
+  if (isCircuitBreakerActive()) {
+    const retryAfterMs = Math.max(0, state.circuitBreakerUntilMs - now);
+    return {
+      allowed: false,
+      reason: "circuit_breaker",
+      retryAfterMs,
+      budget,
+      message: `Circuit breaker active (${state.circuitBreakerReason || "cooldown"})`,
+    };
+  }
+
+  // Allow an already-admitted active/handed-off task to finish its own dispatch -> register -> claim handoff
+  const isActiveSelfTask = Boolean(taskId && isTaskCurrentlyInFlightOrHandedOff(taskId, tabId));
+  const isNotebookHandoff = Boolean(taskId && tabId != null && getHandoffFromTabId(taskId, tabId) != null);
+
+  if (!isNotebookHandoff && budget.cooldownRemainingMs > 0) {
+    // Allow same task only if it was NOT the task that just finished and is already in-flight
+    const justFinishedSame =
+      taskId && state.browserBudget.lastFinishedTaskId === String(taskId);
+    if (!isActiveSelfTask || justFinishedSame) {
+      return {
+        allowed: false,
+        reason: "inter_task_cooldown",
+        retryAfterMs: budget.cooldownRemainingMs,
+        budget,
+        message: `Inter-task pacing cooldown active (${Math.ceil(budget.cooldownRemainingMs / 1000)}s remaining)`,
+      };
+    }
+  }
+
+  // Count distinct tasks excluding an already-counted active in-flight copy of the same taskId
+  const list = state.browserBudget.dispatchedTasks;
+  const excludeSelf = Boolean(
+    taskId && isActiveSelfTask && state.browserBudget.lastFinishedTaskId !== String(taskId)
+  );
+  const cutoffHour = now - HOUR_WINDOW_MS;
+  let hourCount = 0;
+  let dayCount = 0;
+  for (const entry of list) {
+    if (excludeSelf && entry.taskId === String(taskId)) continue;
+    dayCount += 1;
+    if (entry.ts >= cutoffHour) hourCount += 1;
+  }
+
+  if (hourCount >= budget.maxTasksPerHour) {
+    const oldestInHour = list
+      .filter((e) => e.ts >= cutoffHour && (!excludeSelf || e.taskId !== String(taskId)))
+      .reduce((min, e) => (e.ts < min ? e.ts : min), now);
+    const retryAfterMs = Math.max(1000, oldestInHour + HOUR_WINDOW_MS - now);
+    return {
+      allowed: false,
+      reason: "hourly_budget_exceeded",
+      retryAfterMs,
+      budget,
+      message: `Browser hourly budget reached (${budget.hourCount}/${budget.maxTasksPerHour} hr)`,
+    };
+  }
+
+  if (dayCount >= budget.maxTasksPerDay) {
+    const oldestInDay = list
+      .filter((e) => !excludeSelf || e.taskId !== String(taskId))
+      .reduce((min, e) => (e.ts < min ? e.ts : min), now);
+    const retryAfterMs = Math.max(1000, oldestInDay + DAY_WINDOW_MS - now);
+    return {
+      allowed: false,
+      reason: "daily_budget_exceeded",
+      retryAfterMs,
+      budget,
+      message: `Browser daily budget reached (${budget.dayCount}/${budget.maxTasksPerDay} day)`,
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: null,
+    retryAfterMs: 0,
+    budget,
+    message: null,
+  };
+}
+
+async function recordBrowserTaskDispatched(taskId, now = Date.now()) {
+  await ensurePersistentLocalStateLoaded();
+  pruneBrowserBudget(now);
+  const tid = taskId ? String(taskId) : "";
+  if (tid) {
+    const exists = state.browserBudget.dispatchedTasks.some((e) => e.taskId === tid);
+    if (!exists) {
+      state.browserBudget.dispatchedTasks.push({ taskId: tid, ts: now });
+      await persistBrowserBudget();
+    }
+  } else {
+    state.browserBudget.dispatchedTasks.push({ taskId: `anon_${now}`, ts: now });
+    await persistBrowserBudget();
+  }
+}
+
+async function recordBrowserTaskFinished(taskId = null, opts = {}) {
+  await ensurePersistentLocalStateLoaded();
+  const now = typeof opts.now === "number" && Number.isFinite(opts.now) ? opts.now : Date.now();
+  pruneBrowserBudget(now);
+  const tid = taskId ? String(taskId) : null;
+
+  // Ensure finished task is represented in the sliding window
+  if (tid && !state.browserBudget.dispatchedTasks.some((e) => e.taskId === tid)) {
+    state.browserBudget.dispatchedTasks.push({ taskId: tid, ts: now });
+  }
+
+  // Avoid re-rolling jitter if AP_TASK_FINISHED immediately follows AP_COMPLETE_TASK / AP_FAIL_TASK for the same task
+  if (
+    tid &&
+    state.browserBudget.lastFinishedTaskId === tid &&
+    state.browserBudget.nextAllowedAtMs > now &&
+    now - (state.browserBudget.lastFinishedAtMs || 0) < 10_000
+  ) {
+    return;
+  }
+
+  const minCooldownMs = clampMinCooldownMs(state.browserBudget.minCooldownMs);
+  const jitterMs = Math.floor(Math.random() * (INTER_TASK_JITTER_MAX_MS + 1));
+  const cooldownMs = minCooldownMs + jitterMs;
+  state.browserBudget.lastFinishedAtMs = now;
+  state.browserBudget.lastFinishedTaskId = tid;
+  state.browserBudget.lastCooldownMs = cooldownMs;
+  state.browserBudget.nextAllowedAtMs = Math.max(
+    state.browserBudget.nextAllowedAtMs || 0,
+    now + cooldownMs
+  );
+  await persistBrowserBudget();
 }
 
 async function persistDedicatedAcpTabIds() {
@@ -152,6 +677,27 @@ async function persistDedicatedAcpTabIds() {
   } catch (_) {}
 }
 
+function trimDedicatedAcpTabPool() {
+  const cap = clampBrowserConcurrency(state.maxConcurrentBrowserTasks);
+  if (state.dedicatedAcpTabIds.length <= cap) return false;
+  const activeIds = [];
+  const idleIds = [];
+  for (const tid of state.dedicatedAcpTabIds) {
+    if (isTabActivelyRunning(tid) || state.reservedTabIds.has(tid) || isTabReservedByPendingDispatch(tid)) {
+      activeIds.push(tid);
+    } else {
+      idleIds.push(tid);
+    }
+  }
+  const keepIdleCount = Math.max(0, cap - activeIds.length);
+  const next = [...activeIds.slice(-cap), ...idleIds.slice(-keepIdleCount)].slice(-cap);
+  const changed =
+    next.length !== state.dedicatedAcpTabIds.length ||
+    next.some((v, idx) => state.dedicatedAcpTabIds[idx] !== v);
+  state.dedicatedAcpTabIds = next;
+  return changed;
+}
+
 async function registerDedicatedAcpTabId(tabId) {
   const id = Number(tabId);
   if (!Number.isInteger(id) || id <= 0) return;
@@ -159,6 +705,7 @@ async function registerDedicatedAcpTabId(tabId) {
   const next = state.dedicatedAcpTabIds.filter((existing) => existing !== id);
   next.push(id);
   state.dedicatedAcpTabIds = next;
+  trimDedicatedAcpTabPool();
   await persistDedicatedAcpTabIds();
 }
 
@@ -174,41 +721,147 @@ async function removeDedicatedAcpTabId(tabId) {
 }
 
 async function persistCircuitBreaker() {
+  const payload = {
+    untilMs: state.circuitBreakerUntilMs || 0,
+    reason: state.circuitBreakerReason || null,
+    severity: state.circuitBreakerSeverity || null,
+    triggeredAtMs: state.circuitBreakerTriggeredAtMs || 0,
+  };
   try {
-    if (!chrome.storage || !chrome.storage.session) return;
-    await chrome.storage.session.set({
-      [CIRCUIT_BREAKER_STORAGE_KEY]: {
-        untilMs: state.circuitBreakerUntilMs || 0,
-        reason: state.circuitBreakerReason || null,
-      },
-    });
+    if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
+      await chrome.storage.local.set({
+        [CIRCUIT_BREAKER_LOCAL_STORAGE_KEY]: payload,
+      });
+    }
+  } catch (_) {}
+  try {
+    if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.set === "function") {
+      await chrome.storage.session.set({
+        [CIRCUIT_BREAKER_STORAGE_KEY]: payload,
+      });
+    }
   } catch (_) {}
 }
 
-async function setCircuitBreaker(untilMs, reason) {
+async function setCircuitBreaker(untilMs, reason, opts = {}) {
   await ensureSessionLoaded();
   const numericUntil = Number(untilMs) || 0;
-  if (numericUntil > Date.now()) {
+  const now = Date.now();
+  if (numericUntil > now) {
     state.circuitBreakerUntilMs = numericUntil;
     state.circuitBreakerReason =
       reason || state.circuitBreakerReason || "Google unusual traffic cooldown active";
+    if (opts.severity) {
+      state.circuitBreakerSeverity = String(opts.severity);
+    } else if (!state.circuitBreakerSeverity) {
+      state.circuitBreakerSeverity =
+        numericUntil - now >= SEVERE_COOLDOWN_SECS * 1000 - 60_000 ? "severe" : "standard";
+    }
+    if (Number(opts.triggeredAtMs) > 0) {
+      state.circuitBreakerTriggeredAtMs = Number(opts.triggeredAtMs);
+    } else if (!state.circuitBreakerTriggeredAtMs) {
+      state.circuitBreakerTriggeredAtMs = now;
+    }
   } else {
     state.circuitBreakerUntilMs = 0;
     state.circuitBreakerReason = null;
+    state.circuitBreakerSeverity = null;
+    state.circuitBreakerTriggeredAtMs = 0;
   }
   await persistCircuitBreaker();
 }
 
+async function ensurePersistentLocalStateLoaded() {
+  if (!persistentLocalHydrationPromise) {
+    persistentLocalHydrationPromise = (async () => {
+      try {
+        if (
+          typeof chrome === "undefined" ||
+          !chrome.storage ||
+          !chrome.storage.local ||
+          typeof chrome.storage.local.get !== "function"
+        ) {
+          return;
+        }
+        const stored = await chrome.storage.local.get([
+          CIRCUIT_BREAKER_LOCAL_STORAGE_KEY,
+          BROWSER_BUDGET_LOCAL_STORAGE_KEY,
+        ]);
+        const now = Date.now();
+        const rawLocalCb = stored && stored[CIRCUIT_BREAKER_LOCAL_STORAGE_KEY];
+        if (rawLocalCb && typeof rawLocalCb === "object") {
+          const untilMs = Number(rawLocalCb.untilMs) || 0;
+          if (untilMs > now && untilMs > (state.circuitBreakerUntilMs || 0)) {
+            state.circuitBreakerUntilMs = untilMs;
+            state.circuitBreakerReason = rawLocalCb.reason || null;
+            state.circuitBreakerSeverity = rawLocalCb.severity || null;
+            state.circuitBreakerTriggeredAtMs = Number(rawLocalCb.triggeredAtMs) || 0;
+          }
+        }
+        const rawBudget = stored && stored[BROWSER_BUDGET_LOCAL_STORAGE_KEY];
+        if (rawBudget && typeof rawBudget === "object") {
+          const dispatched = Array.isArray(rawBudget.dispatchedTasks)
+            ? rawBudget.dispatchedTasks
+            : [];
+          state.browserBudget = {
+            dispatchedTasks: dispatched,
+            lastFinishedAtMs: Number(rawBudget.lastFinishedAtMs) || 0,
+            lastFinishedTaskId: rawBudget.lastFinishedTaskId || null,
+            nextAllowedAtMs: Number(rawBudget.nextAllowedAtMs) || 0,
+            lastCooldownMs: Number(rawBudget.lastCooldownMs) || 0,
+            hourlyCap: clampHourlyBudgetCap(rawBudget.hourlyCap),
+            dailyCap: clampDailyBudgetCap(rawBudget.dailyCap),
+            minCooldownMs: clampMinCooldownMs(rawBudget.minCooldownMs),
+            planTier: normalizePlanTier(rawBudget.planTier),
+            preset:
+              typeof rawBudget.preset === "string" && rawBudget.preset.trim()
+                ? rawBudget.preset.trim()
+                : null,
+            syncedAtMs: Number(rawBudget.syncedAtMs) || 0,
+          };
+          pruneBrowserBudget(now);
+        }
+      } catch (_) {}
+    })();
+  }
+  await persistentLocalHydrationPromise;
+}
+
 async function ensureSessionLoaded() {
+  await ensurePersistentLocalStateLoaded();
   if (!sessionHydrationPromise) {
     sessionHydrationPromise = (async () => {
       try {
-        if (!chrome.storage || !chrome.storage.session) return;
+        if (
+          typeof chrome === "undefined" ||
+          !chrome.storage ||
+          !chrome.storage.session ||
+          typeof chrome.storage.session.get !== "function"
+        ) {
+          return;
+        }
         const stored = await chrome.storage.session.get([
+          BRIDGE_ID_STORAGE_KEY,
           TAB_INTENT_STORAGE_KEY,
+          TAB_META_STORAGE_KEY,
           DEDICATED_ACP_TABS_STORAGE_KEY,
           CIRCUIT_BREAKER_STORAGE_KEY,
         ]);
+        const rawBridgeId = stored && stored[BRIDGE_ID_STORAGE_KEY];
+        if (typeof rawBridgeId === "string" && rawBridgeId.trim()) {
+          state.bridgeId = rawBridgeId.trim();
+        } else {
+          if (!state.bridgeId || typeof state.bridgeId !== "string") {
+            state.bridgeId = "ext-" + Math.random().toString(16).slice(2, 10);
+          }
+          if (typeof chrome.storage.session.set === "function") {
+            try {
+              await chrome.storage.session.set({
+                [BRIDGE_ID_STORAGE_KEY]: state.bridgeId,
+              });
+            } catch (_) {}
+          }
+        }
         const rawMap = stored && stored[TAB_INTENT_STORAGE_KEY];
         if (rawMap && typeof rawMap === "object") {
           const now = Date.now();
@@ -238,12 +891,26 @@ async function ensureSessionLoaded() {
           }
           state.dedicatedAcpTabIds = hydrated;
         }
+        const rawMeta = stored && stored[TAB_META_STORAGE_KEY];
+        if (rawMeta && typeof rawMeta === "object") {
+          if (typeof rawMeta.detectedModel === "string" && rawMeta.detectedModel.trim()) {
+            state.detectedModel = choosePreferredModelName(
+              state.detectedModel,
+              rawMeta.detectedModel
+            );
+          }
+          if (!state.detectedPlan && rawMeta.detectedPlan) {
+            ingestDetectedPlan(rawMeta.detectedPlan);
+          }
+        }
         const rawCb = stored && stored[CIRCUIT_BREAKER_STORAGE_KEY];
         if (rawCb && typeof rawCb === "object") {
           const untilMs = Number(rawCb.untilMs) || 0;
-          if (untilMs > Date.now()) {
+          if (untilMs > Date.now() && untilMs > (state.circuitBreakerUntilMs || 0)) {
             state.circuitBreakerUntilMs = untilMs;
             state.circuitBreakerReason = rawCb.reason || null;
+            state.circuitBreakerSeverity = rawCb.severity || null;
+            state.circuitBreakerTriggeredAtMs = Number(rawCb.triggeredAtMs) || 0;
           }
         }
       } catch (_) {}
@@ -513,6 +1180,28 @@ function getConnectedGatewayPorts() {
   return ports;
 }
 
+function syncExtensionVersionFromGateway(data) {
+  if (!data || typeof data !== "object") return;
+  const rawExpected =
+    data.expected_extension_version !== undefined
+      ? data.expected_extension_version
+      : data.bridge && data.bridge.expected_extension_version !== undefined
+      ? data.bridge.expected_extension_version
+      : undefined;
+  if (typeof rawExpected === "string" && rawExpected.trim()) {
+    state.expectedExtensionVersion = rawExpected.trim();
+  }
+  const rawOutdated =
+    data.extension_outdated !== undefined
+      ? data.extension_outdated
+      : data.bridge && data.bridge.extension_outdated !== undefined
+      ? data.bridge.extension_outdated
+      : undefined;
+  if (typeof rawOutdated === "boolean") {
+    state.extensionOutdated = rawOutdated;
+  }
+}
+
 async function probeGatewayPort(port) {
   const res = await gatewayFetch(
     "/workcell/api/bridge/status",
@@ -530,7 +1219,18 @@ async function probeGatewayPort(port) {
         : undefined;
     if (rawMaxConc !== undefined && rawMaxConc !== null) {
       state.maxConcurrentBrowserTasks = clampBrowserConcurrency(rawMaxConc);
+      if (trimDedicatedAcpTabPool()) {
+        persistDedicatedAcpTabIds().catch(() => {});
+      }
     }
+    const rawBudget =
+      res.data.browser_budget ||
+      (res.data.bridge && res.data.bridge.browser_budget) ||
+      null;
+    if (rawBudget && typeof rawBudget === "object") {
+      await syncBrowserBudgetFromGateway(rawBudget);
+    }
+    syncExtensionVersionFromGateway(res.data);
     return {
       port,
       host: res.host || "127.0.0.1",
@@ -743,34 +1443,230 @@ function findTabsOwningTask(taskId, liveTabIds = null) {
   return Array.from(result);
 }
 
+function bumpTaskTerminalSeq(taskId, tabId = null) {
+  if (!taskId) return;
+  const map = tabId != null ? state.tabTaskTerminalSeq : state.taskTerminalSeq;
+  const key = tabId != null ? `${Number(tabId)}:${String(taskId)}` : String(taskId);
+  nextTaskLifecycleSeq += 1;
+  map.delete(key);
+  map.set(key, nextTaskLifecycleSeq);
+  if (map.size > 500) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+}
+
+function getTabTaskTerminalSeq(taskId, tabId) {
+  if (!taskId || tabId == null) return 0;
+  return state.tabTaskTerminalSeq.get(`${Number(tabId)}:${String(taskId)}`) || 0;
+}
+
+function isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq = null) {
+  if (!taskId) return false;
+  if (state.cancelledTasks.has(taskId)) return false;
+  if (isCircuitBreakerActive()) return false;
+  if ((state.taskTerminalSeq.get(String(taskId)) || 0) !== dispatchStartSeq) {
+    return false;
+  }
+  if (
+    tabId != null &&
+    dispatchStartTabSeq != null &&
+    getTabTaskTerminalSeq(taskId, tabId) !== dispatchStartTabSeq
+  ) {
+    return false;
+  }
+  const handoff = state.handedOffTasks.get(taskId);
+  if (handoff && tabId != null && Number(handoff.fromTabId) === Number(tabId)) {
+    return false;
+  }
+  const claimedOwner = state.claimedTaskTabs.get(taskId);
+  if (claimedOwner != null && tabId != null && Number(claimedOwner) !== Number(tabId)) {
+    return false;
+  }
+  return true;
+}
+
 async function notifyTaskCancelled(taskId, status = "cancelled") {
   if (!taskId) return;
-  state.cancelledTasks.set(taskId, Date.now());
+  bumpTaskTerminalSeq(taskId);
+  const isCompleted = String(status || "").toLowerCase() === "completed";
+  if (!isCompleted) {
+    state.cancelledTasks.set(taskId, Date.now());
+  }
   const tabIds = findTabsOwningTask(taskId);
   for (const tid of tabIds) {
     const sess = state.sessionsByTab.get(tid);
     if (sess && sess.taskId === taskId) {
-      sess.phase = "cancelled";
-      state.sessionsByTab.set(tid, sess);
+      state.sessionsByTab.delete(tid);
     }
     await markTabIntentFinished(tid, taskId);
-    try {
-      await chrome.tabs.sendMessage(tid, {
-        type: "AP_CANCEL_TASK",
-        taskId,
-        status: status || "cancelled",
-      });
-    } catch (_) {}
+    if (!isCompleted) {
+      try {
+        await chrome.tabs.sendMessage(tid, {
+          type: "AP_CANCEL_TASK",
+          taskId,
+          status: status || "cancelled",
+        });
+      } catch (_) {}
+    }
   }
-  if (state.claimedTaskTabs.has(taskId)) {
-    state.claimedTaskTabs.delete(taskId);
+  state.claimedTaskTabs.delete(taskId);
+  state.pendingDispatches.delete(taskId);
+  state.claimingTasks.delete(taskId);
+}
+
+function prunePendingDispatches() {
+  const now = Date.now();
+  for (const [taskId, entry] of Array.from(state.pendingDispatches.entries())) {
+    if (!entry || !entry.expiresAt || now >= entry.expiresAt) {
+      state.pendingDispatches.delete(taskId);
+    }
   }
+}
+
+function isTabReservedByPendingDispatch(tabId) {
+  if (tabId == null) return false;
+  prunePendingDispatches();
+  const numId = Number(tabId);
+  for (const entry of state.pendingDispatches.values()) {
+    if (entry && Number(entry.tabId) === numId) return true;
+  }
+  return false;
+}
+
+function countUnattachedPendingDispatches() {
+  prunePendingDispatches();
+  let count = 0;
+  for (const entry of state.pendingDispatches.values()) {
+    if (!entry) continue;
+    if (entry.tabId == null || !isTabActivelyRunning(entry.tabId)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function setPendingDispatch(taskId, tabId) {
+  if (!taskId) return;
+  const now = Date.now();
+  state.pendingDispatches.set(taskId, {
+    tabId: tabId != null ? Number(tabId) : null,
+    ts: now,
+    expiresAt: now + DISPATCH_RESERVATION_TTL_MS,
+  });
+}
+
+function clearPendingDispatchesForTab(tabId) {
+  const numId = Number(tabId);
+  for (const [tid, entry] of Array.from(state.pendingDispatches.entries())) {
+    if (entry && Number(entry.tabId) === numId) {
+      state.pendingDispatches.delete(tid);
+    }
+  }
+}
+
+function makeClaimantId(tabId) {
+  if (tabId == null) return `${state.bridgeId}:tab:unknown`;
+  return `${state.bridgeId}:tab:${Number(tabId)}`;
+}
+
+function getHandoffFromTabId(taskId, tabId) {
+  if (!taskId || tabId == null) return null;
+  const numTabId = Number(tabId);
+  const handoff = state.handedOffTasks.get(taskId);
+  if (
+    handoff &&
+    Number(handoff.toTabId) === numTabId &&
+    handoff.fromTabId != null &&
+    Number(handoff.fromTabId) !== numTabId
+  ) {
+    return Number(handoff.fromTabId);
+  }
+  const intent = state.tabIntents.get(numTabId);
+  if (
+    intent &&
+    intent.taskId === taskId &&
+    intent.openerTabId != null &&
+    Number(intent.openerTabId) !== numTabId
+  ) {
+    return Number(intent.openerTabId);
+  }
+  return null;
+}
+
+function buildClaimantFields(taskId, tabId) {
+  const fields = {
+    claimant_id: makeClaimantId(tabId),
+  };
+  if (tabId != null && Number.isInteger(Number(tabId))) {
+    fields.tab_id = Number(tabId);
+  }
+  const fromTabId = getHandoffFromTabId(taskId, tabId);
+  if (fromTabId != null) {
+    fields.handoff_from_claimant_id = makeClaimantId(fromTabId);
+  }
+  return fields;
+}
+
+async function isTabLive(tabId) {
+  if (tabId == null) return false;
+  try {
+    const tab = await chrome.tabs.get(Number(tabId));
+    return Boolean(tab && tab.id != null);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function findConflictingTaskOwnerTab(taskId, requesterTabId) {
+  if (!taskId) return null;
+  const reqId = requesterTabId != null ? Number(requesterTabId) : null;
+  const handoffFromTabId = getHandoffFromTabId(taskId, reqId);
+  const candidateTabIds = new Set();
+
+  const inFlightClaimer = state.claimingTasks.get(taskId);
+  if (inFlightClaimer != null && Number(inFlightClaimer) !== reqId) {
+    candidateTabIds.add(Number(inFlightClaimer));
+  }
+  const claimedOwner = state.claimedTaskTabs.get(taskId);
+  if (claimedOwner != null && Number(claimedOwner) !== reqId) {
+    candidateTabIds.add(Number(claimedOwner));
+  }
+  for (const [tid, sess] of state.sessionsByTab.entries()) {
+    if (sess && sess.taskId === taskId && isSessionActive(sess) && Number(tid) !== reqId) {
+      candidateTabIds.add(Number(tid));
+    }
+  }
+
+  for (const otherTabId of candidateTabIds) {
+    // Legitimate notebook handoff from parent tab to child tab is allowed
+    if (handoffFromTabId != null && otherTabId === handoffFromTabId) {
+      continue;
+    }
+    if (await isTabLive(otherTabId)) {
+      return otherTabId;
+    }
+    // Prune dead tab ownership
+    if (state.claimedTaskTabs.get(taskId) === otherTabId) {
+      state.claimedTaskTabs.delete(taskId);
+    }
+    if (state.claimingTasks.get(taskId) === otherTabId) {
+      state.claimingTasks.delete(taskId);
+    }
+    const deadSess = state.sessionsByTab.get(otherTabId);
+    if (deadSess && deadSess.taskId === taskId) {
+      state.sessionsByTab.delete(otherTabId);
+    }
+  }
+  return null;
 }
 
 function isAbortResponse(data) {
   if (!data || typeof data !== "object") return false;
   if (data.abort === true || data.cancelled === true) return true;
-  const st = String(data.status || "").toLowerCase();
+  const st = String(data.task_status || data.status || "").toLowerCase();
   if (st === "cancelled" || st === "aborted") return true;
   if (data.ignored === true && (st === "cancelled" || st === "failed" || st === "uncertain" || st === "completed")) {
     return true;
@@ -857,13 +1753,18 @@ async function getLiveDedicatedPoolTabs() {
 
   if (changed) {
     state.dedicatedAcpTabIds = nextIds;
+  }
+  const trimmed = trimDedicatedAcpTabPool();
+  if (changed || trimmed) {
     await persistDedicatedAcpTabIds();
   }
-  return liveTabs;
+  const keptSet = new Set(state.dedicatedAcpTabIds);
+  return liveTabs.filter((t) => t && keptSet.has(t.id));
 }
 
 async function findReusableGeminiTab() {
   await ensureSessionLoaded();
+  prunePendingDispatches();
 
   // 1. Check bounded dedicated reusable tab pool first
   const poolTabs = await getLiveDedicatedPoolTabs();
@@ -874,7 +1775,8 @@ async function findReusableGeminiTab() {
       tab.id != null &&
       isReusableGeminiUrl(rawUrl) &&
       !isTabActivelyRunning(tab.id) &&
-      !state.reservedTabIds.has(tab.id)
+      !state.reservedTabIds.has(tab.id) &&
+      !isTabReservedByPendingDispatch(tab.id)
     );
   });
 
@@ -908,7 +1810,8 @@ async function findReusableGeminiTab() {
       tab.id != null &&
       !isUrlBlockedForReuse(rawUrl) &&
       !isTabActivelyRunning(tab.id) &&
-      !state.reservedTabIds.has(tab.id)
+      !state.reservedTabIds.has(tab.id) &&
+      !isTabReservedByPendingDispatch(tab.id)
     );
   });
 
@@ -933,33 +1836,55 @@ async function triggerUnusualTrafficCircuitBreaker({
   tabId = null,
   taskId = null,
   port = null,
-  cooldownSecs = DEFAULT_COOLDOWN_SECS,
+  cooldownSecs = null,
+  severity = null,
   reason = "Google unusual traffic or verification detected",
 } = {}) {
   await ensureSessionLoaded();
+  const resolvedSeverity =
+    severity === "severe"
+      ? "severe"
+      : severity === "standard"
+      ? "standard"
+      : Number(cooldownSecs) >= SEVERE_COOLDOWN_SECS
+      ? "severe"
+      : "standard";
+  const defaultForSeverity =
+    resolvedSeverity === "severe" ? SEVERE_COOLDOWN_SECS : STANDARD_COOLDOWN_SECS;
   const effectiveCooldownSecs =
-    Number(cooldownSecs) > 0 ? Math.floor(Number(cooldownSecs)) : DEFAULT_COOLDOWN_SECS;
+    Number(cooldownSecs) > 0 ? Math.floor(Number(cooldownSecs)) : defaultForSeverity;
   const cleanReason = String(
     reason || "Google unusual traffic or verification detected"
   );
-  const untilMs = Date.now() + effectiveCooldownSecs * 1000;
-  await setCircuitBreaker(untilMs, cleanReason);
+  const now = Date.now();
+  const untilMs = Math.max(
+    state.circuitBreakerUntilMs || 0,
+    now + effectiveCooldownSecs * 1000
+  );
+  await setCircuitBreaker(untilMs, cleanReason, {
+    severity:
+      state.circuitBreakerSeverity === "severe" ? "severe" : resolvedSeverity,
+    triggeredAtMs: now,
+  });
 
   const effectivePort = resolvePortForRequest({ port, taskId, tabId });
 
   if (tabId != null) {
     const cur = state.sessionsByTab.get(Number(tabId)) || {};
-    state.sessionsByTab.set(Number(tabId), {
-      ...cur,
-      taskId: taskId || cur.taskId || null,
-      phase: "paused_cooldown",
-      port: effectivePort,
-    });
-    await markTabIntentFinished(tabId, taskId || cur.taskId || null);
+    const finishedTaskId = taskId || cur.taskId || null;
+    if (finishedTaskId) {
+      bumpTaskTerminalSeq(finishedTaskId);
+    }
+    state.sessionsByTab.delete(Number(tabId));
+    clearPendingDispatchesForTab(tabId);
+    await markTabIntentFinished(tabId, finishedTaskId);
+  } else if (taskId) {
+    bumpTaskTerminalSeq(taskId);
   }
 
   const cooldownBody = JSON.stringify({
     cooldown_secs: effectiveCooldownSecs,
+    severity: resolvedSeverity,
     reason: cleanReason,
     task_id: taskId || null,
   });
@@ -984,6 +1909,7 @@ async function triggerUnusualTrafficCircuitBreaker({
   let failRes = null;
   if (taskId) {
     state.claimedTaskTabs.delete(taskId);
+    state.pendingDispatches.delete(taskId);
     failRes = await gatewayFetch(
       "/workcell/api/fail",
       {
@@ -993,6 +1919,9 @@ async function triggerUnusualTrafficCircuitBreaker({
           error: cleanReason,
           reason: cleanReason,
           unusual_traffic: true,
+          severity: resolvedSeverity,
+          cooldown_secs: effectiveCooldownSecs,
+          ...buildClaimantFields(taskId, tabId),
         }),
         timeoutMs: MCP_TIMEOUT_MS,
       },
@@ -1003,6 +1932,8 @@ async function triggerUnusualTrafficCircuitBreaker({
   return {
     ok: true,
     circuitBreakerUntilMs: untilMs,
+    circuitBreakerTriggeredAtMs: state.circuitBreakerTriggeredAtMs,
+    severity: state.circuitBreakerSeverity,
     cooldownSecs: effectiveCooldownSecs,
     reason: cleanReason,
     cooldownOk: Boolean(primaryCooldownRes && primaryCooldownRes.ok),
@@ -1017,80 +1948,110 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
   if (state.cancelledTasks.has(taskId)) return;
   if (state.openingTasks.has(taskId)) return;
 
-  await ensureSessionLoaded();
+  prunePendingDispatches();
 
-  // Circuit breaker guard: never dispatch or open tabs during cooldown
-  if (isCircuitBreakerActive()) {
+  // Synchronous concurrency check & reservation BEFORE the first await
+  if (
+    activeRunningSessionCount() + countUnattachedPendingDispatches() + state.dispatchingCount >=
+    state.maxConcurrentBrowserTasks
+  ) {
     return;
   }
-
-  // Wait until task.created is >= 3s old so we don't race workcell.rs's browser launch
-  if (taskAgeMs(task, serverTimeUnix) < QUEUED_TASK_OPEN_DELAY_MS) {
-    return;
-  }
-
-  // Bounded concurrency guard (default 1, clamped 1..=3 per gateway max_browser_concurrency)
-  if (activeRunningSessionCount() + state.dispatchingCount >= state.maxConcurrentBrowserTasks) {
-    return;
-  }
-
-  const targetPort = normalizePort(port) || getPrimaryGatewayPort();
-  state.taskPorts.set(taskId, targetPort);
-
-  // Check claimedTaskTabs first
-  if (state.claimedTaskTabs.has(taskId)) {
-    const existingTabId = state.claimedTaskTabs.get(taskId);
-    try {
-      await chrome.tabs.get(existingTabId);
-      return;
-    } catch (_) {
-      state.claimedTaskTabs.delete(taskId);
-    }
-  }
-
-  // Check existing Gemini/Notebook tabs (url & pendingUrl)
-  const tabs = await listGeminiTabs();
-  const liveTabIds = new Set(tabs.map((t) => t.id));
-  for (const t of tabs) {
-    if (tabUrlMatchesTask(t, taskId)) {
-      state.claimedTaskTabs.set(taskId, t.id);
-      state.tabPorts.set(t.id, targetPort);
-      await registerDedicatedAcpTabId(t.id);
-      await setTabIntent(t.id, {
-        taskId,
-        mode: modeForSurface(task.surface, task.mode),
-        surface: task.surface || "gemini_web_tasks",
-        port: targetPort,
-        model: task.requested_model || task.effective_model || task.model || null,
-        ts: Date.now(),
-      });
-      return;
-    }
-  }
-
-  // Check persisted tabIntent entries for any live tab already assigned this task
-  for (const [tid, intent] of state.tabIntents.entries()) {
-    if (intent && intent.taskId === taskId && !intent.completed && liveTabIds.has(tid)) {
-      state.claimedTaskTabs.set(taskId, tid);
-      return;
-    }
-  }
-
-  const mode = modeForSurface(task.surface, task.mode);
-  const surface = task.surface || "gemini_web_tasks";
-  const model = task.requested_model || task.effective_model || task.model || null;
-  const url = buildGeminiLaunchUrl(taskId, mode, surface, targetPort, model);
 
   state.openingTasks.add(taskId);
   state.dispatchingCount += 1;
+  const dispatchStartSeq = state.taskTerminalSeq.get(String(taskId)) || 0;
   let reservedTabId = null;
   try {
-    // Re-check circuit breaker and concurrency bound after async lookups
-    if (isCircuitBreakerActive()) {
+    await ensureSessionLoaded();
+
+    // Circuit breaker & sliding-window budget/pacing guard: never dispatch or open tabs when blocked
+    if (!canDispatchBrowserTaskNow(taskId).allowed) {
+      return;
+    }
+
+    // Wait until task.created is >= 3s old so we don't race workcell.rs's browser launch
+    if (taskAgeMs(task, serverTimeUnix) < QUEUED_TASK_OPEN_DELAY_MS) {
+      return;
+    }
+
+    // Check short-lived dispatch-pending reservation so a second heartbeat cannot re-dispatch while AP_RUN_TASK boots AP_CLAIM_TASK
+    prunePendingDispatches();
+    const pendingRes = state.pendingDispatches.get(taskId);
+    if (pendingRes) {
+      if (pendingRes.tabId != null) {
+        if (await isTabLive(pendingRes.tabId)) {
+          return;
+        }
+        state.pendingDispatches.delete(taskId);
+      } else {
+        return;
+      }
+    }
+
+    // Re-check bounded concurrency after async session load (excluding this call's own +1 dispatchingCount)
+    if (
+      activeRunningSessionCount() +
+        countUnattachedPendingDispatches() +
+        Math.max(0, state.dispatchingCount - 1) >=
+      state.maxConcurrentBrowserTasks
+    ) {
+      return;
+    }
+
+    const targetPort = normalizePort(port) || getPrimaryGatewayPort();
+    state.taskPorts.set(taskId, targetPort);
+
+    // Check claimedTaskTabs first
+    if (state.claimedTaskTabs.has(taskId)) {
+      const existingTabId = state.claimedTaskTabs.get(taskId);
+      if (await isTabLive(existingTabId)) {
+        return;
+      }
+      state.claimedTaskTabs.delete(taskId);
+    }
+
+    // Check existing Gemini/Notebook tabs (url & pendingUrl)
+    const tabs = await listGeminiTabs();
+    const liveTabIds = new Set(tabs.map((t) => t.id));
+    for (const t of tabs) {
+      if (tabUrlMatchesTask(t, taskId)) {
+        state.claimedTaskTabs.set(taskId, t.id);
+        state.tabPorts.set(t.id, targetPort);
+        await registerDedicatedAcpTabId(t.id);
+        await setTabIntent(t.id, {
+          taskId,
+          mode: modeForSurface(task.surface, task.mode),
+          surface: task.surface || "gemini_web_tasks",
+          port: targetPort,
+          model: task.requested_model || task.effective_model || task.model || null,
+          ts: Date.now(),
+        });
+        return;
+      }
+    }
+
+    // Check persisted tabIntent entries for any live tab already assigned this task
+    for (const [tid, intent] of state.tabIntents.entries()) {
+      if (intent && intent.taskId === taskId && !intent.completed && liveTabIds.has(tid)) {
+        state.claimedTaskTabs.set(taskId, tid);
+        return;
+      }
+    }
+
+    const mode = modeForSurface(task.surface, task.mode);
+    const surface = task.surface || "gemini_web_tasks";
+    const model = task.requested_model || task.effective_model || task.model || null;
+    const url = buildGeminiLaunchUrl(taskId, mode, surface, targetPort, model);
+
+    // Re-check circuit breaker, budget/pacing, and concurrency bound after async lookups
+    if (!canDispatchBrowserTaskNow(taskId).allowed) {
       return;
     }
     if (
-      activeRunningSessionCount() + Math.max(0, state.dispatchingCount - 1) >=
+      activeRunningSessionCount() +
+        countUnattachedPendingDispatches() +
+        Math.max(0, state.dispatchingCount - 1) >=
       state.maxConcurrentBrowserTasks
     ) {
       return;
@@ -1099,8 +2060,10 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
     const reusableTab = await findReusableGeminiTab();
     if (reusableTab && reusableTab.id != null) {
       const tabId = reusableTab.id;
+      const dispatchStartTabSeq = getTabTaskTerminalSeq(taskId, tabId);
       reservedTabId = tabId;
       state.reservedTabIds.add(tabId);
+      setPendingDispatch(taskId, tabId);
 
       const currentUrl = reusableTab.pendingUrl || reusableTab.url || "";
       const onGeminiHost = isGeminiAppHostUrl(currentUrl);
@@ -1119,6 +2082,7 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
           });
           if (resp && resp.busy) {
             tabReportedBusy = true;
+            state.pendingDispatches.delete(taskId);
             const prevSess = state.sessionsByTab.get(tabId) || {};
             state.sessionsByTab.set(tabId, {
               ...prevSess,
@@ -1140,9 +2104,13 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
 
         if (startedInPlace) {
           await registerDedicatedAcpTabId(tabId);
-          state.claimedTaskTabs.set(taskId, tabId);
-          state.tabPorts.set(tabId, targetPort);
-          state.taskPorts.set(taskId, targetPort);
+          if (!isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq)) {
+            const p = state.pendingDispatches.get(taskId);
+            if (p && Number(p.tabId) === Number(tabId)) {
+              state.pendingDispatches.delete(taskId);
+            }
+            return;
+          }
           await setTabIntent(tabId, {
             taskId,
             mode,
@@ -1152,30 +2120,49 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
             completed: false,
             ts: Date.now(),
           });
+          if (!isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq)) {
+            await markTabIntentFinished(tabId, taskId);
+            if (state.claimedTaskTabs.get(taskId) === tabId) {
+              state.claimedTaskTabs.delete(taskId);
+            }
+            const p = state.pendingDispatches.get(taskId);
+            if (p && Number(p.tabId) === Number(tabId)) {
+              state.pendingDispatches.delete(taskId);
+            }
+            return;
+          }
+          state.claimedTaskTabs.set(taskId, tabId);
+          state.tabPorts.set(tabId, targetPort);
+          state.taskPorts.set(taskId, targetPort);
           const prevSess = state.sessionsByTab.get(tabId) || {};
+          const alreadyActiveForTask = prevSess.taskId === taskId && isSessionActive(prevSess);
+          if (!alreadyActiveForTask) {
+            setPendingDispatch(taskId, tabId);
+          }
           state.sessionsByTab.set(tabId, {
             ...prevSess,
             taskId,
             mode,
-            phase: "starting",
+            phase: alreadyActiveForTask ? prevSess.phase : "starting",
             modelName: prevSess.modelName || state.detectedModel || null,
             url: currentUrl || prevSess.url || null,
             port: targetPort,
-            streamBytes: 0,
+            streamBytes: alreadyActiveForTask ? prevSess.streamBytes || 0 : 0,
           });
-          // Gently activate without reloading or creating a tab
-          try {
-            await chrome.tabs.update(tabId, { active: true });
-          } catch (_) {}
+          await recordBrowserTaskDispatched(taskId);
           return;
         }
       }
 
-      // Fallback: content script not ready or tab on notebook.google.com / notebooklm.google.com — reuse SAME tab via tabs.update
+      // Fallback: content script not ready or tab on notebook.google.com / notebooklm.google.com — reuse SAME tab via tabs.update without stealing focus
       await registerDedicatedAcpTabId(tabId);
-      state.claimedTaskTabs.set(taskId, tabId);
-      state.tabPorts.set(tabId, targetPort);
-      state.taskPorts.set(taskId, targetPort);
+      if (!isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq)) {
+        const p = state.pendingDispatches.get(taskId);
+        if (p && Number(p.tabId) === Number(tabId)) {
+          state.pendingDispatches.delete(taskId);
+        }
+        return;
+      }
       await setTabIntent(tabId, {
         taskId,
         mode,
@@ -1185,18 +2172,46 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
         completed: false,
         ts: Date.now(),
       });
-      await chrome.tabs.update(tabId, { url, active: true });
+      if (!isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq)) {
+        await markTabIntentFinished(tabId, taskId);
+        if (state.claimedTaskTabs.get(taskId) === tabId) {
+          state.claimedTaskTabs.delete(taskId);
+        }
+        const p = state.pendingDispatches.get(taskId);
+        if (p && Number(p.tabId) === Number(tabId)) {
+          state.pendingDispatches.delete(taskId);
+        }
+        return;
+      }
+      state.claimedTaskTabs.set(taskId, tabId);
+      state.tabPorts.set(tabId, targetPort);
+      state.taskPorts.set(taskId, targetPort);
+      setPendingDispatch(taskId, tabId);
+      await chrome.tabs.update(tabId, { url });
+      if (!isDispatchStillValid(taskId, tabId, dispatchStartSeq, dispatchStartTabSeq)) {
+        await markTabIntentFinished(tabId, taskId);
+        if (state.claimedTaskTabs.get(taskId) === tabId) {
+          state.claimedTaskTabs.delete(taskId);
+        }
+        const p = state.pendingDispatches.get(taskId);
+        if (p && Number(p.tabId) === Number(tabId)) {
+          state.pendingDispatches.delete(taskId);
+        }
+        return;
+      }
       const prevSess = state.sessionsByTab.get(tabId) || {};
+      const alreadyActiveForTask = prevSess.taskId === taskId && isSessionActive(prevSess);
       state.sessionsByTab.set(tabId, {
         ...prevSess,
         taskId,
         mode,
-        phase: "starting",
+        phase: alreadyActiveForTask ? prevSess.phase : "starting",
         modelName: prevSess.modelName || state.detectedModel || null,
         url,
         port: targetPort,
-        streamBytes: 0,
+        streamBytes: alreadyActiveForTask ? prevSess.streamBytes || 0 : 0,
       });
+      await recordBrowserTaskDispatched(taskId);
       return;
     }
 
@@ -1205,13 +2220,17 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
     if (livePool.length >= state.maxConcurrentBrowserTasks) {
       return;
     }
+    if (!isDispatchStillValid(taskId, null, dispatchStartSeq)) {
+      return;
+    }
 
-    const created = await chrome.tabs.create({ url, active: true });
+    const created = await chrome.tabs.create({ url, active: false });
     if (created && created.id != null) {
+      const createdTabSeq = getTabTaskTerminalSeq(taskId, created.id);
       await registerDedicatedAcpTabId(created.id);
-      state.claimedTaskTabs.set(taskId, created.id);
-      state.tabPorts.set(created.id, targetPort);
-      state.taskPorts.set(taskId, targetPort);
+      if (!isDispatchStillValid(taskId, created.id, dispatchStartSeq, createdTabSeq)) {
+        return;
+      }
       await setTabIntent(created.id, {
         taskId,
         mode,
@@ -1221,6 +2240,17 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
         completed: false,
         ts: Date.now(),
       });
+      if (!isDispatchStillValid(taskId, created.id, dispatchStartSeq, createdTabSeq)) {
+        await markTabIntentFinished(created.id, taskId);
+        if (state.claimedTaskTabs.get(taskId) === created.id) {
+          state.claimedTaskTabs.delete(taskId);
+        }
+        return;
+      }
+      state.claimedTaskTabs.set(taskId, created.id);
+      state.tabPorts.set(created.id, targetPort);
+      state.taskPorts.set(taskId, targetPort);
+      setPendingDispatch(taskId, created.id);
       state.sessionsByTab.set(created.id, {
         taskId,
         mode,
@@ -1230,6 +2260,7 @@ async function maybeOpenTabForQueuedTask(task, port, serverTimeUnix) {
         port: targetPort,
         streamBytes: 0,
       });
+      await recordBrowserTaskDispatched(taskId);
     }
   } catch (_) {
   } finally {
@@ -1297,11 +2328,13 @@ async function sendHeartbeatInternal(options = {}) {
   let primaryResponse = null;
   let sawGatewayCircuitBreaker = false;
   let maxGatewayCbUntilMs = 0;
+  let maxGatewayCbClearedAtMs = 0;
 
   for (const port of targetPorts) {
     const activeSessions = [];
     for (const [tabId, sess] of state.sessionsByTab.entries()) {
       if (!sess || !sess.taskId) continue;
+      if (!isSessionActive(sess)) continue;
       const sessPort =
         normalizePort(sess.port) ||
         state.taskPorts.get(sess.taskId) ||
@@ -1324,6 +2357,7 @@ async function sendHeartbeatInternal(options = {}) {
       extension_version: EXTENSION_VERSION,
       active_gemini_tabs: tabs.length,
       detected_model: state.detectedModel,
+      detected_plan: state.detectedPlan,
       active_sessions: activeSessions,
     };
 
@@ -1362,7 +2396,7 @@ async function sendHeartbeatInternal(options = {}) {
         primaryResponse = res;
       }
 
-      // Sync max_browser_concurrency / max_concurrent_browser_tasks (clamped 1..=3)
+      // Sync max_browser_concurrency / max_concurrent_browser_tasks (hard-locked to 1)
       const rawMaxConc =
         res.data && res.data.max_browser_concurrency !== undefined
           ? res.data.max_browser_concurrency
@@ -1377,9 +2411,23 @@ async function sendHeartbeatInternal(options = {}) {
           : undefined;
       if (rawMaxConc !== undefined && rawMaxConc !== null) {
         state.maxConcurrentBrowserTasks = clampBrowserConcurrency(rawMaxConc);
+        if (trimDedicatedAcpTabPool()) {
+          await persistDedicatedAcpTabIds();
+        }
       }
 
-      // Sync gateway circuit_breaker_until_unix cooldown state
+      const rawBudget =
+        (res.data && res.data.browser_budget) ||
+        (res.data && res.data.bridge && res.data.bridge.browser_budget) ||
+        null;
+      if (rawBudget && typeof rawBudget === "object") {
+        await syncBrowserBudgetFromGateway(rawBudget);
+      }
+      syncExtensionVersionFromGateway(res.data);
+
+      // Sync gateway circuit_breaker_until_unix cooldown state safely:
+      // NEVER let a gateway reporting circuit_breaker_until_unix === 0 clear a local
+      // chrome.storage.local breaker unless gateway.circuit_breaker_cleared_at_unix * 1000 >= Math.floor(local.triggeredAtMs / 1000) * 1000.
       const rawCbUnix =
         res.data && res.data.circuit_breaker_until_unix !== undefined
           ? res.data.circuit_breaker_until_unix
@@ -1388,6 +2436,20 @@ async function sendHeartbeatInternal(options = {}) {
             res.data.bridge.circuit_breaker_until_unix !== undefined
           ? res.data.bridge.circuit_breaker_until_unix
           : undefined;
+      const rawCbClearedUnix =
+        res.data && res.data.circuit_breaker_cleared_at_unix !== undefined
+          ? res.data.circuit_breaker_cleared_at_unix
+          : res.data &&
+            res.data.bridge &&
+            res.data.bridge.circuit_breaker_cleared_at_unix !== undefined
+          ? res.data.bridge.circuit_breaker_cleared_at_unix
+          : 0;
+      if (typeof rawCbClearedUnix === "number" && Number.isFinite(rawCbClearedUnix) && rawCbClearedUnix > 0) {
+        const clearedMs = rawCbClearedUnix > 1e12 ? rawCbClearedUnix : rawCbClearedUnix * 1000;
+        if (clearedMs > maxGatewayCbClearedAtMs) {
+          maxGatewayCbClearedAtMs = clearedMs;
+        }
+      }
       if (typeof rawCbUnix === "number" && Number.isFinite(rawCbUnix)) {
         sawGatewayCircuitBreaker = true;
         if (rawCbUnix > 0) {
@@ -1395,27 +2457,43 @@ async function sendHeartbeatInternal(options = {}) {
           if (cbUntilMs > maxGatewayCbUntilMs) {
             maxGatewayCbUntilMs = cbUntilMs;
           }
-          if (cbUntilMs > Date.now()) {
+          if (cbUntilMs > Date.now() && cbUntilMs > (state.circuitBreakerUntilMs || 0)) {
             const cbReason =
               (res.data && res.data.circuit_breaker_reason) ||
               (res.data && res.data.bridge && res.data.bridge.circuit_breaker_reason) ||
               state.circuitBreakerReason ||
               "Gateway unusual-traffic cooldown active";
-            await setCircuitBreaker(Math.max(state.circuitBreakerUntilMs || 0, cbUntilMs), cbReason);
-          }
-        } else if (rawCbUnix === 0 && targetPorts.size === 1 && maxGatewayCbUntilMs <= Date.now()) {
-          if (state.circuitBreakerUntilMs) {
-            await setCircuitBreaker(0, null);
+            await setCircuitBreaker(cbUntilMs, cbReason, {
+              triggeredAtMs: state.circuitBreakerTriggeredAtMs || Date.now(),
+            });
           }
         }
       }
 
-      // Process cancelled_tasks from heartbeat (never overwrite already-completed sessions as cancelled)
+      // Process cancelled_tasks from heartbeat (never overwrite already-completed sessions as cancelled,
+      // but still evict stale local sessions/claims/intents for completed tasks)
       const cancelled = (res.data && res.data.cancelled_tasks) || [];
       for (const item of cancelled) {
         const cid = typeof item === "string" ? item : item && (item.task_id || item.taskId);
-        const cStatus = typeof item === "object" && item ? item.status || "cancelled" : "cancelled";
-        if (cid && String(cStatus).toLowerCase() !== "completed") {
+        const cStatus =
+          typeof item === "object" && item
+            ? item.task_status || item.status || "cancelled"
+            : "cancelled";
+        if (!cid) continue;
+        if (String(cStatus).toLowerCase() === "completed") {
+          bumpTaskTerminalSeq(cid);
+          const tabIds = findTabsOwningTask(cid);
+          for (const tid of tabIds) {
+            const sess = state.sessionsByTab.get(tid);
+            if (sess && sess.taskId === cid) {
+              state.sessionsByTab.delete(tid);
+            }
+            await markTabIntentFinished(tid, cid);
+          }
+          state.claimedTaskTabs.delete(cid);
+          state.pendingDispatches.delete(cid);
+          state.claimingTasks.delete(cid);
+        } else {
           await notifyTaskCancelled(cid, cStatus);
         }
       }
@@ -1435,7 +2513,14 @@ async function sendHeartbeatInternal(options = {}) {
     }
   }
 
-  if (sawGatewayCircuitBreaker && maxGatewayCbUntilMs === 0 && state.circuitBreakerUntilMs) {
+  if (
+    sawGatewayCircuitBreaker &&
+    maxGatewayCbUntilMs === 0 &&
+    state.circuitBreakerUntilMs > 0 &&
+    maxGatewayCbClearedAtMs > 0 &&
+    maxGatewayCbClearedAtMs >=
+      Math.floor((state.circuitBreakerTriggeredAtMs || 0) / 1000) * 1000
+  ) {
     await setCircuitBreaker(0, null);
   } else if (state.circuitBreakerUntilMs && Date.now() >= state.circuitBreakerUntilMs) {
     await setCircuitBreaker(0, null);
@@ -1451,8 +2536,37 @@ async function sendHeartbeatInternal(options = {}) {
 }
 
 function sendHeartbeat(options = {}) {
-  if (heartbeatInFlight && !options.forceDiscover) {
-    return heartbeatInFlight;
+  const needsFollowUp = Boolean(
+    options && (options.forceDiscover || options.port || options.forceMetaSync)
+  );
+  if (heartbeatInFlight) {
+    if (!needsFollowUp) {
+      return heartbeatInFlight;
+    }
+    heartbeatQueuedOptions = {
+      ...(heartbeatQueuedOptions || {}),
+      ...options,
+      forceDiscover: Boolean(
+        (heartbeatQueuedOptions && heartbeatQueuedOptions.forceDiscover) ||
+          options.forceDiscover
+      ),
+      forceMetaSync: Boolean(
+        (heartbeatQueuedOptions && heartbeatQueuedOptions.forceMetaSync) ||
+          options.forceMetaSync
+      ),
+      port: options.port || (heartbeatQueuedOptions && heartbeatQueuedOptions.port) || undefined,
+    };
+    if (!heartbeatQueuedPromise) {
+      heartbeatQueuedPromise = heartbeatInFlight
+        .catch(() => null)
+        .then(() => {
+          const nextOpts = heartbeatQueuedOptions || {};
+          heartbeatQueuedOptions = null;
+          heartbeatQueuedPromise = null;
+          return sendHeartbeat(nextOpts);
+        });
+    }
+    return heartbeatQueuedPromise;
   }
   const p = sendHeartbeatInternal(options).finally(() => {
     if (heartbeatInFlight === p) {
@@ -1461,6 +2575,30 @@ function sendHeartbeat(options = {}) {
   });
   heartbeatInFlight = p;
   return p;
+}
+
+function triggerDebouncedMetaHeartbeat(port = null) {
+  const targetPort = normalizePort(port) || getPrimaryGatewayPort();
+  const now = Date.now();
+  const elapsed = now - lastMetaSyncHeartbeatAtMs;
+  if (!heartbeatInFlight && elapsed >= META_SYNC_HEARTBEAT_COOLDOWN_MS) {
+    if (metaSyncHeartbeatTimer) {
+      clearTimeout(metaSyncHeartbeatTimer);
+      metaSyncHeartbeatTimer = null;
+    }
+    lastMetaSyncHeartbeatAtMs = now;
+    return sendHeartbeat({ port: targetPort, forceMetaSync: true }).catch(() => null);
+  }
+  if (metaSyncHeartbeatTimer) {
+    clearTimeout(metaSyncHeartbeatTimer);
+  }
+  const waitMs = Math.max(50, META_SYNC_HEARTBEAT_COOLDOWN_MS - elapsed);
+  metaSyncHeartbeatTimer = setTimeout(() => {
+    metaSyncHeartbeatTimer = null;
+    lastMetaSyncHeartbeatAtMs = Date.now();
+    sendHeartbeat({ port: targetPort, forceMetaSync: true }).catch(() => null);
+  }, waitMs);
+  return null;
 }
 
 // ── Tab Lifecycle Listeners (Capture Intent BEFORE SPA Hash Stripping) ──
@@ -1472,11 +2610,14 @@ chrome.tabs.onCreated.addListener((tab) => {
     const rawUrl = tab.pendingUrl || tab.url || "";
     const parsed = parseLaunchUrl(rawUrl);
     if (parsed) {
+      if (parsed.taskId && state.cancelledTasks.has(parsed.taskId)) {
+        return;
+      }
       await setTabIntent(tab.id, { ...parsed, completed: false });
       return;
     }
 
-    // Propagate tabIntent to child tabs via openerTabId (critical when + New notebook opens a new tab)
+    // Propagate tabIntent to child tabs via openerTabId STRICTLY for active notebook/notebooklm parent tabs
     if (tab.openerTabId != null && isGeminiOrGoogleAuthUrl(rawUrl)) {
       const parentIntent = state.tabIntents.get(tab.openerTabId);
       const parentSession = state.sessionsByTab.get(tab.openerTabId);
@@ -1486,14 +2627,20 @@ chrome.tabs.onCreated.addListener((tab) => {
 
       if (parentIntent && !parentIsTerminal) {
         const ageMs = Date.now() - (parentIntent.ts || 0);
+        const parentMode = String(
+          parentIntent.mode || (parentSession && parentSession.mode) || ""
+        ).toLowerCase();
         const isNotebookParent =
-          parentIntent.mode === "notebook" ||
-          parentIntent.mode === "notebooklm" ||
+          parentMode === "notebook" ||
+          parentMode === "notebooklm" ||
           String(parentIntent.surface || "").toLowerCase().includes("notebook");
         const hasActiveTask = Boolean(parentIntent.taskId || (parentSession && parentSession.taskId));
-        if (hasActiveTask || (isNotebookParent && ageMs < 180000)) {
+        if (isNotebookParent && (hasActiveTask || ageMs < 180000)) {
           const inheritedTaskId =
             parentIntent.taskId || (parentSession && parentSession.taskId) || null;
+          if (inheritedTaskId && state.cancelledTasks.has(inheritedTaskId)) {
+            return;
+          }
           const inheritedPort =
             normalizePort(parentIntent.port) ||
             state.tabPorts.get(tab.openerTabId) ||
@@ -1502,10 +2649,8 @@ chrome.tabs.onCreated.addListener((tab) => {
 
           await setTabIntent(tab.id, {
             taskId: inheritedTaskId,
-            mode: parentIntent.mode || (isNotebookParent ? "notebook" : "task"),
-            surface:
-              parentIntent.surface ||
-              (isNotebookParent ? "gemini_web_notebook" : "gemini_web_tasks"),
+            mode: parentIntent.mode || "notebook",
+            surface: parentIntent.surface || "gemini_web_notebook",
             port: inheritedPort,
             model: parentIntent.model || null,
             openerTabId: tab.openerTabId,
@@ -1537,7 +2682,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       "";
     if (!rawUrl) return;
 
-    // Detect Google unusual-traffic / sorry / recaptcha redirect on any tracked ACP tab
+    // Detect Google unusual-traffic / sorry / recaptcha / accounts.google.com sign-out or challenge redirect on any tracked ACP tab
     if (
       UNUSUAL_TRAFFIC_URL_RE.test(rawUrl) &&
       (state.dedicatedAcpTabIds.includes(tabId) ||
@@ -1555,13 +2700,21 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         (prevIntent && normalizePort(prevIntent.port)) ||
         state.tabPorts.get(tabId) ||
         getPrimaryGatewayPort();
-      if (!isCircuitBreakerActive() || activeTaskId) {
+      const isSevere = SEVERE_ACCOUNT_URL_RE.test(rawUrl);
+      const severity = isSevere ? "severe" : "standard";
+      const cooldownSecs = isSevere ? SEVERE_COOLDOWN_SECS : STANDARD_COOLDOWN_SECS;
+      if (
+        !isCircuitBreakerActive() ||
+        activeTaskId ||
+        (isSevere && state.circuitBreakerSeverity !== "severe")
+      ) {
         await triggerUnusualTrafficCircuitBreaker({
           tabId,
           taskId: activeTaskId,
           port: activePort,
-          cooldownSecs: DEFAULT_COOLDOWN_SECS,
-          reason: `Google unusual traffic / verification redirect detected (${rawUrl})`,
+          cooldownSecs,
+          severity,
+          reason: `Google account-safety / verification redirect detected (${severity}): ${rawUrl}`,
         });
       }
       return;
@@ -1569,6 +2722,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
     const parsed = parseLaunchUrl(rawUrl);
     if (parsed) {
+      if (parsed.taskId && state.cancelledTasks.has(parsed.taskId)) {
+        return;
+      }
+      const existingIntent = state.tabIntents.get(tabId);
+      if (
+        parsed.taskId &&
+        existingIntent &&
+        existingIntent.taskId === parsed.taskId &&
+        existingIntent.completed === true
+      ) {
+        return;
+      }
       await setTabIntent(tabId, { ...parsed, completed: false });
       return;
     }
@@ -1602,9 +2767,24 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       (taskId && state.taskPorts.get(taskId)) ||
       getPrimaryGatewayPort();
 
+    const claimantFields = buildClaimantFields(taskId, tabId);
+
+    for (const [pendingTid, entry] of state.pendingDispatches.entries()) {
+      if (entry && Number(entry.tabId) === Number(tabId)) {
+        bumpTaskTerminalSeq(pendingTid, tabId);
+      }
+    }
+    if (taskId) {
+      bumpTaskTerminalSeq(taskId, tabId);
+    }
+
     state.sessionsByTab.delete(tabId);
     state.tabPorts.delete(tabId);
     state.reservedTabIds.delete(tabId);
+    clearPendingDispatchesForTab(tabId);
+    if (taskId && state.claimingTasks.get(taskId) === tabId) {
+      state.claimingTasks.delete(taskId);
+    }
     await removeDedicatedAcpTabId(tabId);
     await deleteTabIntent(tabId);
 
@@ -1634,6 +2814,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
             task_id: taskId,
             error: reason,
             reason,
+            ...claimantFields,
           }),
           timeoutMs: HEARTBEAT_TIMEOUT_MS,
         },
@@ -1694,9 +2875,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     switch (msg.type) {
       case "AP_REGISTER_TAB": {
-        if (msg.modelName) {
-          state.detectedModel = msg.modelName;
+        const regIncomingModel =
+          msg.modelName || msg.detectedModel || msg.detected_model || null;
+        if (regIncomingModel) {
+          ingestDetectedModel(regIncomingModel, tabId);
         }
+        ingestDetectedPlan(msg.detectedPlan || msg.detected_plan);
+        await persistTabMeta();
         const tabUrl = (sender && sender.tab && sender.tab.url) || msg.url || null;
         let storedIntent = tabId != null ? await getTabIntent(tabId) : null;
 
@@ -1724,20 +2909,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         // Build assignedIntent from chrome.storage.session OR matched unclaimed queued pendingTasks
         let assignedIntent = null;
-        if (!isCircuitBreakerActive() && storedIntent && !storedIntent.completed) {
+        if (storedIntent && !storedIntent.completed) {
           const isStale = storedIntent.ts && Date.now() - storedIntent.ts > 300000 && !storedIntent.taskId;
           const isCancelled = storedIntent.taskId && state.cancelledTasks.has(storedIntent.taskId);
-          if (!isStale && !isCancelled && (storedIntent.taskId || storedIntent.mode)) {
+          const conflictOwner = storedIntent.taskId
+            ? await findConflictingTaskOwnerTab(storedIntent.taskId, tabId)
+            : null;
+          const gate = storedIntent.taskId
+            ? canDispatchBrowserTaskNow(storedIntent.taskId, { tabId })
+            : { allowed: !isCircuitBreakerActive() };
+          if (
+            gate.allowed &&
+            !isStale &&
+            !isCancelled &&
+            conflictOwner == null &&
+            (storedIntent.taskId || storedIntent.mode)
+          ) {
             assignedIntent = { ...storedIntent };
           }
         }
 
+        prunePendingDispatches();
         if (
           !isCircuitBreakerActive() &&
           !assignedIntent &&
           tabId != null &&
           pendingTasks.length > 0 &&
-          activeRunningSessionCount() + state.dispatchingCount < state.maxConcurrentBrowserTasks
+          activeRunningSessionCount() + countUnattachedPendingDispatches() + state.dispatchingCount <
+            state.maxConcurrentBrowserTasks
         ) {
           const tabs = await listGeminiTabs();
           const liveTabIds = new Set(tabs.map((t) => t.id));
@@ -1750,6 +2949,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           for (const task of pendingTasks) {
             if (!task || !task.task_id || task.status !== "queued") continue;
             if (state.cancelledTasks.has(task.task_id)) continue;
+            if (!canDispatchBrowserTaskNow(task.task_id, { tabId }).allowed) continue;
+            const pendingEntry = state.pendingDispatches.get(task.task_id);
+            if (pendingEntry && pendingEntry.tabId != null && pendingEntry.tabId !== tabId) {
+              continue;
+            }
             const owners = findTabsOwningTask(task.task_id, liveTabIds);
             if (owners.length > 0 && !owners.includes(tabId)) continue;
 
@@ -1774,6 +2978,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               state.claimedTaskTabs.set(task.task_id, tabId);
               state.tabPorts.set(tabId, tPort);
               state.taskPorts.set(task.task_id, tPort);
+              setPendingDispatch(task.task_id, tabId);
+              await recordBrowserTaskDispatched(task.task_id);
               break;
             }
           }
@@ -1791,19 +2997,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         if (tabId != null) {
           const cur = state.sessionsByTab.get(tabId) || {};
+          let nextPhase;
+          if (resolvedTaskId) {
+            const curActiveForTask = cur.taskId === resolvedTaskId && isSessionActive(cur);
+            const msgPhaseNorm = String(msg.phase || "").trim().toLowerCase();
+            if (curActiveForTask) {
+              nextPhase = cur.phase;
+            } else if (msgPhaseNorm && !TERMINAL_PHASES.has(msgPhaseNorm)) {
+              nextPhase = msg.phase;
+            } else {
+              nextPhase = "starting";
+            }
+          } else {
+            nextPhase = msg.phase || cur.phase || "standby";
+          }
           state.sessionsByTab.set(tabId, {
             ...cur,
             taskId: resolvedTaskId || cur.taskId || null,
             mode: resolvedMode || cur.mode || "chat",
-            phase: msg.phase || cur.phase || "standby",
-            modelName: msg.modelName || cur.modelName || null,
+            phase: nextPhase,
+            modelName: choosePreferredModelName(
+              cur.modelName,
+              msg.modelName || msg.detectedModel || msg.detected_model || null
+            ),
             url: tabUrl || cur.url || null,
             port: resolvedPort,
-            streamBytes: cur.streamBytes || 0,
+            streamBytes: resolvedTaskId && cur.taskId !== resolvedTaskId ? 0 : cur.streamBytes || 0,
           });
           if (resolvedTaskId) {
             state.claimedTaskTabs.set(resolvedTaskId, tabId);
             state.taskPorts.set(resolvedTaskId, resolvedPort);
+            setPendingDispatch(resolvedTaskId, tabId);
           }
           state.tabPorts.set(tabId, resolvedPort);
         }
@@ -1818,6 +3042,60 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      case "AP_UPDATE_TAB_META": {
+        const prevModel = state.detectedModel;
+        const prevPlan = state.detectedPlan;
+        const incomingModel =
+          msg.modelName || msg.detectedModel || msg.detected_model || null;
+        const incomingPlan =
+          msg.detectedPlan !== undefined ? msg.detectedPlan : msg.detected_plan;
+
+        if (incomingModel) {
+          ingestDetectedModel(incomingModel, tabId);
+        }
+        ingestDetectedPlan(incomingPlan);
+
+        if (tabId != null) {
+          const cur = state.sessionsByTab.get(tabId);
+          if (cur) {
+            state.sessionsByTab.set(tabId, {
+              ...cur,
+              modelName: choosePreferredModelName(cur.modelName, incomingModel),
+              url: (sender && sender.tab && sender.tab.url) || msg.url || cur.url || null,
+            });
+          }
+        }
+
+        const modelChanged = state.detectedModel !== prevModel;
+        const planChanged = state.detectedPlan !== prevPlan;
+        if (modelChanged || planChanged) {
+          await persistTabMeta();
+        }
+
+        let heartbeatTriggered = false;
+        if (planChanged || (modelChanged && !isGenericDetectedModel(state.detectedModel))) {
+          const effectivePort = resolvePortForRequest({
+            port: msgPort,
+            tabId,
+          });
+          heartbeatTriggered = true;
+          const hbPromise = triggerDebouncedMetaHeartbeat(effectivePort);
+          if (hbPromise) {
+            await hbPromise;
+          }
+        }
+
+        sendResponse({
+          ok: true,
+          detectedModel: state.detectedModel,
+          detectedPlan: state.detectedPlan,
+          modelChanged,
+          planChanged,
+          heartbeatTriggered,
+        });
+        return;
+      }
+
       case "AP_CHECK_HANDOFF": {
         const handoff = msg.taskId ? state.handedOffTasks.get(msg.taskId) : null;
         const handedOff = Boolean(
@@ -1828,11 +3106,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             Date.now() - handoff.ts < 60000
         );
         if (handedOff && tabId != null) {
-          const cur = state.sessionsByTab.get(tabId);
-          if (cur) {
-            cur.phase = "handed_off";
-            state.sessionsByTab.set(tabId, cur);
+          if (msg.taskId) {
+            bumpTaskTerminalSeq(msg.taskId, tabId);
           }
+          state.sessionsByTab.delete(tabId);
+          clearPendingDispatchesForTab(tabId);
           await markTabIntentFinished(tabId, msg.taskId);
         }
         sendResponse({
@@ -1844,44 +3122,200 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case "AP_CLAIM_TASK": {
+        ingestDetectedPlan(msg.detectedPlan || msg.detected_plan);
         const port = resolvePortForRequest({
           port: msgPort,
           taskId: msg.taskId,
           tabId,
         });
-        if (tabId != null && msg.taskId) {
-          await registerDedicatedAcpTabId(tabId);
-          state.claimedTaskTabs.set(msg.taskId, tabId);
-          state.tabPorts.set(tabId, port);
-          state.taskPorts.set(msg.taskId, port);
-          state.sessionsByTab.set(tabId, {
-            taskId: msg.taskId,
-            mode: msg.mode || "task",
-            phase: "claiming",
-            modelName: msg.modelName || state.detectedModel || null,
-            url: (sender && sender.tab && sender.tab.url) || null,
+
+        // Enforce persistent circuit breaker + sliding-window budget/pacing before claiming
+        const dispatchGate = canDispatchBrowserTaskNow(msg.taskId, { tabId });
+        if (!dispatchGate.allowed) {
+          if (msg.taskId) {
+            bumpTaskTerminalSeq(msg.taskId, tabId);
+          }
+          sendResponse({
+            ok: false,
+            rate_limited: true,
+            budget_blocked: true,
+            circuit_breaker_open: dispatchGate.reason === "circuit_breaker",
+            reason: dispatchGate.reason,
+            retryAfterMs: dispatchGate.retryAfterMs,
+            budget: dispatchGate.budget,
+            error: dispatchGate.message || "browser dispatch paused by safety budget/breaker",
             port,
-            streamBytes: 0,
           });
+          return;
         }
-        if (msg.modelName) state.detectedModel = msg.modelName;
-        const res = await gatewayFetch(
-          "/workcell/api/claim",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              task_id: msg.taskId,
-              mode: msg.mode,
-              model_id: msg.modelId || null,
-              model_name: msg.modelName || null,
-              tab_url: (sender && sender.tab && sender.tab.url) || null,
-            }),
-            timeoutMs: MCP_TIMEOUT_MS,
-          },
-          port
-        );
-        sendResponse(res.ok ? { ...res.data, port } : { ok: false, error: res.error, port });
-        return;
+
+        // Local duplicate-claim conflict rejection before hitting gateway
+        if (msg.taskId) {
+          const conflictTabId = await findConflictingTaskOwnerTab(msg.taskId, tabId);
+          if (conflictTabId != null) {
+            bumpTaskTerminalSeq(msg.taskId, tabId);
+            sendResponse({
+              ok: false,
+              already_claimed: true,
+              conflict: true,
+              ownerTabId: conflictTabId,
+              error: `Task ${msg.taskId} is already claimed by live tab ${conflictTabId}`,
+              port,
+            });
+            return;
+          }
+        }
+
+        // Re-check synchronous claimingTasks lock after async live-tab check
+        if (
+          msg.taskId &&
+          state.claimingTasks.has(msg.taskId) &&
+          state.claimingTasks.get(msg.taskId) !== tabId
+        ) {
+          const ownerTabId = state.claimingTasks.get(msg.taskId);
+          bumpTaskTerminalSeq(msg.taskId, tabId);
+          sendResponse({
+            ok: false,
+            already_claimed: true,
+            conflict: true,
+            ownerTabId,
+            error: `Task ${msg.taskId} claim is already in flight on tab ${ownerTabId}`,
+            port,
+          });
+          return;
+        }
+
+        if (msg.taskId && tabId != null) {
+          state.claimingTasks.set(msg.taskId, tabId);
+        }
+
+        const prevClaimedOwner = msg.taskId ? state.claimedTaskTabs.get(msg.taskId) : undefined;
+        const prevSession = tabId != null ? state.sessionsByTab.get(tabId) : undefined;
+        const claimantFields = buildClaimantFields(msg.taskId, tabId);
+
+        try {
+          const claimIncomingModel =
+            msg.modelName || msg.detectedModel || msg.detected_model || null;
+          if (claimIncomingModel) ingestDetectedModel(claimIncomingModel, tabId);
+          ingestDetectedPlan(msg.detectedPlan || msg.detected_plan);
+          const effectiveClaimModelName =
+            choosePreferredModelName(
+              prevSession && prevSession.modelName,
+              claimIncomingModel
+            ) ||
+            state.detectedModel ||
+            null;
+          if (tabId != null && msg.taskId) {
+            await registerDedicatedAcpTabId(tabId);
+            state.claimedTaskTabs.set(msg.taskId, tabId);
+            state.tabPorts.set(tabId, port);
+            state.taskPorts.set(msg.taskId, port);
+            state.sessionsByTab.set(tabId, {
+              taskId: msg.taskId,
+              mode: msg.mode || "task",
+              phase: "claiming",
+              modelName: effectiveClaimModelName,
+              url: (sender && sender.tab && sender.tab.url) || null,
+              port,
+              streamBytes: 0,
+            });
+          }
+          await persistTabMeta();
+          const res = await gatewayFetch(
+            "/workcell/api/claim",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                task_id: msg.taskId,
+                mode: msg.mode,
+                model_id: msg.modelId || null,
+                model_name: effectiveClaimModelName,
+                detected_model: state.detectedModel,
+                detected_plan: state.detectedPlan,
+                tab_url: (sender && sender.tab && sender.tab.url) || null,
+                ...claimantFields,
+              }),
+              timeoutMs: MCP_TIMEOUT_MS,
+            },
+            port
+          );
+
+          const dataObj = res.data && typeof res.data === "object" ? res.data : {};
+          const isClaimSuccess = Boolean(res.ok && dataObj.ok !== false);
+          const isConflict = Boolean(
+            res.status === 409 ||
+              dataObj.already_claimed === true ||
+              dataObj.conflict === true
+          );
+
+          if (!isClaimSuccess) {
+            if (msg.taskId) {
+              bumpTaskTerminalSeq(msg.taskId, tabId);
+            }
+            if (tabId != null && msg.taskId) {
+              if (state.claimedTaskTabs.get(msg.taskId) === tabId) {
+                if (prevClaimedOwner != null && prevClaimedOwner !== tabId) {
+                  state.claimedTaskTabs.set(msg.taskId, prevClaimedOwner);
+                } else {
+                  state.claimedTaskTabs.delete(msg.taskId);
+                }
+              }
+              const curSess = state.sessionsByTab.get(tabId);
+              if (curSess && curSess.taskId === msg.taskId) {
+                if (prevSession && prevSession.taskId !== msg.taskId && isSessionActive(prevSession)) {
+                  state.sessionsByTab.set(tabId, prevSession);
+                } else {
+                  state.sessionsByTab.delete(tabId);
+                }
+              }
+              const pending = state.pendingDispatches.get(msg.taskId);
+              if (pending && pending.tabId === tabId) {
+                state.pendingDispatches.delete(msg.taskId);
+              }
+              if (isConflict) {
+                await markTabIntentFinished(tabId, msg.taskId);
+              }
+            }
+            sendResponse({
+              ...dataObj,
+              ok: false,
+              status: res.status,
+              already_claimed: Boolean(isConflict || dataObj.already_claimed),
+              conflict: Boolean(isConflict || dataObj.conflict),
+              error: res.error || dataObj.error || "failed to claim delegated task",
+              port,
+            });
+            return;
+          }
+
+          if (tabId != null && msg.taskId) {
+            const existingIntent = state.tabIntents.get(tabId) || {};
+            await setTabIntent(tabId, {
+              taskId: msg.taskId,
+              mode: msg.mode || existingIntent.mode || "task",
+              surface: msg.surface || existingIntent.surface || null,
+              port,
+              model: msg.model || existingIntent.model || null,
+              completed: false,
+              ts: Date.now(),
+            });
+            state.pendingDispatches.delete(msg.taskId);
+            const fromTabId = getHandoffFromTabId(msg.taskId, tabId);
+            if (fromTabId != null && fromTabId !== tabId) {
+              const fromSess = state.sessionsByTab.get(fromTabId);
+              if (fromSess && fromSess.taskId === msg.taskId) {
+                state.sessionsByTab.delete(fromTabId);
+              }
+            }
+            await recordBrowserTaskDispatched(msg.taskId);
+          }
+          sendResponse({ ...dataObj, ok: true, port });
+          return;
+        } finally {
+          if (msg.taskId && state.claimingTasks.get(msg.taskId) === tabId) {
+            state.claimingTasks.delete(msg.taskId);
+          }
+        }
       }
 
       case "AP_STREAM_CHUNK": {
@@ -1890,44 +3324,83 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           taskId: msg.taskId,
           tabId,
         });
-        if (msg.modelName) state.detectedModel = msg.modelName;
+        const prevModel = state.detectedModel;
+        const prevPlan = state.detectedPlan;
+        const streamIncomingModel =
+          msg.modelName || msg.detectedModel || msg.detected_model || null;
+        if (streamIncomingModel) ingestDetectedModel(streamIncomingModel, tabId);
+        ingestDetectedPlan(msg.detectedPlan || msg.detected_plan);
+        const metaChanged =
+          state.detectedModel !== prevModel || state.detectedPlan !== prevPlan;
+        if (metaChanged) {
+          await persistTabMeta();
+        }
+        let effectiveStreamModelName =
+          choosePreferredModelName(
+            tabId != null ? state.sessionsByTab.get(tabId)?.modelName : null,
+            streamIncomingModel
+          ) ||
+          state.detectedModel ||
+          null;
         if (tabId != null) {
           const cur = state.sessionsByTab.get(tabId) || {};
+          effectiveStreamModelName = choosePreferredModelName(
+            cur.modelName,
+            streamIncomingModel
+          );
           state.sessionsByTab.set(tabId, {
             ...cur,
             taskId: msg.taskId || cur.taskId,
             phase: msg.phase || "streaming",
-            modelName: msg.modelName || cur.modelName,
+            modelName: effectiveStreamModelName,
             port,
             streamBytes: msg.streamBytes || cur.streamBytes || 0,
           });
+        }
+        const streamBody = {
+          task_id: msg.taskId,
+          session_update:
+            msg.sessionUpdate ||
+            (msg.isThought ? "agent_thought_chunk" : "agent_message_chunk"),
+          delta: msg.delta || "",
+          preview: msg.preview || null,
+          reasoning: msg.reasoning || null,
+          is_thought: Boolean(msg.isThought),
+          stream_bytes: msg.streamBytes || undefined,
+          model_id: msg.modelId || null,
+          model_name: effectiveStreamModelName || msg.modelName || null,
+          phase: msg.phase || "streaming",
+          ...buildClaimantFields(msg.taskId, tabId),
+        };
+        if (state.detectedModel) {
+          streamBody.detected_model = state.detectedModel;
+        }
+        if (state.detectedPlan) {
+          streamBody.detected_plan = state.detectedPlan;
         }
         const res = await gatewayFetch(
           "/workcell/api/stream",
           {
             method: "POST",
-            body: JSON.stringify({
-              task_id: msg.taskId,
-              session_update:
-                msg.sessionUpdate ||
-                (msg.isThought ? "agent_thought_chunk" : "agent_message_chunk"),
-              delta: msg.delta || "",
-              preview: msg.preview || null,
-              reasoning: msg.reasoning || null,
-              is_thought: Boolean(msg.isThought),
-              stream_bytes: msg.streamBytes || undefined,
-              model_id: msg.modelId || null,
-              model_name: msg.modelName || null,
-              phase: msg.phase || "streaming",
-            }),
+            body: JSON.stringify(streamBody),
             timeoutMs: MCP_TIMEOUT_MS,
           },
           port
         );
-        if (res.ok && isAbortResponse(res.data)) {
-          const cancelStatus = (res.data && res.data.status) || "cancelled";
+        if (res.data && isAbortResponse(res.data)) {
+          const cancelStatus =
+            (res.data && (res.data.task_status || res.data.status)) || "cancelled";
+          const isCancelled =
+            String(cancelStatus).toLowerCase() === "cancelled" ||
+            String(cancelStatus).toLowerCase() === "aborted";
           await notifyTaskCancelled(msg.taskId, cancelStatus);
-          sendResponse({ ...res.data, abort: true, cancelled: true, status: cancelStatus });
+          sendResponse({
+            ...res.data,
+            abort: true,
+            cancelled: isCancelled,
+            status: cancelStatus,
+            task_status: cancelStatus,
+          });
           return;
         }
         sendResponse(res.ok ? res.data : { ok: false, error: res.error });
@@ -1956,16 +3429,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               task_id: msg.taskId,
               tool: msg.tool,
               arguments: msg.arguments || {},
+              ...buildClaimantFields(msg.taskId, tabId),
             }),
             timeoutMs: MCP_TIMEOUT_MS,
           },
           port
         );
         if (res.data && isAbortResponse(res.data)) {
-          const cancelStatus = res.data.status || "cancelled";
+          const cancelStatus =
+            (res.data && (res.data.task_status || res.data.status)) || "cancelled";
+          const isCancelled =
+            String(cancelStatus).toLowerCase() === "cancelled" ||
+            String(cancelStatus).toLowerCase() === "aborted";
           await notifyTaskCancelled(msg.taskId, cancelStatus);
-          sendResponse({ ...res.data, abort: true, cancelled: true, status: cancelStatus });
+          sendResponse({
+            ...res.data,
+            abort: true,
+            cancelled: isCancelled,
+            status: cancelStatus,
+            task_status: cancelStatus,
+          });
           return;
+        }
+        if (msg.tool === "personas_complete_task" && res.ok && res.data && res.data.ok) {
+          if (msg.taskId) {
+            bumpTaskTerminalSeq(msg.taskId);
+          }
+          await markTabIntentFinished(tabId, msg.taskId);
+          if (msg.taskId) {
+            state.claimedTaskTabs.delete(msg.taskId);
+            state.pendingDispatches.delete(msg.taskId);
+          }
+          if (tabId != null) {
+            state.sessionsByTab.delete(tabId);
+            clearPendingDispatchesForTab(tabId);
+          }
+          await recordBrowserTaskFinished(msg.taskId);
         }
         sendResponse(res.ok ? res.data : { ok: false, error: res.error, data: res.data });
         return;
@@ -1996,18 +3495,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           taskId: msg.taskId,
           tabId,
         });
+        if (msg.taskId) {
+          bumpTaskTerminalSeq(msg.taskId);
+        }
+        const claimantFields = buildClaimantFields(msg.taskId, tabId);
         if (tabId != null) {
-          const cur = state.sessionsByTab.get(tabId) || {};
-          state.sessionsByTab.set(tabId, {
-            ...cur,
-            port,
-            phase: "completed",
-          });
+          state.sessionsByTab.delete(tabId);
+          clearPendingDispatchesForTab(tabId);
         }
         await markTabIntentFinished(tabId, msg.taskId);
         if (msg.taskId) {
           state.claimedTaskTabs.delete(msg.taskId);
+          state.pendingDispatches.delete(msg.taskId);
         }
+        await recordBrowserTaskFinished(msg.taskId);
         const res = await gatewayFetch(
           "/workcell/api/complete",
           {
@@ -2016,6 +3517,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               task_id: msg.taskId,
               summary: msg.summary || "",
               artifacts: msg.artifacts || [],
+              ...claimantFields,
             }),
             timeoutMs: MCP_TIMEOUT_MS,
           },
@@ -2031,27 +3533,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           taskId: msg.taskId,
           tabId,
         });
+        if (msg.taskId) {
+          bumpTaskTerminalSeq(msg.taskId);
+        }
+        const claimantFields = buildClaimantFields(msg.taskId, tabId);
         if (tabId != null) {
-          const cur = state.sessionsByTab.get(tabId) || {};
-          state.sessionsByTab.set(tabId, {
-            ...cur,
-            port,
-            phase: "failed",
-          });
+          state.sessionsByTab.delete(tabId);
+          clearPendingDispatchesForTab(tabId);
         }
         await markTabIntentFinished(tabId, msg.taskId);
         if (msg.taskId) {
-          state.claimedTaskTabs.delete(msg.taskId);
+          if (tabId == null || state.claimedTaskTabs.get(msg.taskId) === tabId) {
+            state.claimedTaskTabs.delete(msg.taskId);
+          }
+          const pending = state.pendingDispatches.get(msg.taskId);
+          if (pending && (tabId == null || pending.tabId === tabId)) {
+            state.pendingDispatches.delete(msg.taskId);
+          }
         }
         const reason = String(msg.error || msg.reason || "Gemini browser ACP task failed");
         const failBody = {
           task_id: msg.taskId,
           error: reason,
           reason,
+          ...claimantFields,
         };
+        if (msg.timedOut) {
+          failBody.timed_out = true;
+        }
+        if (msg.timeoutKind) {
+          failBody.timeout_kind = String(msg.timeoutKind);
+        }
+        if (typeof msg.partialOutput === "string" && msg.partialOutput.trim().length > 0) {
+          failBody.partial_output = msg.partialOutput.trim().slice(0, 32000);
+        }
         if (msg.unusualTraffic) {
           failBody.unusual_traffic = true;
+          if (Number(msg.cooldownSecs) > 0) {
+            failBody.cooldown_secs = Math.floor(Number(msg.cooldownSecs));
+          }
         }
+        await recordBrowserTaskFinished(msg.taskId);
         const res = await gatewayFetch(
           "/workcell/api/fail",
           {
@@ -2065,12 +3587,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      case "AP_TASK_FINISHED": {
+        const finishedTaskId = msg.taskId || null;
+        if (finishedTaskId) {
+          bumpTaskTerminalSeq(finishedTaskId, tabId);
+        }
+        if (tabId != null) {
+          const cur = state.sessionsByTab.get(tabId);
+          if (!finishedTaskId || !cur || !cur.taskId || cur.taskId === finishedTaskId) {
+            state.sessionsByTab.delete(tabId);
+          }
+          clearPendingDispatchesForTab(tabId);
+          await markTabIntentFinished(tabId, finishedTaskId);
+        }
+        if (finishedTaskId) {
+          if (tabId == null || state.claimedTaskTabs.get(finishedTaskId) === tabId) {
+            state.claimedTaskTabs.delete(finishedTaskId);
+          }
+          const pending = state.pendingDispatches.get(finishedTaskId);
+          if (pending && (tabId == null || pending.tabId === tabId)) {
+            state.pendingDispatches.delete(finishedTaskId);
+          }
+          if (tabId == null || state.claimingTasks.get(finishedTaskId) === tabId) {
+            state.claimingTasks.delete(finishedTaskId);
+          }
+        }
+        if (!msg.conflict && !msg.handedOff && !msg.budgetBlocked && finishedTaskId) {
+          await recordBrowserTaskFinished(finishedTaskId);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
       case "AP_UNUSUAL_TRAFFIC": {
         const result = await triggerUnusualTrafficCircuitBreaker({
           tabId,
           taskId: msg.taskId || null,
           port: msgPort,
-          cooldownSecs: msg.cooldownSecs || DEFAULT_COOLDOWN_SECS,
+          cooldownSecs: msg.cooldownSecs || null,
+          severity: msg.severity || null,
           reason: msg.reason || "Google unusual traffic or rate limit detected",
         });
         sendResponse(result);
@@ -2086,6 +3641,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           workspaceRoot: g.workspaceRoot,
           activeBrowserTasks: g.activeBrowserTasks,
         }));
+        const cbActive = isCircuitBreakerActive();
+        const budget = getBrowserBudgetStatus();
         sendResponse({
           ok: true,
           gatewayConnected: state.gatewayConnected,
@@ -2093,12 +3650,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           configuredPort: state.gatewayPort,
           connectedGateways: gateways,
           detectedModel: state.detectedModel,
+          detectedPlan: state.detectedPlan,
+          extensionVersion: EXTENSION_VERSION,
+          expectedExtensionVersion: state.expectedExtensionVersion || null,
+          extensionOutdated: Boolean(state.extensionOutdated),
           activeGeminiTabs: tabs.length,
           dedicatedAcpTabIds: state.dedicatedAcpTabIds.slice(),
           maxConcurrentBrowserTasks: state.maxConcurrentBrowserTasks,
           activeRunningSessions: activeRunningSessionCount(),
-          circuitBreakerUntilMs: isCircuitBreakerActive() ? state.circuitBreakerUntilMs : 0,
-          circuitBreakerReason: isCircuitBreakerActive() ? state.circuitBreakerReason : null,
+          circuitBreakerUntilMs: cbActive ? state.circuitBreakerUntilMs : 0,
+          circuitBreakerReason: cbActive ? state.circuitBreakerReason : null,
+          circuitBreakerSeverity: cbActive ? state.circuitBreakerSeverity : null,
+          circuitBreakerTriggeredAtMs: cbActive ? state.circuitBreakerTriggeredAtMs : 0,
+          budget,
           sessions: Array.from(state.sessionsByTab.values()),
         });
         return;
@@ -2132,9 +3696,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : "gemini_web_tasks";
         const port = normalizePort(msg.port) || getPrimaryGatewayPort();
         const url = buildGeminiLaunchUrl(null, mode, surface, port, msg.model || null);
-        const created = await chrome.tabs.create({ url, active: true });
-        if (created && created.id != null) {
-          await setTabIntent(created.id, {
+        const reusableTab = await findReusableGeminiTab();
+        let targetTabId = null;
+        let reused = false;
+        if (reusableTab && reusableTab.id != null) {
+          targetTabId = reusableTab.id;
+          reused = true;
+          await registerDedicatedAcpTabId(targetTabId);
+          await setTabIntent(targetTabId, {
             taskId: null,
             mode,
             surface,
@@ -2143,8 +3712,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             completed: false,
             ts: Date.now(),
           });
+          await chrome.tabs.update(targetTabId, { url, active: true });
+        } else {
+          const created = await chrome.tabs.create({ url, active: true });
+          if (created && created.id != null) {
+            targetTabId = created.id;
+            await registerDedicatedAcpTabId(targetTabId);
+            await setTabIntent(targetTabId, {
+              taskId: null,
+              mode,
+              surface,
+              port,
+              model: msg.model || null,
+              completed: false,
+              ts: Date.now(),
+            });
+          }
         }
-        sendResponse({ ok: true, tabId: created && created.id, port });
+        sendResponse({ ok: true, tabId: targetTabId, port, reused });
         return;
       }
 
@@ -2158,6 +3743,67 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   });
   return true;
 });
+
+if (typeof globalThis !== "undefined" && globalThis.__AP_TEST_HOOKS__) {
+  globalThis.__AP_TEST_HOOKS__.background = {
+    state,
+    EXTENSION_VERSION,
+    TERMINAL_PHASES,
+    BRIDGE_ID_STORAGE_KEY,
+    TAB_META_STORAGE_KEY,
+    CIRCUIT_BREAKER_LOCAL_STORAGE_KEY,
+    BROWSER_BUDGET_LOCAL_STORAGE_KEY,
+    MAX_BROWSER_CONCURRENCY,
+    HARD_MIN_COOLDOWN_MS,
+    HARD_MAX_HOURLY_CAP,
+    HARD_MAX_DAILY_CAP,
+    HARD_MIN_HOURLY_CAP,
+    HARD_MIN_DAILY_CAP,
+    DEFAULT_HOURLY_BUDGET_CAP,
+    DEFAULT_DAILY_BUDGET_CAP,
+    DEFAULT_MIN_COOLDOWN_MS,
+    MAX_TASKS_PER_HOUR,
+    MAX_TASKS_PER_DAY,
+    MIN_INTER_TASK_COOLDOWN_MS,
+    STANDARD_COOLDOWN_SECS,
+    SEVERE_COOLDOWN_SECS,
+    ensurePersistentLocalStateLoaded,
+    ensureSessionLoaded,
+    clampBrowserConcurrency,
+    normalizePlanTier,
+    isGenericDetectedModel,
+    choosePreferredModelName,
+    ingestDetectedModel,
+    ingestDetectedPlan,
+    triggerDebouncedMetaHeartbeat,
+    clampHourlyBudgetCap,
+    clampDailyBudgetCap,
+    clampMinCooldownMs,
+    syncBrowserBudgetFromGateway,
+    isCircuitBreakerActive,
+    setCircuitBreaker,
+    getBrowserBudgetStatus,
+    canDispatchBrowserTaskNow,
+    recordBrowserTaskDispatched,
+    recordBrowserTaskFinished,
+    isAbortResponse,
+    probeGatewayPort,
+    syncExtensionVersionFromGateway,
+    sendHeartbeat,
+    sendHeartbeatInternal,
+    maybeOpenTabForQueuedTask,
+    findReusableGeminiTab,
+    registerDedicatedAcpTabId,
+    trimDedicatedAcpTabPool,
+    notifyTaskCancelled,
+    triggerUnusualTrafficCircuitBreaker,
+    buildClaimantFields,
+    findConflictingTaskOwnerTab,
+    isSessionActive,
+    setTabIntent,
+    markTabIntentFinished,
+  };
+}
 
 // Initial wake-up discovery + heartbeat
 ensureHeartbeatAlarm();

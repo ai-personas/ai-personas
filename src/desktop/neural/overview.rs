@@ -1636,6 +1636,7 @@ impl App {
         } else {
             issue_col
         };
+        let mut open_reader = false;
         let mut open_delivery = false;
         let gaps = b["remaining"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let asset_formats = self.asset_format_cache(ui.ctx());
@@ -1701,10 +1702,17 @@ impl App {
                             med_resp.on_hover_text(hover);
                         }
                     }
-                    ui.add(
-                        egui::Label::new(design::safe_display(s(b, "title"), 19.5_f32, p.text))
-                            .wrap(),
-                    );
+                    let title_resp = ui
+                        .add(
+                            egui::Label::new(design::safe_display(s(b, "title"), 19.5_f32, p.text))
+                                .wrap()
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to read delivery");
+                    if title_resp.clicked() {
+                        open_reader = true;
+                    }
                 });
                 ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
@@ -1838,14 +1846,25 @@ impl App {
                 ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    if theme::primary_btn(ui, "Read delivery")
+                        .on_hover_text("Open 1-Click Delivery Reader for the report and attached files")
+                        .clicked()
+                    {
+                        open_reader = true;
+                    }
+                    if ui
+                        .small_button("Delivery desk ↗")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Open full Delivery desk for verification checks, history, and export")
+                        .clicked()
+                    {
+                        open_delivery = true;
+                    }
                     if ui.small_button("Save handoff…").clicked() {
                         self.save_delivery_handoff(&handle, s(b, "title"), n);
                     }
                     if n > 1 && ui.small_button("Save files ZIP…").clicked() {
                         self.export_package(&handle, s(b, "title"));
-                    }
-                    if ui.small_button("Open delivery ↗").clicked() {
-                        self.open_home_delivery(&handle, s(b, "work"));
                     }
                 });
                 ui.add_space(3.0_f32);
@@ -1875,7 +1894,9 @@ impl App {
             p,
             dark,
         );
-        if open_delivery {
+        if open_reader {
+            self.open_delivery_reader(ui.ctx(), &handle, None);
+        } else if open_delivery {
             self.open_home_delivery(&handle, s(b, "work"));
         }
         if from_profile && self.tool == Some(Tool::Artifacts) {

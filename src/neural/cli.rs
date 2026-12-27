@@ -53,79 +53,79 @@ pub enum Command {
         seeds: PathBuf,
         #[arg(long)]
         working_directory: PathBuf,
-        #[arg(long, conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         provider_config: Option<PathBuf>,
         /// Private plain-text OpenAI key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         platform_key_file: Option<PathBuf>,
         /// Private plain-text OpenRouter key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         openrouter_key_file: Option<PathBuf>,
         /// Private plain-text Anthropic key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         anthropic_key_file: Option<PathBuf>,
         /// Private plain-text Google Gemini key file or a saved Studio provider-credentials.json.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         gemini_key_file: Option<PathBuf>,
         /// Remote OpenAI-compatible inference endpoint base URL (https:// or loopback ssh -L tunnel).
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab","acp","acp_agent"])]
         remote_endpoint: Option<String>,
         /// Optional private plain-text API key file for `--remote-endpoint`.
-        #[arg(long, requires = "remote_endpoint", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab"])]
+        #[arg(long, requires = "remote_endpoint", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","local_llm","colab","acp","acp_agent"])]
         remote_key_file: Option<PathBuf>,
         /// Use a local Hugging Face / llama.cpp OpenAI-compatible LLM server on loopback.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab","acp","acp_agent"])]
         local_llm: bool,
         /// Loopback endpoint base URL for Local LLM (defaults to http://127.0.0.1:18080/v1).
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab","acp","acp_agent"])]
         local_llm_endpoint: Option<String>,
         /// Hugging Face GGUF repository ID for automatic pull & managed llama-server launch.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab","acp","acp_agent"])]
         local_llm_hf_repo: Option<String>,
         /// Exact `.gguf` file path inside `--local-llm-hf-repo`.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab","acp","acp_agent"])]
         local_llm_hf_file: Option<String>,
         /// Automatically install llama-server (GPU or CPU), pull the chosen/best HF model, and start it during init.
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","colab","acp","acp_agent"])]
         local_llm_auto_setup: bool,
         /// Use a Google Colab CLI GPU/TPU/CPU LLM server bridged onto loopback.
-        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab: bool,
         /// Loopback endpoint base URL for Google Colab CLI bridge (defaults to http://127.0.0.1:18081/v1).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_endpoint: Option<String>,
         /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab_tpu"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab_tpu","acp","acp_agent"])]
         colab_gpu: Option<String>,
         /// Target Google Colab TPU accelerator (v5e1, v6e1).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_tpu: Option<String>,
         /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_high_mem: bool,
         /// Remote Google Colab serving engine: auto (default), llama_server, vllm, sglang, vllm_tpu, sglang_jax, or ollama.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_engine: Option<String>,
         /// Google Colab CLI authentication mode: oauth2 (default) or adc.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_auth: Option<String>,
         /// Named Google Colab CLI session (default: ai-personas).
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_session: Option<String>,
         /// Optional explicit path to the `colab` CLI binary.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_bin: Option<String>,
         /// Optional Hugging Face repository ID (`owner/repo`) for Colab remote launch.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_hf_repo: Option<String>,
         /// Optional exact `.gguf` file path inside `--colab-hf-repo`.
-        #[arg(long, requires_all = ["colab", "colab_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires_all = ["colab", "colab_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_hf_file: Option<String>,
         /// Automatically provision the Colab VM, start the remote LLM server, and open the bridge during init.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_auto_setup: bool,
         /// Keep the Google Colab VM running when this app exits instead of auto-stopping it.
-        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"])]
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"])]
         colab_no_auto_stop: bool,
         /// Disable silent fallback from high-end Colab GPUs/TPUs to T4 or CPU when capacity is unavailable (default: true; pass `--colab-strict-accelerator=false` to allow fallback).
         #[arg(
@@ -136,20 +136,40 @@ pub enum Command {
             default_value_t = true,
             default_missing_value = "true",
             requires = "colab",
-            conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm"]
+            conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","acp","acp_agent"]
         )]
         colab_strict_accelerator: bool,
+        /// Use an installed stdio ACP CLI agent harness (e.g. opencode, antigravity, gemini_cli, claude, codex).
+        #[arg(long, conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        acp: bool,
+        /// Target stdio ACP CLI agent ID (auto, opencode, antigravity, gemini_cli, claude, codex).
+        #[arg(long, value_name = "AGENT", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        acp_agent: Option<String>,
         /// Codex account connection for authentication only.
-        #[arg(long, conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         codex_executable: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         host_home: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab"])]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","anthropic_key_file","gemini_key_file","remote_endpoint","local_llm","colab","acp","acp_agent"])]
         codex_home: Option<PathBuf>,
         #[arg(long, conflicts_with = "provider_config")]
         model: Option<String>,
         #[arg(long, conflicts_with = "provider_config")]
         effort: Option<String>,
+        /// Reuse saved character compass models from the Studio persona vault for matching fresh seeds.
+        #[arg(long)]
+        reuse_vault: bool,
+        /// Enable multi-surface elastic pool routing across registered provider pools.
+        #[arg(long)]
+        elastic_pools: bool,
+        /// Optional machine-wide multi-surface routing strategy persisted in fabric.sqlite after init (max_subscription_value|balanced_elastic|strict_zero_retention).
+        #[arg(long, value_name = "STRATEGY")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing_strategy: Option<String>,
+        /// Optional machine-wide browser budget preset persisted in fabric.sqlite after init (conservative|balanced_pro|power_ultra|auto).
+        #[arg(long, value_name = "PRESET")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser_budget_preset: Option<String>,
     },
     /// Record the exact need and explicit invitees. Personas choose whether to accept.
     Request {
@@ -452,6 +472,16 @@ pub enum Command {
             default_missing_value = "true"
         )]
         strict_accelerator: bool,
+    },
+    /// Connect this saved workspace to an installed stdio ACP CLI agent harness (e.g. opencode, antigravity, gemini_cli, claude, codex).
+    #[command(name = "connect-acp")]
+    ConnectAcp {
+        /// Target stdio ACP CLI agent ID (auto, opencode, antigravity, gemini_cli, claude, codex).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Optional model identifier to pass to the ACP harness.
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Apply a saved provider DirectSettings JSON file (e.g. from `personas-provider`) to this workspace.
     /// Finish the current run first.
@@ -1861,8 +1891,10 @@ fn resolve_compass_package_path(raw: &Path, seeds_path: Option<&Path>) -> PathBu
     raw.to_path_buf()
 }
 
-fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<LoadedCompass> {
-    let mut package: crate::persona_model::ModelPackage = read_json(path)?;
+fn validate_compass_package(
+    mut package: crate::persona_model::ModelPackage,
+    target_id: Option<&str>,
+) -> Result<LoadedCompass> {
     let contract = crate::persona_model::FeatureContract::standard();
     package.validate(&contract).map_err(failure)?;
     package.canonicalize();
@@ -1904,6 +1936,33 @@ fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<Loa
     })
 }
 
+fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<LoadedCompass> {
+    let value = crate::files::parse_json_unique(&std::fs::read(path)?)
+        .map_err(|e| failure(format!("JSON: {e}")))?;
+    let package: crate::persona_model::ModelPackage =
+        if value.get("schema").and_then(Value::as_str) == Some(super::vault::VAULT_ENTRY_SCHEMA) {
+            let entry: super::vault::VaultEntry = serde_json::from_value(value)?;
+            let contract = crate::persona_model::FeatureContract::standard();
+            entry.package.validate(&contract).map_err(failure)?;
+            let actual_numerical = entry.package.numerical_digest(&contract).map_err(failure)?;
+            if !entry.numerical_digest.is_empty() && entry.numerical_digest != actual_numerical {
+                return Err(failure(
+                    "Vault entry numerical_digest does not match embedded compass package",
+                ));
+            }
+            let actual_wrapper = entry.package.digest().map_err(failure)?;
+            if !entry.wrapper_digest.is_empty() && entry.wrapper_digest != actual_wrapper {
+                return Err(failure(
+                    "Vault entry wrapper_digest does not match embedded compass package",
+                ));
+            }
+            entry.package
+        } else {
+            serde_json::from_value(value)?
+        };
+    validate_compass_package(package, target_id)
+}
+
 enum PreparedOrigin {
     FreshSeed,
     ImportedProse {
@@ -1921,6 +1980,7 @@ struct PreparedSeed {
     seed: String,
     seed_author: String,
     origin: PreparedOrigin,
+    reused_from_vault: bool,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -1929,6 +1989,7 @@ fn prepare_seed(
     seed: Seed,
     default_author: &str,
     seeds_path: Option<&Path>,
+    reuse_vault: bool,
 ) -> Result<PreparedSeed> {
     validate_persona_id(&seed.id)?;
     let label = seed.label.trim().to_owned();
@@ -2018,6 +2079,35 @@ fn prepare_seed(
                     "Do not supply compass_package when origin is fresh_seed; use imported_compass",
                 ));
             }
+            if reuse_vault {
+                if let Some(entry) = super::vault::load_entry(&seed.id)? {
+                    let loaded = validate_compass_package(entry.package, Some(&seed.id))?;
+                    let source = format!("persona-vault:{}@E{}", entry.persona_id, entry.epoch);
+                    let seed_text = if seed.seed.trim().is_empty() {
+                        if !entry.seed.trim().is_empty() {
+                            entry.seed
+                        } else {
+                            let short: String = loaded.numerical_digest.chars().take(12).collect();
+                            format!(
+                                "Imported compass package (weights {short}) from {source} (original owner: {})",
+                                loaded.original_owner
+                            )
+                        }
+                    } else {
+                        seed.seed
+                    };
+                    return Ok(PreparedSeed {
+                        id: seed.id,
+                        label,
+                        seed: seed_text,
+                        seed_author,
+                        origin: PreparedOrigin::ImportedCompass { source, loaded },
+                        reused_from_vault: true,
+                        model: seed.model,
+                        effort: seed.effort,
+                    });
+                }
+            }
             if seed.seed.trim().is_empty() {
                 return Err(failure(
                     "Supply a display name and an initial character seed",
@@ -2029,6 +2119,7 @@ fn prepare_seed(
                 seed: seed.seed,
                 seed_author,
                 origin: PreparedOrigin::FreshSeed,
+                reused_from_vault: false,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2052,6 +2143,7 @@ fn prepare_seed(
                 origin: PreparedOrigin::ImportedProse {
                     source: source.unwrap_or_else(|| "imported_prose".to_owned()),
                 },
+                reused_from_vault: false,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2092,6 +2184,7 @@ fn prepare_seed(
                     source: src,
                     loaded,
                 },
+                reused_from_vault: false,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2769,6 +2862,14 @@ pub async fn execute_connection_with_overrides(
                 overrides,
             )
             .await
+        }
+        Command::ConnectAcp { agent, model } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions, workspace init, and portable command runs",
+                ));
+            }
+            super::connection::connect_acp(root, operator, agent, model, overrides).await
         }
         Command::ConnectProviderConfig { provider_config } => {
             if request_key.is_some() {
@@ -3743,6 +3844,9 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             )
             .await
         }
+        Command::ConnectAcp { agent, model } => {
+            super::connection::connect_acp(root, operator, agent, model, None).await
+        }
         Command::ConnectProviderConfig { provider_config } => {
             let settings: crate::provider::DirectSettings = read_json(&provider_config)?;
             super::connection::change(
@@ -3922,15 +4026,62 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             colab_auto_setup,
             colab_no_auto_stop,
             colab_strict_accelerator,
+            acp,
+            acp_agent,
             codex_executable,
             host_home,
             codex_home,
             model,
             effort,
+            reuse_vault,
+            elastic_pools,
+            routing_strategy,
+            browser_budget_preset,
         } => {
+            let parsed_routing_strategy = match routing_strategy.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(failure("--routing-strategy cannot be empty"));
+                    }
+                    Some(
+                        <crate::fabric::RoutingStrategy as std::str::FromStr>::from_str(trimmed)
+                            .map_err(|e| {
+                                failure(format!("invalid --routing-strategy '{trimmed}': {e}"))
+                            })?,
+                    )
+                }
+                None => None,
+            };
+            let parsed_browser_budget_preset = match browser_budget_preset.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(failure("--browser-budget-preset cannot be empty"));
+                    }
+                    Some(
+                        <crate::fabric::BrowserBudgetPreset as std::str::FromStr>::from_str(
+                            trimmed,
+                        )
+                        .map_err(|e| {
+                            failure(format!("invalid --browser-budget-preset '{trimmed}': {e}"))
+                        })?,
+                    )
+                }
+                None => None,
+            };
             if remote_endpoint.as_deref().is_some_and(|s| s.trim().is_empty()) {
                 return Err(failure("--remote-endpoint cannot be empty"));
             }
+            if acp_agent.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Err(failure("--acp-agent cannot be empty"));
+            }
+            let acp_agent_clean = acp_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let use_acp = acp || acp_agent_clean.is_some();
             let remote_endpoint_clean = remote_endpoint
                 .as_deref()
                 .map(str::trim)
@@ -3943,6 +4094,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             }
             let selected_routes = usize::from(local_llm)
                 + usize::from(colab)
+                + usize::from(use_acp)
                 + usize::from(codex_executable.is_some())
                 + usize::from(openrouter_key_file.is_some())
                 + usize::from(platform_key_file.is_some())
@@ -3952,7 +4104,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 + usize::from(provider_config.is_some());
             if selected_routes > 1 {
                 return Err(failure(
-                    "Select at most one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, or --codex-executable)",
+                    "Select at most one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, --acp, or --codex-executable)",
                 ));
             }
             if root.exists() && !root.is_dir() {
@@ -3974,14 +4126,22 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             }
             let mut prepared_seeds = Vec::with_capacity(parsed_seeds.personas.len());
             let mut compass_digests = std::collections::BTreeMap::<String, String>::new();
+            let mut reused_from_vault = Vec::<String>::new();
             for seed in parsed_seeds.personas {
-                let prepared = prepare_seed(seed, operator, Some(&seeds))?;
+                let prepared = prepare_seed(seed, operator, Some(&seeds), reuse_vault)?;
                 if !seen.insert(prepared.id.clone()) {
                     return Err(failure("Each seed must have a distinct persona ID"));
                 }
-                if let PreparedOrigin::ImportedCompass { ref loaded, .. } = prepared.origin {
+                if let PreparedOrigin::ImportedCompass {
+                    ref source,
+                    ref loaded,
+                } = prepared.origin
+                {
                     compass_digests
                         .insert(prepared.id.clone(), loaded.original_wrapper_digest.clone());
+                    if prepared.reused_from_vault {
+                        reused_from_vault.push(source.clone());
+                    }
                 }
                 prepared_seeds.push(prepared);
             }
@@ -4045,7 +4205,37 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 .map(|p| super::platform_key::canonical(&p, &working_directory))
                 .transpose()?;
             let mut remote_endpoint_cfg: Option<runner::WorkspaceRemoteEndpointConfig> = None;
-            let (provider, auth_route, local_llm_cfg, colab_cli_cfg) = if colab {
+            let mut acp_cli_cfg: Option<runner::WorkspaceAcpConfig> = None;
+            let (provider, auth_route, local_llm_cfg, colab_cli_cfg) = if use_acp {
+                let preferred = acp_agent_clean
+                    .as_deref()
+                    .filter(|s| !s.eq_ignore_ascii_case("auto"));
+                let desc = crate::provider::acp::resolve_default_acp_brain_agent(preferred)
+                    .ok_or_else(|| {
+                        if let Some(req) = preferred {
+                            failure(format!(
+                                "ACP CLI agent '{req}' is not installed or does not support stdio ACP"
+                            ))
+                        } else {
+                            failure(
+                                "No installed stdio ACP CLI agent found in PATH (supported: opencode, antigravity, gemini_cli, claude-agent-acp, codex-acp)",
+                            )
+                        }
+                    })?;
+                let chosen_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let model_str = chosen_model.as_deref().unwrap_or("default");
+                let stored_agent = preferred.map(|_| desc.id.as_str()).unwrap_or("auto");
+                let provider = crate::provider::DirectSettings::acp(stored_agent, model_str);
+                acp_cli_cfg = Some(runner::WorkspaceAcpConfig {
+                    agent: Some(stored_agent.to_owned()),
+                    model: chosen_model,
+                });
+                (provider, None, None, None)
+            } else if colab {
                 use crate::colab_cli::accelerators::ColabServingEngine;
                 let auto_stop_on_exit = !colab_no_auto_stop;
                 let allow_low_tier_fallback = !colab_strict_accelerator;
@@ -4510,14 +4700,40 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 )?;
                 (provider, None, Some(local_cfg), None)
             } else if let Some(executable) = codex_executable {
+                let resolved_host_home = match host_home {
+                    Some(path) => path,
+                    None => crate::platform::home_dir().ok_or_else(|| {
+                        failure(
+                            "--host-home could not be defaulted because HOME/USERPROFILE is unset; pass --host-home explicitly",
+                        )
+                    })?,
+                };
+                let resolved_codex_home = match codex_home {
+                    Some(path) => path,
+                    None => std::env::var_os("CODEX_HOME")
+                        .filter(|v| !v.to_string_lossy().trim().is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| resolved_host_home.join(".codex")),
+                };
                 let route = AuthRoute {
                     codex_executable: executable,
-                    host_home: required(host_home, "--host-home")?,
-                    codex_home: required(codex_home, "--codex-home")?,
-                }.canonical()?;
-                let model = required(model, "--model")?;
-                let effort = required(effort, "--effort")?;
-                let provider = route.settings(model.trim(), effort.trim())?;
+                    host_home: resolved_host_home,
+                    codex_home: resolved_codex_home,
+                }
+                .canonical()?;
+                let model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gpt-5.4")
+                    .to_owned();
+                let effort = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("medium")
+                    .to_owned();
+                let provider = route.settings(&model, &effort)?;
                 (provider, Some(route), None, None)
             } else if let Some(path) = &openrouter_key_file {
                 let model = required(model, "--model")?;
@@ -4641,10 +4857,13 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
                     let _ = crate::fabric::discover_and_enroll_logged_in_subscriptions(&reg);
                 }
-                let discovered = super::connection::discover_logged_in_subscription()
+                let init_strict = parsed_routing_strategy
+                    == Some(crate::fabric::RoutingStrategy::StrictZeroRetention);
+                let discovered =
+                    super::connection::discover_logged_in_subscription(init_strict)
                     .ok_or_else(|| {
                         failure(
-                            "No logged-in provider subscription or live loopback LLM detected. Pass --provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, or --codex-executable.",
+                            "No logged-in provider subscription, live loopback LLM, or installed stdio ACP CLI agent detected. Pass --provider-config, --platform-key-file, --openrouter-key-file, --anthropic-key-file, --gemini-key-file, --remote-endpoint, --local-llm, --colab, --acp, or --codex-executable.",
                         )
                     })?;
                 let chosen_model = model
@@ -4820,6 +5039,31 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                         })?;
                         (p, None, None, Some(cfg))
                     }
+                    super::connection::Route::Acp {
+                        agent,
+                        model: route_model,
+                    } => {
+                        let preferred = agent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+                        let desc = crate::provider::acp::resolve_default_acp_brain_agent(preferred)
+                            .ok_or_else(|| {
+                                failure(
+                                    "Discovered stdio ACP CLI agent is no longer available in PATH",
+                                )
+                            })?;
+                        let stored_agent = preferred.map(|_| desc.id.as_str()).unwrap_or("auto");
+                        let m = chosen_model
+                            .or(route_model)
+                            .unwrap_or_else(|| "default".to_owned());
+                        let p = crate::provider::DirectSettings::acp(stored_agent, &m);
+                        acp_cli_cfg = Some(runner::WorkspaceAcpConfig {
+                            agent: Some(stored_agent.to_owned()),
+                            model: Some(m),
+                        });
+                        (p, None, None, None)
+                    }
                 }
             };
             provider.validate()?;
@@ -4834,7 +5078,12 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 remote_endpoint: remote_endpoint_cfg,
                 local_llm: local_llm_cfg,
                 colab_cli: colab_cli_cfg,
+                acp_cli: acp_cli_cfg,
                 allow_local_proxy_env: false,
+                confidential_workspace: false,
+                auto_direct_wire_failover_disabled: false,
+                elastic_pool_routing: elastic_pools,
+                provider_bindings: Default::default(),
             };
             config.validate_route_exclusivity()?;
             if let Some(sig) = crate::process_control::signal() {
@@ -4867,13 +5116,43 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     write_prepared_seed(db, seed, operator, &persona_provider)?;
                 }
                 let canonical_root = root.canonicalize()?;
-                let result = json!({
+                let mut result = json!({
                     "created": canonical_root,
                     "personas": persona_count,
                     "model": provider.model,
                     "effort": provider.effort,
                     "inference_performed": false,
                 });
+                if !reused_from_vault.is_empty() {
+                    result["reused_from_vault"] = json!(&reused_from_vault);
+                }
+                if parsed_routing_strategy.is_some() || parsed_browser_budget_preset.is_some() {
+                    let reg = crate::fabric::FabricRegistry::open_default().map_err(failure)?;
+                    if let Some(strategy) = parsed_routing_strategy {
+                        reg.set_routing_strategy(strategy).map_err(failure)?;
+                    }
+                    if let Some(preset) = parsed_browser_budget_preset {
+                        reg.set_browser_budget_preset(preset).map_err(failure)?;
+                    }
+                    let (active_strategy, strategy_source) =
+                        reg.get_routing_strategy_with_source().map_err(failure)?;
+                    let (active_preset, preset_source) =
+                        reg.get_browser_budget_preset_with_source().map_err(failure)?;
+                    let effective_preset = reg.effective_browser_budget_preset().map_err(failure)?;
+                    let detected_plan = reg
+                        .get_detected_browser_plan()
+                        .map_err(failure)?
+                        .map(|p| p.as_str().to_owned());
+                    result["fabric_policy"] = json!({
+                        "fabric_db": reg.path.to_string_lossy(),
+                        "routing_strategy": active_strategy.as_str(),
+                        "routing_strategy_source": strategy_source,
+                        "browser_budget_preset": active_preset.as_str(),
+                        "browser_budget_preset_source": preset_source,
+                        "effective_browser_budget_preset": effective_preset.as_str(),
+                        "detected_plan": detected_plan,
+                    });
+                }
                 if let (Some(key), Some(intent)) = (request_id, init_intent.as_ref()) {
                     let address = operator_request_address(operator, key)?;
                     store::write(
@@ -4929,15 +5208,20 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     crate::colab_cli::update_live_auto_stop_on_exit(colab_cfg.auto_stop_on_exit);
                 }
             }
-            Ok(created_result.unwrap_or_else(|| {
-                json!({
+            let final_result = created_result.unwrap_or_else(|| {
+                let mut result = json!({
                     "created": store.root,
                     "personas": persona_count,
                     "model": provider.model,
                     "effort": provider.effort,
                     "inference_performed": false,
-                })
-            }))
+                });
+                if !reused_from_vault.is_empty() {
+                    result["reused_from_vault"] = json!(&reused_from_vault);
+                }
+                result
+            });
+            Ok(final_result)
         }
         Command::InstallOpenscad{source}=>super::geometry::install(root,operator,None,&super::geometry::Install{source},||crate::process_control::signal().is_some()).await,
         Command::RenderScad{reference,companions,parameters}=>{
@@ -5133,6 +5417,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 },
                 operator,
                 None,
+                false,
             )?;
             let mut result = write_prepared_seed(db, prepared, operator, &source.provider)?;
             result["provider_from"] = json!(provider_from);
@@ -5169,8 +5454,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 Some(id) => id,
                 None => {
                     if let Some(pkg_path) = compass_package.as_deref() {
-                        let pkg: crate::persona_model::ModelPackage = read_json(pkg_path)?;
-                        pkg.persona
+                        load_and_validate_compass(pkg_path, None)?.target_id
                     } else {
                         id("persona")?
                     }
@@ -5190,6 +5474,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 },
                 operator,
                 None,
+                false,
             )?;
             write_prepared_seed(db, prepared, operator, &provider)
         }
@@ -5241,6 +5526,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 },
                 operator,
                 None,
+                false,
             )?;
             write_prepared_seed(db, prepared, operator, &provider)
         }
@@ -5303,6 +5589,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                     source: src,
                     loaded,
                 },
+                reused_from_vault: false,
                 model: None,
                 effort: None,
             };

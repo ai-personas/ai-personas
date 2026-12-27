@@ -1,5 +1,5 @@
 //! The requested experimental subject, not a policy for ordinary choices.
-use super::{arm::Condition, prepare, Inputs};
+use super::{arm::Condition, prepare_for_projection, Inputs, REPLAY_PROJECTION};
 use crate::neural::{
     character, character_paths, context, failure,
     protocol::Persona,
@@ -278,6 +278,16 @@ impl Subject {
         persona: &Persona,
         probe: &Probe,
     ) -> Result<Inputs> {
+        self.prepare_for_projection(db, persona, probe, REPLAY_PROJECTION)
+    }
+
+    pub(in crate::neural) fn prepare_for_projection(
+        &self,
+        db: &Connection,
+        persona: &Persona,
+        probe: &Probe,
+        projection: u64,
+    ) -> Result<Inputs> {
         self.arms(probe.include_no_character)?;
         let control = if matches!(self, Self::ContextualResponse) {
             if probe.replay_decision.is_none()
@@ -290,7 +300,7 @@ impl Subject {
         } else {
             None
         };
-        prepare(db, &persona.id, probe, control)
+        prepare_for_projection(db, &persona.id, probe, control, projection)
     }
 }
 

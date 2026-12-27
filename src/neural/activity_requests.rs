@@ -240,7 +240,12 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
         "participation",
         &format!("{}/{}", origin.child, input.to),
     )?;
-    operations::check_references(db, &input.references)?;
+    operations::check_references_with_supplied(
+        db,
+        Some(snapshot.actor.as_str()),
+        &input.references,
+        &snapshot.supplied_references,
+    )?;
     for reference in input
         .references
         .iter()

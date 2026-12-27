@@ -11,7 +11,7 @@ use super::{
 };
 use crate::desktop::{design, fmt::counted, theme};
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind,
     TextStyle, TextWrapMode, WidgetText,
 };
 use std::{borrow::Cow, sync::Arc};
@@ -66,32 +66,32 @@ fn paint_horizontal_scroll_fade_mesh(
         (0.74_f32, 204),
         (1.00_f32, 255),
     ];
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices(8);
-    mesh.reserve_triangles(6);
-    for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
-        let x = if fade_to_right {
-            rect.left() + w * t
-        } else {
-            rect.right() - w * t
-        };
-        let col = if alpha == 0 {
-            Color32::TRANSPARENT
-        } else if alpha == 255 {
-            Color32::from_rgb(r, g, b)
-        } else {
-            Color32::from_rgba_unmultiplied(r, g, b, alpha)
-        };
-        mesh.colored_vertex(pos2(x, rect.top()), col);
-        mesh.colored_vertex(pos2(x, rect.bottom()), col);
-        if idx > 0 {
-            let prev = ((idx - 1) * 2) as u32;
-            let curr = (idx * 2) as u32;
-            mesh.add_triangle(prev, prev + 1, curr + 1);
-            mesh.add_triangle(prev, curr + 1, curr);
+    design::paint_pooled_mesh(painter, 8, 6, |mesh| {
+        mesh.reserve_vertices(8);
+        mesh.reserve_triangles(6);
+        for (idx, &(t, alpha)) in STOPS.iter().enumerate() {
+            let x = if fade_to_right {
+                rect.left() + w * t
+            } else {
+                rect.right() - w * t
+            };
+            let col = if alpha == 0 {
+                Color32::TRANSPARENT
+            } else if alpha == 255 {
+                Color32::from_rgb(r, g, b)
+            } else {
+                Color32::from_rgba_unmultiplied(r, g, b, alpha)
+            };
+            mesh.colored_vertex(pos2(x, rect.top()), col);
+            mesh.colored_vertex(pos2(x, rect.bottom()), col);
+            if idx > 0 {
+                let prev = ((idx - 1) * 2) as u32;
+                let curr = (idx * 2) as u32;
+                mesh.add_triangle(prev, prev + 1, curr + 1);
+                mesh.add_triangle(prev, curr + 1, curr);
+            }
         }
-    }
-    painter.add(Shape::mesh(mesh));
+    });
 }
 
 struct OverflowLayout {
@@ -538,6 +538,10 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                     });
                     if let Some(d) = latest {
                         *focus = Focus::Delivery(d.reference.clone());
+                        actions.push(Action::OpenDeliveryReader {
+                            reference: d.reference.clone(),
+                            artifact: None,
+                        });
                     }
                     actions.push(Action::FilterDeliveriesReview);
                 }
@@ -1036,8 +1040,18 @@ fn paint_prepared_item(
                 }
             }
         }
+        NeedKind::Review => {
+            if click != CompoundPillClick::None {
+                if target != Focus::None {
+                    *focus = target;
+                }
+                actions.push(Action::OpenDeliveryReader {
+                    reference: need.reference.clone(),
+                    artifact: None,
+                });
+            }
+        }
         NeedKind::Request
-        | NeedKind::Review
         | NeedKind::UncertainEffect
         | NeedKind::UnownedOutcome => {
             if click != CompoundPillClick::None && target != Focus::None {

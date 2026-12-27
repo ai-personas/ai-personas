@@ -20,15 +20,20 @@ use pulldown_cmark::{
 };
 use std::{
     borrow::Cow,
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{hash_map::DefaultHasher, HashMap, VecDeque},
+    hash::{Hash, Hasher},
     sync::Arc,
-    time::Duration,
 };
 
-const PROSE_CACHE_CAP: usize = 192;
+const PROSE_CACHE_CAP: usize = 32;
 
-const PROSE_CACHE_MAX_INPUT_BYTES: usize = 32_768;
+const PROSE_CACHE_MAX_INPUT_BYTES: usize = 8_192;
+
+const INLINE_MD_GALLEY_MAX_INPUT_BYTES: usize = 32_768;
+const INLINE_MD_GALLEY_MAX_ENTRIES: usize = 24;
+const INLINE_MD_GALLEY_MAX_BYTES: usize = 3 * 1024 * 1024;
+const STREAMING_GALLEY_SLOT_CAP: usize = 24;
 
 struct Fnv64(u64);
 
@@ -120,19 +125,176 @@ impl<V: Clone> BoundedFifoCache<V> {
     }
 }
 
+fn estimate_galley_bytes(galley: &egui::Galley) -> usize {
+    galley
+        .num_vertices
+        .saturating_mul(20)
+        .saturating_add(galley.num_indices.saturating_mul(4))
+        .saturating_add(galley.job.text.len().saturating_mul(4))
+        .saturating_add(galley.rows.len().saturating_mul(96))
+}
+
+struct ByteBudgetLruGalleyCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    map: HashMap<u64, (Arc<egui::Galley>, usize, u64)>,
+}
+
+impl ByteBudgetLruGalleyCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let max_entries = max_entries.max(1);
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            map: HashMap::with_capacity(max_entries),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<egui::Galley>> {
+        let (galley, _, stamp) = self.map.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        *stamp = self.clock;
+        Some(Arc::clone(galley))
+    }
+
+    fn insert(&mut self, key: u64, galley: Arc<egui::Galley>) {
+        let bytes = estimate_galley_bytes(&galley);
+        if let Some((_, old_bytes, _)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        if bytes > self.max_bytes {
+            return;
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= self.max_entries
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, _, stamp))| *stamp)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.map.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.map.insert(key, (galley, bytes, self.clock));
+    }
+}
+
+struct StreamingSlotGalleyCache {
+    max_slots: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+    slots: HashMap<u64, (u64, Arc<egui::Galley>, usize, u64)>,
+}
+
+impl StreamingSlotGalleyCache {
+    fn new(max_slots: usize, max_bytes: usize) -> Self {
+        let max_slots = max_slots.max(1);
+        Self {
+            max_slots,
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+            slots: HashMap::with_capacity(max_slots),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, slot_id_hash: u64, content_key: u64) -> Option<Arc<egui::Galley>> {
+        let (stored_key, galley, _, stamp) = self.slots.get_mut(&slot_id_hash)?;
+        if *stored_key != content_key {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        *stamp = self.clock;
+        Some(Arc::clone(galley))
+    }
+
+    fn insert(&mut self, slot_id_hash: u64, content_key: u64, galley: Arc<egui::Galley>) {
+        let bytes = estimate_galley_bytes(&galley);
+        if let Some((_, _, old_bytes, _)) = self.slots.remove(&slot_id_hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        if bytes > self.max_bytes {
+            return;
+        }
+        while !self.slots.is_empty()
+            && (self.slots.len() >= self.max_slots
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            let Some(oldest_slot) = self
+                .slots
+                .iter()
+                .min_by_key(|(_, (_, _, _, stamp))| *stamp)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some((_, _, old_bytes, _)) = self.slots.remove(&oldest_slot) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.slots
+            .insert(slot_id_hash, (content_key, galley, bytes, self.clock));
+    }
+}
+
 thread_local! {
     static PLAIN_MD_CACHE: RefCell<BoundedFifoCache<Arc<str>>> =
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
     static INLINE_MD_JOB_CACHE: RefCell<BoundedFifoCache<Arc<egui::text::LayoutJob>>> =
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
-    static INLINE_MD_GALLEY_CACHE: RefCell<BoundedFifoCache<Arc<egui::Galley>>> =
-        RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
+    static GALLEY_CACHE_ENV: Cell<Option<(u64, [usize; 2])>> = const { Cell::new(None) };
+    static INLINE_MD_GALLEY_CACHE: RefCell<ByteBudgetLruGalleyCache> =
+        RefCell::new(ByteBudgetLruGalleyCache::new(
+            INLINE_MD_GALLEY_MAX_ENTRIES,
+            INLINE_MD_GALLEY_MAX_BYTES,
+        ));
+    static STREAMING_GALLEY_SLOT_CACHE: RefCell<StreamingSlotGalleyCache> =
+        RefCell::new(StreamingSlotGalleyCache::new(
+            STREAMING_GALLEY_SLOT_CAP,
+            INLINE_MD_GALLEY_MAX_BYTES,
+        ));
     static FIT_DOCKED_PROSE_CACHE: RefCell<BoundedFifoCache<(Arc<egui::text::LayoutJob>, f32)>> =
         RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
 }
 
+fn sync_galley_cache_env(epoch: u64, atlas_size: [usize; 2]) {
+    let env = Some((epoch, atlas_size));
+    GALLEY_CACHE_ENV.with(|cell| {
+        if cell.get() != env {
+            cell.set(env);
+            INLINE_MD_GALLEY_CACHE.with(|c| c.borrow_mut().clear());
+            STREAMING_GALLEY_SLOT_CACHE.with(|c| c.borrow_mut().clear());
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProseBaseStyle {
+pub(in crate::desktop::neural::stage) enum ProseBaseStyle {
     /// Crisp upright Inter (outward speech / peer dialogue / public reply).
     Upright,
     /// Editorial serif italic (`Instrument Serif Italic` at >= 13pt via
@@ -144,7 +306,7 @@ pub(super) enum ProseBaseStyle {
 /// strips raw `[Turn N · <id>]` tags, `Tools: <rpc> · ` prefixes (converting them
 /// into a clean human cognitive badge hint), and noisy `Thinking:` / `Working:` / `Note:`
 /// tracker prefixes while leaving raw payloads untouched in `Raw Log`.
-pub(super) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
+pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
     let mut s = raw
         .trim_matches('\u{feff}')
         .trim_start_matches(['\r', '\n'])
@@ -196,7 +358,7 @@ pub(super) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
                 }
             }
             "peer.invite" => "Inviting peer".to_owned(),
-            "persona.initialize" => "Forging M0 compass".to_owned(),
+            "persona.initialize" => "Forging E1 compass".to_owned(),
             "asset.save" => "Saving artifact".to_owned(),
             "asset.read" => "Reading artifact".to_owned(),
             "result.deliver" => "Delivering".to_owned(),
@@ -265,20 +427,20 @@ pub(super) fn paint_top_scroll_fade(ui: &Ui, viewport: Rect, bg: Color32, max_fa
         pos2(viewport.left(), viewport.top()),
         pos2(viewport.right(), viewport.top() + fade_h),
     );
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), solid);
-    mesh.colored_vertex(fade_rect.right_top(), solid);
-    mesh.colored_vertex(fade_rect.right_bottom(), Color32::TRANSPARENT);
-    mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
     let extended_clip = Rect::from_min_max(
         pos2(viewport.left() - margin, viewport.top() - margin),
         pos2(viewport.right() + margin, viewport.bottom()),
     );
     let painter = ui.painter().with_clip_rect(extended_clip.intersect(ui.clip_rect()));
     painter.rect_filled(cap_rect, CornerRadius::ZERO, solid);
-    painter.add(egui::Shape::mesh(mesh));
+    design::paint_pooled_mesh(&painter, 4, 2, |mesh| {
+        mesh.colored_vertex(fade_rect.left_top(), solid);
+        mesh.colored_vertex(fade_rect.right_top(), solid);
+        mesh.colored_vertex(fade_rect.right_bottom(), Color32::TRANSPARENT);
+        mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+    });
 }
 
 fn plain_markdown_inline(text: &str) -> Arc<str> {
@@ -646,11 +808,45 @@ pub(super) fn inline_markdown_layout_job(
     shared
 }
 
-/// Cached wrapped `Arc<egui::Galley>` keyed by text, style, width bucket,
-/// `theme::galley_epoch`, and font atlas size — zero `LayoutJob` clones and zero
-/// re-shaping across 30 Hz caret-blink frames.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn inline_markdown_galley(
+fn inline_markdown_galley_content_key(
+    text: &str,
+    size: f32,
+    wrap_w_bucket: u32,
+    base_style: ProseBaseStyle,
+    epoch: u64,
+    atlas_size: [usize; 2],
+    base_color: Color32,
+    surface_bg: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> u64 {
+    let code_bg = if dark { p.plinth } else { p.header };
+    let code_fg = p.ink_on(p.accent, code_bg);
+    let muted_fg = p.muted_subtle();
+    let heading_fg = p.ink_on(base_color, surface_bg);
+    let mut h = Fnv64::new();
+    h.write_str(text);
+    h.write_u32(size.to_bits());
+    h.write_u32(wrap_w_bucket);
+    h.write_u8(base_style as u8);
+    h.write_u64(epoch);
+    h.write_u64(atlas_size[0] as u64);
+    h.write_u64(atlas_size[1] as u64);
+    h.write_color(base_color);
+    h.write_color(surface_bg);
+    h.write_color(code_bg);
+    h.write_color(code_fg);
+    h.write_color(muted_fg);
+    h.write_color(heading_fg);
+    h.finish()
+}
+
+/// Cached wrapped `Arc<egui::Galley>` keyed by text, style, width bucket,
+/// `theme::galley_epoch`, and font atlas size — byte-budgeted LRU (max 24 entries /
+/// 3 MiB) so zero `LayoutJob` clones and zero re-shaping occur across 30 Hz frames.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::desktop::neural::stage) fn inline_markdown_galley(
     ui: &Ui,
     text: &str,
     size: f32,
@@ -665,28 +861,22 @@ pub(super) fn inline_markdown_galley(
     let wrap_w_bucket = bucketed_w as u32;
     let epoch = theme::galley_epoch(ui.ctx());
     let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
-    let code_bg = if dark { p.plinth } else { p.header };
-    let code_fg = p.ink_on(p.accent, code_bg);
-    let muted_fg = p.muted_subtle();
-    let heading_fg = p.ink_on(base_color, surface_bg);
+    sync_galley_cache_env(epoch, atlas_size);
 
-    let cache_key = if text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
-        let mut h = Fnv64::new();
-        h.write_str(text);
-        h.write_u32(size.to_bits());
-        h.write_u32(wrap_w_bucket);
-        h.write_u8(base_style as u8);
-        h.write_u64(epoch);
-        h.write_u64(atlas_size[0] as u64);
-        h.write_u64(atlas_size[1] as u64);
-        h.write_color(base_color);
-        h.write_color(surface_bg);
-        h.write_color(code_bg);
-        h.write_color(code_fg);
-        h.write_color(muted_fg);
-        h.write_color(heading_fg);
-        let k = h.finish();
-        if let Some(hit) = INLINE_MD_GALLEY_CACHE.with(|c| c.borrow().get(k)) {
+    let cache_key = if text.len() <= INLINE_MD_GALLEY_MAX_INPUT_BYTES {
+        let k = inline_markdown_galley_content_key(
+            text,
+            size,
+            wrap_w_bucket,
+            base_style,
+            epoch,
+            atlas_size,
+            base_color,
+            surface_bg,
+            p,
+            dark,
+        );
+        if let Some(hit) = INLINE_MD_GALLEY_CACHE.with(|c| c.borrow_mut().get(k)) {
             return hit;
         }
         Some(k)
@@ -706,10 +896,89 @@ pub(super) fn inline_markdown_galley(
     galley
 }
 
+/// Per-slot streaming galley cache (`STREAMING_GALLEY_SLOT_CACHE`, cap 24 slots):
+/// active streaming prose overwrites its single persona/channel slot on every chunk
+/// instead of accumulating historical chunk snapshots in `INLINE_MD_GALLEY_CACHE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inline_markdown_galley_for_slot(
+    ui: &Ui,
+    slot_id_hash: u64,
+    text: &str,
+    size: f32,
+    base_style: ProseBaseStyle,
+    base_color: Color32,
+    surface_bg: Color32,
+    wrap_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> Arc<egui::Galley> {
+    let bucketed_w = wrap_w.max(1.0_f32).floor();
+    let wrap_w_bucket = bucketed_w as u32;
+    let epoch = theme::galley_epoch(ui.ctx());
+    let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
+    sync_galley_cache_env(epoch, atlas_size);
+
+    let content_key = inline_markdown_galley_content_key(
+        text,
+        size,
+        wrap_w_bucket,
+        base_style,
+        epoch,
+        atlas_size,
+        base_color,
+        surface_bg,
+        p,
+        dark,
+    );
+    if let Some(hit) =
+        STREAMING_GALLEY_SLOT_CACHE.with(|c| c.borrow_mut().get(slot_id_hash, content_key))
+    {
+        return hit;
+    }
+
+    let mut job = build_inline_markdown_layout_job(
+        text, size, base_style, base_color, surface_bg, p, dark,
+    );
+    job.wrap.max_width = bucketed_w;
+    job.halign = Align::LEFT;
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    STREAMING_GALLEY_SLOT_CACHE
+        .with(|c| c.borrow_mut().insert(slot_id_hash, content_key, Arc::clone(&galley)));
+    galley
+}
+
+fn paint_streaming_galley_with_caret(
+    ui: &mut Ui,
+    galley: Arc<egui::Galley>,
+    size: f32,
+    caret_color: Color32,
+    text_w: f32,
+    caret_w: f32,
+    caret_gap: f32,
+) -> egui::Response {
+    let resp = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+    let galley_pos = resp.rect.left_top();
+    let caret_rect = if let Some(last_row) = galley.rows.last() {
+        let row_r = last_row.rect().translate(galley_pos.to_vec2());
+        let caret_h = (row_r.height() * 0.78_f32).clamp(9.0_f32, size.max(10.0_f32));
+        let cx = (row_r.right() + caret_gap).min(galley_pos.x + text_w - caret_w);
+        let cy = row_r.center().y - caret_h * 0.5_f32;
+        Rect::from_min_size(pos2(cx, cy), vec2(caret_w, caret_h))
+    } else {
+        let caret_h = (size * 0.9_f32).clamp(9.0_f32, 14.0_f32);
+        Rect::from_min_size(galley_pos, vec2(caret_w, caret_h))
+    };
+    if ui.is_rect_visible(caret_rect) {
+        ui.painter()
+            .rect_filled(caret_rect, CornerRadius::same(1), caret_color);
+    }
+    resp
+}
+
 /// Paint wrapped streaming prose from `INLINE_MD_GALLEY_CACHE` (`WidgetText::Galley`
 /// fast path: zero `LayoutJob` clones, full drag-to-select) and paint the pulsing `▍`
 /// phosphor caret directly from the cached galley's last-row rect (`O(1)`).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(super) fn paint_cached_streaming_prose(
     ui: &mut Ui,
     text: &str,
@@ -736,23 +1005,7 @@ pub(super) fn paint_cached_streaming_prose(
         p,
         dark,
     );
-    let resp = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
-    let galley_pos = resp.rect.left_top();
-    let caret_rect = if let Some(last_row) = galley.rows.last() {
-        let row_r = last_row.rect().translate(galley_pos.to_vec2());
-        let caret_h = (row_r.height() * 0.78_f32).clamp(9.0_f32, size.max(10.0_f32));
-        let cx = (row_r.right() + caret_gap).min(galley_pos.x + text_w - caret_w);
-        let cy = row_r.center().y - caret_h * 0.5_f32;
-        Rect::from_min_size(pos2(cx, cy), vec2(caret_w, caret_h))
-    } else {
-        let caret_h = (size * 0.9_f32).clamp(9.0_f32, 14.0_f32);
-        Rect::from_min_size(galley_pos, vec2(caret_w, caret_h))
-    };
-    if ui.is_rect_visible(caret_rect) {
-        ui.painter()
-            .rect_filled(caret_rect, CornerRadius::same(1), caret_color);
-    }
-    resp
+    paint_streaming_galley_with_caret(ui, galley, size, caret_color, text_w, caret_w, caret_gap)
 }
 
 /// Repair an upstream mid-word char-sliced preview (e.g. `"rather th…"` or `"rather th..."`)
@@ -777,6 +1030,18 @@ pub(super) fn repair_midword_truncation(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(trimmed)
+}
+
+#[inline]
+fn floor_utf8_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// Build a wrapped `LayoutJob` bounded strictly to at most `max_rows` lines and
@@ -807,9 +1072,20 @@ pub(super) fn fit_docked_prose_job(
     let muted_fg = p.muted_subtle();
     let heading_fg = p.ink_on(text_color, surface_bg);
 
-    let cache_key = if raw_text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
+    let cache_key = {
         let mut h = Fnv64::new();
-        h.write_str(raw_text);
+        if raw_text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
+            h.write_u8(0);
+            h.write_str(raw_text);
+        } else {
+            let bytes = raw_text.as_bytes();
+            let head_len = bytes.len().min(2_048);
+            let tail_start = bytes.len().saturating_sub(512);
+            h.write_u8(1);
+            h.write_u64(bytes.len() as u64);
+            h.write_bytes(&bytes[..head_len]);
+            h.write_bytes(&bytes[tail_start..]);
+        }
         h.write_u32(wrap_w_bucket);
         h.write_u64(max_rows as u64);
         h.write_u32(max_h_bucket);
@@ -822,29 +1098,42 @@ pub(super) fn fit_docked_prose_job(
         h.write_color(code_fg);
         h.write_color(muted_fg);
         h.write_color(heading_fg);
-        let k = h.finish();
-        if let Some(hit) = FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow().get(k)) {
-            return hit;
+        h.finish()
+    };
+    if let Some(hit) = FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow().get(cache_key)) {
+        return hit;
+    }
+
+    let repaired = repair_midword_truncation(raw_text);
+    let definitely_overflows = max_rows <= 6 && repaired.len() > 2_400;
+    let full_fit = if !definitely_overflows {
+        let mut full_job =
+            (*inline_markdown_layout_job(&repaired, font_size, text_color, surface_bg, p, dark))
+                .clone();
+        full_job.wrap.max_width = bucketed_w;
+        let full_galley = ui.painter().layout_job(full_job.clone());
+        if full_galley.rows.len() <= max_rows
+            && full_galley.size().y <= bucketed_max_h + 0.5_f32
+        {
+            Some((Arc::new(full_job), full_galley.size().y))
+        } else {
+            None
         }
-        Some(k)
     } else {
         None
     };
 
-    let repaired = repair_midword_truncation(raw_text);
-    let mut full_job =
-        (*inline_markdown_layout_job(&repaired, font_size, text_color, surface_bg, p, dark))
-            .clone();
-    full_job.wrap.max_width = bucketed_w;
-    let full_galley = ui.painter().layout_job(full_job.clone());
-    let fitted: (Arc<egui::text::LayoutJob>, f32) = if full_galley.rows.len() <= max_rows
-        && full_galley.size().y <= bucketed_max_h + 0.5_f32
-    {
-        (Arc::new(full_job), full_galley.size().y)
+    let fitted: (Arc<egui::text::LayoutJob>, f32) = if let Some(fit) = full_fit {
+        fit
     } else {
         // Strip inline Markdown before word-boundary truncation so we never leave
         // unbalanced emphasis/code markers, then binary-search the longest prefix + "…".
-        let plain = document::excerpt(&repaired, 1024);
+        let excerpt_src = if repaired.len() > 4_096 {
+            &repaired[..floor_utf8_char_boundary(&repaired, 4_096)]
+        } else {
+            repaired.as_ref()
+        };
+        let plain = document::excerpt(excerpt_src, 1024);
         let words: Vec<&str> = plain.split_whitespace().collect();
         let make_plain_job = |text: String, clamp_rows: bool| {
             let mut job = egui::text::LayoutJob::simple(
@@ -899,9 +1188,8 @@ pub(super) fn fit_docked_prose_job(
         }
     };
 
-    if let Some(k) = cache_key {
-        FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().insert(k, (Arc::clone(&fitted.0), fitted.1)));
-    }
+    FIT_DOCKED_PROSE_CACHE
+        .with(|c| c.borrow_mut().insert(cache_key, (Arc::clone(&fitted.0), fitted.1)));
     fitted
 }
 
@@ -1302,9 +1590,6 @@ fn paint_cadence_wave_inner(
 
         let now_unix = frame_unix_secs(ui.ctx());
         let elapsed_str = format_elapsed_at(person.call_started_at, now_unix);
-        if elapsed_str.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        }
         let elapsed_g = elapsed_str.as_deref().map(|el| {
             WidgetText::from(RichText::new(el).monospace().size(9.0_f32).color(phase_ink))
                 .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
@@ -1586,28 +1871,61 @@ fn paint_streaming_draft_well_labeled(
                     },
                 );
 
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt(id_salt)
+                let text_w = inner_w.max(100.0_f32);
+                let caret_w = 4.5_f32;
+                let caret_gap = 2.5_f32;
+                let wrap_w = (text_w - caret_w - caret_gap - 1.0_f32).max(60.0_f32);
+                let salt_id = egui::Id::new(id_salt);
+                let slot_id_hash = {
+                    let mut h = DefaultHasher::new();
+                    ui.make_persistent_id(salt_id).hash(&mut h);
+                    h.finish()
+                };
+                let galley = inline_markdown_galley_for_slot(
+                    ui,
+                    slot_id_hash,
+                    display_text.trim_end(),
+                    12.2_f32,
+                    ProseBaseStyle::Upright,
+                    p.text,
+                    well_fill,
+                    wrap_w,
+                    p,
+                    dark,
+                );
+                let content_h = galley.size().y;
+                let follow_id = ui.make_persistent_id(salt_id).with("streaming-draft-follow");
+                let following_live = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(follow_id))
+                    .unwrap_or(true);
+                let target_offset = (content_h - max_scroll_h).max(0.0_f32);
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt(salt_id)
                     .min_scrolled_height(min_scroll_h)
                     .max_height(max_scroll_h)
-                    .auto_shrink([false, min_scroll_h <= 0.5_f32])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let text_w = ui.available_width().max(100.0_f32);
-                        ui.set_width(text_w);
-                        paint_cached_streaming_prose(
-                            ui,
-                            display_text,
-                            12.2_f32,
-                            ProseBaseStyle::Upright,
-                            p.text,
-                            well_fill,
-                            caret_col,
-                            text_w,
-                            p,
-                            dark,
-                        );
-                    });
+                    .auto_shrink([false, min_scroll_h <= 0.5_f32]);
+                if following_live && target_offset > 0.0_f32 {
+                    scroll = scroll.vertical_scroll_offset(target_offset);
+                }
+                let scroll_out = scroll.show(ui, |ui| {
+                    ui.set_width(text_w);
+                    paint_streaming_galley_with_caret(
+                        ui,
+                        galley,
+                        12.2_f32,
+                        caret_col,
+                        text_w,
+                        caret_w,
+                        caret_gap,
+                    );
+                });
+                let actual_max =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0_f32);
+                let at_bottom = actual_max <= 0.5_f32
+                    || scroll_out.state.offset.y
+                        >= actual_max - 2.0_f32.min(actual_max * 0.5_f32);
+                ui.ctx().data_mut(|d| d.insert_temp(follow_id, at_bottom));
                 if scroll_out.state.offset.y > 1.0_f32 {
                     paint_top_scroll_fade(ui, scroll_out.inner_rect, well_fill, 18.0_f32);
                 }
@@ -1826,4 +2144,153 @@ pub(crate) fn paint_tool_trail(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_galley_bytes_retains_25kb_streaming_draft_in_slot_cache() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = theme::Palette::new(true);
+
+        // ~25.5 KB realistic prose draft (must not be silently dropped by StreamingSlotGalleyCache).
+        let sentence = "The verification synthesis reconciles three cited runs with **strong** evidence and `zero` regressions. ";
+        let draft = sentence.repeat(260);
+        assert!(draft.len() >= 25 * 1024);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+
+        let mut first_galley: Option<Arc<egui::Galley>> = None;
+        let mut second_galley: Option<Arc<egui::Galley>> = None;
+        let slot_id = 0x51a7_2500_u64;
+
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let g1 = inline_markdown_galley_for_slot(
+                    ui,
+                    slot_id,
+                    &draft,
+                    12.2_f32,
+                    ProseBaseStyle::Upright,
+                    p.text,
+                    p.panel,
+                    360.0_f32,
+                    p,
+                    true,
+                );
+                let g2 = inline_markdown_galley_for_slot(
+                    ui,
+                    slot_id,
+                    &draft,
+                    12.2_f32,
+                    ProseBaseStyle::Upright,
+                    p.text,
+                    p.panel,
+                    360.0_f32,
+                    p,
+                    true,
+                );
+                first_galley = Some(g1);
+                second_galley = Some(g2);
+            });
+        });
+
+        let g1 = first_galley.expect("first 25 KB streaming galley built");
+        let g2 = second_galley.expect("second 25 KB streaming galley fetched");
+        let est = estimate_galley_bytes(&g1);
+        assert!(
+            est <= INLINE_MD_GALLEY_MAX_BYTES,
+            "25 KB streaming draft estimated at {est} bytes exceeded cap {INLINE_MD_GALLEY_MAX_BYTES}"
+        );
+        assert!(
+            Arc::ptr_eq(&g1, &g2),
+            "25 KB streaming draft should hit STREAMING_GALLEY_SLOT_CACHE instead of re-shaping"
+        );
+    }
+
+    #[test]
+    fn fit_docked_prose_job_caches_inputs_larger_than_8kib() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = theme::Palette::new(true);
+
+        // Include multi-byte UTF-8 glyphs (`—`, `…`) across the 4096-byte excerpt cut boundary.
+        let chunk = "Cross-disciplinary audit — verifying bounded prose layout across streaming turns… ";
+        let large_a = chunk.repeat(260);
+        assert!(large_a.len() > PROSE_CACHE_MAX_INPUT_BYTES);
+        let mut large_b = large_a.clone();
+        large_b.push_str(" tail-delta");
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+
+        let mut hit1: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
+        let mut hit2: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
+        let mut hit3: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
+
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                hit1 = Some(fit_docked_prose_job(
+                    ui,
+                    &large_a,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+                hit2 = Some(fit_docked_prose_job(
+                    ui,
+                    &large_a,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+                hit3 = Some(fit_docked_prose_job(
+                    ui,
+                    &large_b,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+            });
+        });
+
+        let (j1, h1) = hit1.expect("first large fit computed");
+        let (j2, h2) = hit2.expect("second large fit hit cache");
+        let (j3, _) = hit3.expect("mutated tail fit computed");
+
+        assert!(
+            Arc::ptr_eq(&j1, &j2),
+            "inputs > 8 KiB must hit FIT_DOCKED_PROSE_CACHE on repeated frames"
+        );
+        assert!((h1 - h2).abs() < f32::EPSILON);
+        assert!(h1 <= 64.5_f32);
+        assert!(!j1.text.is_empty() && j1.text.len() <= 1_200);
+        assert!(
+            !Arc::ptr_eq(&j1, &j3),
+            "distinct length/tail > 8 KiB inputs must produce distinct cache keys"
+        );
+    }
 }

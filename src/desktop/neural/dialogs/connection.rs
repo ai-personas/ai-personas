@@ -25,6 +25,7 @@ enum Choice {
     Remote,
     LocalLlm,
     Colab,
+    Acp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,7 @@ struct RecalledSettings {
     remote_cfg: Option<ai_personas::neural::runner::WorkspaceRemoteEndpointConfig>,
     local_cfg: Option<ai_personas::local_llm::WorkspaceLocalLlmConfig>,
     colab_cfg: Option<ai_personas::colab_cli::WorkspaceColabConfig>,
+    acp_cfg: Option<ai_personas::neural::runner::WorkspaceAcpConfig>,
     codex_model_effort: Option<(String, String)>,
     platform_model_effort: Option<(String, String)>,
     openrouter_model_effort: Option<(String, String)>,
@@ -274,6 +276,73 @@ fn reconcile_colab_cfg_with_live(
         }
     }
     (effective, effective_model)
+}
+
+static WORKSPACE_COLAB_CFG_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            (u64, Option<ai_personas::colab_cli::WorkspaceColabConfig>),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+fn store_cached_workspace_colab_cfg(
+    canonical_root: &std::path::Path,
+    snapshot_generation: u64,
+    cfg: Option<ai_personas::colab_cli::WorkspaceColabConfig>,
+) {
+    if snapshot_generation == 0 {
+        return;
+    }
+    let cache = WORKSPACE_COLAB_CFG_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((existing_gen, _)) = guard.get(canonical_root) {
+            if *existing_gen > snapshot_generation {
+                return;
+            }
+        }
+        if guard.len() >= 16 && !guard.contains_key(canonical_root) {
+            guard.clear();
+        }
+        guard.insert(canonical_root.to_path_buf(), (snapshot_generation, cfg));
+    }
+}
+
+fn read_workspace_colab_cfg_cached(
+    root: &std::path::Path,
+    canonical_root: &std::path::Path,
+    snapshot_generation: u64,
+    status: &Value,
+) -> Option<ai_personas::colab_cli::WorkspaceColabConfig> {
+    let status_cfg = &status["config"]["colab_cli"];
+    if status_cfg.is_object() {
+        if let Ok(cfg) =
+            serde_json::from_value::<ai_personas::colab_cli::WorkspaceColabConfig>(
+                status_cfg.clone(),
+            )
+        {
+            store_cached_workspace_colab_cfg(canonical_root, snapshot_generation, Some(cfg.clone()));
+            return Some(cfg);
+        }
+    }
+    if snapshot_generation > 0 && !status.is_null() {
+        let cache = WORKSPACE_COLAB_CFG_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_gen, cached)) = guard.get(canonical_root) {
+                if *cached_gen == snapshot_generation {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let fresh = read_workspace_colab_cfg_sync(root);
+    if !status.is_null() {
+        store_cached_workspace_colab_cfg(canonical_root, snapshot_generation, fresh.clone());
+    }
+    fresh
 }
 
 fn read_workspace_colab_cfg_sync(
@@ -478,6 +547,7 @@ fn workspace_source_label(people: &[Value], include_hf_hint: bool) -> &'static s
                 "Local LLM"
             };
         }
+        WorkspaceRouteKind::Uniform(AccessMode::Acp) => return "ACP Harness",
         WorkspaceRouteKind::Uniform(mode) => {
             return crate::desktop::neural::access_mode_route_badge(mode);
         }
@@ -1020,6 +1090,10 @@ pub(in crate::desktop::neural) struct Form {
     resume_workspace_after_colab: bool,
     workspace_colab_model: Option<String>,
     colab_session_check_started: Option<std::time::Instant>,
+    acp_agent: String,
+    acp_model: String,
+    acp_edited: bool,
+    acp_brain_agents: Option<Vec<ai_personas::protocol::acp::AcpAgentDescriptor>>,
     draft_scale: f32,
     last_applied_scale: f32,
     codex_switch_model: String,
@@ -1029,7 +1103,7 @@ pub(in crate::desktop::neural) struct Form {
     openrouter_switch_model: String,
     openrouter_switch_effort: String,
     switch_fields_edited: bool,
-    key_file_root: Option<std::path::PathBuf>,
+    key_file_root: Option<(std::path::PathBuf, std::path::PathBuf, u64)>,
     key_file_rx: Option<std::sync::mpsc::Receiver<RecalledSettings>>,
     file_picker: Option<(
         SettingsFilePick,
@@ -1148,6 +1222,7 @@ impl Form {
             && !self.remote_model_edited
             && !self.local_llm_edited
             && !self.colab_edited
+            && !self.acp_edited
             && !self.switch_fields_edited
             && self.edit_reason.trim().is_empty()
     }
@@ -1186,6 +1261,7 @@ impl Form {
                         | AccessMode::GeminiApiKey
                         | AccessMode::RemoteEndpoint
                         | AccessMode::OpenRouterApiKey
+                        | AccessMode::Acp
                 )
             ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
@@ -1197,6 +1273,7 @@ impl Form {
             WorkspaceRouteKind::Uniform(AccessMode::AnthropicApiKey) => Some(Choice::Anthropic),
             WorkspaceRouteKind::Uniform(AccessMode::GeminiApiKey) => Some(Choice::Gemini),
             WorkspaceRouteKind::Uniform(AccessMode::RemoteEndpoint) => Some(Choice::Remote),
+            WorkspaceRouteKind::Uniform(AccessMode::Acp) => Some(Choice::Acp),
             WorkspaceRouteKind::Uniform(AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth) => {
                 Some(Choice::Codex)
             }
@@ -1205,6 +1282,29 @@ impl Form {
             | WorkspaceRouteKind::Unknown
             | WorkspaceRouteKind::Empty => None,
         };
+        let (acp_agent, acp_model) = people
+            .iter()
+            .find(|p| parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::Acp))
+            .map(|p| {
+                let ag = s(&p["body"]["provider"], "acp_agent").trim();
+                let m = s(&p["body"]["provider"], "model").trim();
+                (
+                    if ag.is_empty() {
+                        "auto".to_owned()
+                    } else {
+                        ag.to_owned()
+                    },
+                    if m.is_empty()
+                        || m.eq_ignore_ascii_case("auto")
+                        || m.eq_ignore_ascii_case("default")
+                    {
+                        String::new()
+                    } else {
+                        m.to_owned()
+                    },
+                )
+            })
+            .unwrap_or_else(|| ("auto".to_owned(), String::new()));
         let active_provider_model_effort = |target: AccessMode| -> Option<(String, String)> {
             let first = people
                 .iter()
@@ -1286,12 +1386,17 @@ impl Form {
                     .map(ToOwned::to_owned)
             })
             .flatten();
-        // Hydrate saved Colab workspace config synchronously BEFORE `colab.poll(ctx)`
-        // starts background hydration so `apply_workspace_config` never invalidates
-        // `auth-cache.json` or triggers a redundant slow `colab whoami` subprocess.
+        // Hydrate saved Colab workspace config from already-loaded status or cached read
+        // BEFORE `colab.poll(ctx)` starts background hydration so `apply_workspace_config`
+        // never invalidates `auth-cache.json` or triggers a redundant slow `colab whoami`.
         let mut colab_cfg_applied_sync = false;
         if colab_active {
-            if let Some(cfg) = read_workspace_colab_cfg_sync(&app.root) {
+            if let Some(cfg) = read_workspace_colab_cfg_cached(
+                &app.root,
+                &app.canonical_root,
+                app.snapshot_generation,
+                &app.snapshot.status,
+            ) {
                 let (effective_cfg, effective_model) =
                     reconcile_colab_cfg_with_live(&cfg, workspace_colab_model.as_deref());
                 colab.apply_workspace_config(&effective_cfg, effective_model.as_deref());
@@ -1375,6 +1480,10 @@ impl Form {
             resume_workspace_after_colab: false,
             workspace_colab_model,
             colab_session_check_started: None,
+            acp_agent,
+            acp_model,
+            acp_edited: false,
+            acp_brain_agents: None,
             draft_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
             last_applied_scale: app.layout.scale.clamp(theme::MIN_ZOOM, theme::MAX_ZOOM),
             codex_switch_model: if any_non_openai {
@@ -1388,7 +1497,11 @@ impl Form {
             openrouter_switch_model: "openai/gpt-4o-mini".into(),
             openrouter_switch_effort: "default".into(),
             switch_fields_edited: false,
-            key_file_root: Some(app.root.clone()),
+            key_file_root: Some((
+                app.root.clone(),
+                app.canonical_root.clone(),
+                app.snapshot_generation,
+            )),
             key_file_rx: None,
             file_picker: None,
             picked_backup: None,
@@ -1752,7 +1865,7 @@ impl Form {
     }
 
     fn poll_key_file(&mut self, ctx: &egui::Context) {
-        if let Some(root) = self.key_file_root.take() {
+        if let Some((root, canonical_root, snapshot_generation)) = self.key_file_root.take() {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ctx.clone();
             self.key_file_rx = Some(rx);
@@ -1798,6 +1911,11 @@ impl Form {
                         .ok()?;
                     serde_json::from_str::<ai_personas::colab_cli::WorkspaceColabConfig>(&raw).ok()
                 });
+                store_cached_workspace_colab_cfg(
+                    &canonical_root,
+                    snapshot_generation,
+                    colab_cfg.clone(),
+                );
                 let remote_cfg = db.as_ref().and_then(|db| {
                     let raw: String = db
                         .query_row(
@@ -1824,6 +1942,31 @@ impl Form {
                         &raw,
                     )
                     .ok()
+                });
+                let acp_cfg = db.as_ref().and_then(|db| {
+                    let raw: String = db
+                        .query_row(
+                            "SELECT json_extract(CAST(o.bytes AS TEXT),'$.acp_cli')
+                                FROM heads h JOIN objects o ON o.digest=h.digest
+                                WHERE h.kind='config' AND h.id='runtime'
+                                AND json_type(CAST(o.bytes AS TEXT),'$.acp_cli')='object'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .or_else(|_| {
+                            db.query_row(
+                                "SELECT json_extract(CAST(o.bytes AS TEXT),'$.acp_cli')
+                                    FROM versions v JOIN objects o ON o.digest=v.digest
+                                    WHERE v.kind='config' AND v.id='runtime'
+                                    AND json_type(CAST(o.bytes AS TEXT),'$.acp_cli')='object'
+                                    ORDER BY v.revision DESC LIMIT 1",
+                                [],
+                                |r| r.get(0),
+                            )
+                        })
+                        .ok()?;
+                    serde_json::from_str::<ai_personas::neural::runner::WorkspaceAcpConfig>(&raw)
+                        .ok()
                 });
                 let mut codex_model_effort: Option<(String, String)> = None;
                 let mut platform_model_effort: Option<(String, String)> = None;
@@ -1902,6 +2045,7 @@ impl Form {
                     remote_cfg,
                     local_cfg,
                     colab_cfg,
+                    acp_cfg,
                     codex_model_effort,
                     platform_model_effort,
                     openrouter_model_effort,
@@ -1964,6 +2108,25 @@ impl Form {
                         self.last_colab_auth_mode = self.colab.auth_mode();
                         self.cached_colab_signed_in =
                             has_valid_cached_colab_auth(self.last_colab_auth_mode);
+                    }
+                }
+                if !self.acp_edited {
+                    if let Some(cfg) = recalled.acp_cfg {
+                        if let Some(ag) = cfg
+                            .agent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.acp_agent = ag.to_owned();
+                        }
+                        if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| {
+                            !s.is_empty()
+                                && !s.eq_ignore_ascii_case("auto")
+                                && !s.eq_ignore_ascii_case("default")
+                        }) {
+                            self.acp_model = m.to_owned();
+                        }
                     }
                 }
                 if !self.anthropic_model_edited && self.choice != Some(Choice::Anthropic) {
@@ -2846,6 +3009,7 @@ impl Form {
                     Command::ConnectAnthropic { .. } => "Connecting Anthropic…",
                     Command::ConnectGemini { .. } => "Connecting Gemini API…",
                     Command::ConnectRemote { .. } => "Connecting remote endpoint…",
+                    Command::ConnectAcp { .. } => "Connecting ACP harness…",
                     Command::Configure { .. } => "Updating persona model…",
                     _ => "Applying connection…",
                 };
@@ -3085,6 +3249,7 @@ impl Form {
                             | AccessMode::GeminiApiKey
                             | AccessMode::RemoteEndpoint
                             | AccessMode::OpenRouterApiKey
+                            | AccessMode::Acp
                     )
                 )
             });
@@ -3391,6 +3556,34 @@ impl Form {
                         effort: effort_opt,
                     })
                 }
+            }
+            Some(Choice::Acp) => {
+                let agents = self.acp_brain_agents.get_or_insert_with(
+                    ai_personas::provider::acp::list_installed_acp_brain_agents,
+                );
+                if agents.is_empty() {
+                    return None;
+                }
+                let agent_trimmed = self.acp_agent.trim();
+                let agent =
+                    if agent_trimmed.is_empty() || agent_trimmed.eq_ignore_ascii_case("auto") {
+                        Some("auto".to_owned())
+                    } else {
+                        if !agents.iter().any(|a| a.id.eq_ignore_ascii_case(agent_trimmed)) {
+                            return None;
+                        }
+                        Some(agent_trimmed.to_owned())
+                    };
+                let model_trimmed = self.acp_model.trim();
+                if !model_trimmed.is_empty() && !valid_identifier(model_trimmed) {
+                    return None;
+                }
+                let model = (!model_trimmed.is_empty()
+                    && !model_trimmed.eq_ignore_ascii_case("auto"))
+                .then(|| model_trimmed.to_owned());
+                self.local_error = None;
+                app.pending_connection_override = None;
+                Some(Command::ConnectAcp { agent, model })
             }
             Some(Choice::Codex) => {
                 let needs_codex_transition = any_non_openai || any_default_effort;
@@ -3743,6 +3936,7 @@ impl Form {
                             | AccessMode::GeminiApiKey
                             | AccessMode::RemoteEndpoint
                             | AccessMode::OpenRouterApiKey
+                            | AccessMode::Acp
                     )
                 )
             });
@@ -3817,6 +4011,7 @@ impl Form {
                         (Some(Choice::Remote), "Custom / Remote"),
                         (Some(Choice::LocalLlm), "Local LLM"),
                         (Some(Choice::Colab), "Google Colab"),
+                        (Some(Choice::Acp), "ACP Harness"),
                     ],
                     None,
                 )
@@ -3835,6 +4030,10 @@ impl Form {
             if prev_choice == Some(Choice::Colab) && self.colab.is_starting() {
                 self.colab.cancel_start();
             }
+            if self.choice == Some(Choice::Acp) && self.acp_brain_agents.is_none() {
+                self.acp_brain_agents =
+                    Some(ai_personas::provider::acp::list_installed_acp_brain_agents());
+            }
             ui.ctx().request_repaint();
         }
         ui.add_space(5.0_f32);
@@ -3844,6 +4043,10 @@ impl Form {
         match self.choice {
             None => {
                 let summary = match workspace_route {
+                    WorkspaceRouteKind::Uniform(AccessMode::Acp) => {
+                        "This workspace currently uses an ACP Harness. Select a provider above if you want to switch the ensemble to another route."
+                            .to_owned()
+                    }
                     WorkspaceRouteKind::Uniform(mode) => format!(
                         "This workspace currently uses {} credentials. Select a provider above if you want to switch the ensemble to another route.",
                         crate::desktop::neural::access_mode_route_badge(mode)
@@ -4646,6 +4849,150 @@ impl Form {
                     None
                 };
             }
+            Some(Choice::Acp) => {
+                let agents = self
+                    .acp_brain_agents
+                    .get_or_insert_with(
+                        ai_personas::provider::acp::list_installed_acp_brain_agents,
+                    )
+                    .clone();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Run persona character forming and active turns directly over an installed stdio ACP CLI harness (opencode, antigravity, gemini_cli, claude, codex) in strict toolless JSON mode — preserves private compasses and history.",
+                        )
+                        .size(theme::SMALL_TEXT)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0_f32);
+                ui.horizontal(|ui| {
+                    let _ = form_label(ui, "ACP Harness");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled_ui(editable, |ui| theme::ghost_btn(ui, "Rescan"))
+                            .inner
+                            .on_hover_text("Re-scan PATH for installed stdio ACP CLI harnesses")
+                            .clicked()
+                        {
+                            self.acp_brain_agents = Some(
+                                ai_personas::provider::acp::list_installed_acp_brain_agents(),
+                            );
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                });
+                ui.add_space(4.0_f32);
+                let is_auto = self.acp_agent.trim().is_empty()
+                    || self.acp_agent.trim().eq_ignore_ascii_case("auto");
+                if agents.is_empty() {
+                    modal_notice(
+                        ui,
+                        palette.amber,
+                        "No installed stdio ACP CLI harness found in PATH (supported: opencode, antigravity, gemini_cli, claude-agent-acp, codex-acp). Install one or choose another provider above.",
+                    );
+                } else {
+                    let auto_target = agents
+                        .first()
+                        .map(|a| a.display_name.as_str())
+                        .unwrap_or("first installed");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                        if ui
+                            .add_enabled(
+                                editable,
+                                egui::Button::selectable(is_auto, format!("Auto ({auto_target})")),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Automatically selects the highest-priority installed StdioAcp harness ({auto_target}) with multi-harness fallback."
+                            ))
+                            .clicked()
+                        {
+                            self.acp_agent = "auto".into();
+                            self.acp_edited = true;
+                            ui.ctx().request_repaint();
+                        }
+                        for agent in &agents {
+                            let active = !is_auto
+                                && self.acp_agent.trim().eq_ignore_ascii_case(&agent.id);
+                            let tip = match agent.resolved_path.as_ref() {
+                                Some(path) => format!(
+                                    "{} ({}) · {}",
+                                    agent.display_name,
+                                    agent.id,
+                                    path.display()
+                                ),
+                                None => format!("{} ({})", agent.display_name, agent.id),
+                            };
+                            if ui
+                                .add_enabled(
+                                    editable,
+                                    egui::Button::selectable(
+                                        active,
+                                        format!("{} ({})", agent.display_name, agent.id),
+                                    ),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.acp_agent = agent.id.clone();
+                                self.acp_edited = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                }
+                ui.add_space(8.0_f32);
+                let model_lbl = form_label(ui, "Model override (optional)");
+                if ui
+                    .add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.acp_model)
+                            .hint_text(
+                                RichText::new("auto (use harness default model)")
+                                    .color(super::placeholder_color(palette.dark)),
+                            )
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(model_lbl.id)
+                    .changed()
+                {
+                    self.acp_edited = true;
+                }
+                let model_trimmed = self.acp_model.trim();
+                let model_ok = model_trimmed.is_empty() || valid_identifier(model_trimmed);
+                if !model_ok {
+                    ui.add_space(3.0_f32);
+                    ui.label(
+                        RichText::new("Model ID cannot contain spaces or control characters.")
+                            .size(12.0_f32)
+                            .color(palette.ink_on(theme::CORAL, palette.panel)),
+                    );
+                }
+                let agent_ok = !agents.is_empty()
+                    && (is_auto
+                        || agents
+                            .iter()
+                            .any(|a| a.id.eq_ignore_ascii_case(self.acp_agent.trim())));
+                primary_label = Some("Use ACP Harness".to_owned());
+                primary_enabled = ready && agent_ok && model_ok;
+                primary_hover = Some(
+                    "Switch this workspace to the selected stdio ACP harness for character forming and active persona turns."
+                        .to_owned(),
+                );
+                primary_disabled_hover = if agents.is_empty() {
+                    Some("No installed stdio ACP CLI harness detected in PATH.".to_owned())
+                } else if !agent_ok {
+                    Some("Select Auto or an installed ACP harness above.".to_owned())
+                } else if !model_ok {
+                    Some("Enter a valid ACP model ID without spaces, or leave blank for auto.".to_owned())
+                } else {
+                    None
+                };
+            }
             Some(Choice::Codex) => {
                 ui.add(
                     egui::Label::new(
@@ -4929,7 +5276,18 @@ impl Form {
             let settings = &p["provider"];
             let (model, fallback_tip) = effective_persona_model(settings);
             let effort = s(settings, "effort");
-            let route = provider_route_label(settings).unwrap_or("Configured provider");
+            let acp_route_owned;
+            let route = if parse_access_mode(&settings["mode"]) == Some(AccessMode::Acp) {
+                let ag = s(settings, "acp_agent").trim();
+                if ag.is_empty() || ag.eq_ignore_ascii_case("auto") {
+                    "ACP Harness"
+                } else {
+                    acp_route_owned = format!("ACP · {ag}");
+                    acp_route_owned.as_str()
+                }
+            } else {
+                provider_route_label(settings).unwrap_or("Configured provider")
+            };
             let hue = persona_color(id);
             let selected = self.edit_persona_id == id;
             let row_fill = if selected {
@@ -4978,7 +5336,11 @@ impl Form {
                             if !effort.is_empty()
                                 && !(matches!(
                                     parse_access_mode(&settings["mode"]),
-                                    Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+                                    Some(
+                                        AccessMode::LocalLlm
+                                            | AccessMode::ColabCli
+                                            | AccessMode::Acp
+                                    )
                                 ) && effort == "default")
                             {
                                 modal_pill(ui, effort, palette.amber);
@@ -5041,6 +5403,19 @@ impl Form {
                     egui::Label::new(
                         RichText::new(
                             "Google Colab workspaces typically share the model configured on the Connection tab. You can still override an individual persona's model ID below.",
+                        )
+                        .size(12.0_f32)
+                        .color(palette.muted_subtle()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0_f32);
+            }
+            WorkspaceRouteKind::Uniform(AccessMode::Acp) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "ACP Harness workspaces route turns through the configured stdio ACP CLI agent. Leave the model as \"auto\" or specify a harness-supported model ID below.",
                         )
                         .size(12.0_f32)
                         .color(palette.muted_subtle()),
@@ -5200,6 +5575,7 @@ impl Form {
                                     Some(Choice::Remote) => {
                                         "e.g. deepseek-chat or Qwen/Qwen3-32B"
                                     }
+                                    Some(Choice::Acp) => "auto (or harness model ID)",
                                     _ => "e.g. gpt-5.4 or anthropic/claude-sonnet-4",
                                 })
                                 .color(super::placeholder_color(palette.dark)),
