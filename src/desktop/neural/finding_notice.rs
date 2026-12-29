@@ -406,6 +406,7 @@ fn epoch_pill(ui: &mut Ui, epoch: u64, label: &str, color: Color32) {
     lazy_hover_text(resp, || format!("Active character epoch {epoch}"));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report(
     app: &App,
     ui: &mut Ui,

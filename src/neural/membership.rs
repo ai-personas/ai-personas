@@ -258,6 +258,8 @@ pub(super) fn leave(
     super::activity_requests::return_participation(db,snapshot,source,"request_left",&notice)?;
     part.accepted = false;
     part.departure = Some(departure.clone());
+    part.peer_request_cursors.clear();
+    part.peer_publication_bases.clear();
     Ok(
         json!({"departure":departure,"released_outcomes":released,"closed_offers":closed,"effect_observations":effects}),
     )
@@ -651,9 +653,10 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
 
 /// Collect blocking duties that must be resolved before retiring a persona:
 /// active participations in open activities, unfinished owned outcomes,
-/// unsettled outbox effects, in-flight decision invocations, and open human
-/// requests. Also returns all works where the persona has a participation record
-/// so `retire_persona` avoids rescanning `participation` heads.
+/// unsettled outbox effects, in-flight decision invocations, open human
+/// requests, active delegated workcells, and open consultations. Also returns
+/// all works where the persona has a participation record so `retire_persona`
+/// avoids rescanning `participation` heads.
 fn retirement_blockers(db: &Connection, persona: &str) -> Result<(Vec<Value>, Vec<String>)> {
     let mut blockers = Vec::new();
     let mut participated_works = Vec::new();
@@ -737,11 +740,62 @@ fn retirement_blockers(db: &Connection, persona: &str) -> Result<(Vec<Value>, Ve
             }));
         }
     }
+    {
+        let mut task_stmt = db.prepare_cached(
+            "SELECT task_id, work, surface, status FROM delegated_tasks
+             WHERE actor = ?1 AND status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY created",
+        )?;
+        for row in task_stmt.query_map(params![persona], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (task_id, work, surface, status) = row?;
+            blockers.push(json!({
+                "kind": "active_workcell",
+                "work": work,
+                "task_id": task_id,
+                "surface": surface,
+                "state": status,
+                "reason": "active delegated workcell task requires completion or cancellation before retirement",
+            }));
+        }
+    }
+    {
+        let mut consult_stmt = db.prepare_cached(
+            "SELECT consultation_id, task_id, work, status FROM delegated_consultations
+             WHERE target_actor = ?1 AND status = 'pending'
+             ORDER BY created",
+        )?;
+        for row in consult_stmt.query_map(params![persona], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (consultation_id, task_id, work, status) = row?;
+            blockers.push(json!({
+                "kind": "open_consultation",
+                "work": work,
+                "consultation_id": consultation_id,
+                "task_id": task_id,
+                "state": status,
+                "reason": "open delegated consultation requires an answer or expiration before retirement",
+            }));
+        }
+    }
     Ok((blockers, participated_works))
 }
 
 /// Permanently retire a persona once all active participations, unfinished owned
-/// outcomes, unsettled effects, and in-flight invocations are resolved.
+/// outcomes, unsettled effects, in-flight invocations, active workcells, and
+/// open consultations are resolved.
 /// Preserves the persona's immutable history and character packages.
 pub(super) fn retire_persona(
     db: &Connection,
@@ -1215,5 +1269,119 @@ mod tests {
         assert_eq!(updated.reference.revision, 3);
         assert_eq!(updated.body["owner"], json!("carol"));
         assert_eq!(updated.body["original_author"], json!("alice"));
+    }
+
+    #[test]
+    fn retire_persona_blocks_on_active_workcells_and_open_consultations() {
+        let make_persona = |id: &str, label: &str| Persona {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            seed: "seed".to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: crate::neural::protocol::PersonaOrigin::FreshSeed,
+            model: None,
+            epoch: 0,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings {
+                mode: crate::provider::AccessMode::AnthropicApiKey,
+                model: "claude-sonnet-4-5".to_owned(),
+                effort: "default".to_owned(),
+                max_output_tokens: Some(8192),
+                endpoint_url: None,
+                custom_headers: Default::default(),
+                acp_agent: None,
+                credentials: crate::provider::CredentialReference::ApiKey {
+                    key_env: crate::provider::SecretReference {
+                        env: "TEST_API_KEY".to_owned(),
+                    },
+                    account_env: crate::provider::SecretReference {
+                        env: "TEST_API_KEY".to_owned(),
+                    },
+                },
+                evidence: crate::provider::CapabilityEvidence {
+                    mode: crate::provider::AccessMode::AnthropicApiKey,
+                    model: "claude-sonnet-4-5".to_owned(),
+                    efforts: Default::default(),
+                    account_env: crate::provider::AccountBindingReference::Environment(
+                        crate::provider::SecretReference {
+                            env: "TEST_API_KEY".to_owned(),
+                        },
+                    ),
+                    account_sha256: "a".repeat(64),
+                    transport_profile: crate::provider::AccessMode::AnthropicApiKey
+                        .profile()
+                        .to_owned(),
+                    catalog_evidence_sha256: None,
+                    structured_output_evidence_sha256: None,
+                },
+            },
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            store::write(tx, "persona", "alice", 0, &make_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &make_persona("bob", "Bob"), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let snap_digest = store::put(db, &json!({"work": "w1"})).expect("snap");
+        let brief_digest = store::put(db, &json!({"brief": "run task"})).expect("brief");
+        let question_digest = store::put(db, &json!({"question": "check?"})).expect("question");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-a1','w1','alice','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inv");
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-1','w1','alice','inv-a1',NULL,'antigravity','running',?1,NULL,'hash',9999999999,NULL,NULL,1,10,10)",
+            params![brief_digest],
+        )
+        .expect("insert delegated_task");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-1','wc-1','w1','bob',?1,NULL,NULL,NULL,'pending',11,NULL,9999999999)",
+            params![question_digest],
+        )
+        .expect("insert delegated_consultation");
+
+        // Alice is blocked by her active delegated workcell task.
+        let (alice_blockers, _) = retirement_blockers(db, "alice").expect("alice blockers");
+        assert!(
+            alice_blockers.iter().any(|b| b["kind"] == "active_workcell" && b["task_id"] == "wc-1"),
+            "expected active_workcell blocker for alice, got: {alice_blockers:?}"
+        );
+        let alice_err = retire_persona(db, "alice", "operator", "retiring", None)
+            .expect_err("retire_persona must reject persona with active workcell");
+        assert!(alice_err.to_string().contains("active_workcell"));
+
+        // Bob is blocked by his open pending consultation.
+        let (bob_blockers, _) = retirement_blockers(db, "bob").expect("bob blockers");
+        assert!(
+            bob_blockers
+                .iter()
+                .any(|b| b["kind"] == "open_consultation" && b["consultation_id"] == "cons-1"),
+            "expected open_consultation blocker for bob, got: {bob_blockers:?}"
+        );
+        let bob_err = retire_persona(db, "bob", "operator", "retiring", None)
+            .expect_err("retire_persona must reject persona with pending consultation");
+        assert!(bob_err.to_string().contains("open_consultation"));
+
+        // Completing the workcell and answering the consultation clears both blockers.
+        db.execute(
+            "UPDATE delegated_tasks SET status='completed' WHERE task_id='wc-1'",
+            [],
+        )
+        .expect("complete task");
+        db.execute(
+            "UPDATE delegated_consultations SET status='answered' WHERE consultation_id='cons-1'",
+            [],
+        )
+        .expect("answer consultation");
+
+        assert!(retire_persona(db, "alice", "operator", "all done", None).is_ok());
+        assert!(retire_persona(db, "bob", "operator", "all done", None).is_ok());
     }
 }

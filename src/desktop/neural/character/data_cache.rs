@@ -49,7 +49,7 @@ struct CharacterCountsKey {
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
     cursor: i64,
-    decisions_len: usize,
+    decisions_generation: u64,
     last_decision_order: Option<i64>,
     candidates_len: usize,
     development_len: usize,
@@ -90,7 +90,7 @@ struct SixRungProofKey {
     events_len: usize,
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
-    decisions_len: usize,
+    decisions_generation: u64,
     last_decision_order: Option<i64>,
     adoptions_len: usize,
     development_len: usize,
@@ -120,7 +120,7 @@ struct CachedCharacterState {
     events_len: usize,
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
-    decisions_len: usize,
+    decisions_generation: u64,
     cursor: i64,
     history: Option<Arc<CharacterHistory>>,
     state: Option<Arc<Value>>,
@@ -211,9 +211,6 @@ fn spawn_character_history_load(
     let out = Arc::clone(&pending);
     std::thread::spawn(move || {
         let loaded = data::open(&root).ok().map(|db| {
-            let _ = db.execute_batch(
-                "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
-            );
             let mut history = CharacterHistory::default();
             let mut found_latest = false;
             for char_use in &recent_refs {
@@ -307,7 +304,7 @@ impl App {
             first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
             last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
             cursor: self.cursor,
-            decisions_len: self.character_decisions.len(),
+            decisions_generation: self.decisions_generation,
             last_decision_order: self
                 .character_decisions
                 .last()
@@ -461,7 +458,7 @@ impl App {
             events_len: self.events.len(),
             first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
             last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
-            decisions_len: self.character_decisions.len(),
+            decisions_generation: self.decisions_generation,
             last_decision_order: self
                 .character_decisions
                 .last()
@@ -509,7 +506,7 @@ impl App {
         let events_len = self.events.len();
         let first_event_seq = self.events.first().and_then(|e| e["event"].as_i64());
         let last_event_seq = self.events.last().and_then(|e| e["event"].as_i64());
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let cursor = self.cursor;
         let cache_id = egui::Id::new("character-lab-state");
 
@@ -536,7 +533,7 @@ impl App {
                 && cached.events_len == events_len
                 && cached.first_event_seq == first_event_seq
                 && cached.last_event_seq == last_event_seq
-                && cached.decisions_len == decisions_len
+                && cached.decisions_generation == decisions_generation
                 && cached.cursor == cursor
                 && cached.eval_appraisal == evaluation.appraisal
             {
@@ -614,7 +611,7 @@ impl App {
                     events_len,
                     first_event_seq,
                     last_event_seq,
-                    decisions_len,
+                    decisions_generation,
                     cursor,
                     history: history.cloned(),
                     state: state.clone(),

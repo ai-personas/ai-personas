@@ -326,13 +326,33 @@ fn tooltips_allowed(ui: &Ui, view: &View) -> bool {
 }
 
 #[inline]
+pub(super) fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+#[inline]
 fn stage_hover_text(
     resp: egui::Response,
     allow_tooltips: bool,
     tip: impl Into<WidgetText>,
 ) -> egui::Response {
-    if allow_tooltips {
+    if allow_tooltips && resp.hovered() {
         resp.on_hover_text(tip)
+    } else {
+        resp
+    }
+}
+
+#[inline]
+pub(super) fn stage_hover_text_lazy<T: Into<WidgetText>>(
+    resp: egui::Response,
+    allow_tooltips: bool,
+    build: impl FnOnce() -> T,
+) -> egui::Response {
+    if allow_tooltips && resp.hovered() {
+        resp.on_hover_text(build())
     } else {
         resp
     }
@@ -428,7 +448,7 @@ pub(crate) fn show(
     scoped_personas.sort_by(|a, b| {
         persona_stage_tier(a.state)
             .cmp(&persona_stage_tier(b.state))
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_ci(&a.label, &b.label))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -895,7 +915,8 @@ fn paint_atelier_dividers(
 
     let y0 = layout.body_clip.top() + 4.0_f32;
     let y3 = layout.body_clip.bottom() - 4.0_f32;
-    if !(y3 - y0 >= 36.0_f32) {
+    let span = y3 - y0;
+    if !span.is_finite() || span < 36.0_f32 {
         return;
     }
     let fade = 32.0_f32.min((y3 - y0) * 0.25_f32);
@@ -940,12 +961,13 @@ pub(super) fn append_radial_pool(
     center_col: Color32,
     segments: usize,
 ) {
-    if !center.x.is_finite()
-        || !center.y.is_finite()
-        || !rx.is_finite()
-        || !ry.is_finite()
-        || !(rx > 2.0_f32 && ry > 2.0_f32)
-        || center_col.a() == 0
+    if !(center.x.is_finite()
+        && center.y.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && rx > 2.0_f32
+        && ry > 2.0_f32
+        && center_col.a() != 0)
     {
         return;
     }
@@ -1192,7 +1214,7 @@ fn paint_empty_workspace(
     dark: bool,
     actions: &mut Actions,
 ) {
-    let card_w = stage_rect.width().min(440.0_f32).max(240.0_f32);
+    let card_w = stage_rect.width().clamp(240.0_f32, 440.0_f32);
     let height_id = ui.id().with("stage-empty-workspace-h");
     let prev_h = ui
         .ctx()
@@ -1526,7 +1548,7 @@ pub(super) fn collect_social_room_exchanges<'a>(
             }
         }
     }
-    out.sort_by(|a, b| b.seq.cmp(&a.seq));
+    out.sort_by_key(|e| std::cmp::Reverse(e.seq));
     out.truncate(max_items);
     out
 }
@@ -2262,6 +2284,7 @@ fn paint_live_status_badge(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_stage_pill_btn(
     ui: &mut Ui,
     label: &str,
@@ -2682,8 +2705,8 @@ fn paint_ensemble_layout_strip(
                                             open_delta_stage = true;
                                         }
                                     }
-                                    if view.scope_work.is_some() {
-                                        if paint_stage_pill_btn(
+                                    if view.scope_work.is_some()
+                                        && paint_stage_pill_btn(
                                             ui,
                                             "All works",
                                             false,
@@ -2694,12 +2717,11 @@ fn paint_ensemble_layout_strip(
                                             dark,
                                         )
                                         .clicked()
-                                        {
-                                            actions.push(Action::SetScope(None));
-                                        }
+                                    {
+                                        actions.push(Action::SetScope(None));
                                     }
-                                    if strip_w >= 680.0_f32 {
-                                        if paint_stage_pill_btn(
+                                    if strip_w >= 680.0_f32
+                                        && paint_stage_pill_btn(
                                             ui,
                                             "+ Persona",
                                             false,
@@ -2710,9 +2732,8 @@ fn paint_ensemble_layout_strip(
                                             dark,
                                         )
                                         .clicked()
-                                        {
-                                            actions.push(Action::NewPersona);
-                                        }
+                                    {
+                                        actions.push(Action::NewPersona);
                                     }
                                 }
                             },
@@ -3091,7 +3112,7 @@ fn paint_live_streams_pane<'a>(
     active_personas.sort_by(|a, b| {
         (!a.state.is_live())
             .cmp(&!b.state.is_live())
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_ci(&a.label, &b.label))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -3801,10 +3822,10 @@ fn paint_active_stream_grid_card(
                                             wg,
                                             wink,
                                         );
-                                        let _ = stage_hover_text(
+                                        let _ = stage_hover_text_lazy(
                                             wresp,
                                             allow_tooltips,
-                                            stream::format_workcell_hover_tooltip(wc),
+                                            || stream::format_workcell_hover_tooltip(wc),
                                         );
                                     }
                                 } else {
@@ -4217,10 +4238,10 @@ fn paint_pinned_live_stream_card(
                                             wg,
                                             wink,
                                         );
-                                        let _ = stage_hover_text(
+                                        let _ = stage_hover_text_lazy(
                                             wresp,
                                             allow_tooltips,
-                                            stream::format_workcell_hover_tooltip(wc),
+                                            || stream::format_workcell_hover_tooltip(wc),
                                         );
                                     }
                                 } else {
@@ -4767,8 +4788,8 @@ fn paint_work_deliverables_pane<'a>(
                         }
                     },
                     |ui| {
-                        if work_hdr_rect.width() >= 250.0_f32 {
-                            if paint_stage_pill_btn(
+                        if work_hdr_rect.width() >= 250.0_f32
+                            && paint_stage_pill_btn(
                                 ui,
                                 "+ Brief",
                                 false,
@@ -4779,9 +4800,8 @@ fn paint_work_deliverables_pane<'a>(
                                 dark,
                             )
                             .clicked()
-                            {
-                                actions.push(Action::NewBrief);
-                            }
+                        {
+                            actions.push(Action::NewBrief);
                         }
                     },
                 );

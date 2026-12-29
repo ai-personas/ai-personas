@@ -303,9 +303,6 @@ fn fast_sources(
 }
 
 fn fast_visual_search(db: &Connection, owner: &str, q: &Query) -> Result<Page, String> {
-    let _ = db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
-    );
     let pattern = compile_visual_pattern(q)?;
     let known: bool = db
         .query_row(

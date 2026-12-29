@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKGROUND_SRC = fs.readFileSync(path.join(__dirname, "background.js"), "utf8");
+const BOOTSTRAP_SRC = fs.readFileSync(path.join(__dirname, "bootstrap_capture.js"), "utf8");
 const CONTENT_SRC = fs.readFileSync(path.join(__dirname, "content_gemini.js"), "utf8");
 const POPUP_SRC = fs.readFileSync(path.join(__dirname, "popup.js"), "utf8");
 
@@ -29,7 +30,9 @@ function createMockBackgroundEnv({
     tabsUpdate: [],
     tabsSendMessage: [],
     fetch: [],
+    alarmsCreate: [],
   };
+  const alarmsStore = new Map();
 
   const listeners = {
     onCreated: [],
@@ -59,15 +62,27 @@ function createMockBackgroundEnv({
     });
   }
 
+  const TEST_EXT_ID = "ap-test-ext-id";
   const chrome = {
     runtime: {
+      id: TEST_EXT_ID,
+      getURL: (p = "") => `chrome-extension://${TEST_EXT_ID}/${String(p || "").replace(/^\/+/, "")}`,
       getManifest: () => ({ version: "0.2.5" }),
       onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
       onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
       onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
     },
     alarms: {
-      create: () => {},
+      get: (name, cb) => {
+        const val = alarmsStore.get(name) || null;
+        if (typeof cb === "function") cb(val);
+        return Promise.resolve(val);
+      },
+      create: (name, info) => {
+        const rec = { name, ...(info || {}) };
+        alarmsStore.set(name, rec);
+        calls.alarmsCreate.push(rec);
+      },
       onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
     },
     storage: {
@@ -239,9 +254,19 @@ function createMockBackgroundEnv({
 
   vm.runInContext(BACKGROUND_SRC, context, { filename: "background.js" });
 
-  function dispatchMessage(msg, tabId = null, tabUrl = "https://gemini.google.com/app") {
+  function dispatchMessage(
+    msg,
+    tabId = null,
+    tabUrl = "https://gemini.google.com/app",
+    senderOverride = null
+  ) {
     return new Promise((resolve, reject) => {
-      const sender = tabId != null ? { tab: { id: tabId, url: tabUrl } } : {};
+      const sender =
+        senderOverride !== null
+          ? senderOverride
+          : tabId != null
+          ? { id: TEST_EXT_ID, tab: { id: tabId, url: tabUrl }, url: tabUrl }
+          : { id: TEST_EXT_ID, url: `chrome-extension://${TEST_EXT_ID}/popup.html` };
       let settled = false;
       const sendResponse = (resp) => {
         if (!settled) {
@@ -1424,25 +1449,6 @@ test("state.bridgeId persists in chrome.storage.session across MV3 worker reload
   const claim1Fetch = env1.calls.fetch.find((c) => c.url.endsWith("/workcell/api/claim"));
   assert.equal(claim1Fetch.body.claimant_id, `${originalBridgeId}:tab:901`);
 
-  // Also set up a Notebook handoff tab intent (901 -> 902) persisted in chrome.storage.session
-  await env1.bg.setTabIntent(901, {
-    taskId: "wc_persist_nb",
-    mode: "notebook",
-    surface: "gemini_web_notebook",
-    completed: false,
-    port: 18090,
-  });
-  env1.bg.state.sessionsByTab.set(901, {
-    taskId: "wc_persist_nb",
-    mode: "notebook",
-    phase: "launching",
-    port: 18090,
-  });
-  for (const fn of env1.listeners.onCreated) {
-    fn({ id: 902, openerTabId: 901, url: "https://notebooklm.google.com/notebook/xyz" });
-  }
-  await env1.flushMicrotasks();
-
   // Simulate MV3 service worker restart: brand-new VM context sharing only chrome.storage.session
   const env2 = createMockBackgroundEnv({
     initialTabs: sharedTabs,
@@ -1456,7 +1462,7 @@ test("state.bridgeId persists in chrome.storage.session across MV3 worker reload
     "reloaded MV3 worker must restore persisted bridgeId from chrome.storage.session"
   );
 
-  // Subsequent /fail, re-claim, and Notebook handoff after worker reload preserve exact claimant_id
+  // Subsequent /fail and re-claim after worker reload preserve exact claimant_id
   env2.calls.fetch.length = 0;
   await env2.dispatchMessage(
     { type: "AP_FAIL_TASK", taskId: "wc_persist_fail", error: "tab crashed", port: 18090 },
@@ -1487,11 +1493,45 @@ test("state.bridgeId persists in chrome.storage.session across MV3 worker reload
     "post-reload re-claim must keep original claimant_id"
   );
 
+  // Complete wc_persist_fail before starting Notebook handoff (respecting hard-locked max_concurrent=1)
   await env2.dispatchMessage(
+    { type: "AP_COMPLETE_TASK", taskId: "wc_persist_fail", summary: "done", port: 18090 },
+    901
+  );
+  env2.bg.state.browserBudget.nextAllowedAtMs = 0;
+
+  // Now set up a Notebook handoff tab intent (901 -> 902) persisted in chrome.storage.session & reload worker again
+  await env2.bg.setTabIntent(901, {
+    taskId: "wc_persist_nb",
+    mode: "notebook",
+    surface: "gemini_web_notebook",
+    completed: false,
+    port: 18090,
+  });
+  env2.bg.state.sessionsByTab.set(901, {
+    taskId: "wc_persist_nb",
+    mode: "notebook",
+    phase: "launching",
+    port: 18090,
+  });
+  await env2.bg.persistSessionsByTab(true);
+  for (const fn of env2.listeners.onCreated) {
+    fn({ id: 902, openerTabId: 901, url: "https://notebooklm.google.com/notebook/xyz" });
+  }
+  await env2.flushMicrotasks();
+
+  const env3 = createMockBackgroundEnv({
+    initialTabs: sharedTabs,
+    sessionStore: sharedSessionStore,
+  });
+  await env3.flushMicrotasks();
+  env3.calls.fetch.length = 0;
+
+  await env3.dispatchMessage(
     { type: "AP_CLAIM_TASK", taskId: "wc_persist_nb", mode: "notebook", port: 18090 },
     902
   );
-  const handoffClaimFetch = env2.calls.fetch.find(
+  const handoffClaimFetch = env3.calls.fetch.find(
     (c) => c.url.endsWith("/workcell/api/claim") && c.body.task_id === "wc_persist_nb"
   );
   assert.ok(handoffClaimFetch);
@@ -3443,11 +3483,11 @@ test("Issue #4 (8): bounded idle post-hydration re-probe timers (+1500ms, +4000m
     [1500, 4000],
     "init() must schedule exactly 2 bounded re-probes at +1500ms and +4000ms"
   );
-  defaultEnv.emitWindowEvent("beforeunload");
+  defaultEnv.emitWindowEvent("pagehide");
   for (const t of reprobeTimers) {
     assert.ok(
       defaultEnv.clearedTimers.includes(t.id),
-      `unload must cancel pending +${t.delay}ms re-probe timer`
+      `pagehide must cancel pending +${t.delay}ms re-probe timer`
     );
   }
 
@@ -3546,7 +3586,7 @@ test("Wave 5 (1): streamTurnUntilSettled activity-extended deadline extends past
   assert.equal(defaultsEnv.content.TURN_MAX_TOTAL_MS, 600000);
   assert.equal(defaultsEnv.content.TURN_ACTIVE_EXTENSION_MS, 180000);
   assert.equal(defaultsEnv.content.TURN_HARD_CAP_MS, 1200000);
-  assert.equal(defaultsEnv.content.STREAM_KEEPALIVE_INTERVAL_MS, 45000);
+  assert.equal(defaultsEnv.content.STREAM_KEEPALIVE_INTERVAL_MS, 25000);
   assert.equal(defaultsEnv.content.SUBSTANTIAL_FALLBACK_MIN_CHARS, 1200);
   assert.equal(defaultsEnv.content.getEffectiveTurnHardCapMs(600000), 1200000);
 
@@ -4519,5 +4559,628 @@ test("Wave 6 (4): maybeOpenTabForQueuedTask avoids post-await zombie session on 
     env.bg.isCircuitBreakerActive(),
     false,
     "clearing circuit breaker within the same wall-clock second must clear local breaker"
+  );
+});
+
+// ═══════════════════════════════════════════════════════════
+// Area 19 Hardening Tests (P0 Security/ToS + P1 MV3/Reliability)
+// ═══════════════════════════════════════════════════════════
+
+function runBootstrapCapture({
+  href = "https://gemini.google.com/app",
+  hash = "",
+  search = "",
+  sessionStorageMap = new Map(),
+} = {}) {
+  const sessionStorage = {
+    getItem: (k) => (sessionStorageMap.has(k) ? sessionStorageMap.get(k) : null),
+    setItem: (k, v) => sessionStorageMap.set(k, String(v)),
+    removeItem: (k) => sessionStorageMap.delete(k),
+  };
+  const hooks = {};
+  const win = {
+    location: { href, hash, search },
+    sessionStorage,
+  };
+  const ctx = vm.createContext({
+    window: win,
+    URLSearchParams,
+    Date,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    RegExp,
+    __AP_TEST_HOOKS__: hooks,
+  });
+  ctx.globalThis = ctx;
+  vm.runInContext(BOOTSTRAP_SRC, ctx, { filename: "bootstrap_capture.js" });
+  return { win, bootstrap: hooks.bootstrap, sessionStorageMap };
+}
+
+test("Area 19 P0 (1): bootstrap_capture, parseLaunchUrl & parseHashParams restrict #ap_port to 18090..=18099 (or saved port), strictly validate ap_task, and restrict AP_SET_PORT / AP_LAUNCH_SURFACE to extension-origin senders", async () => {
+  // 1. bootstrap_capture.js rejects non-pool ports & malformed ap_task, accepts valid pool port & hex wc_ task
+  const bBadPort = runBootstrapCapture({
+    hash: "#ap_task=wc_deadbeef1234&ap_port=6379&ap_mode=task",
+  });
+  assert.equal(bBadPort.win.__AP_INITIAL_BOOTSTRAP__.taskId, "wc_deadbeef1234");
+  assert.equal(bBadPort.win.__AP_INITIAL_BOOTSTRAP__.port, null, "arbitrary port 6379 must be dropped");
+
+  const bBadTask = runBootstrapCapture({
+    hash: "#ap_task=../../evil<script>&ap_port=18091&ap_mode=task",
+  });
+  assert.equal(bBadTask.win.__AP_INITIAL_BOOTSTRAP__.taskId, null, "malformed ap_task must be rejected");
+  assert.equal(bBadTask.win.__AP_INITIAL_BOOTSTRAP__.port, null, "malformed ap_task rejects entire hash");
+
+  const sharedSession = new Map();
+  const bGood = runBootstrapCapture({
+    hash: "#ap_task=wc_a1b2c3d4e5f6&ap_port=18095&ap_mode=agent",
+    sessionStorageMap: sharedSession,
+  });
+  assert.equal(bGood.win.__AP_INITIAL_BOOTSTRAP__.taskId, "wc_a1b2c3d4e5f6");
+  assert.equal(bGood.win.__AP_INITIAL_BOOTSTRAP__.port, 18095);
+  assert.equal(bGood.win.__AP_INITIAL_BOOTSTRAP__.mode, "agent");
+
+  // 2. Redirect restore respects __ap_completed_task and rejects missing/NaN/expired __ap_launch_ts
+  sharedSession.set("__ap_completed_task", "wc_a1b2c3d4e5f6");
+  const bCompleted = runBootstrapCapture({ hash: "", sessionStorageMap: sharedSession });
+  assert.equal(bCompleted.win.__AP_INITIAL_BOOTSTRAP__.taskId, null, "completed task must never resurrect");
+
+  const nanSession = new Map([
+    ["__ap_launch_hash", "#ap_task=wc_112233445566&ap_port=18092&ap_mode=task"],
+    ["__ap_launch_ts", "not-a-number"],
+  ]);
+  const bNan = runBootstrapCapture({ hash: "", sessionStorageMap: nanSession });
+  assert.equal(bNan.win.__AP_INITIAL_BOOTSTRAP__.taskId, null, "NaN __ap_launch_ts must not restore");
+
+  const expiredSession = new Map([
+    ["__ap_launch_hash", "#ap_task=wc_112233445566&ap_port=18092&ap_mode=task"],
+    ["__ap_launch_ts", String(Date.now() - 600_000)],
+  ]);
+  const bExpired = runBootstrapCapture({ hash: "", sessionStorageMap: expiredSession });
+  assert.equal(bExpired.win.__AP_INITIAL_BOOTSTRAP__.taskId, null, "expired __ap_launch_ts must not restore");
+
+  // 3. background.js parseLaunchUrl enforces 18090..=18099 or saved state.gatewayPort & hex wc_ task
+  const env = createMockBackgroundEnv({
+    initialTabs: [{ id: 2001, url: "https://gemini.google.com/app", active: true }],
+  });
+  await env.flushMicrotasks();
+  const pRogue = env.bg.parseLaunchUrl("https://gemini.google.com/app#ap_task=wc_abcdef123456&ap_port=9222");
+  assert.equal(pRogue.taskId, "wc_abcdef123456");
+  assert.equal(pRogue.port, null, "rogue URL port 9222 must be dropped");
+  assert.equal(
+    env.bg.parseLaunchUrl("https://gemini.google.com/app#ap_task=not_a_task&ap_port=18090"),
+    null,
+    "non-hex ap_task must reject launch URL"
+  );
+
+  // 4. AP_SET_PORT & AP_LAUNCH_SURFACE reject content-script tab senders and foreign origins
+  const tabSetPort = await env.dispatchMessage({ type: "AP_SET_PORT", port: 9222 }, 2001);
+  assert.equal(tabSetPort.ok, false);
+  assert.match(tabSetPort.error, /unauthorized sender/i);
+  assert.equal(env.bg.state.gatewayPort, 18090, "tab sender must not modify gatewayPort");
+
+  const foreignLaunch = await env.dispatchMessage(
+    { type: "AP_LAUNCH_SURFACE", mode: "task" },
+    null,
+    "",
+    { id: "evil-ext-id", url: "https://evil.example/page" }
+  );
+  assert.equal(foreignLaunch.ok, false);
+  assert.match(foreignLaunch.error, /unauthorized sender/i);
+
+  // Extension-origin popup sender succeeds & saved custom port becomes allowed in parseLaunchUrl
+  const extSetPort = await env.dispatchMessage({ type: "AP_SET_PORT", port: 19001 });
+  assert.equal(extSetPort.configuredPort, 19001);
+  const pSaved = env.bg.parseLaunchUrl("https://gemini.google.com/app#ap_task=wc_abcdef123456&ap_port=19001");
+  assert.equal(pSaved.port, 19001, "user-saved gatewayPort is allowed in parseLaunchUrl");
+
+  // Content-script message cannot inject rogue port into state.tabPorts or state.taskPorts
+  await env.dispatchMessage(
+    { type: "AP_REGISTER_TAB", taskId: "wc_abcdef123456", port: 6379, mode: "task" },
+    2001
+  );
+  assert.notEqual(env.bg.state.tabPorts.get(2001), 6379);
+  assert.notEqual(env.bg.state.taskPorts.get("wc_abcdef123456"), 6379);
+
+  // 5. content_gemini.js parseHashParams enforces pool port & hex task ID
+  const cEnv = createMockContentEnv();
+  const hBad = cEnv.content.parseHashParams("#ap_task=wc_abcdef123456&ap_port=8080", "");
+  assert.equal(hBad.taskId, "wc_abcdef123456");
+  assert.equal(hBad.port, null);
+  const hBadTask = cEnv.content.parseHashParams("#ap_task=bad;id&ap_port=18090", "");
+  assert.equal(hBadTask.taskId, null);
+  assert.equal(hBadTask.port, null);
+});
+
+test("Area 19 P0 (2): global max_concurrent=1 enforced across AP_CLAIM_TASK (distinct tasks) and concurrent AP_REGISTER_TAB calls", async () => {
+  const env = createMockBackgroundEnv({
+    initialTabs: [
+      { id: 2101, url: "https://gemini.google.com/app", active: true },
+      { id: 2102, url: "https://gemini.google.com/app", active: false },
+    ],
+  });
+  await env.flushMicrotasks();
+  env.calls.fetch.length = 0;
+
+  // Tab 2101 claims task A
+  const claimA = await env.dispatchMessage(
+    { type: "AP_CLAIM_TASK", taskId: "wc_aaaaaaaa1111", mode: "task", port: 18090 },
+    2101
+  );
+  assert.equal(claimA.ok, true);
+
+  // Tab 2102 attempting to claim distinct task B while task A is live MUST be rejected locally without hitting gateway
+  env.calls.fetch.length = 0;
+  const claimB = await env.dispatchMessage(
+    { type: "AP_CLAIM_TASK", taskId: "wc_bbbbbbbb2222", mode: "task", port: 18090 },
+    2102
+  );
+  assert.equal(claimB.ok, false);
+  assert.equal(claimB.concurrency_blocked, true);
+  assert.equal(claimB.activeTaskId, "wc_aaaaaaaa1111");
+  assert.equal(
+    env.calls.fetch.filter((c) => c.url.endsWith("/workcell/api/claim")).length,
+    0,
+    "blocked second distinct task must never hit /workcell/api/claim"
+  );
+
+  // Complete task A and clear cooldown, then verify concurrent AP_REGISTER_TAB calls only assign ONE tab
+  await env.dispatchMessage(
+    { type: "AP_COMPLETE_TASK", taskId: "wc_aaaaaaaa1111", summary: "done", port: 18090 },
+    2101
+  );
+  env.bg.state.browserBudget.nextAllowedAtMs = 0;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  env.setFetchHandler(async (url) => {
+    if (url.includes("/workcell/api/bridge/heartbeat")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            workspace_root: "/tmp/ws",
+            server_time_unix: nowSec,
+            pending_tasks: [
+              {
+                task_id: "wc_cccccccc3333",
+                status: "queued",
+                surface: "gemini_web_tasks",
+                created: nowSec - 10,
+              },
+              {
+                task_id: "wc_dddddddd4444",
+                status: "queued",
+                surface: "gemini_web_tasks",
+                created: nowSec - 10,
+              },
+            ],
+            cancelled_tasks: [],
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  });
+
+  const [reg1, reg2] = await Promise.all([
+    env.dispatchMessage({ type: "AP_REGISTER_TAB", url: "https://gemini.google.com/app", port: 18090 }, 2101),
+    env.dispatchMessage({ type: "AP_REGISTER_TAB", url: "https://gemini.google.com/app", port: 18090 }, 2102),
+  ]);
+  const assignedCount = [reg1, reg2].filter((r) => r && r.assignedIntent && r.assignedIntent.taskId).length;
+  assert.equal(assignedCount <= 1, true, "concurrent AP_REGISTER_TAB must never exceed max_concurrent=1");
+  assert.equal(env.bg.activeRunningSessionCount(), 1);
+});
+
+test("Area 19 P0 (3): background.js immediately adopts server-escalated 6h->12h->24h circuit breaker cooldowns and escalates locally offline until manual reset", async () => {
+  const localStore = new Map();
+  const env = createMockBackgroundEnv({
+    initialTabs: [{ id: 2201, url: "https://gemini.google.com/app", active: true }],
+    localStore,
+  });
+  await env.flushMicrotasks();
+
+  // 1. Gateway returns escalated 12h (43200s) circuit_breaker_until_unix on first cooldown POST
+  const nowSec = Math.floor(Date.now() / 1000);
+  const escalated12hUnix = nowSec + 43200;
+  env.setFetchHandler(async (url) => {
+    if (url.includes("/workcell/api/bridge/cooldown")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            circuit_breaker_until_unix: escalated12hUnix,
+            circuit_breaker_reason: "Escalated 12h breaker from FabricRegistry",
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  });
+
+  const res1 = await env.bg.triggerUnusualTrafficCircuitBreaker({
+    tabId: 2201,
+    taskId: "wc_cb11111111",
+    port: 18090,
+    reason: "Unusual traffic strike",
+  });
+  assert.equal(res1.ok, true);
+  assert.ok(
+    env.bg.state.circuitBreakerUntilMs >= escalated12hUnix * 1000,
+    "must immediately adopt server-returned 12h escalated breaker locally"
+  );
+  assert.equal(res1.circuitBreakerStrikes >= 2, true);
+
+  // 2. Gateway goes offline: next trigger escalates locally to 24h (86400s)
+  env.setFetchHandler(async () => {
+    throw new Error("ECONNREFUSED");
+  });
+  const beforeOffline = Date.now();
+  const res2 = await env.bg.triggerUnusualTrafficCircuitBreaker({
+    tabId: 2201,
+    taskId: "wc_cb22222222",
+    port: 18090,
+    reason: "Offline repeat strike",
+  });
+  assert.equal(res2.cooldownSecs >= 86400, true, "repeat strike must escalate locally to 24h (86400s)");
+  assert.ok(env.bg.state.circuitBreakerUntilMs >= beforeOffline + 86400 * 1000 - 1000);
+  assert.equal(localStore.get(env.bg.CIRCUIT_BREAKER_LOCAL_STORAGE_KEY).strikes, 3);
+
+  // 3. Explicit manual clear resets strikes back to 0
+  const clearUnix = Math.ceil(Date.now() / 1000) + 1;
+  env.setFetchHandler(async (url) => {
+    if (url.includes("/workcell/api/bridge/heartbeat")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            workspace_root: "/tmp/ws",
+            circuit_breaker_until_unix: 0,
+            circuit_breaker_cleared_at_unix: clearUnix,
+            pending_tasks: [],
+            cancelled_tasks: [],
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  });
+  await env.bg.sendHeartbeat();
+  assert.equal(env.bg.isCircuitBreakerActive(), false);
+  assert.equal(env.bg.state.circuitBreakerStrikes, 0, "manual breaker clear must reset escalation strikes");
+});
+
+test("Area 19 P1 (1): MV3 SW restart preserves sessionsByTab, protects active tab from findReusableGeminiTab, guards alarm recreation, and evicts stale Maps", async () => {
+  const sessionStore = new Map();
+  const tabs = [{ id: 2301, url: "https://gemini.google.com/app", active: false, lastAccessed: 5000 }];
+  const env1 = createMockBackgroundEnv({ initialTabs: tabs, sessionStore });
+  await env1.flushMicrotasks();
+
+  // ensureHeartbeatAlarm does NOT recreate existing alarm
+  const initialCreates = env1.calls.alarmsCreate.length;
+  env1.bg.ensureHeartbeatAlarm();
+  await env1.flushMicrotasks();
+  assert.equal(env1.calls.alarmsCreate.length, initialCreates, "existing alarm must not be reset on SW wake");
+
+  // Claim a task and stream on tab 2301 -> sessionsByTab persisted to chrome.storage.session
+  await env1.dispatchMessage(
+    { type: "AP_CLAIM_TASK", taskId: "wc_sw_persist1", mode: "task", port: 18090 },
+    2301
+  );
+  await env1.dispatchMessage(
+    { type: "AP_STREAM_CHUNK", taskId: "wc_sw_persist1", delta: "deep thinking...", phase: "thinking", port: 18090 },
+    2301
+  );
+  assert.ok(sessionStore.get(env1.bg.SESSIONS_BY_TAB_STORAGE_KEY)["2301"], "sessionsByTab must persist in session storage");
+
+  // Simulate MV3 SW restart with fresh VM sharing only sessionStore
+  const env2 = createMockBackgroundEnv({ initialTabs: tabs, sessionStore });
+  await env2.flushMicrotasks();
+  assert.equal(env2.bg.activeRunningSessionCount(), 1, "restarted SW must restore active session count");
+  assert.equal(env2.bg.isTabActivelyRunning(2301), true, "restarted SW must treat active tab as running");
+  const reusable = await env2.bg.findReusableGeminiTab();
+  assert.equal(reusable, null, "findReusableGeminiTab must NEVER overwrite an actively running tab after SW restart");
+
+  // Periodic eviction clears expired handedOffTasks, cancelledTasks, and stale taskPorts
+  const staleTs = Date.now() - 2 * 60 * 60 * 1000;
+  env2.bg.state.handedOffTasks.set("wc_old_ho1234", { fromTabId: 1, toTabId: 2, ts: staleTs });
+  env2.bg.state.cancelledTasks.set("wc_old_cn1234", staleTs);
+  env2.bg.state.taskPorts.set("wc_old_cn1234", 18090);
+  env2.bg.pruneStaleTrackingMaps(Date.now());
+  assert.equal(env2.bg.state.handedOffTasks.has("wc_old_ho1234"), false);
+  assert.equal(env2.bg.state.cancelledTasks.has("wc_old_cn1234"), false);
+
+  // Terminal AP_COMPLETE_TASK immediately evicts handedOffTasks & taskPorts for that task
+  env2.bg.state.handedOffTasks.set("wc_sw_persist1", { fromTabId: 2300, toTabId: 2301, ts: Date.now() });
+  await env2.dispatchMessage(
+    { type: "AP_COMPLETE_TASK", taskId: "wc_sw_persist1", summary: "done", port: 18090 },
+    2301
+  );
+  assert.equal(env2.bg.state.handedOffTasks.has("wc_sw_persist1"), false);
+  assert.equal(env2.bg.state.taskPorts.has("wc_sw_persist1"), false);
+});
+
+test("Area 19 P1 (2): Trusted Types-safe fillContentEditableComposer, no HUD on /sorry, strict ALLOWLISTED_ACP_TOOLS, computeLcpDelta reformat guard, and AP_POLL_CONSULTATION abort", async () => {
+  // 1. Trusted Types-safe fillContentEditableComposer Stage 3 uses replaceChildren and NEVER sets innerHTML
+  const env = createMockContentEnv();
+  const comp = new MockElement("div", { classes: ["ql-editor", "ql-blank"], attrs: { contenteditable: "true" } });
+  let replaceChildrenCalls = 0;
+  comp.replaceChildren = (...nodes) => {
+    replaceChildrenCalls += 1;
+    comp.childNodes = [];
+    for (const n of nodes) comp.appendChild(n);
+  };
+  Object.defineProperty(comp, "innerHTML", {
+    set() {
+      throw new TypeError("This document requires 'TrustedHTML' assignment");
+    },
+    get() {
+      return "";
+    },
+  });
+  await env.content.fillContentEditableComposer(comp, "Line 1\n\nLine 3");
+  assert.equal(replaceChildrenCalls, 1, "Stage 3 fallback must use replaceChildren instead of innerHTML");
+  assert.equal(comp.childNodes.length, 3);
+  assert.equal(comp.classList.contains("ql-blank"), false);
+
+  // 2. Never inject Studio HUD on /sorry, sign-in, or challenge pages
+  const sorryEnv = createMockContentEnv({
+    href: "https://www.google.com/sorry/index?continue=https://gemini.google.com/app",
+  });
+  sorryEnv.content.ensureHud();
+  assert.equal(sorryEnv.body.querySelector("#ap-gemini-acp-hud"), null, "HUD must not mount on /sorry");
+  await sorryEnv.content.handleUnusualTrafficAbort("wc_sorry_hud", {
+    severity: "standard",
+    cooldownSecs: 21600,
+    reason: "sorry page",
+  });
+  assert.equal(
+    sorryEnv.body.querySelector("#ap-gemini-acp-hud"),
+    null,
+    "handleUnusualTrafficAbort must not inject HUD on /sorry"
+  );
+
+  // 3. Strict ALLOWLISTED_ACP_TOOLS enforcement across explicit <acp_call>, fenced, and executeAcpCallAndFormat
+  const badTag = '<acp_call>{"tool": "evil_shell_exec", "arguments": {"cmd": "id"}}</acp_call>';
+  const badFence = '```acp_call\n{"tool": "arbitrary_tool", "arguments": {}}\n```';
+  const goodTag = '<acp_call>{"tool": "personas_workspace_list", "arguments": {}}</acp_call>';
+  const parsed = env.content.parseAcpCalls(`${badTag}\n${badFence}\n${goodTag}`);
+  assert.equal(parsed.length, 1, "only allowlisted tools may be parsed");
+  assert.equal(parsed[0].tool, "personas_workspace_list");
+
+  const rejectedExec = await env.content.executeAcpCallAndFormat("wc_12345678", {
+    tool: 'evil"><injected>',
+    arguments: {},
+  });
+  assert.equal(rejectedExec.completedTask, false);
+  assert.match(rejectedExec.resultBlock, /not allowlisted/i);
+  assert.equal(rejectedExec.resultBlock.includes('tool="evil&quot;&gt;&lt;injected&gt;"'), true);
+
+  // stripAcpCallMarkup removes HTML-escaped, fenced json, and standalone allowlisted calls
+  const rawMixed =
+    'Summary prose.\n&lt;acp_call&gt;{"tool":"personas_workspace_read","arguments":{"path":"a.rs"}}&lt;/acp_call&gt;\n' +
+    '```json\n{"tool":"personas_complete_task","arguments":{"task_id":"wc_12345678","summary":"done"}}\n```';
+  assert.equal(env.content.stripAcpCallMarkup(rawMixed), "Summary prose.");
+
+  // 4. computeLcpDelta / computeLcpDeltaWithBaseline guards against transient shrink and mid-stream reformat
+  const longPrev = "A".repeat(80) + " tail anchor marker 1234567890 end-of-prev";
+  // Transient shrink (cursor stripped) -> empty delta, keeps longer baseline
+  const shrinkRes = env.content.computeLcpDeltaWithBaseline(longPrev, longPrev.slice(0, -3));
+  assert.equal(shrinkRes.delta, "");
+  assert.equal(shrinkRes.baseline, longPrev);
+  // Mid-stream reformat near top (markdown/table rewrite) -> recovers via tail anchor, emits ONLY new suffix
+  const reformatted = "REFORMATTED_HEADER " + longPrev.slice(25) + " NEW_SUFFIX";
+  const reformatRes = env.content.computeLcpDeltaWithBaseline(longPrev, reformatted);
+  assert.equal(reformatRes.delta, " NEW_SUFFIX", "mid-stream reformat must NOT duplicate previously streamed prefix");
+  assert.equal(reformatRes.baseline, reformatted);
+
+  // 5. AP_POLL_CONSULTATION abort propagation in background.js & content_gemini.js
+  const bgEnv = createMockBackgroundEnv({
+    initialTabs: [{ id: 2401, url: "https://gemini.google.com/app", active: true }],
+  });
+  await bgEnv.flushMicrotasks();
+  bgEnv.setFetchHandler(async (url) => {
+    if (url.includes("/workcell/api/poll")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, abort: true, cancelled: true, task_status: "cancelled" }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  });
+  const pollAbortResp = await bgEnv.dispatchMessage(
+    { type: "AP_POLL_CONSULTATION", taskId: "wc_poll_abort", consultationId: "c1", port: 18090 },
+    2401
+  );
+  assert.equal(pollAbortResp.abort, true);
+  assert.equal(bgEnv.bg.state.cancelledTasks.has("wc_poll_abort"), true);
+
+  const cPollEnv = createMockContentEnv({
+    consultPollIntervalMs: 10,
+    consultPollTimeoutMs: 500,
+    bgResponses: {
+      AP_ACP_TOOL: () => ({ ok: true, result: { status: "pending", consultation_id: "cons_1" } }),
+      AP_POLL_CONSULTATION: () => ({ ok: true, abort: true, cancelled: true, task_status: "cancelled" }),
+    },
+  });
+  const consultRes = await cPollEnv.content.executeAcpCallAndFormat("wc_poll_abort", {
+    tool: "personas_consult_persona",
+    arguments: { target: "p2", question: "status?" },
+  });
+  assert.equal(consultRes.aborted, true, "content consultation polling must abort immediately on cancelled response");
+});
+
+test("Area 19 P1 (3): Turn-8 synthesis prompt nudge, MAX_ACP_TURNS+1 final synthesis turn, and popup.js port error handling", async () => {
+  // 1. Run 8 turns of tool calls -> verify Turn 8 prompt includes synthesis nudge AND Turn 9 final synthesis runs
+  const submittedPrompts = [];
+  const env = createMockContentEnv({
+    skipPacing: true,
+    turnSettleMs: 15,
+    streamIntervalMs: 10,
+    turnIdleStallMs: 1000,
+    turnMaxTotalMs: 3000,
+    bgResponses: {
+      AP_CLAIM_TASK: () => ({
+        ok: true,
+        port: 18090,
+        acp_bootstrap_prompt: "Bootstrap prompt for wc_abcd1234ef56",
+      }),
+      AP_ACP_TOOL: (msg) => ({
+        ok: true,
+        result: { tool: msg.tool, data: `result-${submittedPrompts.length}` },
+      }),
+      AP_COMPLETE_TASK: () => ({ ok: true }),
+      AP_STREAM_CHUNK: () => ({ ok: true }),
+      AP_TASK_FINISHED: () => ({ ok: true }),
+    },
+  });
+
+  const composer = new MockElement("div", {
+    classes: ["ql-editor"],
+    attrs: { contenteditable: "true", "aria-label": "Ask Gemini" },
+  });
+  composer.replaceChildren = (...nodes) => {
+    composer.childNodes = [];
+    for (const n of nodes) composer.appendChild(n);
+  };
+  const sendBtn = new MockElement("button", { attrs: { "aria-label": "Send message" } });
+  let turnCounter = 0;
+  sendBtn.click = () => {
+    turnCounter += 1;
+    const textSent = composer.innerText;
+    submittedPrompts.push(textSent);
+    composer.childNodes = [];
+    // Simulate Gemini response node for this turn
+    const reply =
+      turnCounter <= 8
+        ? `<acp_call>{"tool":"personas_workspace_read","arguments":{"path":"file_${turnCounter}.rs"}}</acp_call>`
+        : `Final synthesized grounded answer incorporating Turn 8 tool output.\n<acp_call>{"tool":"personas_complete_task","arguments":{"task_id":"wc_abcd1234ef56","summary":"Final grounded synthesis from Turn 9","artifacts":[]}}</acp_call>`;
+    env.body.appendChild(
+      new MockElement("model-response", {
+        children: [new MockElement("div", { classes: ["markdown"], children: [reply] })],
+      })
+    );
+  };
+  env.body.appendChild(composer);
+  env.body.appendChild(sendBtn);
+
+  await env.content.runAcpTaskSession(
+    "wc_abcd1234ef56",
+    "chat",
+    "gemini_web_chat",
+    18090,
+    null
+  );
+
+  assert.equal(submittedPrompts.length, 9, "must run 8 tool turns + Turn 9 final synthesis turn");
+  assert.match(
+    submittedPrompts[7],
+    /APPROACHING TURN LIMIT \(Turn 8\/8 next\)/,
+    "Turn 8 prompt must include explicit synthesis nudge"
+  );
+  assert.match(
+    submittedPrompts[8],
+    /Final synthesis turn \(Turn 9\)/,
+    "Turn 9 prompt must synthesize Turn 8 tool results"
+  );
+  const completeToolCall = env.bgCalls.find(
+    (c) => c.type === "AP_ACP_TOOL" && c.tool === "personas_complete_task"
+  );
+  assert.ok(completeToolCall, "Turn 9 personas_complete_task must execute cleanly");
+  assert.equal(completeToolCall.arguments.summary, "Final grounded synthesis from Turn 9");
+
+  // 2. popup.js validates invalid ports and registers callback on AP_LAUNCH_SURFACE
+  const elements = {};
+  for (const id of ["dot", "statusText", "portInput", "savePortBtn", "sessionsList", "btnTask", "btnChat", "btnAgent", "btnNotebook"]) {
+    elements[id] = {
+      id,
+      value: "99999",
+      textContent: "",
+      disabled: false,
+      style: {},
+      classList: { add() {}, remove() {} },
+      listeners: {},
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      insertAdjacentElement() {},
+      appendChild() {},
+    };
+  }
+  const sentPopupMsgs = [];
+  const popupCtx = vm.createContext({
+    document: {
+      getElementById: (id) => elements[id] || null,
+      createElement: () => ({ style: {}, appendChild() {}, textContent: "" }),
+      createTextNode: (t) => ({ textContent: t }),
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage: (msg, cb) => {
+          sentPopupMsgs.push({ msg, hasCb: typeof cb === "function" });
+          if (typeof cb === "function") cb({ ok: true, gatewayConnected: false, gatewayPort: 18090 });
+        },
+      },
+    },
+    Date,
+    Number,
+    String,
+    Array,
+    Math,
+  });
+  vm.runInContext(POPUP_SRC, popupCtx, { filename: "popup.js" });
+  sentPopupMsgs.length = 0;
+
+  // Invalid port 99999 must show inline error without sending AP_SET_PORT
+  elements.portInput.value = "99999";
+  elements.savePortBtn.listeners.click();
+  assert.match(elements.statusText.textContent, /Invalid gateway port/i);
+  assert.equal(sentPopupMsgs.length, 0);
+
+  // AP_LAUNCH_SURFACE button must pass a callback to avoid Unchecked runtime.lastError
+  elements.btnChat.listeners.click();
+  assert.equal(sentPopupMsgs.length, 1);
+  assert.equal(sentPopupMsgs[0].msg.type, "AP_LAUNCH_SURFACE");
+  assert.equal(sentPopupMsgs[0].hasCb, true);
+
+  // 3. Verify detectGeminiModel() throttling inside streamTurnUntilSettled (does NOT scan every 250ms tick)
+  const throttleEnv = createMockContentEnv({
+    turnSettleMs: 120,
+    streamIntervalMs: 15,
+    turnIdleStallMs: 1000,
+    turnMaxTotalMs: 2000,
+    bgResponses: { AP_STREAM_CHUNK: () => ({ ok: true }) },
+  });
+  assert.equal(throttleEnv.content.MODEL_DETECT_THROTTLE_MS, 5000);
+  let headerBadgeQueryCount = 0;
+  const origQsa = throttleEnv.body.querySelectorAll.bind(throttleEnv.body);
+  throttleEnv.body.querySelectorAll = (sel) => {
+    if (String(sel).includes("bard-logo")) headerBadgeQueryCount += 1;
+    return origQsa(sel);
+  };
+  const respNode = new MockElement("model-response", {
+    children: [new MockElement("div", { classes: ["markdown"], children: ["Chunk 1"] })],
+  });
+  throttleEnv.body.appendChild(respNode);
+  setTimeout(() => {
+    respNode.childNodes[0].appendChild(" Chunk 2");
+  }, 30);
+  setTimeout(() => {
+    respNode.childNodes[0].appendChild(" Chunk 3");
+  }, 60);
+  const resThrottle = await throttleEnv.content.streamTurnUntilSettled(
+    "wc_throttle1234",
+    new Set(),
+    null
+  );
+  assert.equal(resThrottle.timedOut, false);
+  // Without throttling, ~12+ stream ticks would call detectGeminiModel() 12+ times (>30 bard-logo scans).
+  // With 5000ms throttling, detectGeminiModel() runs ONLY ONCE at turn start!
+  assert.ok(
+    headerBadgeQueryCount <= 6,
+    `expected throttled single initial detectGeminiModel() pass, got ${headerBadgeQueryCount} bard-logo queries`
   );
 });

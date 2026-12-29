@@ -229,7 +229,7 @@ pub(super) fn classify_http_status(code: u64) -> Option<(&'static str, Option<&'
 }
 
 /// Recognize provider error messages indicating prompt/context-window overflow
-/// across OpenAI, Anthropic, OpenRouter, and local LLM servers.
+/// across OpenAI, Anthropic, Gemini, OpenRouter, and local LLM servers.
 pub(super) fn is_context_length_overflow_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("prompt is too long")
@@ -239,8 +239,13 @@ pub(super) fn is_context_length_overflow_message(message: &str) -> bool {
         || lower.contains("exceeds the available context size")
         || lower.contains("exceed_context_size_error")
         || lower.contains("exceeds the model's maximum context")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("maximum model length")
+        || lower.contains("max_model_len")
+        || (lower.contains("input token count") && lower.contains("exceed"))
         || (lower.contains("context window") && lower.contains("exceed"))
         || (lower.contains("token limit") && lower.contains("exceed"))
+        || (lower.contains("max_tokens must be at least 1") && lower.contains("got "))
         || lower.contains("input is too long")
 }
 
@@ -433,5 +438,27 @@ mod tests {
         );
         assert_eq!(billing_no_code.error_type, Some("billing_error"));
         assert_eq!(billing_no_code.error_code, Some("insufficient_quota"));
+    }
+
+    #[test]
+    fn context_length_overflow_detects_gemini_and_prevents_billing_overwrite() {
+        let gemini_overflow = classify_remote_error(
+            Some(&json!("INVALID_ARGUMENT")),
+            Some(&json!(400)),
+            Some("The input token count (1500000) exceeds the maximum number of tokens allowed (1048576)."),
+        );
+        assert_eq!(gemini_overflow.error_code, Some("context_length_exceeded"));
+
+        // Even if billing_error type or billing phrase co-occurs with context overflow,
+        // context_length_exceeded must not be overwritten by insufficient_quota.
+        let billing_with_overflow = classify_remote_error(
+            Some(&json!("billing_error")),
+            None,
+            Some("The input token count (200000) exceeds the maximum number of tokens allowed (128000)."),
+        );
+        assert_eq!(
+            billing_with_overflow.error_code,
+            Some("context_length_exceeded")
+        );
     }
 }

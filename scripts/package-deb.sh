@@ -14,17 +14,23 @@ output_deb=$2
 version=${3-}
 deb_arch=${4-}
 
-script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P)
-checkout=$(CDPATH= cd -P "$script_dir/.." && pwd -P)
+case "$0" in
+    */*) script_dir=$(CDPATH= cd -P -- "${0%/*}" && pwd -P) ;;
+    *)   script_dir=$(pwd -P) ;;
+esac
+checkout=$(CDPATH= cd -P -- "$script_dir/.." && pwd -P)
 
 [ -d "$bundle_dir/bin" ] || { printf 'Missing bundle bin directory: %s\n' "$bundle_dir/bin" >&2; exit 1; }
 for name in personas-desktop ai-personas personas-auth personas-provider; do
     [ -x "$bundle_dir/bin/$name" ] || { printf 'Missing executable in bundle: %s\n' "$bundle_dir/bin/$name" >&2; exit 1; }
 done
+[ -f "$bundle_dir/bin/scripts/browser_acp_bridge.py" ] || { printf 'Missing Browser ACP bridge script in bundle: %s\n' "$bundle_dir/bin/scripts/browser_acp_bridge.py" >&2; exit 1; }
+[ -f "$bundle_dir/bin/extensions/gemini-acp-bridge/manifest.json" ] || { printf 'Missing Chrome extension in bundle: %s\n' "$bundle_dir/bin/extensions/gemini-acp-bridge/manifest.json" >&2; exit 1; }
+[ ! -e "$bundle_dir/bin/extensions/gemini-acp-bridge/bridge.test.mjs" ] || { printf 'Test file must not be shipped in bundle: %s\n' "$bundle_dir/bin/extensions/gemini-acp-bridge/bridge.test.mjs" >&2; exit 1; }
 
 if [ -z "$version" ]; then
     version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$checkout/Cargo.toml" | head -n 1)
-    [ -n "$version" ] || version="0.3.0"
+    [ -n "$version" ] || version="0.4.0"
 fi
 
 if [ -z "$deb_arch" ]; then
@@ -50,14 +56,22 @@ mkdir -p \
 
 cp -RP "$bundle_dir/bin/." "$pkg/opt/ai-personas/bin/"
 cp "$bundle_dir/LICENSE" "$pkg/usr/share/doc/ai-personas/LICENSE"
+if [ -f "$bundle_dir/NOTICE" ]; then
+    cp "$bundle_dir/NOTICE" "$pkg/usr/share/doc/ai-personas/NOTICE"
+elif [ -f "$checkout/NOTICE" ]; then
+    cp "$checkout/NOTICE" "$pkg/usr/share/doc/ai-personas/NOTICE"
+fi
 cp "$bundle_dir/README.md" "$pkg/usr/share/doc/ai-personas/README.md"
 if [ -d "$bundle_dir/licenses" ]; then
     cp -RP "$bundle_dir/licenses" "$pkg/usr/share/doc/ai-personas/licenses"
 fi
+chmod -R go-w "$pkg/opt/ai-personas" "$pkg/usr/share/doc/ai-personas"
 
 ln -s /opt/ai-personas/bin/personas-desktop "$pkg/usr/bin/personas-desktop"
 ln -s /opt/ai-personas/bin/ai-personas "$pkg/usr/bin/ai-personas"
 ln -s /opt/ai-personas/bin/personas "$pkg/usr/bin/personas"
+ln -s /opt/ai-personas/bin/personas-auth "$pkg/usr/bin/personas-auth"
+ln -s /opt/ai-personas/bin/personas-provider "$pkg/usr/bin/personas-provider"
 
 cat > "$pkg/usr/share/applications/org.ai-personas.desktop.desktop" <<'DESKTOP'
 [Desktop Entry]
@@ -121,5 +135,6 @@ POSTRM
 chmod 755 "$pkg/DEBIAN/postrm"
 
 mkdir -p "$(dirname "$output_deb")"
-dpkg-deb --root-owner-group --build "$pkg" "$output_deb" >/dev/null
+dpkg-deb --root-owner-group --build "$pkg" "$stage/out.deb" >/dev/null
+mv -f "$stage/out.deb" "$output_deb"
 printf 'Debian package: %s\n' "$output_deb"

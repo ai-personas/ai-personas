@@ -5,7 +5,12 @@ version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "Continuing personas with explicit context, responsibility, and evidence"
+description = "Local desktop studio and multi-surface runtime for continuing AI personas with explicit context, responsibility, and verifiable evidence"
+homepage = "https://github.com/ai-personas/ai-personas"
+repository = "https://github.com/ai-personas/ai-personas"
+readme = "README.md"
+keywords = ["ai", "agents", "personas", "mcp", "acp"]
+categories = ["command-line-utilities", "gui"]
 [features]
 default = []
 desktop = ["dep:eframe", "dep:egui_extras", "dep:pulldown-cmark", "dep:rfd", "dep:image", "dep:tobj", "dep:gltf", "dep:glam", "dep:csv", "dep:scraper", "dep:calamine", "dep:roxmltree", "dep:midly", "dep:hound"]

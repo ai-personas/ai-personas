@@ -141,8 +141,10 @@ struct ByteUiState {
     match_index: usize,
     search_cache: SearchCache,
     row_galleys: Arc<Mutex<HexRowGalleyCache>>,
-    footer_galley: Arc<Mutex<Option<(FooterGalleyKey, Arc<egui::Galley>)>>>,
+    footer_galley: FooterGalleyCache,
 }
+
+type FooterGalleyCache = Arc<Mutex<Option<(FooterGalleyKey, Arc<egui::Galley>)>>>;
 
 impl ByteUiState {
     fn new(file_key: (u64, u64, u64)) -> Self {
@@ -1420,7 +1422,7 @@ impl ByteWindow {
         selected_offset: u64,
         width: f32,
         height: f32,
-        footer_cache: &Arc<Mutex<Option<(FooterGalleyKey, Arc<egui::Galley>)>>>,
+        footer_cache: &FooterGalleyCache,
     ) {
         let dark = ui.visuals().dark_mode;
         let galley_epoch = theme::galley_epoch(ui.ctx());

@@ -14,12 +14,14 @@ fn standard_contract() -> &'static FeatureContract {
     CONTRACT.get_or_init(FeatureContract::standard)
 }
 
+type PendingPathsResult = Receiver<Result<(Value, Option<String>), String>>;
+
 #[derive(Default)]
 pub(super) struct Window {
     query: Option<Query>,
     owner: String,
     accepted: String,
-    pending: Option<Receiver<Result<(Value, Option<String>), String>>>,
+    pending: Option<PendingPathsResult>,
     result: Option<Result<Value, String>>,
 }
 
@@ -1767,6 +1769,7 @@ fn format_signed_short(value: f64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_bezier_fiber(
     painter: &egui::Painter,
     from: egui::Pos2,

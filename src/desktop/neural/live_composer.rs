@@ -1118,17 +1118,17 @@ impl App {
                     }
                     if !bound {
                         activity.feedback_drafts(ui);
-                        if !members.is_empty() && can_invite {
-                            if ui
+                        if !members.is_empty()
+                            && can_invite
+                            && ui
                                 .add_enabled(
                                     !self.busy && self.dialog.is_none(),
                                     egui::Button::new("Invite…").small(),
                                 )
                                 .on_hover_text("Invite another studio persona into this activity")
                                 .clicked()
-                            {
-                                invite = true;
-                            }
+                        {
+                            invite = true;
                         }
                     }
                     // Inline Stopped / Waiting / Note warning directly on recipient header row (zero extra row!)

@@ -5334,9 +5334,9 @@ impl FlowEngine {
         }
 
         // Populate per-persona recent_commands & last_command (newest-first, completed only).
-        let mut cmds_by_persona: HashMap<&str, Vec<(i64, Arc<CommandRunSummary>)>> = HashMap::new();
-        let mut cmds_by_persona_work: HashMap<(&str, &str), Vec<(i64, Arc<CommandRunSummary>)>> =
-            HashMap::new();
+        type RowCmdList = Vec<(i64, Arc<CommandRunSummary>)>;
+        let mut cmds_by_persona: HashMap<&str, RowCmdList> = HashMap::new();
+        let mut cmds_by_persona_work: HashMap<(&str, &str), RowCmdList> = HashMap::new();
         for (&rowid, cmd) in &cmd_arcs_by_rowid {
             if is_persona_actor(&cmd.actor, false) {
                 cmds_by_persona

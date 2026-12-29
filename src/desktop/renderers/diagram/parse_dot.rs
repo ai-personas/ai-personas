@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 // Graphviz DOT Parser
 // ---------------------------------------------------------------------------
 
+const MAX_DOT_DEPTH: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DotTok {
     Ident(String),
@@ -55,13 +57,17 @@ fn tokenize_dot(src: &str) -> Vec<DotTok> {
             i += 1;
             let mut buf = String::new();
             while i < len {
-                let ch = src[i..].chars().next().unwrap();
+                let Some(ch) = src[i..].chars().next() else {
+                    break;
+                };
                 i += ch.len_utf8();
                 if ch == '"' {
                     break;
                 }
                 if ch == '\\' && i < len {
-                    let esc = src[i..].chars().next().unwrap();
+                    let Some(esc) = src[i..].chars().next() else {
+                        break;
+                    };
                     i += esc.len_utf8();
                     match esc {
                         'n' | 'l' | 'r' => buf.push('\n'),
@@ -237,7 +243,7 @@ pub(super) fn parse_dot(src: &str) -> Result<(DiagramFlavor, DiagramModel), Stri
         return Err("Expected `{` after DOT graph header.".into());
     }
     pos += 1;
-    parse_dot_block(&tokens, &mut pos, &mut builder, directed, None);
+    parse_dot_block(&tokens, &mut pos, &mut builder, directed, None, 0);
 
     let model = builder.finish()?;
     let flavor = if directed {
@@ -328,10 +334,10 @@ fn clean_dot_node_id(raw: &str, was_quoted: bool) -> String {
 /// Consume optional Graphviz DOT port & compass suffixes following a node ID:
 /// `"a":n`, `"a":port1:ne`, `"a":"port1":s`, `"a" : n`, or `a:"port"`.
 fn skip_dot_port_suffix(tokens: &[DotTok], pos: &mut usize, prev_ended_with_colon: bool) {
-    if prev_ended_with_colon {
-        if matches!(tokens.get(*pos), Some(DotTok::Str(_) | DotTok::Ident(_))) {
-            *pos += 1;
-        }
+    if prev_ended_with_colon
+        && matches!(tokens.get(*pos), Some(DotTok::Str(_) | DotTok::Ident(_)))
+    {
+        *pos += 1;
     }
     while let Some(DotTok::Ident(s)) = tokens.get(*pos) {
         if !s.starts_with(':') {
@@ -343,6 +349,35 @@ fn skip_dot_port_suffix(tokens: &[DotTok], pos: &mut usize, prev_ended_with_colo
             *pos += 1;
         }
     }
+}
+
+fn skip_dot_balanced_braces(tokens: &[DotTok], pos: &mut usize) {
+    let mut nest = 1usize;
+    while *pos < tokens.len() && nest > 0 {
+        match tokens[*pos] {
+            DotTok::LBrace => nest += 1,
+            DotTok::RBrace => nest -= 1,
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+/// Peek ahead from an `LBrace` to determine whether it is a flat edge endpoint
+/// group (`{ a b } -> c`) without backtracking or mutating the builder.
+/// Stops immediately on any nested `{` so every token is visited at most once.
+fn lbrace_starts_edge_group(tokens: &[DotTok], start: usize) -> bool {
+    let mut i = start + 1;
+    while i < tokens.len() {
+        match tokens[i] {
+            DotTok::LBrace => return false,
+            DotTok::RBrace => {
+                return matches!(tokens.get(i + 1), Some(DotTok::Arrow | DotTok::DashDash));
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn parse_dot_endpoint_group(
@@ -361,12 +396,14 @@ fn parse_dot_endpoint_group(
                     let id = clean_dot_node_id(s, false);
                     *pos += 1;
                     if tokens.get(*pos) == Some(&DotTok::Eq) {
-                        *pos += 2;
+                        *pos = (*pos + 2).min(tokens.len());
                         continue;
                     }
                     skip_dot_port_suffix(tokens, pos, ended_colon);
                     if !id.is_empty() {
-                        ids.push(builder.ensure_node(&id, None, None, cluster));
+                        if let Some(idx) = builder.ensure_node(&id, None, None, cluster) {
+                            ids.push(idx);
+                        }
                     }
                 }
                 DotTok::Str(s) => {
@@ -374,7 +411,9 @@ fn parse_dot_endpoint_group(
                     *pos += 1;
                     skip_dot_port_suffix(tokens, pos, false);
                     if !id.is_empty() {
-                        ids.push(builder.ensure_node(&id, None, None, cluster));
+                        if let Some(idx) = builder.ensure_node(&id, None, None, cluster) {
+                            ids.push(idx);
+                        }
                     }
                 }
                 _ => {
@@ -393,7 +432,9 @@ fn parse_dot_endpoint_group(
                 *pos += 1;
                 skip_dot_port_suffix(tokens, pos, ended_colon);
                 if !id.is_empty() {
-                    ids.push(builder.ensure_node(&id, None, None, cluster));
+                    if let Some(idx) = builder.ensure_node(&id, None, None, cluster) {
+                        ids.push(idx);
+                    }
                 }
             }
             DotTok::Str(s) => {
@@ -401,7 +442,9 @@ fn parse_dot_endpoint_group(
                 *pos += 1;
                 skip_dot_port_suffix(tokens, pos, false);
                 if !id.is_empty() {
-                    ids.push(builder.ensure_node(&id, None, None, cluster));
+                    if let Some(idx) = builder.ensure_node(&id, None, None, cluster) {
+                        ids.push(idx);
+                    }
                 }
             }
             _ => {}
@@ -416,6 +459,7 @@ fn parse_dot_block(
     builder: &mut GraphBuilder,
     directed: bool,
     cluster: Option<usize>,
+    depth: usize,
 ) {
     while *pos < tokens.len() {
         match &tokens[*pos] {
@@ -436,6 +480,10 @@ fn parse_dot_block(
                 }
                 if tokens.get(*pos) == Some(&DotTok::LBrace) {
                     *pos += 1;
+                    if depth >= MAX_DOT_DEPTH {
+                        skip_dot_balanced_braces(tokens, pos);
+                        continue;
+                    }
                     let is_cluster = sub_name.to_ascii_lowercase().starts_with("cluster")
                         || !sub_name.is_empty();
                     let next_cluster = if is_cluster {
@@ -451,11 +499,11 @@ fn parse_dot_block(
                         } else {
                             nice
                         };
-                        Some(builder.add_cluster(label))
+                        builder.add_cluster(label).or(cluster)
                     } else {
                         cluster
                     };
-                    parse_dot_block(tokens, pos, builder, directed, next_cluster);
+                    parse_dot_block(tokens, pos, builder, directed, next_cluster, depth + 1);
                 }
                 continue;
             }
@@ -476,14 +524,18 @@ fn parse_dot_block(
             }
             DotTok::LBrace => {
                 // Anonymous block `{ rank=same; a; b; }` or edge source group `{ a b } -> c`
-                let saved = *pos;
-                let group_nodes = parse_dot_endpoint_group(tokens, pos, builder, cluster);
-                if matches!(tokens.get(*pos), Some(DotTok::Arrow | DotTok::DashDash)) {
-                    parse_dot_edge_chain(tokens, pos, builder, directed, cluster, group_nodes);
+                if lbrace_starts_edge_group(tokens, *pos) {
+                    let group_nodes = parse_dot_endpoint_group(tokens, pos, builder, cluster);
+                    if matches!(tokens.get(*pos), Some(DotTok::Arrow | DotTok::DashDash)) {
+                        parse_dot_edge_chain(tokens, pos, builder, directed, cluster, group_nodes);
+                    }
                 } else {
-                    // Re-parse as ordinary nested block if it wasn't an edge group.
-                    *pos = saved + 1;
-                    parse_dot_block(tokens, pos, builder, directed, cluster);
+                    *pos += 1;
+                    if depth >= MAX_DOT_DEPTH {
+                        skip_dot_balanced_braces(tokens, pos);
+                    } else {
+                        parse_dot_block(tokens, pos, builder, directed, cluster, depth + 1);
+                    }
                 }
                 continue;
             }
@@ -521,13 +573,16 @@ fn parse_dot_block(
         }
 
         if matches!(tokens.get(*pos), Some(DotTok::Arrow | DotTok::DashDash)) {
-            let first_idx = builder.ensure_node(&first_id, None, None, cluster);
-            parse_dot_edge_chain(tokens, pos, builder, directed, cluster, vec![first_idx]);
+            let first_group = builder
+                .ensure_node(&first_id, None, None, cluster)
+                .into_iter()
+                .collect();
+            parse_dot_edge_chain(tokens, pos, builder, directed, cluster, first_group);
         } else {
             let attrs = parse_dot_attrs(tokens, pos);
             let label = attrs.get("label").cloned();
             let shape = dot_shape_from_attrs(&attrs);
-            builder.ensure_node(&first_id, label, shape, cluster);
+            let _ = builder.ensure_node(&first_id, label, shape, cluster);
         }
     }
 }
@@ -551,7 +606,9 @@ fn apply_dot_graph_attrs(
         let trimmed = lbl.trim();
         if !trimmed.is_empty() {
             if let Some(cid) = cluster {
-                builder.clusters[cid].label = trimmed.to_owned();
+                if let Some(c) = builder.clusters.get_mut(cid) {
+                    c.label = trimmed.to_owned();
+                }
             } else {
                 builder.title = Some(trimmed.to_owned());
             }
@@ -587,6 +644,9 @@ fn parse_dot_edge_chain(
     let force_undirected = dir_attr.as_deref() == Some("none");
 
     for i in 0..chain.len() {
+        if builder.edges_at_limit() {
+            break;
+        }
         let (ref src_group, op_dir) = chain[i];
         let dst_group = if i + 1 < chain.len() {
             &chain[i + 1].0
@@ -595,9 +655,70 @@ fn parse_dot_edge_chain(
         };
         let is_dir = if force_undirected { false } else { op_dir };
         for &u in src_group {
+            if builder.edges_at_limit() {
+                break;
+            }
             for &v in dst_group {
-                builder.add_edge(u, v, edge_label.clone(), style, is_dir, bidirectional);
+                if !builder.add_edge(u, v, edge_label.clone(), style, is_dir, bidirectional) {
+                    break;
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::detect::{MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES};
+    use super::*;
+
+    #[test]
+    fn parse_dot_caps_deep_nesting_without_stack_overflow() {
+        let depth = 2_000;
+        let mut src = String::from("digraph Deep { a -> b; ");
+        for _ in 0..depth {
+            src.push('{');
+        }
+        src.push_str(" c -> d; ");
+        for _ in 0..depth {
+            src.push('}');
+        }
+        src.push('}');
+        let res = parse_dot(&src);
+        assert!(res.is_ok(), "deeply nested DOT should parse cleanly");
+        if let Ok((_, DiagramModel::Graph(g))) = res {
+            assert!(g.nodes.len() >= 2);
+            assert!(g.nodes.len() <= MAX_DIAGRAM_NODES);
+        }
+    }
+
+    #[test]
+    fn parse_dot_caps_cartesian_edge_bomb() {
+        let mut src = String::from("digraph Bomb { { ");
+        for i in 0..300 {
+            src.push_str(&format!("a{i} "));
+        }
+        src.push_str("} -> { ");
+        for i in 0..300 {
+            src.push_str(&format!("b{i} "));
+        }
+        src.push_str("} }");
+        let (_, model) = parse_dot(&src).expect("edge bomb should parse within cap");
+        let DiagramModel::Graph(g) = model else {
+            panic!("expected graph model");
+        };
+        assert_eq!(g.edges.len(), MAX_DIAGRAM_EDGES);
+        assert_eq!(g.nodes.len(), 600);
+    }
+
+    #[test]
+    fn parse_dot_preserves_valid_edge_groups_and_anonymous_blocks() {
+        let src = "digraph G { { rank=same; a; b; } { a b } -> c; }";
+        let (_, model) = parse_dot(src).expect("valid DOT should parse");
+        let DiagramModel::Graph(g) = model else {
+            panic!("expected graph model");
+        };
+        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(g.edges.len(), 2);
     }
 }

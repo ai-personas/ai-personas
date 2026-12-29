@@ -23,6 +23,8 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -36,6 +38,10 @@ const DISCOVERY: &str = "https://auth.openai.com/.well-known/openid-configuratio
 const TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CALLBACK_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_CALLBACK_TOTAL_CONNECTIONS: usize = 256;
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CALLBACK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIGURATION_NOTICE: &str = "Refresh does not update saved runtime configuration. Re-generate settings with `personas-provider` and apply them via `ai-personas neural connect-provider-config --provider-config <FILE>`, or use `ai-personas neural connect-codex`/`connect-platform`/`connect-openrouter`/`connect-anthropic`/`connect-gemini`/`connect-remote`/`connect-local-llm`/`connect-colab`/`connect-acp` or `ai-personas neural configure` when saved expiry, model, or account bindings differ.";
 
 #[derive(Parser)]
@@ -301,8 +307,8 @@ async fn sign_in(path: &Path, port: u16, json_events: bool) -> Result<()> {
     let mut entropy = OsEntropy;
     let clock = SystemClock;
     let attempt = SignInAttempt::begin(&guard, redirect_uri, &mut entropy, &clock)?;
+    let expected_state = extract_expected_state(attempt.authorization_url())?;
     let transport = HttpsTransport::new()?;
-    let verifier = transport.verifier().await?;
     // Only this library-generated authorization URL is displayed. Callback
     // queries, token requests, credentials, and transport errors are never logged.
     if json_events {
@@ -311,7 +317,10 @@ async fn sign_in(path: &Path, port: u16, json_events: bool) -> Result<()> {
         eprintln!("Open this new authorization URL in a browser on this same host:");
         eprintln!("{}", attempt.authorization_url());
     }
-    let callback = receive_callback(listener, port).await?;
+    let callback = receive_callback(listener, port, expected_state).await?;
+    // Refresh JWKS after callback receipt instead of relying on a pre-login snapshot
+    // that could become stale while the user completes interactive sign-in.
+    let verifier = transport.verifier().await?;
     // receive_callback owns and closes the listener before this single exchange.
     // The selected vault lock remains held through receipt and credential commits.
     let record = attempt
@@ -557,10 +566,49 @@ fn valid_percent_encoding(bytes: &[u8]) -> bool {
     true
 }
 
-fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
+fn constant_time_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let mut difference = expected.len() ^ actual.len();
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(*byte ^ actual.get(index).copied().unwrap_or(0));
+        difference = std::hint::black_box(difference);
+    }
+    difference == 0
+}
+
+fn extract_expected_state(authorization_url: &str) -> Result<String> {
+    let parsed = Url::parse(authorization_url).map_err(|_| AuthError::Protocol)?;
+    parsed
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state" && !value.is_empty()).then(|| value.into_owned()))
+        .ok_or(AuthError::State)
+}
+
+fn split_crlf_lines(block: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < block.len() {
+        if block[index] == b'\r' {
+            if index + 1 >= block.len() || block[index + 1] != b'\n' {
+                return Err(AuthError::Protocol);
+            }
+            lines.push(&block[start..index]);
+            index += 2;
+            start = index;
+        } else if block[index] == b'\n' {
+            return Err(AuthError::Protocol);
+        } else {
+            index += 1;
+        }
+    }
+    lines.push(&block[start..]);
+    Ok(lines)
+}
+
+fn parse_callback_request(bytes: &[u8], port: u16, expected_state: &str) -> Result<String> {
     if port == 0
+        || expected_state.is_empty()
         || bytes.len() > MAX_CALLBACK_HEADER_BYTES
-        || !bytes.is_ascii()
         || !bytes.ends_with(b"\r\n\r\n")
     {
         return Err(AuthError::Protocol);
@@ -572,9 +620,13 @@ fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
     if end + 4 != bytes.len() {
         return Err(AuthError::Protocol);
     }
-    let text = std::str::from_utf8(&bytes[..end]).map_err(|_| AuthError::Protocol)?;
-    let mut lines = text.split("\r\n");
-    let mut request = lines.next().ok_or(AuthError::Protocol)?.split(' ');
+    let lines = split_crlf_lines(&bytes[..end])?;
+    let request_line_bytes = *lines.first().ok_or(AuthError::Protocol)?;
+    if !request_line_bytes.is_ascii() {
+        return Err(AuthError::Protocol);
+    }
+    let request_line = std::str::from_utf8(request_line_bytes).map_err(|_| AuthError::Protocol)?;
+    let mut request = request_line.split(' ');
     if request.next() != Some("GET") {
         return Err(AuthError::Protocol);
     }
@@ -590,30 +642,38 @@ fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
     if path != "/auth/callback" || query.is_empty() || !valid_percent_encoding(query.as_bytes()) {
         return Err(AuthError::Protocol);
     }
-    let mut names = BTreeSet::new();
-    let mut host = None;
-    for line in lines {
-        let (name, value) = line.split_once(':').ok_or(AuthError::Protocol)?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-            || value
-                .bytes()
-                .any(|byte| !(byte == b'\t' || (b' '..=b'~').contains(&byte)))
+    let mut host: Option<&str> = None;
+    for &line in &lines[1..] {
+        let colon = line
+            .iter()
+            .position(|&byte| byte == b':')
+            .ok_or(AuthError::Protocol)?;
+        let name_bytes = &line[..colon];
+        let value_bytes = &line[colon + 1..];
+        if name_bytes.is_empty()
+            || !name_bytes
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || value_bytes
+                .iter()
+                .any(|&byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
         {
             return Err(AuthError::Protocol);
         }
-        let name = name.to_ascii_lowercase();
-        if !names.insert(name.clone())
-            || matches!(
-                name.as_str(),
-                "content-length" | "transfer-encoding" | "expect"
-            )
-        {
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| AuthError::Protocol)?
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "expect"
+        ) {
             return Err(AuthError::Protocol);
         }
         if name == "host" {
+            if host.is_some() || !value_bytes.is_ascii() {
+                return Err(AuthError::Protocol);
+            }
+            let value = std::str::from_utf8(value_bytes).map_err(|_| AuthError::Protocol)?;
             host = Some(value.trim_matches([' ', '\t']));
         }
     }
@@ -624,43 +684,57 @@ fn parse_callback_request(bytes: &[u8], port: u16) -> Result<String> {
     let exact_url = format!("http://{expected_host}{target}");
     let parsed = Url::parse(&exact_url).map_err(|_| AuthError::Protocol)?;
     let mut query_names = BTreeSet::new();
+    let mut actual_state: Option<String> = None;
     for (key, value) in parsed.query_pairs() {
         if key.is_empty()
             || key.chars().chain(value.chars()).any(char::is_control)
-            || !query_names.insert(key.into_owned())
+            || !query_names.insert(key.clone().into_owned())
         {
             return Err(AuthError::Protocol);
         }
+        if key == "state" {
+            actual_state = Some(value.into_owned());
+        }
+    }
+    let Some(actual_state) = actual_state else {
+        return Err(AuthError::State);
+    };
+    if !constant_time_equal(expected_state.as_bytes(), actual_state.as_bytes()) {
+        return Err(AuthError::State);
     }
     // Keep the exact supplied query. The library verifies state, code, client,
     // and all remaining callback semantics before any token transport call.
     Ok(exact_url)
 }
 
-async fn read_callback(stream: &mut TcpStream, port: u16) -> Result<String> {
-    let mut bytes = Vec::with_capacity(1024);
-    let mut buffer = [0u8; 1024];
-    loop {
-        let count = stream
-            .read(&mut buffer)
-            .await
-            .map_err(|_| AuthError::Protocol)?;
-        if count == 0 {
-            return Err(AuthError::Protocol);
+async fn read_callback(stream: &mut TcpStream, port: u16, expected_state: &str) -> Result<String> {
+    tokio::time::timeout(CALLBACK_READ_TIMEOUT, async {
+        let mut bytes = Vec::with_capacity(1024);
+        let mut buffer = [0u8; 1024];
+        loop {
+            let count = stream
+                .read(&mut buffer)
+                .await
+                .map_err(|_| AuthError::Protocol)?;
+            if count == 0 {
+                return Err(AuthError::Protocol);
+            }
+            let prev_len = bytes.len();
+            if prev_len.saturating_add(count) > MAX_CALLBACK_HEADER_BYTES {
+                return Err(AuthError::Protocol);
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+            let scan_start = prev_len.saturating_sub(3);
+            if bytes[scan_start..]
+                .windows(4)
+                .any(|window| window == b"\r\n\r\n")
+            {
+                return parse_callback_request(&bytes, port, expected_state);
+            }
         }
-        let prev_len = bytes.len();
-        if prev_len.saturating_add(count) > MAX_CALLBACK_HEADER_BYTES {
-            return Err(AuthError::Protocol);
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-        let scan_start = prev_len.saturating_sub(3);
-        if bytes[scan_start..]
-            .windows(4)
-            .any(|window| window == b"\r\n\r\n")
-        {
-            return parse_callback_request(&bytes, port);
-        }
-    }
+    })
+    .await
+    .map_err(|_| AuthError::Timeout)?
 }
 
 async fn callback_response(stream: &mut TcpStream, accepted: bool) {
@@ -679,25 +753,57 @@ async fn callback_response(stream: &mut TcpStream, accepted: bool) {
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    if stream.write_all(response.as_bytes()).await.is_ok() {
-        let _ = stream.shutdown().await;
-    }
+    let _ = tokio::time::timeout(CALLBACK_WRITE_TIMEOUT, async {
+        if stream.write_all(response.as_bytes()).await.is_ok() {
+            let _ = stream.shutdown().await;
+        }
+    })
+    .await;
 }
 
-async fn receive_callback(listener: TcpListener, port: u16) -> Result<String> {
+async fn receive_callback(
+    listener: TcpListener,
+    port: u16,
+    expected_state: String,
+) -> Result<String> {
+    receive_callback_with_limits(
+        listener,
+        port,
+        expected_state,
+        MAX_CALLBACK_CONCURRENT_CONNECTIONS,
+        MAX_CALLBACK_TOTAL_CONNECTIONS,
+    )
+    .await
+}
+
+async fn receive_callback_with_limits(
+    listener: TcpListener,
+    port: u16,
+    expected_state: String,
+    max_concurrent: usize,
+    max_total: usize,
+) -> Result<String> {
     // Independent connections remain serviceable while an earlier browser
-    // connection is idle. Dropping the set cancels those reads on completion
-    // or explicit cancellation, without imposing a duration or attempt quota.
+    // connection is idle, while bounding concurrency, total accepted attempts,
+    // and per-connection read/write timeouts.
+    let max_concurrent = max_concurrent.max(1);
+    let expected_state: Arc<str> = Arc::from(expected_state);
     let mut connections = tokio::task::JoinSet::new();
+    let mut accepted_total: usize = 0;
     loop {
+        if accepted_total >= max_total && connections.is_empty() {
+            return Err(AuthError::Protocol);
+        }
         tokio::select! {
-            incoming = listener.accept() => {
+            incoming = listener.accept(), if connections.len() < max_concurrent && accepted_total < max_total => {
                 let (mut stream, peer) = incoming.map_err(|_| AuthError::Transport)?;
                 if peer.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
                     continue;
                 }
+                accepted_total += 1;
+                let state = Arc::clone(&expected_state);
                 connections.spawn(async move {
-                    let parsed = read_callback(&mut stream, port).await;
+                    let parsed = read_callback(&mut stream, port, &state).await;
                     callback_response(&mut stream, parsed.is_ok()).await;
                     parsed
                 });
@@ -708,5 +814,144 @@ async fn receive_callback(listener: TcpListener, port: u16) -> Result<String> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_callback_rejects_favicon_and_wrong_state_and_accepts_matching_state() {
+        let port = 43210;
+        let expected_state = "expected-state-token-123";
+
+        let favicon = format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(
+            parse_callback_request(favicon.as_bytes(), port, expected_state).err(),
+            Some(AuthError::Protocol)
+        );
+
+        let missing_state =
+            format!("GET /auth/callback?code=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(
+            parse_callback_request(missing_state.as_bytes(), port, expected_state).err(),
+            Some(AuthError::State)
+        );
+
+        let wrong_state = format!(
+            "GET /auth/callback?state=other&code=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        );
+        assert_eq!(
+            parse_callback_request(wrong_state.as_bytes(), port, expected_state).err(),
+            Some(AuthError::State)
+        );
+
+        // Matching state with duplicate benign headers and UTF-8 Referer succeeds.
+        let valid = format!(
+            "GET /auth/callback?state={expected_state}&code=xyz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/html\r\nAccept: */*\r\nReferer: https://example.com/caf\u{00e9}\r\n\r\n"
+        );
+        let parsed = parse_callback_request(valid.as_bytes(), port, expected_state)
+            .expect("valid callback");
+        assert_eq!(
+            parsed,
+            format!("http://127.0.0.1:{port}/auth/callback?state={expected_state}&code=xyz")
+        );
+
+        // Duplicate Host header is still rejected.
+        let dup_host = format!(
+            "GET /auth/callback?state={expected_state}&code=xyz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        );
+        assert_eq!(
+            parse_callback_request(dup_host.as_bytes(), port, expected_state).err(),
+            Some(AuthError::Protocol)
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_callback_ignores_favicon_and_wrong_state_until_matching_state_arrives() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let expected_state = "state-ok-98765".to_owned();
+
+        let server = tokio::spawn(receive_callback_with_limits(
+            listener,
+            port,
+            expected_state.clone(),
+            4,
+            8,
+        ));
+
+        async fn send_raw(port: u16, req: &str) -> String {
+            let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("connect");
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp).await;
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+
+        // 1. Browser /favicon.ico probe -> 400, listener stays alive.
+        let r1 = send_raw(
+            port,
+            &format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 2. Rogue hit on /auth/callback with wrong state -> 400, listener stays alive.
+        let r2 = send_raw(
+            port,
+            &format!(
+                "GET /auth/callback?state=wrong&code=hijack HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 3. Real callback with matching state -> 200, listener completes.
+        let r3 = send_raw(
+            port,
+            &format!(
+                "GET /auth/callback?state={expected_state}&code=real-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 200 OK"));
+
+        let callback = server.await.expect("join").expect("callback accepted");
+        assert!(callback.contains("code=real-code"));
+    }
+
+    #[tokio::test]
+    async fn receive_callback_enforces_max_total_connection_bound() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = tokio::spawn(receive_callback_with_limits(
+            listener,
+            port,
+            "expected-only".to_owned(),
+            2,
+            2,
+        ));
+
+        for _ in 0..2 {
+            let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("connect");
+            let req = format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+        }
+
+        let res = server.await.expect("join");
+        assert_eq!(res.err(), Some(AuthError::Protocol));
     }
 }

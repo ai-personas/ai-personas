@@ -71,9 +71,37 @@ pub(super) struct PreparedAttachment {
     pub verified: bool,
     pub probe: Option<FileProbe>,
     pub raw_text: Option<Arc<str>>,
+    pub raw_text_lines: Vec<(usize, usize)>,
     pub outcome: Option<RenderOutcome>,
     pub error: Option<String>,
     pub oversize: bool,
+}
+
+/// Precompute `(start_byte, end_byte)` ranges for each line in `text` (stripping
+/// trailing `\r` on CRLF lines) so the UI thread can virtualize large raw text
+/// payloads via `ScrollArea::show_rows` in O(visible_rows) per frame.
+pub(super) fn index_raw_text_lines(text: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        let next_start = if end < bytes.len() { end + 1 } else { end };
+        let content_end = if end > start && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        ranges.push((start, content_end));
+        start = next_start;
+    }
+    ranges
 }
 
 impl PreparedAttachment {
@@ -98,6 +126,7 @@ impl PreparedAttachment {
             verified: false,
             probe: None,
             raw_text: None,
+            raw_text_lines: Vec::new(),
             outcome: None,
             error: Some(error.into()),
             oversize: false,
@@ -106,7 +135,7 @@ impl PreparedAttachment {
 }
 
 enum WorkerMsg {
-    Load(LoadRequest),
+    Load(Box<LoadRequest>),
     Shutdown,
 }
 
@@ -210,9 +239,15 @@ impl DeliveryReaderWorker {
     }
 
     fn ensure_started(&mut self) {
-        if self.tx.is_some() {
+        if self.tx.is_some()
+            && self.rx.is_some()
+            && !self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+        {
             return;
         }
+        self.tx = None;
+        self.rx = None;
+        self.thread = None;
         self.shutdown = Arc::new(AtomicBool::new(false));
         self.active_cancel = Arc::new(Mutex::new(None));
         let (req_tx, req_rx) = mpsc::channel::<WorkerMsg>();
@@ -243,6 +278,47 @@ impl DeliveryReaderWorker {
         }
     }
 
+    /// Supersede any queued interactive request and signal cancellation to any
+    /// currently executing off-thread load/render without shutting down the warm worker.
+    pub(super) fn cancel_pending(&self) {
+        self.interactive_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_active();
+    }
+
+    pub(super) fn has_receiver(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    fn send_with_recovery(&mut self, req: LoadRequest) -> bool {
+        let mut boxed = Box::new(req);
+        if let Some(tx) = &self.tx {
+            match tx.send(WorkerMsg::Load(boxed)) {
+                Ok(()) => return true,
+                Err(mpsc::SendError(WorkerMsg::Load(returned))) => {
+                    boxed = returned;
+                }
+                Err(mpsc::SendError(WorkerMsg::Shutdown)) => return false,
+            }
+            // Worker thread died unexpectedly; clear handles and attempt one clean restart
+            // when a live thread handle had been spawned.
+            let had_thread = self.thread.take().is_some();
+            self.tx = None;
+            self.rx = None;
+            if had_thread {
+                self.ensure_started();
+                if let Some(tx) = &self.tx {
+                    if tx.send(WorkerMsg::Load(boxed)).is_ok() {
+                        return true;
+                    }
+                    self.tx = None;
+                    self.rx = None;
+                    self.thread = None;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn request_interactive(&mut self, mut req: LoadRequest) -> bool {
         if req.root.as_os_str().is_empty() {
             return false;
@@ -256,16 +332,7 @@ impl DeliveryReaderWorker {
         req.generation = gen;
         // Cancel any currently running prefetch or stale interactive render right away.
         self.cancel_active();
-        if let Some(tx) = &self.tx {
-            if tx.send(WorkerMsg::Load(req)).is_ok() {
-                return true;
-            }
-            // Worker thread died unexpectedly; clear handles so next call restarts cleanly.
-            self.tx = None;
-            self.rx = None;
-            self.thread = None;
-        }
-        false
+        self.send_with_recovery(req)
     }
 
     pub(super) fn request_prefetch(&mut self, mut req: LoadRequest) -> bool {
@@ -275,15 +342,7 @@ impl DeliveryReaderWorker {
         self.ensure_started();
         req.priority = LoadPriority::Prefetch;
         req.generation = self.interactive_gen.load(Ordering::Acquire);
-        if let Some(tx) = &self.tx {
-            if tx.send(WorkerMsg::Load(req)).is_ok() {
-                return true;
-            }
-            self.tx = None;
-            self.rx = None;
-            self.thread = None;
-        }
-        false
+        self.send_with_recovery(req)
     }
 
     /// Drain any completed attachments from the worker channel.
@@ -333,6 +392,36 @@ impl DeliveryReaderWorker {
         res_tx
     }
 
+    #[cfg(test)]
+    pub(super) fn arm_active_cancel_for_test(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = Some(Arc::clone(&flag));
+        }
+        flag
+    }
+
+    #[cfg(test)]
+    pub(super) fn interactive_gen_for_test(&self) -> u64 {
+        self.interactive_gen.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn inject_finished_thread_for_test(&mut self) {
+        self.shutdown();
+        let (dead_tx, req_rx) = mpsc::channel::<WorkerMsg>();
+        drop(req_rx);
+        let (res_tx, dead_rx) = mpsc::channel::<PreparedAttachment>();
+        drop(res_tx);
+        let handle = std::thread::spawn(|| {});
+        while !handle.is_finished() {
+            std::thread::yield_now();
+        }
+        self.tx = Some(dead_tx);
+        self.rx = Some(dead_rx);
+        self.thread = Some(handle);
+    }
+
     pub(super) fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel_active();
@@ -376,7 +465,7 @@ fn worker_loop(
             if state.needs_shrink() {
                 match req_rx.recv_timeout(SHRINK_IDLE_TIMEOUT) {
                     Ok(WorkerMsg::Load(req)) => {
-                        enqueue_request(req, &mut pending_interactive, &mut pending_prefetch);
+                        enqueue_request(*req, &mut pending_interactive, &mut pending_prefetch);
                     }
                     Ok(WorkerMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -390,7 +479,7 @@ fn worker_loop(
             } else {
                 match req_rx.recv() {
                     Ok(WorkerMsg::Load(req)) => {
-                        enqueue_request(req, &mut pending_interactive, &mut pending_prefetch);
+                        enqueue_request(*req, &mut pending_interactive, &mut pending_prefetch);
                     }
                     Ok(WorkerMsg::Shutdown) | Err(_) => break,
                 }
@@ -402,7 +491,7 @@ fn worker_loop(
         while let Ok(msg) = req_rx.try_recv() {
             match msg {
                 WorkerMsg::Load(req) => {
-                    enqueue_request(req, &mut pending_interactive, &mut pending_prefetch);
+                    enqueue_request(*req, &mut pending_interactive, &mut pending_prefetch);
                 }
                 WorkerMsg::Shutdown => {
                     should_exit = true;
@@ -613,6 +702,7 @@ fn error_attachment(
         verified: false,
         probe: None,
         raw_text: None,
+        raw_text_lines: Vec::new(),
         outcome: None,
         error: Some(error),
         oversize,
@@ -911,7 +1001,7 @@ fn load_and_prepare(
     }
 
     let computed = ai_personas::store::sha256_bytes(&raw);
-    if computed != blob_digest {
+    if !computed.eq_ignore_ascii_case(&blob_digest) {
         return Some(error_attachment(
             job,
             resolved_path,
@@ -927,7 +1017,7 @@ fn load_and_prepare(
         return None;
     }
 
-    // 4. Probe bytes and extract optional raw UTF-8/UTF-16 text for text/markdown files.
+    // 4. Probe bytes and extract optional raw UTF-8/UTF-16 text + line offsets for text/markdown files.
     let probe_name = if !resolved_path.is_empty() && !resolved_path.starts_with("asset:") {
         resolved_path.as_str()
     } else {
@@ -940,13 +1030,18 @@ fn load_and_prepare(
         .filter(|m| !m.is_empty());
     let probe = probe_bytes(probe_name, &raw, declared_mime);
 
-    let raw_text: Option<Arc<str>> = if raw.len() <= MAX_RAW_TEXT_BYTES
-        && (probe.is_text || is_text_like_ext(&probe.ext))
-    {
-        decode_text_bytes(&raw).map(Arc::<str>::from)
-    } else {
-        None
-    };
+    let (raw_text, raw_text_lines): (Option<Arc<str>>, Vec<(usize, usize)>) =
+        if raw.len() <= MAX_RAW_TEXT_BYTES && (probe.is_text || is_text_like_ext(&probe.ext)) {
+            match decode_text_bytes(&raw) {
+                Some(text) => {
+                    let lines = index_raw_text_lines(&text);
+                    (Some(Arc::<str>::from(text)), lines)
+                }
+                None => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
 
     if is_cancelled(cancel, shutdown) {
         return None;
@@ -996,6 +1091,7 @@ fn load_and_prepare(
         verified: true,
         probe: Some(probe),
         raw_text,
+        raw_text_lines,
         outcome,
         error,
         oversize: false,
@@ -1261,5 +1357,91 @@ mod tests {
         assert!(state.needs_shrink());
         state.shrink_memory();
         assert!(!state.needs_shrink());
+    }
+
+    #[test]
+    fn index_raw_text_lines_handles_lf_crlf_blanks_and_utf8() {
+        assert!(index_raw_text_lines("").is_empty());
+
+        let single = "hello world";
+        let single_idx = index_raw_text_lines(single);
+        assert_eq!(single_idx, vec![(0, single.len())]);
+        assert_eq!(&single[single_idx[0].0..single_idx[0].1], "hello world");
+
+        let sample = "alpha\r\nbeta\n\nγδε — 🦀\r\n";
+        let ranges = index_raw_text_lines(sample);
+        let lines: Vec<&str> = ranges.iter().map(|&(s, e)| &sample[s..e]).collect();
+        assert_eq!(lines, vec!["alpha", "beta", "", "γδε — 🦀"]);
+
+        // End-to-end verification via `load_and_prepare`.
+        let payload = b"first line\r\nsecond line\nthird line\n";
+        let digest = ai_personas::store::sha256_bytes(payload);
+        let dir = create_test_workspace(&[(&digest, "text/plain", payload)]);
+        let mut state = WorkerState::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutdown = AtomicBool::new(false);
+        let req = make_request(
+            dir.path(),
+            "asset:lines@1",
+            "notes.txt",
+            "text/plain",
+            Some(&digest),
+            Some(payload.len() as u64),
+        );
+        let prepared = load_and_prepare(&mut state, &req, &cancel, &shutdown)
+            .expect("line-indexed text prepared");
+        let raw = prepared.raw_text.as_deref().expect("raw_text decoded");
+        let prepared_lines: Vec<&str> = prepared
+            .raw_text_lines
+            .iter()
+            .map(|&(s, e)| &raw[s..e])
+            .collect();
+        assert_eq!(prepared_lines, vec!["first line", "second line", "third line"]);
+    }
+
+    #[test]
+    fn worker_recovers_after_dead_thread_and_cancels_pending() {
+        let payload = b"recovered payload\nline two\n";
+        let digest = ai_personas::store::sha256_bytes(payload);
+        let dir = create_test_workspace(&[(&digest, "text/plain", payload)]);
+        let mut worker = DeliveryReaderWorker::new(dir.path().to_path_buf());
+
+        // 1. `cancel_pending` bumps generation and arms active cancel flag cleanly.
+        let before_gen = worker.interactive_gen_for_test();
+        let cancel_flag = worker.arm_active_cancel_for_test();
+        worker.cancel_pending();
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert_eq!(worker.interactive_gen_for_test(), before_gen.wrapping_add(1));
+
+        // 2. Dead worker thread is detected and automatically restarted on `request_interactive`.
+        worker.inject_finished_thread_for_test();
+        let req = make_request(
+            dir.path(),
+            "asset:recover@1",
+            "recover.txt",
+            "text/plain",
+            Some(&digest),
+            Some(payload.len() as u64),
+        );
+        assert!(
+            worker.request_interactive(req),
+            "request_interactive must restart finished worker thread cleanly"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received: Option<PreparedAttachment> = None;
+        while Instant::now() < deadline && received.is_none() {
+            let _ = worker.drain_into(|item| {
+                received = Some(item);
+            });
+            if received.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let item = received.expect("restarted worker should deliver prepared attachment");
+        assert!(item.verified);
+        assert_eq!(item.raw_text.as_deref(), Some("recovered payload\nline two\n"));
+        assert_eq!(item.raw_text_lines.len(), 2);
+        worker.shutdown();
     }
 }

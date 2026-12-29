@@ -3,6 +3,7 @@
 use super::{failure, Result};
 
 pub(super) const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 8192;
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 use crate::provider::{
     self, AccessMode, CredentialReference, CredentialSource, Failure, Secret, SecretReference,
 };
@@ -98,6 +99,13 @@ pub fn save_private_key_outside(
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(failure("Enter a nonempty API key without spaces"));
     }
+    if key.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(failure(format!(
+            "API key exceeds maximum allowed size ({} > {} bytes)",
+            key.len(),
+            MAX_KEY_FILE_BYTES
+        )));
+    }
     let file_name = path
         .file_name()
         .filter(|name| !name.is_empty())
@@ -185,8 +193,22 @@ impl FileSource {
         if !meta.is_file() {
             return Err(failure("Choose a regular private key file"));
         }
-        let mut raw = String::new();
-        file.take(64 * 1024).read_to_string(&mut raw)?;
+        if meta.len() > MAX_KEY_FILE_BYTES {
+            return Err(failure(format!(
+                "Private {label} key file exceeds maximum allowed size ({} > {} bytes)",
+                meta.len(),
+                MAX_KEY_FILE_BYTES
+            )));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+            return Err(failure(format!(
+                "Private {label} key file exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)"
+            )));
+        }
+        let raw =
+            String::from_utf8(bytes).map_err(|_| failure(format!("Invalid {label} key file")))?;
         let value = raw.trim();
         let key = if value.starts_with('{') {
             let data: serde_json::Value =
@@ -231,10 +253,7 @@ impl CredentialSource for FileSource {
                 account_env,
             } if key_env.env == key_name
                 && account_env.env == binding_name
-                && evidence_account.env == binding_name =>
-            {
-                ()
-            }
+                && evidence_account.env == binding_name => {}
             _ => return Err(Failure::Configuration),
         }
         let key = self.key().map_err(|_| Failure::CredentialMissing)?;
@@ -358,4 +377,52 @@ pub(crate) fn uses_key_file_binding(settings: &provider::DirectSettings) -> bool
         &settings.credentials,
         CredentialReference::ApiKey { key_env, .. } if key_env.env == key_name
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_keys_and_key_files_exceeding_64_kib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let oversized_key = "k".repeat((MAX_KEY_FILE_BYTES as usize) + 1);
+        let save_path = dir.path().join("too-big-save.key");
+        let save_err = save_private_key(&save_path, &oversized_key)
+            .expect_err("save_private_key must reject keys > 64 KiB");
+        assert!(
+            save_err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected save error: {save_err}"
+        );
+        assert!(!save_path.exists());
+
+        let read_path = dir.path().join("too-big-read.key");
+        std::fs::write(&read_path, &oversized_key).expect("write oversized key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&read_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let read_err = read_key_for_mode(AccessMode::PlatformApiKey, &read_path)
+            .expect_err("read_key_for_mode must reject key files > 64 KiB instead of truncating");
+        assert!(
+            read_err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected read error: {read_err}"
+        );
+
+        // Exact 64 KiB key succeeds cleanly.
+        let exact_key = "a".repeat(MAX_KEY_FILE_BYTES as usize);
+        let exact_path = dir.path().join("exact-64k.key");
+        std::fs::write(&exact_path, &exact_key).expect("write exact 64 KiB key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exact_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let loaded = read_key_for_mode(AccessMode::PlatformApiKey, &exact_path)
+            .expect("exact 64 KiB key should load");
+        assert_eq!(loaded.len(), MAX_KEY_FILE_BYTES as usize);
+    }
 }

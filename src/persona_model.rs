@@ -555,7 +555,17 @@ where
         {
             let mut features = BTreeMap::new();
             while let Some((axis, feature)) = map.next_entry::<String, FeatureValue>()? {
-                features.insert(axis, feature);
+                match features.entry(axis) {
+                    std::collections::btree_map::Entry::Occupied(occ) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate appraisal feature axis: {}",
+                            occ.key()
+                        )));
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(feature);
+                    }
+                }
             }
             Ok(features)
         }
@@ -569,20 +579,21 @@ where
         {
             let mut features = BTreeMap::new();
             while let Some(entry) = seq.next_element::<AppraisalFeatureEntry>()? {
-                if features.contains_key(&entry.axis) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate appraisal feature axis: {}",
-                        entry.axis
-                    )));
+                match features.entry(entry.axis) {
+                    std::collections::btree_map::Entry::Occupied(occ) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate appraisal feature axis: {}",
+                            occ.key()
+                        )));
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(FeatureValue {
+                            value: entry.value,
+                            evidence: entry.evidence,
+                            interpretation: entry.interpretation,
+                        });
+                    }
                 }
-                features.insert(
-                    entry.axis,
-                    FeatureValue {
-                        value: entry.value,
-                        evidence: entry.evidence,
-                        interpretation: entry.interpretation,
-                    },
-                );
             }
             Ok(features)
         }
@@ -947,5 +958,46 @@ mod tests {
         assert!(base
             .patch(&contract, &make_patch(format!("object:object:{current}")))
             .is_err());
+    }
+
+    #[test]
+    fn appraisal_deserialization_rejects_duplicate_map_and_seq_axes() {
+        let dup_map = r#"{
+            "features": {
+                "uncertainty": { "value": 0.2, "evidence": [], "interpretation": "first" },
+                "uncertainty": { "value": 0.6, "evidence": [], "interpretation": "second" }
+            }
+        }"#;
+        let err = serde_json::from_str::<Appraisal>(dup_map)
+            .expect_err("duplicate map keys must be rejected");
+        assert!(
+            err.to_string().contains("duplicate appraisal feature axis"),
+            "unexpected error: {err}"
+        );
+
+        let dup_seq = r#"{
+            "features": [
+                { "axis": "uncertainty", "value": 0.2, "evidence": [], "interpretation": "first" },
+                { "axis": "uncertainty", "value": 0.6, "evidence": [], "interpretation": "second" }
+            ]
+        }"#;
+        let err_seq = serde_json::from_str::<Appraisal>(dup_seq)
+            .expect_err("duplicate seq axes must be rejected");
+        assert!(
+            err_seq
+                .to_string()
+                .contains("duplicate appraisal feature axis"),
+            "unexpected error: {err_seq}"
+        );
+
+        let valid_map = r#"{
+            "features": {
+                "uncertainty": { "value": 0.2, "evidence": [], "interpretation": "clear" },
+                "novelty": { "value": 0.5, "evidence": [], "interpretation": "new" }
+            }
+        }"#;
+        let parsed: Appraisal =
+            serde_json::from_str(valid_map).expect("unique map keys should parse");
+        assert_eq!(parsed.features.len(), 2);
     }
 }

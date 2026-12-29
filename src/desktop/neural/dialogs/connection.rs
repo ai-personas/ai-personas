@@ -278,13 +278,18 @@ fn reconcile_colab_cfg_with_live(
     (effective, effective_model)
 }
 
+type WorkspaceColabCfgCacheMap = std::collections::HashMap<
+    std::path::PathBuf,
+    (u64, Option<ai_personas::colab_cli::WorkspaceColabConfig>),
+>;
+
+type KeySaveReceiver = (
+    &'static str,
+    std::sync::mpsc::Receiver<(Result<std::path::PathBuf, String>, KeySaveTarget)>,
+);
+
 static WORKSPACE_COLAB_CFG_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            std::path::PathBuf,
-            (u64, Option<ai_personas::colab_cli::WorkspaceColabConfig>),
-        >,
-    >,
+    std::sync::Mutex<WorkspaceColabCfgCacheMap>,
 > = std::sync::OnceLock::new();
 
 fn store_cached_workspace_colab_cfg(
@@ -316,16 +321,19 @@ fn read_workspace_colab_cfg_cached(
     snapshot_generation: u64,
     status: &Value,
 ) -> Option<ai_personas::colab_cli::WorkspaceColabConfig> {
-    let status_cfg = &status["config"]["colab_cli"];
-    if status_cfg.is_object() {
-        if let Ok(cfg) =
-            serde_json::from_value::<ai_personas::colab_cli::WorkspaceColabConfig>(
-                status_cfg.clone(),
-            )
-        {
-            store_cached_workspace_colab_cfg(canonical_root, snapshot_generation, Some(cfg.clone()));
-            return Some(cfg);
-        }
+    if let Some(config_val) = status.get("config") {
+        let status_cfg = &config_val["colab_cli"];
+        let parsed = status_cfg
+            .is_object()
+            .then(|| {
+                serde_json::from_value::<ai_personas::colab_cli::WorkspaceColabConfig>(
+                    status_cfg.clone(),
+                )
+                .ok()
+            })
+            .flatten();
+        store_cached_workspace_colab_cfg(canonical_root, snapshot_generation, parsed.clone());
+        return parsed;
     }
     if snapshot_generation > 0 && !status.is_null() {
         let cache = WORKSPACE_COLAB_CFG_CACHE
@@ -1002,7 +1010,7 @@ fn load_studio_box_labels(state_root: std::path::PathBuf) -> Result<CachedBoxLab
             .canonicalize()
             .unwrap_or_else(|_| state_root.clone());
         if resolved.join("neural.sqlite").is_file() {
-            match ai_personas::neural::store::open_inspection(&resolved) {
+            match data::open(&resolved) {
                 Ok(db) => ai_personas::neural::manifest::build(Some(&db), Some(resolved.as_path()))
                     .map_err(|e| e.to_string())?,
                 Err(err) => {
@@ -1110,10 +1118,7 @@ pub(in crate::desktop::neural) struct Form {
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
     )>,
     picked_backup: Option<std::path::PathBuf>,
-    key_save_rx: Option<(
-        &'static str,
-        std::sync::mpsc::Receiver<(Result<std::path::PathBuf, String>, KeySaveTarget)>,
-    )>,
+    key_save_rx: Option<KeySaveReceiver>,
     persona_count_pill: (usize, String),
     edit_persona_id: String,
     edit_model: String,
@@ -5334,14 +5339,15 @@ impl Form {
                                 modal_pill(ui, &model, TEAL);
                             }
                             if !effort.is_empty()
-                                && !(matches!(
-                                    parse_access_mode(&settings["mode"]),
-                                    Some(
-                                        AccessMode::LocalLlm
-                                            | AccessMode::ColabCli
-                                            | AccessMode::Acp
-                                    )
-                                ) && effort == "default")
+                                && (effort != "default"
+                                    || !matches!(
+                                        parse_access_mode(&settings["mode"]),
+                                        Some(
+                                            AccessMode::LocalLlm
+                                                | AccessMode::ColabCli
+                                                | AccessMode::Acp
+                                        )
+                                    ))
                             {
                                 modal_pill(ui, effort, palette.amber);
                             }

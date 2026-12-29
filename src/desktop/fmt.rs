@@ -111,7 +111,7 @@ pub fn format_elapsed_ms(ms: u64) -> String {
     } else if ms < 1_000 {
         format!("{ms}ms")
     } else if ms < 60_000 {
-        if ms % 1_000 == 0 {
+        if ms.is_multiple_of(1_000) {
             format!("{}s", ms / 1_000)
         } else {
             format!("{:.1}s", ms as f64 / 1_000.0)

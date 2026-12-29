@@ -237,12 +237,12 @@ impl Folders {
                         });
                         for (j, &alloc_w) in mid_alloc.iter().enumerate() {
                             let idx = j + 1;
-                            let (seg_label, seg_target) = &segments[idx];
+                            let &(seg_label, ref seg_target) = &segments[idx];
                             ancestors.push(AncestorCrumb {
-                                label: *seg_label,
+                                label: seg_label,
                                 target: seg_target.clone(),
                                 tooltip: format!("Open {seg_target}/"),
-                                aria_label: (*seg_label).to_owned(),
+                                aria_label: seg_label.to_owned(),
                                 nat_galley: Arc::clone(&nat_galleys[idx]),
                                 max_w: alloc_w,
                                 pad_x: PAD_X,
@@ -307,7 +307,7 @@ impl Folders {
                 paint_ancestor_crumb(ui, p, crumb, &mut go);
                 paint_chevron(ui, p, SEP_W);
             }
-            paint_leaf_crumb(ui, p, *leaf_label, &self.directory, leaf_nat_galley);
+            paint_leaf_crumb(ui, p, leaf_label, &self.directory, leaf_nat_galley);
         });
 
         drop(segments);

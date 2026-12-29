@@ -213,7 +213,7 @@ impl MarkdownDocView {
                 }
                 .max(180.0_f32);
                 ui.set_min_width(avail_w);
-                let plate_w = avail_w.min(860.0_f32).max(180.0_f32);
+                let plate_w = avail_w.clamp(180.0_f32, 860.0_f32);
                 let pad_x = ((avail_w - plate_w) * 0.5_f32).max(0.0_f32);
                 let (pad_h, base_top, pad_bottom) = if avail_w < 560.0_f32 {
                     (14_i8, 14_i8, 14_i8)

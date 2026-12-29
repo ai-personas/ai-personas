@@ -48,26 +48,36 @@ impl BBox {
     }
 
     pub fn width(&self) -> f64 {
-        if self.valid {
-            (self.max[0] - self.min[0]).max(0.0)
+        if !self.valid {
+            return 0.0;
+        }
+        let w = self.max[0] - self.min[0];
+        if w.is_finite() {
+            w.max(0.0)
         } else {
-            0.0
+            f64::MAX
         }
     }
 
     pub fn height(&self) -> f64 {
-        if self.valid {
-            (self.max[1] - self.min[1]).max(0.0)
+        if !self.valid {
+            return 0.0;
+        }
+        let h = self.max[1] - self.min[1];
+        if h.is_finite() {
+            h.max(0.0)
         } else {
-            0.0
+            f64::MAX
         }
     }
 
     pub fn center(&self) -> [f64; 2] {
         if self.valid {
+            let cx = self.min[0] * 0.5 + self.max[0] * 0.5;
+            let cy = self.min[1] * 0.5 + self.max[1] * 0.5;
             [
-                (self.min[0] + self.max[0]) * 0.5,
-                (self.min[1] + self.max[1]) * 0.5,
+                if cx.is_finite() { cx } else { 0.0 },
+                if cy.is_finite() { cy } else { 0.0 },
             ]
         } else {
             [0.0, 0.0]
@@ -78,9 +88,16 @@ impl BBox {
         if !self.valid || !margin.is_finite() {
             return *self;
         }
+        let min0 = self.min[0] - margin;
+        let min1 = self.min[1] - margin;
+        let max0 = self.max[0] + margin;
+        let max1 = self.max[1] + margin;
+        if !min0.is_finite() || !min1.is_finite() || !max0.is_finite() || !max1.is_finite() {
+            return *self;
+        }
         BBox {
-            min: [self.min[0] - margin, self.min[1] - margin],
-            max: [self.max[0] + margin, self.max[1] + margin],
+            min: [min0, min1],
+            max: [max0, max1],
             valid: true,
         }
     }
@@ -261,7 +278,11 @@ pub fn triangulate_polygon(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
         }
         indices.push(idx);
     }
-    while indices.len() >= 2 && same_pt(pts[indices[0]], pts[*indices.last().unwrap()]) {
+    while indices.len() >= 2
+        && indices
+            .last()
+            .is_some_and(|&last| same_pt(pts[indices[0]], pts[last]))
+    {
         indices.pop();
     }
 
@@ -324,9 +345,7 @@ pub fn triangulate_polygon(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
             indices.remove(cursor);
             no_progress = 0;
             relaxed = false;
-            if cursor > 0 {
-                cursor -= 1;
-            }
+            cursor = cursor.saturating_sub(1);
             continue;
         }
         if op_budget == 0 {
@@ -588,4 +607,29 @@ pub fn extract_stroke_width(node: &Sexpr<'_>, default_w: f64) -> f64 {
         .or_else(|| node.child_f64("width"))
         .filter(|&w| w > 0.0)
         .unwrap_or(default_w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bbox_extreme_coords_never_produce_inf_or_nan() {
+        let mut bb = BBox::empty();
+        bb.include([-1e308, -1e308]);
+        bb.include([1e308, 1e308]);
+        assert!(bb.valid);
+        assert!(bb.width().is_finite());
+        assert!(bb.height().is_finite());
+        let c = bb.center();
+        assert!(c[0].is_finite() && c[1].is_finite());
+        let expanded = bb.expand(1e308);
+        assert!(expanded.min[0].is_finite() && expanded.max[0].is_finite());
+
+        let mut high = BBox::empty();
+        high.include([1e308, 1e308]);
+        high.include([1.5e308, 1.5e308]);
+        let hc = high.center();
+        assert!(hc[0].is_finite() && hc[1].is_finite());
+    }
 }

@@ -30,7 +30,7 @@ struct LifeBaseKey {
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
     cursor: i64,
-    decisions_len: usize,
+    decisions_generation: u64,
     last_decision_order: Option<i64>,
     meta_sig: u64,
 }
@@ -423,7 +423,7 @@ impl App {
         let first_event_seq = self.events.first().and_then(|e| e["event"].as_i64());
         let last_event_seq = self.events.last().and_then(|e| e["event"].as_i64());
         let cursor = self.cursor;
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let last_decision_order = self
             .character_decisions
             .last()
@@ -437,7 +437,7 @@ impl App {
                 && c.base_key.first_event_seq == first_event_seq
                 && c.base_key.last_event_seq == last_event_seq
                 && c.base_key.cursor == cursor
-                && c.base_key.decisions_len == decisions_len
+                && c.base_key.decisions_generation == decisions_generation
                 && c.base_key.last_decision_order == last_decision_order
         });
 
@@ -452,7 +452,7 @@ impl App {
                 first_event_seq,
                 last_event_seq,
                 cursor,
-                decisions_len,
+                decisions_generation,
                 last_decision_order,
                 meta_sig: self.life_meta_sig(),
             };
@@ -1380,7 +1380,7 @@ fn humanize_life_text(raw: &str) -> String {
             .unwrap_or(rest.len());
         let tok = &rest[..tok_end];
         rest = &rest[tok_end..];
-        let trimmed_lead = tok.trim_start_matches(|c: char| matches!(c, '(' | '[' | '"' | '\'' | '`'));
+        let trimmed_lead = tok.trim_start_matches(['(', '[', '"', '\'', '`']);
         let lead = &tok[..tok.len() - trimmed_lead.len()];
         let core = trimmed_lead.trim_end_matches(|c: char| {
             matches!(c, ')' | ']' | ',' | '.' | ';' | ':' | '"' | '\'' | '`')

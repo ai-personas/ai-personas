@@ -16,7 +16,7 @@ use super::{
     },
     elide_filename_middle_chars, format_bytes, format_duration_ms, paint_filter_chip,
     paint_persona_filter_chips,
-    prose::fit_docked_prose_job,
+    prose::fit_docked_prose_galley,
     resolve_work_status_chip, sanitize_single_line_preview, scoped_flow_count, short_target_leaf,
     strip_workspace_prefixes, theater_pill_btn, CachedTermRow, CommandStreamTab, DockOutput,
     DockSize, FlowCountsCache, FlowKindFilter, FlowRelaysCache, StreamMonitorState, TermRowsCache,
@@ -130,7 +130,7 @@ pub(super) fn command_output_preview_line(
 ) -> (String, Color32) {
     let stderr = cmd.stderr_preview.trim();
     let stdout = cmd.stdout_preview.trim();
-    if (cmd.problem || !stderr.is_empty()) && !stderr.is_empty() {
+    if !stderr.is_empty() {
         let stripped = strip_workspace_prefixes(stderr, root);
         (
             meaningful_output_preview(&stripped, 120),
@@ -448,12 +448,12 @@ pub(super) fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String,
             };
             let tone = if relay.problem {
                 p.coral
-            } else if to_user && lower != "feedback" {
-                p.accent
-            } else if matches!(
-                lower.as_str(),
-                "reply" | "human" | "requester" | "req reply" | "human prog"
-            ) {
+            } else if (to_user && lower != "feedback")
+                || matches!(
+                    lower.as_str(),
+                    "reply" | "human" | "requester" | "req reply" | "human prog"
+                )
+            {
                 p.accent
             } else if lower == "feedback" {
                 p.amber
@@ -1571,7 +1571,18 @@ fn paint_docked_flow_relay_card(
                 );
 
             // Payload Well (flex, recessed, clipped strictly to exact height)
-            paint_flow_payload_well(ui, view, relay, inner_w, well_h, false, p, dark);
+            paint_flow_payload_well(
+                ui,
+                view,
+                relay,
+                PayloadWellSpec {
+                    width: inner_w,
+                    height: well_h,
+                    expanded_card: false,
+                },
+                p,
+                dark,
+            );
 
             // Footer (17px): bytes / elapsed / file | Inspect ↗
             if show_footer {
@@ -1797,18 +1808,28 @@ fn flow_card_footer_meta(view: &View, relay: &FlowRelay) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PayloadWellSpec {
+    width: f32,
+    height: f32,
+    expanded_card: bool,
+}
+
 /// Paint the recessed, strictly height-bounded payload well inside either a Docked
 /// Relay Card or an Expanded Tri-Stage Signal-Flow Card.
 fn paint_flow_payload_well(
     ui: &mut Ui,
     view: &View,
     relay: &FlowRelay,
-    well_w: f32,
-    well_h: f32,
-    expanded_card: bool,
+    spec: PayloadWellSpec,
     p: theme::Palette,
     dark: bool,
 ) {
+    let PayloadWellSpec {
+        width: well_w,
+        height: well_h,
+        expanded_card,
+    } = spec;
     let well_fill = p.field;
     let (rect, _) = ui.allocate_exact_size(vec2(well_w, well_h), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -1905,8 +1926,7 @@ fn paint_flow_payload_well(
             };
 
             // 2–3 lines of real stderr (coral) or stdout (muted)
-            let use_stderr =
-                (cmd.problem || !cmd.stderr_preview.trim().is_empty()) && !cmd.stderr_preview.trim().is_empty();
+            let use_stderr = !cmd.stderr_preview.trim().is_empty();
             let raw_stream = if use_stderr {
                 cmd.stderr_preview.trim()
             } else {
@@ -2157,7 +2177,7 @@ fn paint_flow_payload_well(
                 .max(12.0_f32);
             let fit_h = (avail_sub_h - descender_pad).max(sub_line_h);
             let max_rows = ((fit_h / sub_line_h).floor() as usize).max(1);
-            let (sub_job, _) = fit_docked_prose_job(
+            let sg = fit_docked_prose_galley(
                 ui,
                 sub_clean.as_ref(),
                 10.2_f32,
@@ -2169,7 +2189,6 @@ fn paint_flow_payload_well(
                 p,
                 dark,
             );
-            let sg = ui.painter().layout_job((*sub_job).clone());
             let sub_clip = Rect::from_min_max(
                 pos2(pad_l, y),
                 pos2(
@@ -2212,7 +2231,7 @@ fn paint_flow_payload_well(
             .max(13.0_f32);
         let fit_h = (body_clip.height() - descender_pad).max(body_line_h);
         let max_rows = ((fit_h / body_line_h).floor() as usize).max(1);
-        let (body_job, _) = fit_docked_prose_job(
+        let bg = fit_docked_prose_galley(
             ui,
             body_clean.as_ref(),
             font_size,
@@ -2224,7 +2243,6 @@ fn paint_flow_payload_well(
             p,
             dark,
         );
-        let bg = ui.painter().layout_job((*body_job).clone());
         let max_clip_y = if has_files {
             body_clip.max.y
         } else {
@@ -2873,7 +2891,18 @@ fn paint_expanded_tri_stage_card(
             }
 
             // Stage 2: Center Recessed Payload Capsule
-            paint_flow_payload_well(ui, view, relay, inner_w, stage2_h, true, p, dark);
+            paint_flow_payload_well(
+                ui,
+                view,
+                relay,
+                PayloadWellSpec {
+                    width: inner_w,
+                    height: stage2_h,
+                    expanded_card: true,
+                },
+                p,
+                dark,
+            );
 
             // Stage 3 (17px): Footer metadata + active indicator
             egui::Sides::new()
@@ -4932,9 +4961,9 @@ fn resolve_artifact_ref_for_path(item: &str, view: &View) -> Option<String> {
 }
 
 enum FileChipAction {
-    OpenResource(String),
-    OpenDelta { rev_id: u64, persona_id: String },
-    OpenFileViewer,
+    Resource(String),
+    Delta { rev_id: u64, persona_id: String },
+    FileViewer,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4960,19 +4989,19 @@ fn paint_clickable_file_or_ref_chip(
         .flatten();
 
     let chip_action = if openable {
-        FileChipAction::OpenResource(item.to_owned())
+        FileChipAction::Resource(item.to_owned())
     } else if let Some(rev) = matched_rev {
-        FileChipAction::OpenDelta {
+        FileChipAction::Delta {
             rev_id: rev.id,
             persona_id: rev.persona_id.clone(),
         }
     } else if let Some(reference) = matched_asset_ref {
-        FileChipAction::OpenResource(reference)
+        FileChipAction::Resource(reference)
     } else {
-        FileChipAction::OpenFileViewer
+        FileChipAction::FileViewer
     };
 
-    let has_direct_target = !matches!(chip_action, FileChipAction::OpenFileViewer);
+    let has_direct_target = !matches!(chip_action, FileChipAction::FileViewer);
     let label = if openable {
         format!("{} ↗", clip(item, 32))
     } else {
@@ -4993,25 +5022,25 @@ fn paint_clickable_file_or_ref_chip(
     });
     let resp = resp.on_hover_ui(|ui| {
         let primary_hint = match &chip_action {
-            FileChipAction::OpenResource(_) => "Click to open resource",
-            FileChipAction::OpenDelta { .. } => "Click to open visual diff on Stage",
-            FileChipAction::OpenFileViewer => "Click to open File Viewer",
+            FileChipAction::Resource(_) => "Click to open resource",
+            FileChipAction::Delta { .. } => "Click to open visual diff on Stage",
+            FileChipAction::FileViewer => "Click to open File Viewer",
         };
         ui.label(format!("{item}\n{primary_hint} · Right-click to copy path"));
     });
     if resp.clicked() {
         match chip_action {
-            FileChipAction::OpenResource(reference) => {
+            FileChipAction::Resource(reference) => {
                 actions.push(Action::OpenResource(reference));
             }
-            FileChipAction::OpenDelta { rev_id, persona_id } => {
+            FileChipAction::Delta { rev_id, persona_id } => {
                 if !persona_id.is_empty() && view.model.persona(&persona_id).is_some() {
                     *focus = Focus::Persona(persona_id);
                 }
                 output.select_revision = Some(rev_id);
                 output.open_delta_on_stage = Some(rev_id);
             }
-            FileChipAction::OpenFileViewer => {
+            FileChipAction::FileViewer => {
                 actions.push(Action::FileViewer);
             }
         }

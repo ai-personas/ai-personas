@@ -2085,79 +2085,6 @@ pub(super) fn paint_model_chip_raw(ui: &mut Ui, raw_model: &str, tone: Color32) 
     resp
 }
 
-#[allow(dead_code)]
-pub(super) fn paint_model_chip(
-    ui: &mut Ui,
-    raw_model: &str,
-    route: Option<&str>,
-    tone: Color32,
-) -> egui::Response {
-    let resp = paint_model_chip_raw(ui, raw_model, tone);
-    let tip = match route.and_then(non_empty) {
-        Some(r) => format!("{r} · {}", raw_model.trim()),
-        None => raw_model.trim().to_owned(),
-    };
-    resp.on_hover_text(tip)
-}
-
-#[allow(dead_code)]
-pub(super) fn paint_workcell_badge_chip(
-    ui: &mut Ui,
-    wc: &WorkcellSummary,
-    owner_label: Option<&str>,
-    p: theme::Palette,
-) -> egui::Response {
-    let dark = palette_is_dark(p);
-    let tone = if wc.did_failover() {
-        p.amber
-    } else if wc.is_active {
-        TEAL
-    } else {
-        p.muted
-    };
-    let fill = dual_wash(p, dark, tone);
-    let border = dual_border(p, dark, tone);
-    let ink = p.ink_on(tone, fill);
-    let badge_text = wc.badge_label();
-    let rich = design::semibold(&badge_text, theme::CAPTION_TEXT).color(ink);
-    let pad_l = if wc.is_active { 12.5_f32 } else { 5.5_f32 };
-    let pad_r = 5.5_f32;
-    let max_w = (pill_budget_width(ui) - pad_l - pad_r).max(28.0_f32);
-    let galley = egui::WidgetText::from(rich).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_w,
-        egui::FontSelection::Default,
-    );
-    let size = vec2(
-        (galley.size().x + pad_l + pad_r).ceil(),
-        (galley.size().y + 3.0_f32).ceil(),
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        theme::RADIUS_XS,
-        fill,
-        Stroke::new(0.75_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    if wc.is_active {
-        let dot_c = pos2(rect.left() + 6.5_f32, rect.center().y);
-        painter.circle_filled(dot_c, 3.2_f32, ink.gamma_multiply(0.24_f32));
-        painter.circle_filled(dot_c, 2.0_f32, ink);
-    }
-    painter.galley(
-        pos2(
-            rect.left() + pad_l,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
-    resp.on_hover_text(workcell_hover_tooltip(wc, owner_label))
-}
-
 fn secondary_link(ui: &mut Ui, label: &str) -> egui::Response {
     let p = theme::palette(ui);
     let btn = egui::Button::new(RichText::new(label).size(11.5_f32).color(p.muted))
@@ -3580,7 +3507,7 @@ fn request(
     // editor never jumps or scrolls off-screen when request details change height.
     let avail_before_composer = ui.available_rect_before_wrap();
     let composer_panel =
-        egui::TopBottomPanel::bottom(egui::Id::new(("drawer-request-composer", reference)))
+        egui::TopBottomPanel::bottom("drawer-request-composer")
             .resizable(false)
             .default_height(148.0_f32)
             .show_separator_line(false)
@@ -3605,21 +3532,20 @@ fn request(
                     // silently guess Complete vs Contribute.
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-                        if !is_claimed {
-                            if compact_action_button(ui, "Take request", TEAL, !view.busy)
+                        if !is_claimed
+                            && compact_action_button(ui, "Take request", TEAL, !view.busy)
                                 .on_hover_text(
                                     "Claim responsibility for this outside step so teammates know you hold it",
                                 )
                                 .clicked()
-                            {
-                                let note = state.request_reply.trim().to_owned();
-                                actions.push(Action::RespondRequest {
-                                    request: reference.to_owned(),
-                                    response: ai_personas::neural::human_requests::Response::Take,
-                                    note,
-                                });
-                                state.request_reply.clear();
-                            }
+                        {
+                            let note = state.request_reply.trim().to_owned();
+                            actions.push(Action::RespondRequest {
+                                request: reference.to_owned(),
+                                response: ai_personas::neural::human_requests::Response::Take,
+                                note,
+                            });
+                            state.request_reply.clear();
                         }
                         for disp in RequestDisposition::ALL {
                             let active = state.request_disposition == disp;
@@ -3872,4 +3798,32 @@ fn request(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_diagnostic_text_strips_ansi_and_traceback_noise() {
+        let raw = "\x1b[31mConnection timed out\x1b[0m\nTraceback (most recent call last):\n  File \"proxy.py\", line 42";
+        let (clean, had_noise) = sanitize_diagnostic_text(raw);
+        assert!(had_noise);
+        assert_eq!(clean, "Connection timed out");
+
+        let (plain, plain_noise) = sanitize_diagnostic_text("Ready for review");
+        assert!(!plain_noise);
+        assert_eq!(plain, "Ready for review");
+    }
+
+    #[test]
+    fn utf8_tail_ellipsis_preserves_multibyte_boundaries() {
+        let short = "Brief — okay";
+        assert_eq!(utf8_tail_ellipsis(short, 40, 20), short);
+
+        let long = "Solis reviewed the schematic — vérifié avec précision and approved final sign-off";
+        let clipped = utf8_tail_ellipsis(long, 24, 18);
+        assert!(clipped.starts_with('…'));
+        assert!(clipped.ends_with("sign-off"));
+    }
 }

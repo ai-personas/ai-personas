@@ -57,6 +57,21 @@ struct Options {
     #[arg(value_name = "FILES")]
     paths: Vec<PathBuf>,
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn has_accessible_dri_device() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_str().is_some_and(|s| s.starts_with("renderD"))
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .open(entry.path())
+                .is_ok()
+    })
+}
+
 fn likely_software_gl() -> bool {
     if std::env::var("LIBGL_ALWAYS_SOFTWARE")
         .ok()
@@ -68,21 +83,8 @@ fn likely_software_gl() -> bool {
         return true;
     }
     #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = std::fs::read_dir("/dev/dri") else {
-            return true;
-        };
-        let has_render_node = entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            name.to_str().is_some_and(|s| s.starts_with("renderD"))
-                && std::fs::OpenOptions::new()
-                    .read(true)
-                    .open(entry.path())
-                    .is_ok()
-        });
-        if !has_render_node {
-            return true;
-        }
+    if !has_accessible_dri_device() {
+        return true;
     }
     false
 }

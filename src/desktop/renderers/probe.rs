@@ -527,7 +527,7 @@ pub(crate) fn is_bmp_magic(bytes: &[u8]) -> bool {
         let file_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
         let reserved_zero = &bytes[6..10] == b"\0\0\0\0";
         let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-        reserved_zero && file_size >= 14 && pixel_offset >= 14 && pixel_offset <= 64 * 1024 * 1024
+        reserved_zero && file_size >= 14 && (14..=64 * 1024 * 1024).contains(&pixel_offset)
     } else if bytes.len() >= 6 {
         bytes[2..6].contains(&0)
     } else {
@@ -1251,10 +1251,7 @@ fn looks_like_spice_component_line(line: &str) -> bool {
             val.starts_with(|c: char| c.is_ascii_digit() || c == '{' || c == '.')
                 || val.contains('=')
         }
-        b'K' => {
-            rest[0].starts_with(|c: char| c == 'L' || c == 'l')
-                && rest[1].starts_with(|c: char| c == 'L' || c == 'l')
-        }
+        b'K' => rest[0].starts_with(['L', 'l']) && rest[1].starts_with(['L', 'l']),
         _ => true,
     }
 }

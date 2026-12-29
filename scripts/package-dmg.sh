@@ -18,6 +18,26 @@ vol_name=${3:-"Persona Studio"}
     printf 'Missing personas-desktop executable inside %s/Personas.app\n' "$bundle_dir" >&2
     exit 1
 }
+[ -f "$bundle_dir/Personas.app/Contents/MacOS/scripts/browser_acp_bridge.py" ] || {
+    printf 'Missing Browser ACP bridge script inside %s/Personas.app\n' "$bundle_dir" >&2
+    exit 1
+}
+[ -f "$bundle_dir/Personas.app/Contents/MacOS/extensions/gemini-acp-bridge/manifest.json" ] || {
+    printf 'Missing Chrome extension inside %s/Personas.app\n' "$bundle_dir" >&2
+    exit 1
+}
+[ ! -e "$bundle_dir/Personas.app/Contents/MacOS/extensions/gemini-acp-bridge/bridge.test.mjs" ] || {
+    printf 'Test file must not be shipped inside %s/Personas.app\n' "$bundle_dir" >&2
+    exit 1
+}
+[ -f "$bundle_dir/Personas.app/Contents/Resources/NOTICE" ] || {
+    printf 'Missing NOTICE inside %s/Personas.app/Contents/Resources\n' "$bundle_dir" >&2
+    exit 1
+}
+[ -d "$bundle_dir/Personas.app/Contents/Resources/licenses/fonts" ] || {
+    printf 'Missing font licenses inside %s/Personas.app/Contents/Resources\n' "$bundle_dir" >&2
+    exit 1
+}
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ai-personas-dmg.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -29,16 +49,17 @@ cp -RP "$bundle_dir/Personas.app" "$root/Personas.app"
 ln -s /Applications "$root/Applications"
 [ ! -f "$bundle_dir/README.md" ] || cp "$bundle_dir/README.md" "$root/README.md"
 [ ! -f "$bundle_dir/LICENSE" ] || cp "$bundle_dir/LICENSE" "$root/LICENSE"
+[ ! -f "$bundle_dir/NOTICE" ] || cp "$bundle_dir/NOTICE" "$root/NOTICE"
+[ ! -d "$bundle_dir/licenses" ] || cp -RP "$bundle_dir/licenses" "$root/licenses"
 
 mkdir -p "$(dirname "$output_dmg")"
-rm -f "$output_dmg"
-
 hdiutil create \
     -volname "$vol_name" \
     -srcfolder "$root" \
     -ov \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "$output_dmg" >/dev/null
+    "$stage/out.dmg" >/dev/null
+mv -f "$stage/out.dmg" "$output_dmg"
 
 printf 'macOS disk image: %s\n' "$output_dmg"

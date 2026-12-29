@@ -23,12 +23,11 @@ pub(super) use syntax::{code_view, language_label};
 
 const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_LARGE_MARKDOWN_ENTRIES: usize = 1;
-const MAX_LARGE_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LARGE_MARKDOWN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EXCERPT_CACHE_ENTRIES: usize = 128;
 const MAX_PARSED_MARKDOWN_ENTRIES: usize = 32;
 const MAX_PARSED_MARKDOWN_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FAST_PTR_ENTRIES: usize = 32;
-const FULL_FINGERPRINT_THRESHOLD: usize = 4096;
 
 type ParsedEvents = Arc<[(Event<'static>, std::ops::Range<usize>)]>;
 type ContentKey128 = (u64, u64, usize);
@@ -222,27 +221,32 @@ fn estimate_parsed_events_bytes(events: &ParsedEvents) -> usize {
     bytes
 }
 
-/// O(1) sampled content fingerprint used to validate steady-state `(ptr, len)`
-/// cache hits without hashing or `memcmp`-ing multi-hundred-KiB buffers every frame.
-/// Buffers up to `FULL_FINGERPRINT_THRESHOLD` are hashed in full.
+/// Fast full-buffer 64-bit content fingerprint used to validate steady-state
+/// `(ptr, len)` cache hits across every byte of the buffer so same-length edits
+/// anywhere in a document never serve stale `ParsedEvents`.
 fn quick_fingerprint(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
     let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    len.hash(&mut hasher);
-    if len <= FULL_FINGERPRINT_THRESHOLD {
-        bytes.hash(&mut hasher);
-        return hasher.finish();
+    let mut acc: u64 =
+        (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+            let w = u64::from_le_bytes(arr);
+            acc = acc.rotate_left(5) ^ w;
+            acc = acc.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
     }
-    bytes[..128].hash(&mut hasher);
-    bytes[len - 128..].hash(&mut hasher);
-    let step = (len - 256) / 8;
-    for i in 1..=8 {
-        let off = (128 + step.saturating_mul(i)).min(len - 160);
-        bytes[off..off + 32].hash(&mut hasher);
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        acc = acc.rotate_left(5) ^ u64::from_le_bytes(tail);
+        acc = acc.wrapping_mul(0x517C_C1B7_2722_0A95);
     }
-    hasher.finish()
+    acc ^= acc >> 33;
+    acc = acc.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    acc ^= acc >> 33;
+    acc
 }
 
 struct FastPtrEntry {
@@ -439,17 +443,55 @@ fn cached_markdown_events(text: &str) -> ParsedEvents {
 }
 
 fn compute_excerpt(text: &str, limit: usize) -> String {
-    let mut plain = String::new();
+    if limit == 0 {
+        return String::new();
+    }
+    let target_chars = limit.saturating_add(64);
+    let mut plain = String::with_capacity(target_chars.min(4096));
+    let mut char_count = 0_usize;
+    let mut prev_space = true;
     let mut in_metadata = false;
+
+    let push_norm = |src: &str,
+                     plain: &mut String,
+                     char_count: &mut usize,
+                     prev_space: &mut bool|
+     -> bool {
+        for ch in src.chars() {
+            if ch.is_whitespace() {
+                if !*prev_space {
+                    plain.push(' ');
+                    *char_count += 1;
+                    *prev_space = true;
+                    if *char_count >= target_chars {
+                        return true;
+                    }
+                }
+            } else {
+                plain.push(ch);
+                *char_count += 1;
+                *prev_space = false;
+                if *char_count >= target_chars {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     for event in Parser::new_ext(text, markdown_options()) {
         match event {
             Event::Start(Tag::MetadataBlock(_)) => in_metadata = true,
             Event::End(TagEnd::MetadataBlock(_)) => in_metadata = false,
             _ if in_metadata => {}
-            Event::Text(text)
-            | Event::Code(text)
-            | Event::InlineMath(text)
-            | Event::DisplayMath(text) => plain.push_str(&text),
+            Event::Text(chunk)
+            | Event::Code(chunk)
+            | Event::InlineMath(chunk)
+            | Event::DisplayMath(chunk)
+                if push_norm(&chunk, &mut plain, &mut char_count, &mut prev_space) =>
+            {
+                break;
+            }
             Event::SoftBreak
             | Event::HardBreak
             | Event::Rule
@@ -459,12 +501,18 @@ fn compute_excerpt(text: &str, limit: usize) -> String {
                 | TagEnd::Item
                 | TagEnd::TableCell
                 | TagEnd::CodeBlock,
-            ) => plain.push(' '),
+            ) if !prev_space => {
+                plain.push(' ');
+                char_count += 1;
+                prev_space = true;
+                if char_count >= target_chars {
+                    break;
+                }
+            }
             _ => {}
         }
     }
-    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_words(&plain, limit)
+    truncate_words(plain.trim_end(), limit)
 }
 
 /// A short reading preview, with Markdown formatting removed before truncation.
@@ -761,5 +809,26 @@ mod tests {
         );
         assert_eq!(cache.entries.len(), prev_len);
         assert_eq!(cache.total_bytes, prev_bytes);
+    }
+
+    #[test]
+    fn quick_fingerprint_detects_same_length_middle_edit() {
+        let mut a = "x".repeat(20_000);
+        let mut b = a.clone();
+        b.replace_range(7_777..7_778, "y");
+        assert_eq!(a.len(), b.len());
+        assert_ne!(quick_fingerprint(&a), quick_fingerprint(&b));
+        // Also ensure mutating in place at the exact same address changes fingerprint.
+        let fp_before = quick_fingerprint(&a);
+        a.replace_range(7_777..7_778, "z");
+        assert_ne!(fp_before, quick_fingerprint(&a));
+    }
+
+    #[test]
+    fn excerpt_breaks_early_and_matches_normalized_prefix() {
+        let doc = format!("# Intro\n\nFirst   paragraph.\n\n{}", "word ".repeat(200_000));
+        let ex = excerpt(&doc, 40);
+        assert!(ex.starts_with("Intro First paragraph."));
+        assert!(ex.chars().count() <= 41);
     }
 }

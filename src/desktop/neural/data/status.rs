@@ -3,7 +3,7 @@ use ai_personas::neural::{self, store};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -444,6 +444,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     let mut agreement_positions: Vec<store::Record> = Vec::new();
     let mut adoptions: Vec<store::Record> = Vec::new();
     let mut package_reviews: Vec<store::Record> = Vec::new();
+    let mut runtime_config: Value = Value::Null;
     let mut directory = PathBuf::new();
 
     {
@@ -470,6 +471,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
                     if let Some(dir) = body["working_directory"].as_str() {
                         directory = PathBuf::from(dir);
                     }
+                    runtime_config = body;
                 }
                 continue;
             }
@@ -632,6 +634,7 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
 
     let mut status = json!({
         "format": "neural-runtime-v3",
+        "config": runtime_config,
         "personas": personas,
         "work": work,
         "participation": participation,
@@ -660,41 +663,176 @@ pub(super) fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     Ok((status, directory))
 }
 
-fn harvest_status_records(
-    status: &Value,
-    head_records: &mut HashMap<(String, String, i64, String), store::Record>,
-) {
-    for key in [
-        "personas",
+fn hr_address(handle: &str) -> Option<(&str, i64)> {
+    let (id, rev) = handle.strip_prefix("human_request:")?.rsplit_once('@')?;
+    let n = rev.parse::<i64>().ok()?;
+    (!id.is_empty()
+        && !id.contains(['@', ':'])
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && n > 0
+        && n.to_string() == rev)
+        .then_some((id, n))
+}
+
+fn hr_same_terms(a: &Value, b: &Value) -> bool {
+    [
         "work",
-        "participation",
-        "human_task_roles",
-        "installations",
-        "development",
-        "acceptances",
-        "agreements",
-        "agreement_positions",
-        "adoptions",
-        "outcomes",
-        "deliveries",
-    ] {
-        for item in status[key].as_array().into_iter().flatten() {
-            if let Ok(record) = serde_json::from_value::<store::Record>(item.clone()) {
-                let k = (
-                    record.reference.kind.clone(),
-                    record.reference.id.clone(),
-                    record.reference.revision,
-                    record.reference.digest.clone(),
-                );
-                head_records.insert(k, record);
+        "requester",
+        "title",
+        "action",
+        "return_requested",
+        "decision",
+        "created",
+    ]
+    .iter()
+    .all(|key| a.get(*key) == b.get(*key))
+}
+
+fn hr_valid_status(body: &Value) -> bool {
+    let named = |key: &str| body[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    let valid_holder = match body["state"].as_str() {
+        Some("open" | "withdrawn") => body.get("claimed_by") == Some(&Value::Null),
+        Some("in_progress" | "completed" | "unable") => named("claimed_by"),
+        _ => false,
+    };
+    named("requester") && named("title") && valid_holder
+}
+
+fn hr_later_notice(db: &Connection, record: &store::Record) -> neural::Result<bool> {
+    let mut query = db.prepare_cached(
+        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.reference') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.actor=?2 AND e.target='user' AND e.invocation IS NOT NULL
+           AND e.kind IN ('human_request_packet','human_request_withdrawn')
+         UNION ALL
+         SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.human_request') END
+         FROM events e JOIN objects o USING(digest)
+         WHERE e.work=?1 AND e.target=?2 AND e.invocation IS NULL
+           AND e.kind IN ('human_request_progress','user_message')",
+    )?;
+    let mut rows = query.query(rusqlite::params![
+        record.body["work"].as_str(),
+        record.body["requester"].as_str()
+    ])?;
+    while let Some(row) = rows.next()? {
+        if row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(hr_address)
+            .is_some_and(|(id, revision)| {
+                id == record.reference.id && revision > record.reference.revision
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn hr_verified(db: &Connection, id: &str) -> neural::Result<store::Record> {
+    let head = store::required(db, "human_request", id)?;
+    let body = &head.body;
+    let first = store::exact(db, &format!("human_request:{id}@1"))?;
+    let (revision, digest, authority): (i64, String, bool) = db.query_row(
+        "SELECT v.revision,v.digest,i.work IS ?2 AND i.actor IS ?3 AND ?4 IS 'experience:'||i.id||'@1'
+         FROM versions v JOIN versions opening ON opening.kind=v.kind AND opening.id=v.id AND opening.revision=1
+         LEFT JOIN invocations i ON i.id=opening.invocation
+         WHERE v.kind='human_request' AND v.id=?1 ORDER BY v.revision DESC LIMIT 1",
+        rusqlite::params![
+            id,
+            body["work"].as_str(),
+            body["requester"].as_str(),
+            first.body["decision"].as_str()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if hr_address(&head.reference.handle()).is_none()
+        || revision != head.reference.revision
+        || digest != head.reference.digest
+        || !authority
+        || body["work"].as_str().is_none_or(str::is_empty)
+        || !hr_same_terms(&first.body, body)
+    {
+        return Err(neural::failure(
+            "Request register does not match its retained terms and edition",
+        ));
+    }
+    if !hr_valid_status(body)
+        || body["action"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(neural::failure(
+            "Request status, requester or holder is unavailable",
+        ));
+    }
+    if hr_later_notice(db, &head)? {
+        return Err(neural::failure(
+            "A later update was recorded for this request, but its current edition is unavailable",
+        ));
+    }
+    Ok(head)
+}
+
+fn load_human_requests_verified(db: &Connection) -> neural::Result<(Vec<store::Record>, Vec<Value>)> {
+    let mut ids = BTreeSet::new();
+    {
+        let mut issues = db.prepare_cached(
+            "SELECT digest FROM events WHERE target='user' AND kind='human_request'",
+        )?;
+        for digest in issues.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(notice) = store::object::<Value>(db, &digest?) {
+                if let Some((id, 1)) = notice["reference"].as_str().and_then(hr_address) {
+                    ids.insert(id.to_owned());
+                }
             }
         }
     }
+    {
+        let mut all = db.prepare_cached(
+            "SELECT id FROM heads WHERE kind='human_request'
+             UNION SELECT id FROM versions WHERE kind='human_request'",
+        )?;
+        for id in all.query_map([], |r| r.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+    }
+    let mut records = Vec::new();
+    let mut unavailable = Vec::new();
+    for id in ids {
+        match hr_verified(db, &id) {
+            Ok(record) => records.push(record),
+            Err(e) => unavailable.push(json!({"request_id": id, "unavailable": e.to_string()})),
+        }
+    }
+    Ok((records, unavailable))
+}
+
+fn has_human_request_user_message_between(
+    db: &Connection,
+    after_seq: i64,
+    up_to_seq: i64,
+) -> neural::Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM events e JOIN objects o USING(digest)
+             WHERE e.kind='user_message' AND e.seq>?1 AND e.seq<=?2
+               AND e.invocation IS NULL
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NOT NULL
+         )",
+    )?;
+    Ok(stmt.query_row(rusqlite::params![after_seq, up_to_seq], |r| {
+        r.get::<_, bool>(0)
+    })?)
 }
 
 /// Steady-state status loader that caches verified head records by `(kind, id, revision, digest)`
 /// and memoizes expensive `delivery_mandates`, `delivery_reviews`, `delivery_package_reviews`,
-/// and `human_requests` projections across rapid commits.
+/// and `human_requests` projections independently across rapid commits.
 pub(super) fn load_status_cached(
     db: &Connection,
     cache: &mut SnapshotCache,
@@ -737,15 +875,21 @@ pub(super) fn load_status_cached(
         [],
         |r| r.get(0),
     )?;
-    // Five O(log N) covering-index MAX lookups on `events_kind_seq(kind, seq)`.
-    let hr_events_max_seq: i64 = db.query_row(
+    // Covering-index MAX lookups on `events_kind_seq(kind, seq)`, keeping
+    // `user_message` separate so ordinary chat messages never invalidate
+    // unrelated `human_requests`, `head_records`, mandates, or reviews.
+    let hr_specific_events_max_seq: i64 = db.query_row(
         "SELECT MAX(s) FROM (
              SELECT COALESCE(MAX(seq),0) AS s FROM events WHERE kind='human_request'
              UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_packet'
              UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_withdrawn'
              UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_progress'
-             UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='user_message'
          )",
+        [],
+        |r| r.get(0),
+    )?;
+    let user_msg_max_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='user_message'",
         [],
         |r| r.get(0),
     )?;
@@ -755,74 +899,35 @@ pub(super) fn load_status_cached(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let hr_key = (hr_heads_sig, hr_versions_max_rowid, hr_events_max_seq);
-    let hr_hit = cache.status_parts.human_requests_key.as_ref() == Some(&hr_key);
-
-    if !hr_hit {
-        let mut status = store::status(db)?;
-        if !status["adoptions"].is_array() {
-            status["adoptions"] = json!(store::list(db, "adoption")?);
-        }
-        for p in status["personas"].as_array_mut().into_iter().flatten() {
-            if let Some(body) = p.get_mut("body") {
-                ensure_persona_origin(body);
+    let hr_key = (
+        hr_heads_sig,
+        hr_versions_max_rowid,
+        hr_specific_events_max_seq,
+        user_msg_max_seq,
+    );
+    let need_hr_refresh = match cache.status_parts.human_requests_key.as_ref() {
+        Some(prev) if *prev == hr_key => false,
+        Some(prev)
+            if prev.0 == hr_key.0
+                && prev.1 == hr_key.1
+                && prev.2 == hr_key.2
+                && hr_key.3 >= prev.3 =>
+        {
+            if hr_key.0.is_empty() && hr_key.1 == 0 && hr_key.2 == 0 {
+                false
+            } else {
+                has_human_request_user_message_between(db, prev.3, hr_key.3)?
             }
         }
-        let outcome_unfinished: HashMap<String, bool> = status["outcomes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|o| {
-                let id = o["reference"]["id"].as_str()?;
-                let rev = o["reference"]["revision"].as_i64()?;
-                Some((format!("outcome:{id}@{rev}"), outcome_is_unfinished(&o["body"])))
-            })
-            .collect();
-        if let Some(ownership) = status["outcome_ownership"].as_object_mut() {
-            for (handle, entry) in ownership.iter_mut() {
-                if entry["state"] == "unowned" {
-                    let unfinished = outcome_unfinished.get(handle).copied().unwrap_or(false);
-                    entry["follow_through_gap"] = json!(unfinished);
-                }
-            }
-        }
-        let sp = &mut cache.status_parts;
-        sp.human_requests = status["human_requests"].clone();
-        sp.unavailable_human_requests = status.get("unavailable_human_requests").cloned();
-        sp.human_requests_key = Some(hr_key);
-        sp.delivery_mandates = status["delivery_mandates"].clone();
-        sp.delivery_mandates_key = Some((delivery_sig.clone(), work_rev_sig));
-        sp.delivery_reviews = status["delivery_reviews"].clone();
-        sp.delivery_reviews_key = Some(acceptance_sig);
-        sp.delivery_package_reviews = status["delivery_package_reviews"].clone();
-        sp.delivery_package_reviews_key = Some((package_review_sig, delivery_sig));
-        harvest_status_records(&status, &mut sp.head_records);
-        let mut active_head_keys: HashSet<(String, String, i64, String)> = all_heads
-            .into_iter()
-            .filter(|(kind, id, _, _)| {
-                kind != "human_request" && !(kind == "config" && id != "runtime")
-            })
-            .collect();
-        let directory = if let Some(cfg) = store::head(db, "config", "runtime")? {
-            let dir = cfg.body["working_directory"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            let k = (
-                cfg.reference.kind.clone(),
-                cfg.reference.id.clone(),
-                cfg.reference.revision,
-                cfg.reference.digest.clone(),
-            );
-            active_head_keys.insert(k.clone());
-            sp.head_records.insert(k, cfg);
-            dir
-        } else {
-            PathBuf::new()
-        };
-        sp.head_records.retain(|k, _| active_head_keys.contains(k));
-        return Ok((status, directory));
+        _ => true,
+    };
+    if need_hr_refresh {
+        let (records, unavailable) = load_human_requests_verified(db)?;
+        cache.status_parts.human_requests = json!(records);
+        cache.status_parts.unavailable_human_requests =
+            (!unavailable.is_empty()).then(|| json!(unavailable));
     }
+    cache.status_parts.human_requests_key = Some(hr_key);
 
     let mut personas: Vec<store::Record> = Vec::new();
     let mut work: Vec<store::Record> = Vec::new();
@@ -839,6 +944,7 @@ pub(super) fn load_status_cached(
     let mut deliveries: Vec<store::Record> = Vec::new();
     let mut handoffs_raw: Vec<store::Record> = Vec::new();
     let mut control_heads: BTreeMap<String, store::Record> = BTreeMap::new();
+    let mut runtime_config: Value = Value::Null;
     let mut directory = PathBuf::new();
     let mut active_head_keys: HashSet<(String, String, i64, String)> =
         HashSet::with_capacity(all_heads.len());
@@ -876,6 +982,7 @@ pub(super) fn load_status_cached(
                 if let Some(dir) = record.body["working_directory"].as_str() {
                     directory = PathBuf::from(dir);
                 }
+                runtime_config = record.body;
             }
             "persona" => personas.push(record),
             "work" => work.push(record),
@@ -1017,6 +1124,7 @@ pub(super) fn load_status_cached(
 
     let mut status = json!({
         "format": "neural-runtime-v3",
+        "config": runtime_config,
         "personas": personas,
         "work": work,
         "participation": participation,

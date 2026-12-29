@@ -28,6 +28,7 @@ pub(super) struct Window {
     pending: Option<mpsc::Receiver<Result<Answer, String>>>,
 }
 impl Window {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         &mut self,
         ctx: &egui::Context,

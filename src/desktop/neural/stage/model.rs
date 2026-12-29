@@ -574,7 +574,6 @@ pub(crate) struct PersonaNow {
     /// Active peer target persona ID from in-flight `peer.message` / `peer.invite`.
     pub live_peer_target: Option<String>,
     /// Coarse live preview category (`Thinking`, `PeerMessage`, `ToolPlan`, `Decision`).
-    #[allow(dead_code)]
     pub live_kind: Option<LivePreviewKind>,
     /// Whether the live reply draft shows only the latest 4 KB tail (head truncated).
     pub draft_truncated: bool,
@@ -721,10 +720,6 @@ pub(crate) struct WorkNode {
     pub deliveries_verified: usize,
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
-    #[allow(dead_code)]
-    pub deliveries_unreviewed: usize,
-    #[allow(dead_code)]
-    pub deliveries_checked_only: usize,
     pub outcomes_complete: usize,
     pub outcomes_active: usize,
     pub outcomes_unowned: usize,
@@ -914,12 +909,6 @@ impl DeliveryNode {
         self.checks_failed > 0 || self.accepted == Some(false)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_verified(&self) -> bool {
-        self.accepted == Some(true)
-            || (self.checks > 0 && self.checks_failed == 0 && self.accepted != Some(false))
-    }
-
     pub(crate) fn is_unreviewed(&self) -> bool {
         !self.reviewed && self.accepted.is_none()
     }
@@ -1091,6 +1080,127 @@ pub(crate) struct Pulse {
     pub finishing: bool,
 }
 
+/// Copy-on-write, `Arc`-shared collection of `Arc<PersonaNow>` so clean personas
+/// and clean/closed work projections are reused in O(1) across 15–30 Hz stream ticks
+/// without deep-cloning `PersonaNow` structs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedPersonas(Arc<Vec<Arc<PersonaNow>>>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedPersonasIter<'a>(std::slice::Iter<'a, Arc<PersonaNow>>);
+
+impl<'a> Iterator for SharedPersonasIter<'a> {
+    type Item = &'a PersonaNow;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for SharedPersonasIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Arc::as_ref)
+    }
+}
+
+impl ExactSizeIterator for SharedPersonasIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl SharedPersonas {
+    pub(crate) fn from_arcs(items: Vec<Arc<PersonaNow>>) -> Self {
+        Self(Arc::new(items))
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn first(&self) -> Option<&PersonaNow> {
+        self.0.first().map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<&PersonaNow> {
+        self.0.get(idx).map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn get_arc(&self, idx: usize) -> Option<&Arc<PersonaNow>> {
+        self.0.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> SharedPersonasIter<'_> {
+        SharedPersonasIter(self.0.iter())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push(&mut self, person: PersonaNow) {
+        Arc::make_mut(&mut self.0).push(Arc::new(person));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<PersonaNow>> for SharedPersonas {
+    fn from(items: Vec<PersonaNow>) -> Self {
+        Self(Arc::new(items.into_iter().map(Arc::new).collect()))
+    }
+}
+
+impl FromIterator<PersonaNow> for SharedPersonas {
+    fn from_iter<I: IntoIterator<Item = PersonaNow>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().map(Arc::new).collect()))
+    }
+}
+
+impl std::ops::Index<usize> for SharedPersonas {
+    type Output = PersonaNow;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.0[idx].as_ref()
+    }
+}
+
+impl std::ops::IndexMut<usize> for SharedPersonas {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.0)[idx])
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedPersonas {
+    type Item = &'a PersonaNow;
+    type IntoIter = SharedPersonasIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageModel {
     /// Bumps ONLY when new events are appended or prepended to `timeline`.
@@ -1098,10 +1208,10 @@ pub(crate) struct StageModel {
     /// Bumps ONLY when a fresh DB snapshot is ingested.
     pub records_generation: u64,
     pub hydration: HydrationState,
-    pub personas: Vec<PersonaNow>,
+    pub personas: SharedPersonas,
     /// Strictly work-scoped `PersonaNow` projections keyed by `work_id` (ordered like `personas`),
     /// preventing cross-work bleed when the Stage is scoped to a single work.
-    pub personas_by_work: BTreeMap<String, Vec<PersonaNow>>,
+    pub personas_by_work: BTreeMap<String, SharedPersonas>,
     /// Open works first, then most recent activity.
     pub works: SharedVec<WorkNode>,
     /// Authored outcome editions.
@@ -2468,9 +2578,12 @@ fn clean_live_voice_channel(
     (inferred_kind, extracted_target, Some(sanitized))
 }
 
+type AssetMetaRow<'a> = (&'a str, Option<u64>, &'a str, Option<u64>, Option<&'a str>);
+type AssetMetaMap<'a> = BTreeMap<&'a str, AssetMetaRow<'a>>;
+
 fn resolve_delivery_artifact(
     href: &str,
-    asset_meta: &BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>, Option<&str>)>,
+    asset_meta: &AssetMetaMap<'_>,
 ) -> DeliveryArtifact {
     let (resolved_path, size, media, revision, blob) = match asset_meta.get(href).copied() {
         Some((p, sz, m, rev, b)) => (
@@ -2660,7 +2773,7 @@ fn summarize_connection_change(body: &Value) -> String {
     }
 }
 
-fn derive_workspace_route_label(personas: &[PersonaNow]) -> Option<String> {
+fn derive_workspace_route_label(personas: &SharedPersonas) -> Option<String> {
     let mut routes: Vec<(&str, bool)> = personas
         .iter()
         .filter(|p| (p.live || !p.works.is_empty()) && !p.provider_route.trim().is_empty())
@@ -3308,6 +3421,15 @@ fn links(event: &Value, package_reviews: &BTreeMap<String, PackageReviewRecord>)
     out
 }
 
+#[inline]
+fn clamp_unit_finite(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(-1.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    }
+}
+
 fn radar_points(eval: &Evaluation) -> Vec<(String, f32)> {
     standard_contract()
         .outputs
@@ -3320,7 +3442,7 @@ fn radar_points(eval: &Evaluation) -> Vec<(String, f32)> {
                 .map(|o| o.value)
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0) as f32;
-            (label, val.clamp(-1.0_f32, 1.0_f32))
+            (label, clamp_unit_finite(val))
         })
         .collect()
 }
@@ -3332,7 +3454,7 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
             .get(key)
             .and_then(|f| f.value)
             .filter(|v| v.is_finite())
-            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+            .map(|v| clamp_unit_finite(v as f32))
     };
     Some([read("valence")?, read("arousal")?, read("dominance")?])
 }
@@ -3340,6 +3462,10 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
 const RECENT_DIALOGUE_CAP: usize = 6;
 const RECENT_HUMAN_REPLY_CAP: usize = 8;
 const RECENT_NODE_CAP: usize = 32;
+const MAX_PENDING_INVITATION_KEYS: usize = 256;
+const MAX_PENDING_INVITATIONS_PER_KEY: usize = 16;
+const MAX_PENDING_PACKAGE_REVIEW_KEYS: usize = 256;
+const MAX_PENDING_PACKAGE_REVIEWS_PER_KEY: usize = 16;
 
 fn eval_sigil_axes(eval: &Evaluation, radar: &[(String, f32)]) -> Option<[f32; 12]> {
     if radar.len() < 12 {
@@ -3353,7 +3479,7 @@ fn eval_sigil_axes(eval: &Evaluation, radar: &[(String, f32)]) -> Option<[f32; 1
     }
     let mut out = [0.0_f32; 12];
     for (slot, (_, val)) in out.iter_mut().zip(radar.iter()) {
-        *slot = val.clamp(-1.0_f32, 1.0_f32);
+        *slot = clamp_unit_finite(*val);
     }
     Some(out)
 }
@@ -3993,6 +4119,13 @@ struct PersonaBaseCache {
     color: egui::Color32,
 }
 
+type PersonaWorkIndex = BTreeMap<String, Arc<BTreeMap<String, usize>>>;
+type PersonasBuildResult = (
+    SharedPersonas,
+    BTreeMap<String, SharedPersonas>,
+    PersonaWorkIndex,
+);
+
 /// Accumulates the event-derived parts across incremental refreshes and caches
 /// the record-derived parts of the last snapshot, so a stream-only change only
 /// re-derives `PersonaNow` and decision-only backfill ticks return the cached
@@ -4407,6 +4540,88 @@ impl Builder {
         }
     }
 
+    fn record_pending_invitation_response(
+        &mut self,
+        inv_key: (String, String),
+        seq: i64,
+        summary: String,
+    ) {
+        let list = self.pending_invitation_responses.entry(inv_key).or_default();
+        list.push((seq, summary));
+        if list.len() > MAX_PENDING_INVITATIONS_PER_KEY {
+            list.sort_by_key(|(s, _)| *s);
+            let excess = list.len() - MAX_PENDING_INVITATIONS_PER_KEY;
+            list.drain(..excess);
+        }
+        if self.pending_invitation_responses.len() > MAX_PENDING_INVITATION_KEYS {
+            self.prune_pending_queues();
+        }
+    }
+
+    fn record_pending_package_review_event(
+        &mut self,
+        review_ref: String,
+        ev: PendingPackageReviewEvent,
+    ) {
+        let list = self
+            .pending_package_review_events
+            .entry(review_ref)
+            .or_default();
+        list.push(ev);
+        if list.len() > MAX_PENDING_PACKAGE_REVIEWS_PER_KEY {
+            list.sort_by_key(|item| item.seq);
+            let excess = list.len() - MAX_PENDING_PACKAGE_REVIEWS_PER_KEY;
+            list.drain(..excess);
+        }
+        if self.pending_package_review_events.len() > MAX_PENDING_PACKAGE_REVIEW_KEYS {
+            self.prune_pending_queues();
+        }
+    }
+
+    fn prune_pending_queues(&mut self) {
+        if let Some(oldest_seq) = self.timeline.first().map(|e| e.seq) {
+            self.pending_invitation_responses.retain(|_, list| {
+                list.retain(|(seq, _)| *seq >= oldest_seq);
+                !list.is_empty()
+            });
+            self.pending_package_review_events.retain(|_, list| {
+                list.retain(|ev| ev.seq >= oldest_seq);
+                !list.is_empty()
+            });
+        }
+        if self.pending_invitation_responses.len() > MAX_PENDING_INVITATION_KEYS {
+            let mut by_age: Vec<(i64, (String, String))> = self
+                .pending_invitation_responses
+                .iter()
+                .map(|(k, v)| {
+                    let newest = v.iter().map(|(seq, _)| *seq).max().unwrap_or(i64::MIN);
+                    (newest, k.clone())
+                })
+                .collect();
+            by_age.sort_by_key(|(newest, _)| *newest);
+            let drop_n = self.pending_invitation_responses.len() - MAX_PENDING_INVITATION_KEYS;
+            for (_, k) in by_age.into_iter().take(drop_n) {
+                self.pending_invitation_responses.remove(&k);
+            }
+        }
+        if self.pending_package_review_events.len() > MAX_PENDING_PACKAGE_REVIEW_KEYS {
+            let mut by_age: Vec<(i64, String)> = self
+                .pending_package_review_events
+                .iter()
+                .map(|(k, v)| {
+                    let newest = v.iter().map(|ev| ev.seq).max().unwrap_or(i64::MIN);
+                    (newest, k.clone())
+                })
+                .collect();
+            by_age.sort_by_key(|(newest, _)| *newest);
+            let drop_n =
+                self.pending_package_review_events.len() - MAX_PENDING_PACKAGE_REVIEW_KEYS;
+            for (_, k) in by_age.into_iter().take(drop_n) {
+                self.pending_package_review_events.remove(&k);
+            }
+        }
+    }
+
     fn record_delivery_issued(&mut self, delivery_ref: &str, seq: i64, created: i64) {
         self.issued
             .entry(delivery_ref.to_owned())
@@ -4516,31 +4731,33 @@ impl Builder {
                     changed = true;
                 }
             }
-            if !incoming.reviewer.is_empty() && (prefer_incoming || existing.reviewer.is_empty()) {
-                if existing.reviewer != incoming.reviewer {
-                    existing.reviewer = incoming.reviewer;
-                    changed = true;
-                }
+            if !incoming.reviewer.is_empty()
+                && (prefer_incoming || existing.reviewer.is_empty())
+                && existing.reviewer != incoming.reviewer
+            {
+                existing.reviewer = incoming.reviewer;
+                changed = true;
             }
-            if !incoming.verdict.is_empty() && (prefer_incoming || existing.verdict.is_empty()) {
-                if existing.verdict != incoming.verdict {
-                    existing.verdict = incoming.verdict;
-                    changed = true;
-                }
+            if !incoming.verdict.is_empty()
+                && (prefer_incoming || existing.verdict.is_empty())
+                && existing.verdict != incoming.verdict
+            {
+                existing.verdict = incoming.verdict;
+                changed = true;
             }
             if !incoming.criterion.is_empty()
                 && (prefer_incoming || existing.criterion.is_empty())
+                && existing.criterion != incoming.criterion
             {
-                if existing.criterion != incoming.criterion {
-                    existing.criterion = incoming.criterion;
-                    changed = true;
-                }
+                existing.criterion = incoming.criterion;
+                changed = true;
             }
-            if !incoming.finding.is_empty() && (prefer_incoming || existing.finding.is_empty()) {
-                if existing.finding != incoming.finding {
-                    existing.finding = incoming.finding;
-                    changed = true;
-                }
+            if !incoming.finding.is_empty()
+                && (prefer_incoming || existing.finding.is_empty())
+                && existing.finding != incoming.finding
+            {
+                existing.finding = incoming.finding;
+                changed = true;
             }
             if prefer_incoming && existing.independent != incoming.independent {
                 existing.independent = incoming.independent;
@@ -4563,11 +4780,12 @@ impl Builder {
             let b = &r["body"];
             let reference = handle(r);
             let owner = s(b, "owner").trim();
-            if !reference.is_empty() && !owner.is_empty() {
-                if self.delivery_owners.get(&reference).map(String::as_str) != Some(owner) {
-                    self.delivery_owners.insert(reference, owner.to_owned());
-                    changed = true;
-                }
+            if !reference.is_empty()
+                && !owner.is_empty()
+                && self.delivery_owners.get(&reference).map(String::as_str) != Some(owner)
+            {
+                self.delivery_owners.insert(reference, owner.to_owned());
+                changed = true;
             }
         }
 
@@ -5219,10 +5437,7 @@ impl Builder {
                     to = Some(Node::Persona(inviter.clone()));
                 }
             } else if matches!(from, Some(Node::Persona(_))) {
-                self.pending_invitation_responses
-                    .entry(inv_key)
-                    .or_default()
-                    .push((seq, entry.summary.clone()));
+                self.record_pending_invitation_response(inv_key, seq, entry.summary.clone());
             }
         }
         if kind == "package_review" {
@@ -5273,10 +5488,9 @@ impl Builder {
                     talk_counted = true;
                 }
                 if !has_delivery_link || !has_finding || (is_persona_actor && !talk_counted) {
-                    self.pending_package_review_events
-                        .entry(r.to_owned())
-                        .or_default()
-                        .push(PendingPackageReviewEvent {
+                    self.record_pending_package_review_event(
+                        r.to_owned(),
+                        PendingPackageReviewEvent {
                             seq,
                             work: work.to_owned(),
                             actor: actor.to_owned(),
@@ -5284,7 +5498,8 @@ impl Builder {
                             has_delivery_link,
                             has_finding,
                             talk_counted,
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -5811,6 +6026,7 @@ impl Builder {
 
         Arc::make_mut(&mut self.timeline).prepend_and_append(prepended, appended);
         self.prune_broadcast_user_talk_applied();
+        self.prune_pending_queues();
         count
     }
 
@@ -5998,8 +6214,8 @@ impl Builder {
 
         // Asset lookup for delivery/request artifact resolution & handle sanitization.
         let mut asset_names: BTreeMap<String, String> = BTreeMap::new();
-        let asset_meta: BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>, Option<&str>)> =
-            snap.assets
+        let asset_meta: AssetMetaMap<'_> = snap
+            .assets
                 .iter()
                 .filter_map(|a| {
                     let r = s(a, "reference");
@@ -6459,30 +6675,28 @@ impl Builder {
                     .push(o.reference.clone());
             }
         }
-        let mut deliveries_by_work: BTreeMap<
-            &str,
-            (Vec<String>, usize, usize, usize, usize, usize),
-        > = BTreeMap::new();
+        #[derive(Default)]
+        struct WorkDeliveryTally {
+            refs: Vec<String>,
+            verified: usize,
+            issues: usize,
+            accepted: usize,
+        }
+        let mut deliveries_by_work: BTreeMap<&str, WorkDeliveryTally> = BTreeMap::new();
         let mut deliveries_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut delivery_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (i, d) in deliveries.iter().enumerate() {
             delivery_idx.entry(d.reference.clone()).or_insert(i);
             let slot = deliveries_by_work.entry(d.work.as_str()).or_default();
-            slot.0.push(d.reference.clone());
+            slot.refs.push(d.reference.clone());
             if d.checks > 0 && d.checks_failed == 0 && d.accepted != Some(false) {
-                slot.1 += 1;
-                if d.accepted != Some(true) {
-                    slot.5 += 1;
-                }
+                slot.verified += 1;
             }
             if d.has_issue() {
-                slot.2 += 1;
+                slot.issues += 1;
             }
             if d.accepted == Some(true) {
-                slot.3 += 1;
-            }
-            if d.is_unreviewed() {
-                slot.4 += 1;
+                slot.accepted += 1;
             }
             if !d.owner.is_empty() {
                 deliveries_by_owner
@@ -6493,16 +6707,17 @@ impl Builder {
         }
 
         // Standing agreements and position counts (O(N) single-pass grouping).
-        let mut agreement_positions: BTreeMap<
-            &str,
-            (
-                usize,
-                usize,
-                usize,
-                BTreeSet<&str>,
-                BTreeMap<&str, (i64, &str)>,
-            ),
-        > = BTreeMap::new();
+        #[derive(Default)]
+        struct AgreementPositionTally<'a> {
+            endorsed: usize,
+            dissented: usize,
+            withdrew: usize,
+            endorsed_personas: BTreeSet<&'a str>,
+            positions_by_persona: BTreeMap<&'a str, (i64, &'a str)>,
+        }
+        type WorkAgreementRow<'a> = (Option<&'a str>, BTreeSet<&'a str>, AgreementSummary);
+
+        let mut agreement_positions: BTreeMap<&str, AgreementPositionTally<'_>> = BTreeMap::new();
         for r in rows("agreement_positions") {
             let b = &r["body"];
             let agreement_ref = s(b, "agreement");
@@ -6514,16 +6729,16 @@ impl Builder {
             let counts = agreement_positions.entry(agreement_ref).or_default();
             match pos {
                 "endorse" => {
-                    counts.0 += 1;
+                    counts.endorsed += 1;
                     if b["author"]["kind"] == "persona" {
                         let author_id = s(&b["author"], "id");
                         if !author_id.is_empty() {
-                            counts.3.insert(author_id);
+                            counts.endorsed_personas.insert(author_id);
                         }
                     }
                 }
-                "dissent" => counts.1 += 1,
-                "withdraw" => counts.2 += 1,
+                "dissent" => counts.dissented += 1,
+                "withdraw" => counts.withdrew += 1,
                 _ => {}
             }
             if matches!(pos, "endorse" | "dissent" | "withdraw") {
@@ -6535,17 +6750,17 @@ impl Builder {
                     ""
                 };
                 if !persona_id.is_empty() {
-                    let slot = counts.4.entry(persona_id).or_insert((i64::MIN, pos));
+                    let slot = counts
+                        .positions_by_persona
+                        .entry(persona_id)
+                        .or_insert((i64::MIN, pos));
                     if rev >= slot.0 {
                         *slot = (rev, pos);
                     }
                 }
             }
         }
-        let mut agreements_by_work: BTreeMap<
-            &str,
-            Vec<(Option<&str>, BTreeSet<&str>, AgreementSummary)>,
-        > = BTreeMap::new();
+        let mut agreements_by_work: BTreeMap<&str, Vec<WorkAgreementRow<'_>>> = BTreeMap::new();
         for r in rows("agreements") {
             let ref_obj = &r["reference"];
             let id = s(ref_obj, "id");
@@ -6561,10 +6776,15 @@ impl Builder {
                 continue;
             }
             let reference = format!("agreement:{id}@{rev}");
-            let (endorsed, dissented, withdrew, endorsed_personas, positions_by_persona) =
-                agreement_positions
-                    .remove(reference.as_str())
-                    .unwrap_or_default();
+            let AgreementPositionTally {
+                endorsed,
+                dissented,
+                withdrew,
+                endorsed_personas,
+                positions_by_persona,
+            } = agreement_positions
+                .remove(reference.as_str())
+                .unwrap_or_default();
             let mut member_positions: Vec<(String, String)> = positions_by_persona
                 .into_iter()
                 .map(|(pid, (_, pos))| (pid.to_owned(), pos.to_owned()))
@@ -6722,14 +6942,12 @@ impl Builder {
                     });
                 let (work_outcomes, outcomes_complete, outcomes_active, outcomes_unowned) =
                     outcomes_by_work.remove(id).unwrap_or_default();
-                let (
-                    work_deliveries,
-                    deliveries_verified,
-                    deliveries_issues,
-                    deliveries_accepted,
-                    deliveries_unreviewed,
-                    deliveries_checked_only,
-                ) = deliveries_by_work.remove(id).unwrap_or_default();
+                let WorkDeliveryTally {
+                    refs: work_deliveries,
+                    verified: deliveries_verified,
+                    issues: deliveries_issues,
+                    accepted: deliveries_accepted,
+                } = deliveries_by_work.remove(id).unwrap_or_default();
                 let mut work_delegated_tasks = delegated_by_work.remove(id).unwrap_or_default();
                 work_delegated_tasks.sort_by(|a, b| {
                     b.is_active
@@ -6756,8 +6974,6 @@ impl Builder {
                     deliveries_verified,
                     deliveries_issues,
                     deliveries_accepted,
-                    deliveries_unreviewed,
-                    deliveries_checked_only,
                     outcomes_complete,
                     outcomes_active,
                     outcomes_unowned,
@@ -7162,15 +7378,11 @@ impl Builder {
         active_workcells: &[WorkcellSummary],
         prev_model: Option<&StageModel>,
         now_unix: i64,
-    ) -> (
-        Vec<PersonaNow>,
-        BTreeMap<String, Vec<PersonaNow>>,
-        BTreeMap<String, Arc<BTreeMap<String, usize>>>,
-    ) {
+    ) -> PersonasBuildResult {
         let dirty_personas = prev_model.and_then(|prev| {
             self.compute_dirty_personas(prev, runner, streams, active_workcells, now_unix)
         });
-        let personas: Vec<PersonaNow> = self
+        let personas_vec: Vec<Arc<PersonaNow>> = self
             .people
             .iter()
             .filter_map(|row| {
@@ -7179,14 +7391,14 @@ impl Builder {
                         if let Some(cached) = prev
                             .persona_idx
                             .get(row.id.as_str())
-                            .and_then(|&idx| prev.personas.get(idx))
+                            .and_then(|&idx| prev.personas.get_arc(idx))
                         {
-                            return Some(cached.clone());
+                            return Some(Arc::clone(cached));
                         }
                     }
                 }
                 let base = self.persona_base_cache.get(row.id.as_str())?;
-                Some(self.build_persona_now(
+                Some(Arc::new(self.build_persona_now(
                     row,
                     base,
                     None,
@@ -7194,9 +7406,10 @@ impl Builder {
                     streams,
                     active_workcells,
                     now_unix,
-                ))
+                )))
             })
             .collect();
+        let personas = SharedPersonas::from_arcs(personas_vec);
 
         let mut dynamic_extra: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut live_work_ids: BTreeSet<&str> = BTreeSet::new();
@@ -7248,9 +7461,8 @@ impl Builder {
             }
         }
 
-        let mut personas_by_work: BTreeMap<String, Vec<PersonaNow>> = BTreeMap::new();
-        let mut persona_work_idx: BTreeMap<String, Arc<BTreeMap<String, usize>>> =
-            BTreeMap::new();
+        let mut personas_by_work: BTreeMap<String, SharedPersonas> = BTreeMap::new();
+        let mut persona_work_idx: PersonaWorkIndex = BTreeMap::new();
         for (wid, base_participants) in &self.work_participants_base {
             let extra = dynamic_extra.get(wid.as_str());
             if let Some(prev) = prev_model {
@@ -7277,7 +7489,7 @@ impl Builder {
                 }
             }
             let cap = base_participants.len() + extra.map_or(0, BTreeSet::len);
-            let mut list: Vec<PersonaNow> = Vec::with_capacity(cap);
+            let mut list: Vec<Arc<PersonaNow>> = Vec::with_capacity(cap);
             let mut idx_map: BTreeMap<String, usize> = BTreeMap::new();
             let prev_work_cached = prev_model.and_then(|prev| {
                 Some((
@@ -7297,8 +7509,8 @@ impl Builder {
                     if !dirty.contains(row.id.as_str()) {
                         prev_idx
                             .get(row.id.as_str())
-                            .and_then(|&i| prev_list.get(i))
-                            .cloned()
+                            .and_then(|&i| prev_list.get_arc(i))
+                            .map(Arc::clone)
                     } else {
                         None
                     }
@@ -7311,7 +7523,7 @@ impl Builder {
                         let Some(base) = self.persona_base_cache.get(row.id.as_str()) else {
                             continue;
                         };
-                        self.build_persona_now(
+                        Arc::new(self.build_persona_now(
                             row,
                             base,
                             Some(wid.as_str()),
@@ -7319,7 +7531,7 @@ impl Builder {
                             streams,
                             active_workcells,
                             now_unix,
-                        )
+                        ))
                     }
                 };
                 let idx = list.len();
@@ -7327,7 +7539,7 @@ impl Builder {
                 idx_map.insert(row.id.clone(), idx);
             }
             if !list.is_empty() {
-                personas_by_work.insert(wid.clone(), list);
+                personas_by_work.insert(wid.clone(), SharedPersonas::from_arcs(list));
                 persona_work_idx.insert(wid.clone(), Arc::new(idx_map));
             }
         }
@@ -7335,7 +7547,7 @@ impl Builder {
             if self.work_participants_base.contains_key(wid) {
                 continue;
             }
-            let mut list: Vec<PersonaNow> = Vec::with_capacity(extra.len());
+            let mut list: Vec<Arc<PersonaNow>> = Vec::with_capacity(extra.len());
             let mut idx_map: BTreeMap<String, usize> = BTreeMap::new();
             for row in &self.people {
                 if !extra.contains(row.id.as_str()) {
@@ -7345,7 +7557,7 @@ impl Builder {
                     continue;
                 };
                 let idx = list.len();
-                list.push(self.build_persona_now(
+                list.push(Arc::new(self.build_persona_now(
                     row,
                     base,
                     Some(wid),
@@ -7353,11 +7565,11 @@ impl Builder {
                     streams,
                     active_workcells,
                     now_unix,
-                ));
+                )));
                 idx_map.insert(row.id.clone(), idx);
             }
             if !list.is_empty() {
-                personas_by_work.insert(wid.to_owned(), list);
+                personas_by_work.insert(wid.to_owned(), SharedPersonas::from_arcs(list));
                 persona_work_idx.insert(wid.to_owned(), Arc::new(idx_map));
             }
         }
@@ -8536,11 +8748,18 @@ impl Builder {
             .map(|ev| {
                 widgets::top_salient_drives(ev, contextual_eval.and(baseline), 5)
                     .into_iter()
-                    .map(|(axis_id, val, delta)| DriveChip {
-                        label: title(&axis_id),
-                        id: axis_id,
-                        value: (val as f32).clamp(-1.0_f32, 1.0_f32),
-                        delta: delta as f32,
+                    .map(|(axis_id, val, delta)| {
+                        let delta_f32 = delta as f32;
+                        DriveChip {
+                            label: title(&axis_id),
+                            id: axis_id,
+                            value: clamp_unit_finite(val as f32),
+                            delta: if delta_f32.is_finite() {
+                                delta_f32
+                            } else {
+                                0.0_f32
+                            },
+                        }
                     })
                     .collect()
             })
@@ -9305,5 +9524,145 @@ mod tests {
             .broadcast_user_talk_applied
             .iter()
             .all(|(seq, _)| *seq >= 200));
+    }
+
+    #[test]
+    fn clamp_unit_finite_guards_nan_and_infinity() {
+        assert_eq!(clamp_unit_finite(f32::NAN), 0.0);
+        assert_eq!(clamp_unit_finite(f32::INFINITY), 0.0);
+        assert_eq!(clamp_unit_finite(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_unit_finite(2.5), 1.0);
+        assert_eq!(clamp_unit_finite(-2.5), -1.0);
+        assert_eq!(clamp_unit_finite(0.35), 0.35);
+    }
+
+    #[test]
+    fn builder_bounds_pending_invitation_responses_and_package_reviews() {
+        let mut builder = Builder::default();
+
+        // Per-key cap keeps only the newest MAX_PENDING_INVITATIONS_PER_KEY items.
+        for seq in 1..=30_i64 {
+            builder.record_pending_invitation_response(
+                ("w1".to_owned(), "ada".to_owned()),
+                seq,
+                format!("resp {seq}"),
+            );
+        }
+        let per_key = builder
+            .pending_invitation_responses
+            .get(&("w1".to_owned(), "ada".to_owned()))
+            .expect("w1/ada entry retained");
+        assert_eq!(per_key.len(), MAX_PENDING_INVITATIONS_PER_KEY);
+        assert_eq!(per_key.first().map(|(s, _)| *s), Some(15));
+        assert_eq!(per_key.last().map(|(s, _)| *s), Some(30));
+
+        // Total-key cap evicts oldest keys when exceeding MAX_PENDING_INVITATION_KEYS.
+        for i in 0..(MAX_PENDING_INVITATION_KEYS + 40) {
+            builder.record_pending_invitation_response(
+                (format!("w{i}"), "solis".to_owned()),
+                100 + i as i64,
+                format!("r{i}"),
+            );
+        }
+        assert!(builder.pending_invitation_responses.len() <= MAX_PENDING_INVITATION_KEYS);
+        assert!(!builder
+            .pending_invitation_responses
+            .contains_key(&("w1".to_owned(), "ada".to_owned())));
+
+        // Package review queue also enforces per-key and total-key bounds.
+        for i in 0..(MAX_PENDING_PACKAGE_REVIEW_KEYS + 25) {
+            builder.record_pending_package_review_event(
+                format!("review:{i}@1"),
+                PendingPackageReviewEvent {
+                    seq: 10 + i as i64,
+                    work: "w1".to_owned(),
+                    actor: "ada".to_owned(),
+                    is_persona_actor: true,
+                    has_delivery_link: false,
+                    has_finding: false,
+                    talk_counted: false,
+                },
+            );
+        }
+        assert!(builder.pending_package_review_events.len() <= MAX_PENDING_PACKAGE_REVIEW_KEYS);
+
+        // Once timeline advances past seq 500, stale pending entries below 500 are pruned.
+        let snap = data::Snapshot {
+            events: vec![json!({
+                "event": 500,
+                "created": 1_700_000_500,
+                "kind": "message",
+                "work": "w1",
+                "actor": "ada",
+                "target": "solis",
+                "body": { "text": "hello" }
+            })],
+            ..Default::default()
+        };
+        let _ = builder.build(Some(&snap), &RunnerObservation::Unobserved, &BTreeMap::new());
+        assert!(builder.pending_invitation_responses.is_empty());
+        assert!(builder.pending_package_review_events.is_empty());
+    }
+
+    #[test]
+    fn shared_personas_reuses_clean_arcs_and_clean_works_across_stream_ticks() {
+        let mut builder = Builder::default();
+        let snap = data::Snapshot {
+            status: json!({
+                "personas": [
+                    { "body": { "id": "ada", "label": "Ada", "epoch": 1 } },
+                    { "body": { "id": "solis", "label": "Solis", "epoch": 1 } }
+                ],
+                "work": [
+                    { "body": { "id": "w1", "phase": "open", "kind": "task", "original_need": "Work 1" } },
+                    { "body": { "id": "w2", "phase": "open", "kind": "task", "original_need": "Work 2" } }
+                ],
+                "participation": [
+                    { "body": { "persona": "ada", "work": "w1", "accepted": true, "turn": 1 } },
+                    { "body": { "persona": "solis", "work": "w2", "accepted": true, "turn": 1 } }
+                ]
+            }),
+            ..Default::default()
+        };
+        let now = ai_personas::neural::now().max(1_700_000_000);
+        let mut streams1 = BTreeMap::new();
+        let mut prog = Progress::workcell_placeholder(
+            "wc-1",
+            "codex",
+            now.saturating_sub(2),
+            "Working on w1".to_owned(),
+        );
+        prog.stream_bytes = 128;
+        streams1.insert("workcell:w1:ada".to_owned(), prog);
+        let m1 = builder.build(Some(&snap), &RunnerObservation::Unobserved, &streams1);
+
+        let mut streams2 = BTreeMap::new();
+        let mut prog2 = Progress::workcell_placeholder(
+            "wc-1",
+            "codex",
+            now.saturating_sub(2),
+            "Working on w1".to_owned(),
+        );
+        prog2.stream_bytes = 256;
+        streams2.insert("workcell:w1:ada".to_owned(), prog2);
+        let m2 = builder.build(None, &RunnerObservation::Unobserved, &streams2);
+
+        let ada_i1 = m1.persona_idx["ada"];
+        let ada_i2 = m2.persona_idx["ada"];
+        let sol_i1 = m1.persona_idx["solis"];
+        let sol_i2 = m2.persona_idx["solis"];
+        // Clean persona reuses the exact same Arc<PersonaNow>.
+        assert!(Arc::ptr_eq(
+            m1.personas.get_arc(sol_i1).expect("solis arc m1"),
+            m2.personas.get_arc(sol_i2).expect("solis arc m2")
+        ));
+        // Dirty persona is rebuilt with fresh stream_bytes.
+        assert!(!Arc::ptr_eq(
+            m1.personas.get_arc(ada_i1).expect("ada arc m1"),
+            m2.personas.get_arc(ada_i2).expect("ada arc m2")
+        ));
+        assert_eq!(m2.personas[ada_i2].stream_bytes, 256);
+        // Clean work w2 reuses its SharedPersonas Arc in O(1).
+        assert!(m1.personas_by_work["w2"].ptr_eq(&m2.personas_by_work["w2"]));
     }
 }

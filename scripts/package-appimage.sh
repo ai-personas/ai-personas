@@ -12,10 +12,16 @@ bundle_dir=$1
 output_appimage=$2
 runtime_bin=$3
 
-script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P)
-checkout=$(CDPATH= cd -P "$script_dir/.." && pwd -P)
+case "$0" in
+    */*) script_dir=$(CDPATH= cd -P -- "${0%/*}" && pwd -P) ;;
+    *)   script_dir=$(pwd -P) ;;
+esac
+checkout=$(CDPATH= cd -P -- "$script_dir/.." && pwd -P)
 
 [ -d "$bundle_dir/bin" ] || { printf 'Missing bundle bin directory: %s\n' "$bundle_dir/bin" >&2; exit 1; }
+[ -f "$bundle_dir/bin/scripts/browser_acp_bridge.py" ] || { printf 'Missing Browser ACP bridge script in bundle: %s\n' "$bundle_dir/bin/scripts/browser_acp_bridge.py" >&2; exit 1; }
+[ -f "$bundle_dir/bin/extensions/gemini-acp-bridge/manifest.json" ] || { printf 'Missing Chrome extension in bundle: %s\n' "$bundle_dir/bin/extensions/gemini-acp-bridge/manifest.json" >&2; exit 1; }
+[ ! -e "$bundle_dir/bin/extensions/gemini-acp-bridge/bridge.test.mjs" ] || { printf 'Test file must not be shipped in bundle: %s\n' "$bundle_dir/bin/extensions/gemini-acp-bridge/bridge.test.mjs" >&2; exit 1; }
 [ -f "$runtime_bin" ] || { printf 'Missing AppImage runtime binary: %s\n' "$runtime_bin" >&2; exit 1; }
 command -v mksquashfs >/dev/null 2>&1 || { printf 'mksquashfs is required (install squashfs-tools).\n' >&2; exit 1; }
 
@@ -32,6 +38,11 @@ mkdir -p \
 
 cp -RP "$bundle_dir/bin/." "$appdir/usr/bin/"
 cp "$bundle_dir/LICENSE" "$appdir/usr/share/doc/ai-personas/LICENSE"
+if [ -f "$bundle_dir/NOTICE" ]; then
+    cp "$bundle_dir/NOTICE" "$appdir/usr/share/doc/ai-personas/NOTICE"
+elif [ -f "$checkout/NOTICE" ]; then
+    cp "$checkout/NOTICE" "$appdir/usr/share/doc/ai-personas/NOTICE"
+fi
 cp "$bundle_dir/README.md" "$appdir/usr/share/doc/ai-personas/README.md"
 if [ -d "$bundle_dir/licenses" ]; then
     cp -RP "$bundle_dir/licenses" "$appdir/usr/share/doc/ai-personas/licenses"
@@ -40,7 +51,10 @@ fi
 cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
 set -eu
-HERE=$(CDPATH= cd -P "${0%/*}" && pwd -P)
+case "$0" in
+    */*) HERE=$(CDPATH= cd -P -- "${0%/*}" && pwd -P) ;;
+    *)   HERE=$(pwd -P) ;;
+esac
 exec "$HERE/usr/bin/personas" "$@"
 APPRUN
 chmod 755 "$appdir/AppRun"
@@ -73,6 +87,7 @@ mksquashfs "$appdir" "$stage/payload.squashfs" \
     -quiet
 
 mkdir -p "$(dirname "$output_appimage")"
-cat "$runtime_bin" "$stage/payload.squashfs" > "$output_appimage"
-chmod 755 "$output_appimage"
+cat "$runtime_bin" "$stage/payload.squashfs" > "$stage/out.AppImage"
+chmod 755 "$stage/out.AppImage"
+mv -f "$stage/out.AppImage" "$output_appimage"
 printf 'AppImage bundle: %s\n' "$output_appimage"

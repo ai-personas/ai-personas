@@ -83,7 +83,7 @@ impl ModelPackage {
             InputTerm {
                 column: p.column,
                 axis: &contract.inputs[index].id,
-                channel: if p.column % 2 == 0 { "value" } else { "known" },
+                channel: if p.column.is_multiple_of(2) { "value" } else { "known" },
                 known: pass.input[index * 2 + 1] == 1.0,
                 input,
                 weight: p.value,

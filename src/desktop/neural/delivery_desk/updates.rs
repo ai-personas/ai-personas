@@ -154,9 +154,7 @@ impl Updates {
                 }
                 return Some(read.clone());
             }
-            if read.get().is_none() {
-                return None;
-            }
+            read.get()?;
         }
         let cached = self
             .cached_summary

@@ -37,6 +37,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -73,6 +74,7 @@ MIN_EXEC_TIMEOUT_SECS = 30.0
 MAX_EXEC_TIMEOUT_SECS = 7200.0
 DEFAULT_VM_IDLE_STOP_SECS = 1800
 SECONDARY_IDLE_CLOSE_SECS = 600.0
+WS_UPGRADE_BLOCK_COOLDOWN_SECS = 300.0
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
 MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive stdout line buffer cap
 MAX_CACHED_MODELS_BYTES = 512 * 1024  # 512 KiB cap for cached /v1/models JSON
@@ -417,22 +419,34 @@ def _read_session_json(local_key_file: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _session_auto_stop_enabled(local_key_file: str) -> bool:
-    """Return True only if sibling session.json still records auto_stop_on_exit: true."""
-    data = _read_session_json(local_key_file)
-    return isinstance(data, dict) and data.get("auto_stop_on_exit") is True
-
-
-def _session_owner_and_auto_stop(local_key_file: str) -> Tuple[Optional[int], bool]:
-    """Return (owner_pid, auto_stop_on_exit) from sibling session.json if readable."""
+def _session_owner_and_auto_stop(
+    local_key_file: str,
+    *,
+    default_auto_stop: bool = False,
+) -> Tuple[Optional[int], bool]:
+    """Return (owner_pid, auto_stop_on_exit) from sibling session.json if readable,
+    falling back to default_auto_stop while session.json has not been persisted yet."""
     data = _read_session_json(local_key_file)
     if not isinstance(data, dict):
-        return None, False
+        return None, default_auto_stop
     raw_owner = data.get("owner_pid")
     owner_pid: Optional[int] = None
     if isinstance(raw_owner, int) and not isinstance(raw_owner, bool) and raw_owner > 1:
         owner_pid = raw_owner
     return owner_pid, data.get("auto_stop_on_exit") is True
+
+
+def _session_endpoint_id(local_key_file: str) -> Optional[str]:
+    """Return colab_endpoint_id from sibling session.json when available."""
+    data = _read_session_json(local_key_file)
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("colab_endpoint_id")
+    if isinstance(raw, str):
+        ep = raw.strip()
+        if ep and len(ep) <= 160 and not any(ch.isspace() for ch in ep):
+            return ep
+    return None
 
 
 def _update_or_remove_session_json(
@@ -757,13 +771,11 @@ def _resolve_ws_proxy_kwargs(ws_url: str) -> Dict[str, Any]:
 
 
 def _is_ws_proxy_upgrade_block(exc: BaseException) -> bool:
+    """Detect explicit egress-proxy WebSocket upgrade rejections (HTTP 400/403/501,
+    or 502 protocol/upgrade errors). Never classify transient disconnects or timeouts
+    (WebSocketConnectionClosedException / WebSocketTimeoutException) as upgrade blocks."""
     status = getattr(exc, "status_code", None)
-    cls_name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    if "websocketconnectionclosedexception" in cls_name or "connection is already closed" in msg:
-        return True
-    if "websockettimeoutexception" in cls_name and (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")):
-        return True
     if status in (400, 403, 501):
         return True
     if status == 502 and (
@@ -773,8 +785,9 @@ def _is_ws_proxy_upgrade_block(exc: BaseException) -> bool:
     ):
         return True
     return (
-        ("handshake status 502" in msg and "protocol error" in msg)
-        or ("handshake status 400" in msg and ("websocket" in msg or "bad request" in msg))
+        ("handshake status 502" in msg and ("protocol error" in msg or "upgrade" in msg or "upstream connect error" in msg))
+        or ("handshake status 400" in msg and ("websocket" in msg or "bad request" in msg or "upgrade" in msg))
+        or ("handshake status 403" in msg and ("websocket" in msg or "upgrade" in msg))
         or ("handshake status 501" in msg)
     )
 
@@ -3258,7 +3271,7 @@ class _SlotMuxDriver:
 
 _HTTPS_RPC_ROOT = "tmp/ap_https_rpc"
 _HTTPS_RPC_STARTUP = "root/.ipython/profile_default/startup/00_ap_https_rpc.py"
-_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v3"
+_HTTPS_RPC_DAEMON_VERSION = "ap-https-rpc-v4"
 
 _REMOTE_HTTPS_DAEMON_SOURCE = r"""#!/usr/bin/env python3
 import base64
@@ -3266,19 +3279,37 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
+import selectors
+import signal
 import subprocess
 import sys
 import threading
 import time
 
 ROOT = "/tmp/ap_https_rpc"
-VERSION = "ap-https-rpc-v3"
+VERSION = "ap-https-rpc-v4"
+_REQ_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 HOP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade",
 })
+
+def _is_valid_req_id(req_id: str) -> bool:
+    return isinstance(req_id, str) and bool(_REQ_ID_RE.fullmatch(req_id))
+
+os.makedirs(ROOT, mode=0o700, exist_ok=True)
+try:
+    os.chmod(ROOT, 0o700)
+except OSError:
+    pass
 for sub in ("req", "work", "out", "done", "stream", "cancel"):
-    os.makedirs(os.path.join(ROOT, sub), mode=0o700, exist_ok=True)
+    sdir = os.path.join(ROOT, sub)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(sdir, 0o700)
+    except OSError:
+        pass
 
 lock_path = os.path.join(ROOT, "daemon.pid")
 ready_path = os.path.join(ROOT, "ready.json")
@@ -3309,57 +3340,130 @@ try:
 except Exception:
     pass
 
-with open(lock_path, "w") as lf:
-    lf.write(str(os.getpid()))
+def _open_private_file(path: str, mode: str):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    if "a" in mode:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    encoding = None if "b" in mode else "utf-8"
+    return os.fdopen(fd, mode, encoding=encoding)
 
-with open(os.path.join(ROOT, "ready.json"), "w") as rf:
-    json.dump({"ok": True, "pid": os.getpid(), "version": VERSION}, rf)
+with _open_private_file(lock_path, "w") as lf:
+    lf.write(str(os.getpid()))
 
 def _write_json_atomic(target: str, obj: dict) -> None:
     tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh)
-    os.replace(tmp, target)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+_write_json_atomic(ready_path, {"ok": True, "pid": os.getpid(), "version": VERSION})
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 def _handle_exec(req_id: str, spec: dict) -> None:
+    if not _is_valid_req_id(req_id):
+        return
     code = spec.get("code", "")
     timeout = float(spec.get("timeout", 600.0) or 600.0)
     script_path = os.path.join(ROOT, "work", f"{req_id}.py")
     out_path = os.path.join(ROOT, "out", f"{req_id}.log")
     done_path = os.path.join(ROOT, "done", f"{req_id}.json")
-    with open(script_path, "w", encoding="utf-8") as sf:
+    with _open_private_file(script_path, "w") as sf:
         sf.write(code)
     rc = 1
     total_bytes = 0
     try:
-        with open(out_path, "wb") as out_fh:
+        with _open_private_file(out_path, "wb") as out_fh:
             proc = subprocess.Popen(
                 [sys.executable, "-u", script_path],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
+                start_new_session=True,
             )
             deadline = time.monotonic() + max(5.0, timeout)
             assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(4096)
-                if chunk:
-                    out_fh.write(chunk)
-                    out_fh.flush()
-                    total_bytes += len(chunk)
-                elif proc.poll() is not None:
-                    break
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    out_fh.write(b"\n[ap-https-rpc] execution timed out\n")
-                    out_fh.flush()
-                    rc = 124
-                    break
+            stdout_fd = proc.stdout.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(stdout_fd, selectors.EVENT_READ)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        _kill_proc_tree(proc)
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                        out_fh.write(b"\n[ap-https-rpc] execution timed out\n")
+                        out_fh.flush()
+                        rc = 124
+                        break
+                    events = sel.select(timeout=min(0.5, remaining))
+                    if events:
+                        chunk = os.read(stdout_fd, 4096)
+                        if chunk:
+                            out_fh.write(chunk)
+                            out_fh.flush()
+                            total_bytes += len(chunk)
+                        else:
+                            # EOF on stdout pipe
+                            break
+                    elif proc.poll() is not None:
+                        # Process exited; drain any residual bytes without blocking.
+                        while True:
+                            if not sel.select(timeout=0.0):
+                                break
+                            tail = os.read(stdout_fd, 4096)
+                            if not tail:
+                                break
+                            out_fh.write(tail)
+                            out_fh.flush()
+                            total_bytes += len(tail)
+                        break
+            finally:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             if rc != 124:
-                rc = proc.wait(timeout=10)
+                try:
+                    rc = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    _kill_proc_tree(proc)
+                    rc = 124
     except Exception as exc:
-        with open(out_path, "ab") as out_fh:
+        with _open_private_file(out_path, "ab") as out_fh:
             out_fh.write(f"\n[ap-https-rpc] exec error: {exc}\n".encode("utf-8"))
         rc = 1
     finally:
@@ -3370,6 +3474,8 @@ def _handle_exec(req_id: str, spec: dict) -> None:
     _write_json_atomic(done_path, {"returncode": rc, "bytes": total_bytes})
 
 def _handle_http(req_id: str, spec: dict) -> None:
+    if not _is_valid_req_id(req_id):
+        return
     stream_dir = os.path.join(ROOT, "stream")
     cancel_path = os.path.join(ROOT, "cancel", req_id)
     port = int(spec.get("remote_port", 8090))
@@ -3479,6 +3585,10 @@ _in_flight = set()
 _active_req_ids = set()
 
 def _dispatch_file(fname: str) -> None:
+    if not (fname.endswith(".json") and _is_valid_req_id(fname[:-5])):
+        with _state_lock:
+            _in_flight.discard(fname)
+        return
     src = os.path.join(ROOT, "req", fname)
     claim_path = os.path.join(ROOT, "work", f"{fname}.claimed")
     req_id = None
@@ -3493,6 +3603,14 @@ def _dispatch_file(fname: str) -> None:
             return
         if not isinstance(spec, dict):
             return
+        raw_req_id = str(spec.get("id") or fname[:-5])
+        if not _is_valid_req_id(raw_req_id):
+            # Reject invalid / path-traversal req_id immediately without touching any work/out/stream paths.
+            try:
+                os.unlink(src)
+            except OSError:
+                pass
+            return
         # Atomically claim without moving or unlinking req/<fname>, so Jupyter's
         # FileContentsManager.save() -> self.get(path) never hits HTTP 404.
         try:
@@ -3500,7 +3618,7 @@ def _dispatch_file(fname: str) -> None:
             os.close(fd)
         except FileExistsError:
             return
-        req_id = str(spec.get("id") or fname[:-5])
+        req_id = raw_req_id
         with _state_lock:
             _active_req_ids.add(req_id)
         if spec.get("kind") == "exec":
@@ -3513,14 +3631,25 @@ def _dispatch_file(fname: str) -> None:
             if req_id is not None:
                 _active_req_ids.discard(req_id)
 
+def _extract_stream_req_id(fn: str):
+    if fn.endswith(".json") and "_" in fn:
+        base = fn[:-5]
+        rid, seq_part = base.rsplit("_", 1)
+        if seq_part.isdigit() and _is_valid_req_id(rid):
+            return rid
+    return None
+
 pool = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="ap-https")
 req_dir = os.path.join(ROOT, "req")
 work_dir = os.path.join(ROOT, "work")
+stream_dir = os.path.join(ROOT, "stream")
 last_sweep = time.monotonic()
 while True:
     try:
         for name in os.listdir(req_dir):
             if not (name.endswith(".json") and not name.startswith(".")):
+                continue
+            if not _is_valid_req_id(name[:-5]):
                 continue
             if os.path.exists(os.path.join(work_dir, f"{name}.claimed")):
                 continue
@@ -3530,12 +3659,31 @@ while True:
                 _in_flight.add(name)
             pool.submit(_dispatch_file, name)
         now = time.monotonic()
-        if now - last_sweep > 60.0:
+        if now - last_sweep > 5.0:
             last_sweep = now
             with _state_lock:
                 protected = set(_active_req_ids)
+            active_req_files = set(os.listdir(req_dir))
+            # Immediately purge stream sequence files and claimed markers once the client
+            # has deleted req/<req_id>.json (signalling request completion).
+            for fn in os.listdir(stream_dir):
+                rid = _extract_stream_req_id(fn)
+                if rid is not None and rid not in protected and f"{rid}.json" not in active_req_files:
+                    try:
+                        os.unlink(os.path.join(stream_dir, fn))
+                    except Exception:
+                        pass
+            for fn in os.listdir(work_dir):
+                if fn.endswith(".json.claimed"):
+                    req_name = fn[:-8]
+                    rid = req_name[:-5]
+                    if rid not in protected and req_name not in active_req_files:
+                        try:
+                            os.unlink(os.path.join(work_dir, fn))
+                        except Exception:
+                            pass
             req_cutoff = time.time() - 120.0
-            for fn in os.listdir(req_dir):
+            for fn in list(active_req_files):
                 if any(fn.startswith(rid) for rid in protected):
                     continue
                 fp = os.path.join(req_dir, fn)
@@ -3544,7 +3692,7 @@ while True:
                         os.unlink(fp)
                 except Exception:
                     pass
-            cutoff = time.time() - 600.0
+            cutoff = time.time() - 180.0
             for sub in ("work", "out", "done", "stream", "cancel"):
                 sdir = os.path.join(ROOT, sub)
                 for fn in os.listdir(sdir):
@@ -3580,17 +3728,71 @@ class _HttpsContentsRpcDriver:
         self._keepalive_kernel_id: Optional[str] = None
         self._last_keepalive_ts: float = 0.0
         self._keepalive_in_flight: bool = False
+        self._token_in_query_fallback: bool = False
         self._tls = threading.local()
+        self._cleanup_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="ap-https-clean"
+        )
+
+    def _runtime_request(
+        self,
+        method: str,
+        target: str,
+        token: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: Tuple[float, float] = (10.0, 20.0),
+        allow_query_fallback: bool = True,
+    ) -> Any:
+        """Send proxy auth strictly via X-Colab-Runtime-Proxy-Token header, only
+        falling back to the legacy query parameter if an endpoint rejects header-only auth."""
+        sess = self._session()
+        req_params: Dict[str, str] = dict(params or {})
+        headers = {"X-Colab-Runtime-Proxy-Token": token}
+        if self._token_in_query_fallback:
+            req_params["colab-runtime-proxy-token"] = token
+            return sess.request(
+                method,
+                target,
+                params=req_params,
+                headers=headers,
+                json=json_body,
+                timeout=timeout,
+            )
+        resp = sess.request(
+            method,
+            target,
+            params=req_params,
+            headers=headers,
+            json=json_body,
+            timeout=timeout,
+        )
+        if allow_query_fallback and resp.status_code in (401, 403):
+            fb_params = dict(req_params)
+            fb_params["colab-runtime-proxy-token"] = token
+            fb_resp = sess.request(
+                method,
+                target,
+                params=fb_params,
+                headers=headers,
+                json=json_body,
+                timeout=timeout,
+            )
+            if fb_resp.status_code in (200, 201, 204):
+                self._token_in_query_fallback = True
+            return fb_resp
+        return resp
 
     def _ensure_keepalive_kernel_locked(self, url: str, token: str) -> None:
         """Keep one lightweight idle Jupyter kernel alive so Google Colab's ~20m
         zero-kernel orphan reaper never terminates an active pure-HTTPS RPC VM."""
-        sess = self._session()
         base = url.rstrip("/")
-        params = {"authuser": "0", "colab-runtime-proxy-token": token}
-        headers = {"X-Colab-Runtime-Proxy-Token": token}
+        params = {"authuser": "0"}
         try:
-            rl = sess.get(f"{base}/api/kernels", params=params, headers=headers, timeout=(8.0, 12.0))
+            rl = self._runtime_request(
+                "GET", f"{base}/api/kernels", token, params=params, timeout=(8.0, 12.0)
+            )
             if rl.status_code == 200:
                 kernels = rl.json()
                 if isinstance(kernels, list) and kernels:
@@ -3599,11 +3801,12 @@ class _HttpsContentsRpcDriver:
                         self._keepalive_kernel_id = str(kid)
                         self._last_keepalive_ts = time.monotonic()
                         return
-            rk = sess.post(
+            rk = self._runtime_request(
+                "POST",
                 f"{base}/api/kernels",
+                token,
                 params=params,
-                headers=headers,
-                json={"name": "python3"},
+                json_body={"name": "python3"},
                 timeout=(10.0, 15.0),
             )
             if rk.ok:
@@ -3627,26 +3830,26 @@ class _HttpsContentsRpcDriver:
         def _bg() -> None:
             try:
                 url, token = self._get_credentials(False)
-                sess = self._session()
                 base = url.rstrip("/")
-                params = {"authuser": "0", "colab-runtime-proxy-token": token}
-                headers = {"X-Colab-Runtime-Proxy-Token": token}
+                params = {"authuser": "0"}
                 new_kid = kid
                 restarted = False
                 if new_kid:
-                    r = sess.post(
+                    r = self._runtime_request(
+                        "POST",
                         f"{base}/api/kernels/{new_kid}/restart",
+                        token,
                         params=params,
-                        headers=headers,
                         timeout=(10.0, 20.0),
                     )
                     restarted = r.status_code in (200, 201, 204)
                 if not restarted:
-                    rk = sess.post(
+                    rk = self._runtime_request(
+                        "POST",
                         f"{base}/api/kernels",
+                        token,
                         params=params,
-                        headers=headers,
-                        json={"name": "python3"},
+                        json_body={"name": "python3"},
                         timeout=(10.0, 20.0),
                     )
                     if rk.ok and rk.json().get("id"):
@@ -3664,6 +3867,40 @@ class _HttpsContentsRpcDriver:
                     self._keepalive_in_flight = False
 
         threading.Thread(target=_bg, name="ap-https-keepalive", daemon=True).start()
+
+    def close(self) -> None:
+        """Clean up the keepalive kernel and background stream-cleanup pool on shutdown."""
+        with self._keepalive_lock:
+            kid = self._keepalive_kernel_id
+            self._keepalive_kernel_id = None
+        if kid:
+            try:
+                url, token = self._get_credentials(False)
+                base = url.rstrip("/")
+                self._runtime_request(
+                    "DELETE",
+                    f"{base}/api/kernels/{kid}",
+                    token,
+                    params={"authuser": "0"},
+                    timeout=(5.0, 6.0),
+                )
+            except Exception:
+                pass
+        try:
+            self._cleanup_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    def _schedule_delete(self, rel_path: str) -> None:
+        def _do_del() -> None:
+            try:
+                self._contents_req("DELETE", rel_path, timeout=6.0)
+            except Exception:
+                pass
+        try:
+            self._cleanup_pool.submit(_do_del)
+        except Exception:
+            pass
 
     def _session(self) -> Any:
         import requests  # type: ignore[import-not-found]
@@ -3699,21 +3936,20 @@ class _HttpsContentsRpcDriver:
         target = f"{base}/api/contents/{clean}" if clean else f"{base}/api/contents"
         params: Dict[str, str] = {
             "authuser": "0",
-            "colab-runtime-proxy-token": token,
+            "content": "1" if with_content else "0",
         }
-        if with_content:
-            params["content"] = "1"
-        else:
-            params["content"] = "0"
-        sess = self._session()
         eff_timeout = float(timeout)
-        resp = sess.request(
+        # First try header-only auth; only fall back to query-param token after
+        # credential refresh still yields 401/403 (so stale tokens refresh cleanly
+        # without ever placing proxy credentials in URL query strings).
+        resp = self._runtime_request(
             method,
             target,
+            token,
             params=params,
-            headers={"X-Colab-Runtime-Proxy-Token": token},
-            json=json_body,
+            json_body=json_body,
             timeout=(min(10.0, eff_timeout), eff_timeout),
+            allow_query_fallback=force_refresh,
         )
         if resp.status_code in (401, 403) and not force_refresh:
             return self._contents_req(
@@ -3841,13 +4077,13 @@ class _HttpsContentsRpcDriver:
             # Trigger IPython startup via pure-HTTPS POST /api/kernels. Keep this lightweight
             # idle kernel alive (after deleting 00_ap_https_rpc.py) so Colab's ~20-minute
             # zero-kernel reaper never terminates the VM during long pure-HTTPS inference runs.
-            sess = self._session()
             base = url.rstrip("/")
-            rk = sess.post(
+            rk = self._runtime_request(
+                "POST",
                 f"{base}/api/kernels",
-                params={"authuser": "0", "colab-runtime-proxy-token": token},
-                headers={"X-Colab-Runtime-Proxy-Token": token},
-                json={"name": "python3"},
+                token,
+                params={"authuser": "0"},
+                json_body={"name": "python3"},
                 timeout=(15.0, 20.0),
             )
             kid = rk.json().get("id") if rk.ok else None
@@ -3889,10 +4125,11 @@ class _HttpsContentsRpcDriver:
                     pass
                 if kid and not daemon_ready:
                     try:
-                        sess.delete(
+                        self._runtime_request(
+                            "DELETE",
                             f"{base}/api/kernels/{kid}",
-                            params={"authuser": "0", "colab-runtime-proxy-token": token},
-                            headers={"X-Colab-Runtime-Proxy-Token": token},
+                            token,
+                            params={"authuser": "0"},
                             timeout=(8.0, 8.0),
                         )
                     except Exception:
@@ -4049,6 +4286,7 @@ class _HttpsContentsRpcDriver:
                         self._decode_file_bytes(rs.json()).decode("utf-8", errors="replace")
                     )
                     frames = payload.get("frames") or []
+                    self._schedule_delete(seq_rel)
                     next_seq += 1
                     for frame in frames:
                         ft = frame.get("t")
@@ -4470,7 +4708,8 @@ class _ColabKernelPool:
         self._mux_shard_spawning = 0
         self._prewarm_started = False
         self._prewarm_stop = threading.Event()
-        self._ws_upgrade_blocked = os.environ.get("AI_PERSONAS_COLAB_HTTPS_RPC", "").strip().lower() in ("1", "true", "yes")
+        self._ws_force_https = os.environ.get("AI_PERSONAS_COLAB_HTTPS_RPC", "").strip().lower() in ("1", "true", "yes")
+        self._ws_blocked_until: float = 0.0
         self._https_rpc_driver: Optional[_HttpsContentsRpcDriver] = None
 
         if not self._use_subprocess_fallback:
@@ -4512,6 +4751,19 @@ class _ColabKernelPool:
                 self._session = None
                 self._all_slots.clear()
                 self._use_subprocess_fallback = True
+
+    @property
+    def _ws_upgrade_blocked(self) -> bool:
+        if self._ws_force_https:
+            return True
+        return self._ws_blocked_until > 0.0 and time.monotonic() < self._ws_blocked_until
+
+    @_ws_upgrade_blocked.setter
+    def _ws_upgrade_blocked(self, blocked: bool) -> None:
+        if blocked:
+            self._ws_blocked_until = time.monotonic() + WS_UPGRADE_BLOCK_COOLDOWN_SECS
+        else:
+            self._ws_blocked_until = 0.0
 
     @staticmethod
     def _resolve_colab_bin(explicit: Optional[str]) -> Optional[str]:
@@ -4695,13 +4947,55 @@ class _ColabKernelPool:
                 "Jupyter kernel instead of reusing persisted kernel_id."
             )
 
+    @staticmethod
+    def _build_runtime_urllib_opener() -> urllib.request.OpenerDirector:
+        class _NoCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                resolved = urllib.parse.urljoin(req.full_url, newurl)
+                p_old = urllib.parse.urlparse(req.full_url)
+                p_new = urllib.parse.urlparse(resolved)
+                if (p_new.scheme or "").lower() != "https":
+                    raise urllib.error.HTTPError(
+                        resolved,
+                        code,
+                        f"Refusing non-HTTPS redirect to scheme {p_new.scheme!r}",
+                        headers,
+                        fp,
+                    )
+                nr = super().redirect_request(req, fp, code, msg, headers, resolved)
+                if nr is not None and (p_old.netloc or "").lower() != (p_new.netloc or "").lower():
+                    for h in ("Authorization", "authorization", "X-Colab-Runtime-Proxy-Token"):
+                        nr.remove_header(h)
+                        if hasattr(nr, "unredirected_hdrs"):
+                            nr.unredirected_hdrs.pop(h, None)
+                return nr
+
+        handlers: List[Any] = [_NoCrossOriginAuthRedirect()]
+        ca_bundle = _resolve_env_ca_bundle()
+        if ca_bundle:
+            ctx = ssl.create_default_context(cafile=ca_bundle)
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers)
+
+    @staticmethod
+    def _validate_runtime_https_url(url: str) -> str:
+        parsed = urllib.parse.urlparse(url.strip())
+        if (parsed.scheme or "").lower() != "https" or not parsed.hostname:
+            raise ValueError(f"Refusing non-HTTPS Colab runtime URL: {url!r}")
+        return url.strip().rstrip("/")
+
     def _create_secondary_kernel(
         self, url: str, token: str
     ) -> Tuple[Optional[str], bool]:
         """Attempt to spawn a secondary kernel. Returns (kernel_id, permanently_rejected).
         Only explicit 400/403/404/405 rejections set permanently_rejected=True; transient
         network or 401/5xx errors leave secondary kernel creation eligible for retry."""
-        endpoint = f"{url.rstrip('/')}/api/kernels"
+        try:
+            safe_base = self._validate_runtime_https_url(url)
+        except ValueError as exc:
+            _log(str(exc))
+            return None, True
+        endpoint = f"{safe_base}/api/kernels"
         body = json.dumps({"name": "python3"}).encode("utf-8")
         headers = {
             "X-Colab-Client-Agent": "colab-cli",
@@ -4719,8 +5013,9 @@ class _ColabKernelPool:
             except Exception:
                 pass
         req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        opener = self._build_runtime_urllib_opener()
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with opener.open(req, timeout=12) as resp:
                 if resp.status not in (200, 201):
                     return None, resp.status in (400, 403, 404, 405)
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -4750,14 +5045,19 @@ class _ColabKernelPool:
             return None, False
 
     def _delete_secondary_kernel(self, url: str, token: str, kernel_id: str) -> None:
-        endpoint = f"{url.rstrip('/')}/api/kernels/{kernel_id}"
+        try:
+            safe_base = self._validate_runtime_https_url(url)
+        except ValueError:
+            return
+        endpoint = f"{safe_base}/api/kernels/{urllib.parse.quote(str(kernel_id), safe='')}"
         headers = {
             "X-Colab-Client-Agent": "colab-cli",
             "X-Colab-Runtime-Proxy-Token": token,
         }
         req = urllib.request.Request(endpoint, headers=headers, method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=5):
+            opener = self._build_runtime_urllib_opener()
+            with opener.open(req, timeout=5):
                 pass
         except Exception:
             pass
@@ -5353,6 +5653,7 @@ class _ColabKernelPool:
                             force_refresh=(existing_drv is not None or boot_attempt > 0),
                         )
                         if drv is not None and drv.try_reserve_capacity():
+                            self._ws_blocked_until = 0.0
                             return target_slot, drv
                         if drv is None:
                             break
@@ -6169,7 +6470,15 @@ class _ColabKernelPool:
             sess = self._session
             subproc = self._active_subproc
             self._active_subproc = None
+            https_drv = self._https_rpc_driver
+            self._https_rpc_driver = None
         self._notify_mux_capacity()
+
+        if https_drv is not None:
+            try:
+                https_drv.close()
+            except Exception:
+                pass
 
         if subproc is not None:
             try:
@@ -7187,11 +7496,19 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             "        part_path = dest + '.prefetch.part'\n"
             "        class _SafeRedirect(urllib.request.HTTPRedirectHandler):\n"
             "            def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
-            "                nr = super().redirect_request(req, fp, code, msg, headers, newurl)\n"
+            "                resolved = urllib.parse.urljoin(req.full_url, newurl)\n"
+            "                parsed = urllib.parse.urlparse(resolved)\n"
+            "                if (parsed.scheme or '').lower() != 'https':\n"
+            "                    raise urllib.error.HTTPError(resolved, code, f'Refusing non-HTTPS redirect to {parsed.scheme!r}', headers, fp)\n"
+            "                nr = super().redirect_request(req, fp, code, msg, headers, resolved)\n"
             "                if nr is not None:\n"
-            "                    host = (urllib.parse.urlparse(newurl).hostname or '').lower()\n"
+            "                    host = (parsed.hostname or '').lower().rstrip('.')\n"
             "                    if not (host == 'huggingface.co' or host.endswith('.huggingface.co') or host == 'hf.co' or host.endswith('.hf.co')):\n"
             "                        nr.remove_header('Authorization')\n"
+            "                        nr.remove_header('authorization')\n"
+            "                        if hasattr(nr, 'unredirected_hdrs'):\n"
+            "                            nr.unredirected_hdrs.pop('Authorization', None)\n"
+            "                            nr.unredirected_hdrs.pop('authorization', None)\n"
             "                return nr\n"
             "        enc_repo = '/'.join(urllib.parse.quote(s, safe='') for s in repo.split('/'))\n"
             "        enc_file = '/'.join(urllib.parse.quote(s, safe='') for s in fname.split('/'))\n"
@@ -7306,10 +7623,23 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         description="Authenticated loopback HTTP-to-Colab-Kernel streaming proxy."
     )
     parser.add_argument("--https-exec", action="store_true", default=False)
+    parser.add_argument(
+        "--ssh-watchdog",
+        action="store_true",
+        default=False,
+        help="Run as a parent-exit and idle CU-leak watchdog for a managed OpenSSH tunnel.",
+    )
+    parser.add_argument(
+        "--watch-pid",
+        type=int,
+        default=None,
+        help="Managed tunnel PID to monitor and reap in --ssh-watchdog mode.",
+    )
     parser.add_argument("--listen-host", default="127.0.0.1")
     parser.add_argument("--listen-port", type=int, default=0)
     parser.add_argument("--remote-port", type=int, default=8090)
     parser.add_argument("--session", required=True)
+    parser.add_argument("--endpoint-id", default=None)
     parser.add_argument("--config", default=None)
     parser.add_argument("--auth", choices=["oauth2", "adc"], default="oauth2")
     parser.add_argument("--local-key-file", default="")
@@ -7349,6 +7679,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Stop the remote Colab session if --parent-pid exits while session.json has auto_stop_on_exit: true.",
     )
     parser.add_argument(
+        "--auto-stop-default",
+        action="store_true",
+        default=False,
+        help="Default auto_stop_on_exit value if parent exits before session.json is written.",
+    )
+    parser.add_argument(
         "--vm-idle-stop-secs",
         type=int,
         default=DEFAULT_VM_IDLE_STOP_SECS,
@@ -7357,10 +7693,285 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _stop_remote_colab_session_cmd(
+    colab_bin: Optional[str],
+    auth_mode: str,
+    config_path: Optional[str],
+    session_name: str,
+    local_key_file: str,
+    trigger_label: str,
+    endpoint_id: Optional[str] = None,
+) -> bool:
+    resolved_bin = colab_bin or _ColabKernelPool._resolve_colab_bin(None)
+    if not resolved_bin:
+        _log(f"{trigger_label} colab stop skipped: 'colab' binary unavailable.")
+        return False
+
+    def _run_stop(target: str) -> Tuple[int, str]:
+        stop_cmd: List[str] = [resolved_bin]
+        if config_path:
+            stop_cmd.extend(["--config", config_path])
+        stop_cmd.extend(["--auth", auth_mode, "stop", "-s", target])
+        res = subprocess.run(
+            stop_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+        out_blob = (
+            (res.stderr or b"").decode("utf-8", errors="replace")
+            + "\n"
+            + (res.stdout or b"").decode("utf-8", errors="replace")
+        )
+        return res.returncode, out_blob
+
+    def _is_already_gone(blob: str) -> bool:
+        low = blob.lower()
+        return (
+            "not found" in low
+            or "already stopped" in low
+            or "already terminated" in low
+            or "no active session" in low
+        )
+
+    eff_ep = (endpoint_id or "").strip() or (_session_endpoint_id(local_key_file) or "")
+    try:
+        rc, out_blob = _run_stop(session_name)
+        if rc == 0:
+            return True
+        # If local colab-sessions.json desynced, `colab stop -s <name>` may return
+        # "not found" while the remote VM is still alive at eff_ep; try endpoint fallback.
+        if eff_ep and eff_ep != session_name:
+            ep_rc, ep_blob = _run_stop(eff_ep)
+            if ep_rc == 0 or _is_already_gone(ep_blob):
+                return True
+            _log(
+                f"{trigger_label} colab stop fallback for endpoint {eff_ep!r} exited {ep_rc}: "
+                f"{_redact_secrets(ep_blob.strip())[:240]}"
+            )
+            return False
+        if _is_already_gone(out_blob):
+            return True
+        _log(
+            f"{trigger_label} colab stop exited with code {rc}: "
+            f"{_redact_secrets(out_blob.strip())[:240]}"
+        )
+        return False
+    except Exception as exc:
+        _log(f"{trigger_label} colab stop failed: {_redact_secrets(str(exc))}")
+        return False
+
+
+def _has_active_loopback_tcp_clients(listen_port: int) -> bool:
+    """Return True if any local TCP client currently has an ESTABLISHED connection
+    to 127.0.0.1:<listen_port> (used by --ssh-watchdog to detect inference activity)."""
+    if listen_port <= 0 or listen_port > 65535:
+        return False
+    port_hex = f"{listen_port:04X}"
+    loopback_local = f"0100007F:{port_hex}"
+    proc_net_tcp = "/proc/net/tcp"
+    if os.path.isfile(proc_net_tcp):
+        try:
+            with open(proc_net_tcp, "r", encoding="utf-8", errors="replace") as fh:
+                next(fh, None)
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 4:
+                        continue
+                    # State 01 == TCP_ESTABLISHED; local_addr == 127.0.0.1:<listen_port>
+                    if parts[1].upper() == loopback_local and parts[3].upper() == "01":
+                        return True
+            return False
+        except OSError:
+            pass
+    if sys.platform == "darwin" and shutil.which("lsof"):
+        try:
+            res = subprocess.run(
+                ["lsof", "-nP", f"-iTCP:{listen_port}", "-sTCP:ESTABLISHED"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            return res.returncode == 0 and len((res.stdout or b"").splitlines()) > 1
+        except Exception:
+            pass
+    return False
+
+
+def _terminate_watched_pid(pid: int) -> None:
+    if pid <= 1 or pid == os.getpid():
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
+        if pgid is not None and pgid == pid and pgid > 1:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _is_pid_alive(pid):
+            time.sleep(0.1)
+        if _is_pid_alive(pid):
+            if pgid is not None and pgid == pid and pgid > 1:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _run_ssh_watchdog(args: argparse.Namespace) -> int:
+    """Watchdog sidecar for OpenSSH tunnels: prevents CU leaks on parent exit
+    (including SIGKILL) and after vm_idle_stop_secs with no local TCP activity."""
+    watch_pid = int(args.watch_pid or 0)
+    if watch_pid <= 1:
+        _log("SSH watchdog requires --watch-pid > 1.")
+        return 2
+    watched_ppid = int(args.parent_pid) if (args.parent_pid and args.parent_pid > 1) else None
+    initial_ppid = os.getppid() if os.name != "nt" else None
+    vm_idle_stop_secs = max(0, int(args.vm_idle_stop_secs))
+    last_activity = time.monotonic()
+    last_session_mtime = 0.0
+    session_json_path = _session_json_path(args.local_key_file) if args.local_key_file else ""
+    if session_json_path:
+        try:
+            last_session_mtime = os.path.getmtime(session_json_path)
+        except OSError:
+            pass
+
+    stop_event = threading.Event()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    _log(
+        f"SSH tunnel watchdog started for tunnel PID {watch_pid} "
+        f"(session={args.session!r}, port={args.listen_port}, "
+        f"parent_pid={watched_ppid}, vm_idle_stop_secs={vm_idle_stop_secs})."
+    )
+
+    last_tcp_poll = 0.0
+    while not stop_event.wait(2.0):
+        # If the OpenSSH tunnel already exited (e.g., stopped cleanly by parent),
+        # exit quietly without double-stopping anything.
+        if not _is_pid_alive(watch_pid):
+            _log(f"Watched OpenSSH tunnel PID {watch_pid} exited; watchdog exiting.")
+            return 0
+
+        if session_json_path:
+            try:
+                cur_mtime = os.path.getmtime(session_json_path)
+                if cur_mtime > last_session_mtime:
+                    last_session_mtime = cur_mtime
+                    last_activity = time.monotonic()
+            except OSError:
+                pass
+
+        if watched_ppid is not None and args.stop_session_on_parent_exit:
+            owner_pid, auto_stop = _session_owner_and_auto_stop(
+                args.local_key_file,
+                default_auto_stop=bool(args.auto_stop_default),
+            )
+            effective_pid = owner_pid if (owner_pid is not None and owner_pid > 1) else watched_ppid
+            eff_initial = initial_ppid if effective_pid == watched_ppid else None
+            if not _is_pid_alive(effective_pid, initial_ppid=eff_initial) and auto_stop:
+                _log(
+                    f"Owner PID {effective_pid} exited with auto_stop_on_exit=true; "
+                    f"reaping OpenSSH tunnel PID {watch_pid} and stopping Colab session {args.session!r}."
+                )
+                _terminate_watched_pid(watch_pid)
+                stopped_ok = _stop_remote_colab_session_cmd(
+                    args.colab_bin,
+                    args.auth,
+                    args.config,
+                    args.session,
+                    args.local_key_file,
+                    "SSH-parent-exit",
+                    endpoint_id=args.endpoint_id,
+                )
+                _update_or_remove_session_json(
+                    args.local_key_file,
+                    args.session,
+                    "stopped" if stopped_ok else "stop_failed",
+                    remove=stopped_ok,
+                )
+                return 0
+
+        now_m = time.monotonic()
+        if vm_idle_stop_secs > 0:
+            if (now_m - last_tcp_poll) >= 5.0:
+                last_tcp_poll = now_m
+                if _has_active_loopback_tcp_clients(args.listen_port):
+                    last_activity = now_m
+            idle_secs = max(0.0, now_m - last_activity)
+            if idle_secs >= float(vm_idle_stop_secs):
+                if _has_active_loopback_tcp_clients(args.listen_port):
+                    last_activity = now_m
+                    continue
+                _log(
+                    f"OpenSSH tunnel PID {watch_pid} idle for {int(idle_secs)}s "
+                    f"(vm-idle-stop-secs={vm_idle_stop_secs}); reaping tunnel and "
+                    f"stopping remote Colab session {args.session!r}."
+                )
+                _terminate_watched_pid(watch_pid)
+                stopped_ok = _stop_remote_colab_session_cmd(
+                    args.colab_bin,
+                    args.auth,
+                    args.config,
+                    args.session,
+                    args.local_key_file,
+                    "SSH-idle-timeout",
+                    endpoint_id=args.endpoint_id,
+                )
+                _update_or_remove_session_json(
+                    args.local_key_file,
+                    args.session,
+                    "idle_stopped" if stopped_ok else "stop_failed",
+                    remove=stopped_ok,
+                )
+                return 0
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _configure_redacting_logging()
     _install_safe_kernel_teardown()
     args = _parse_args(argv)
+
+    if args.ssh_watchdog:
+        return _run_ssh_watchdog(args)
 
     if args.https_exec:
         code_stdin = sys.stdin.read()
@@ -7514,40 +8125,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     def _stop_remote_colab_session(trigger_label: str) -> bool:
         colab_bin = pool.colab_bin or _ColabKernelPool._resolve_colab_bin(args.colab_bin)
-        if not colab_bin:
-            _log(f"{trigger_label} colab stop skipped: 'colab' binary unavailable.")
-            return False
-        stop_cmd: List[str] = [colab_bin]
-        if args.config:
-            stop_cmd.extend(["--config", args.config])
-        stop_cmd.extend(["--auth", args.auth, "stop", "-s", args.session])
-        try:
-            res = subprocess.run(
-                stop_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-                check=False,
-            )
-            if res.returncode == 0:
-                return True
-            out_blob = (
-                (res.stderr or b"").decode("utf-8", errors="replace")
-                + "\n"
-                + (res.stdout or b"").decode("utf-8", errors="replace")
-            ).lower()
-            if (
-                "not found" in out_blob
-                or "already stopped" in out_blob
-                or "already terminated" in out_blob
-                or "no active session" in out_blob
-            ):
-                return True
-            _log(f"{trigger_label} colab stop exited with code {res.returncode}: {out_blob.strip()[:240]}")
-            return False
-        except Exception as exc:
-            _log(f"{trigger_label} colab stop failed: {exc}")
-            return False
+        return _stop_remote_colab_session_cmd(
+            colab_bin,
+            args.auth,
+            args.config,
+            args.session,
+            args.local_key_file,
+            trigger_label,
+            endpoint_id=args.endpoint_id,
+        )
 
     def _request_shutdown(signum: int, _frame: Any) -> None:
         if shutdown_once.is_set():
@@ -7567,7 +8153,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if shutdown_once.is_set():
                     return
                 if args.stop_session_on_parent_exit:
-                    owner_pid, auto_stop = _session_owner_and_auto_stop(args.local_key_file)
+                    owner_pid, auto_stop = _session_owner_and_auto_stop(
+                        args.local_key_file,
+                        default_auto_stop=bool(args.auto_stop_default),
+                    )
                     effective_pid = owner_pid if (owner_pid is not None and owner_pid > 1) else watched_ppid
                     eff_initial = initial_ppid if effective_pid == watched_ppid else None
                     if _is_pid_alive(effective_pid, initial_ppid=eff_initial):

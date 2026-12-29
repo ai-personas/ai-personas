@@ -34,6 +34,8 @@ use std::{
 const DEFAULT_EXCERPT_BYTES: usize = 16_384;
 const MAX_INLINE_STREAM_BYTES: usize = 32_768;
 const MAX_CAPTURED_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub(in crate::neural) const MAX_LOCAL_TIMEOUT_SECONDS: u64 = 3_600;
 const WORKSPACE_BIN_DIRS: &[&str] = &[
     ".bin",
     ".venv/bin",
@@ -822,29 +824,95 @@ fn host_dir_writable(environment: &[(OsString, OsString)], subdir: &str) -> bool
     }
 }
 
-fn prepend_env_paths(
-    environment: &mut Vec<(OsString, OsString)>,
-    key: &str,
-    prefix: &[PathBuf],
-) {
-    if prefix.is_empty() {
-        return;
+fn is_dangerous_loader_or_injection_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.starts_with("DYLD_") {
+        return true;
     }
-    let existing = environment
+    matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "LD_DEBUG"
+            | "LD_DEBUG_OUTPUT"
+            | "LD_DYNAMIC_WEAK"
+            | "LD_ORIGIN_PATH"
+            | "LD_PROFILE"
+            | "LD_SHOW_AUXV"
+            | "LD_USE_LOAD_BIAS"
+            | "LD_AOUT_LIBRARY_PATH"
+            | "LD_AOUT_PRELOAD"
+            | "GCONV_PATH"
+            | "GETCONF_DIR"
+            | "HOSTALIASES"
+            | "LOCALDOMAIN"
+            | "LOCPATH"
+            | "MALLOC_TRACE"
+            | "NIS_PATH"
+            | "NLSPATH"
+            | "RESOLV_HOST_CONF"
+            | "RES_OPTIONS"
+            | "GLIBC_TUNABLES"
+            | "BASH_ENV"
+            | "ENV"
+            | "CDPATH"
+            | "GLOBIGNORE"
+            | "PROMPT_COMMAND"
+            | "PS4"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "IFS"
+            | "PYTHONSTARTUP"
+            | "PYTHONBREAKPOINT"
+            | "NODE_OPTIONS"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+    )
+}
+
+fn scrub_dangerous_loader_env(environment: &mut Vec<(OsString, OsString)>) {
+    environment.retain(|(k, _)| {
+        let key = k.to_string_lossy();
+        !is_dangerous_loader_or_injection_env_key(&key)
+    });
+}
+
+fn strip_workspace_and_relative_path_entries(
+    environment: &mut Vec<(OsString, OsString)>,
+    workspace_root: &Path,
+) {
+    let Some(existing) = environment
         .iter()
-        .find(|(k, _)| env_key_matches(k, key))
-        .map(|(_, v)| v.clone());
-    let tail: Vec<PathBuf> = existing
-        .as_deref()
-        .filter(|current| !current.is_empty())
-        .map(|current| {
-            std::env::split_paths(current)
-                .filter(|path| !prefix.contains(path))
-                .collect()
+        .find(|(k, _)| env_key_matches(k, "PATH"))
+        .map(|(_, v)| v.clone())
+    else {
+        return;
+    };
+    let canon_ws =
+        crate::platform::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let filtered: Vec<PathBuf> = std::env::split_paths(&existing)
+        .filter(|dir| {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                return false;
+            }
+            if dir.starts_with(workspace_root) || dir.starts_with(&canon_ws) {
+                return false;
+            }
+            if crate::platform::canonicalize(dir)
+                .is_ok_and(|canon_dir| canon_dir.starts_with(&canon_ws))
+            {
+                return false;
+            }
+            true
         })
-        .unwrap_or_default();
-    if let Ok(new_value) = std::env::join_paths(prefix.iter().cloned().chain(tail)) {
-        set_env_var(environment, key, new_value);
+        .collect();
+    if let Ok(joined) = std::env::join_paths(filtered) {
+        set_env_var(environment, "PATH", joined);
     }
 }
 
@@ -1237,26 +1305,27 @@ fn push_diagnostic_sample(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn build_failure_hint(
-    input: &Run,
-    project: &Path,
-    shared_directory: &Path,
+struct FailureHintContext<'a> {
+    project: &'a Path,
+    shared_directory: &'a Path,
     process_started: bool,
     exit: Option<i32>,
-    error: Option<&str>,
-    stdout: &[u8],
-    stderr: &[u8],
-    live_secrets: &crate::secret_hygiene::LiveSecretSet,
-) -> Option<String> {
-    let failed_exit = process_started && exit.is_some_and(|code| code != 0);
+    error: Option<&'a str>,
+    stdout: &'a [u8],
+    stderr: &'a [u8],
+    live_secrets: &'a crate::secret_hygiene::LiveSecretSet,
+}
+
+fn build_failure_hint(input: &Run, ctx: &FailureHintContext<'_>) -> Option<String> {
+    let failed_exit = ctx.process_started && ctx.exit.is_some_and(|code| code != 0);
     let is_plain_scratch =
         input.effective_directory() == Directory::Scratch && input.receiving.is_none();
     let (_, resolved_args) = input.resolved_command();
     let check_stdin_args = failed_exit && resolved_args.is_empty() && input.stdin_text.is_some();
     if !failed_exit {
         if is_plain_scratch
-            && !process_started
-            && error.is_some_and(|msg| msg.contains("was not found"))
+            && !ctx.process_started
+            && ctx.error.is_some_and(|msg| msg.contains("was not found"))
         {
             return Some(
                 "Command ran in isolated 'scratch' directory (without shared workspace files or workspace .local packages). Pass directory: \"workspace\" to access project files and installed packages.".to_owned(),
@@ -1269,11 +1338,11 @@ fn build_failure_hint(
     }
 
     let mut hints = Vec::new();
-    let sample_cap = stderr.len().min(16 * 1024 + 1) + stdout.len().min(16 * 1024 + 1) + 2;
+    let sample_cap = ctx.stderr.len().min(16 * 1024 + 1) + ctx.stdout.len().min(16 * 1024 + 1) + 2;
     let mut combined = String::with_capacity(sample_cap);
-    push_diagnostic_sample(&mut combined, stderr);
+    push_diagnostic_sample(&mut combined, ctx.stderr);
     combined.push('\n');
-    push_diagnostic_sample(&mut combined, stdout);
+    push_diagnostic_sample(&mut combined, ctx.stdout);
     let combined_lower = combined.to_ascii_lowercase();
 
     if is_plain_scratch {
@@ -1294,8 +1363,8 @@ fn build_failure_hint(
             let trimmed_raw = raw_stdin.trim();
             if !trimmed_raw.is_empty() && !trimmed_raw.contains('\n') && !trimmed_raw.contains('\r') {
                 let matches_file = !trimmed_raw.contains('\0')
-                    && (project.join(trimmed_raw).is_file()
-                        || shared_directory.join(trimmed_raw).is_file());
+                    && (ctx.project.join(trimmed_raw).is_file()
+                        || ctx.shared_directory.join(trimmed_raw).is_file());
                 let is_short_line = trimmed_raw.len() <= 200;
                 if is_short_line || matches_file {
                     let has_usage_error = combined_lower.contains("usage:")
@@ -1307,7 +1376,7 @@ fn build_failure_hint(
                         && (matches_file || !trimmed_raw.contains(['(', ')', '=', ';', '{', '}']));
                     if has_usage_error || has_name_error {
                         let safe_stdin =
-                            crate::secret_hygiene::redact_text(trimmed_raw, live_secrets).text;
+                            crate::secret_hygiene::redact_text(trimmed_raw, ctx.live_secrets).text;
                         let trimmed = safe_stdin.trim();
                         let snippet = if trimmed.len() > 80 {
                             let end = utf8_floor_boundary(trimmed, 80);
@@ -1340,7 +1409,8 @@ fn build_failure_hint(
         }
     }
 
-    (!hints.is_empty()).then(|| crate::secret_hygiene::redact_text(&hints.join(" "), live_secrets).text)
+    (!hints.is_empty())
+        .then(|| crate::secret_hygiene::redact_text(&hints.join(" "), ctx.live_secrets).text)
 }
 
 fn is_single_executable_token(s: &str) -> bool {
@@ -1379,6 +1449,18 @@ fn is_single_executable_token(s: &str) -> bool {
                 | '!'
         )
     })
+}
+
+pub(in crate::neural) fn validate_timeout_seconds(timeout_seconds: Option<u64>) -> Result<()> {
+    match timeout_seconds {
+        Some(0) => Err(failure(
+            "Choose a positive timeout_seconds or omit the deadline",
+        )),
+        Some(t) if t > MAX_LOCAL_TIMEOUT_SECONDS => Err(failure(format!(
+            "command.local timeout_seconds must be at most {MAX_LOCAL_TIMEOUT_SECONDS} seconds (got {t})"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 impl Run {
@@ -1486,11 +1568,7 @@ impl Run {
         actor: Option<&str>,
     ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
         self.validate_program()?;
-        if self.timeout_seconds == Some(0) {
-            return Err(failure(
-                "Choose a positive timeout_seconds or omit the deadline",
-            ));
-        }
+        validate_timeout_seconds(self.timeout_seconds)?;
         if self.stdin.is_some() && self.stdin_text.is_some() {
             return Err(failure("Specify either stdin or stdin_text, not both"));
         }
@@ -1600,16 +1678,133 @@ fn read_stream(mut file: File) -> Result<CapturedStream> {
     })
 }
 
+/// Redact secrets across all valid UTF-8 spans of a byte buffer while preserving
+/// any non-UTF-8 binary byte sequences verbatim so invalid UTF-8 bytes can never
+/// bypass secret redaction.
+pub(super) fn redact_bytes_preserving_binary<'a>(
+    bytes: &'a [u8],
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
+) -> (Cow<'a, [u8]>, usize) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let redacted = crate::secret_hygiene::redact_text(text, live_secrets);
+        return if redacted.redacted_count > 0 {
+            (Cow::Owned(redacted.text.into_bytes()), redacted.redacted_count)
+        } else {
+            (Cow::Borrowed(bytes), 0)
+        };
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut total_redacted = 0usize;
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                let redacted = crate::secret_hygiene::redact_text(valid, live_secrets);
+                total_redacted = total_redacted.saturating_add(redacted.redacted_count);
+                out.extend_from_slice(redacted.text.as_bytes());
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&remaining[..valid_len]) {
+                        let redacted = crate::secret_hygiene::redact_text(valid, live_secrets);
+                        total_redacted = total_redacted.saturating_add(redacted.redacted_count);
+                        out.extend_from_slice(redacted.text.as_bytes());
+                    } else {
+                        out.extend_from_slice(&remaining[..valid_len]);
+                    }
+                }
+                let invalid_len = err
+                    .error_len()
+                    .unwrap_or_else(|| remaining.len().saturating_sub(valid_len));
+                let step = valid_len.saturating_add(invalid_len);
+                out.extend_from_slice(&remaining[valid_len..step]);
+                remaining = &remaining[step..];
+            }
+        }
+    }
+    if total_redacted > 0 {
+        (Cow::Owned(out), total_redacted)
+    } else {
+        (Cow::Borrowed(bytes), 0)
+    }
+}
+
 fn redact_captured_stream(
     stream: &mut CapturedStream,
     live_secrets: &crate::secret_hygiene::LiveSecretSet,
 ) {
-    if let Ok(text) = std::str::from_utf8(&stream.bytes) {
-        let redacted = crate::secret_hygiene::redact_text(text, live_secrets);
-        if redacted.redacted_count > 0 {
-            stream.bytes = redacted.text.into_bytes();
-            stream.redacted_secret_count = redacted.redacted_count;
+    let (redacted_bytes, count) = redact_bytes_preserving_binary(&stream.bytes, live_secrets);
+    if count > 0 {
+        stream.bytes = redacted_bytes.into_owned();
+        stream.redacted_secret_count = count;
+    }
+}
+
+struct RedactedLocalPersistence {
+    intent: Value,
+    argv0: String,
+    arguments: Vec<String>,
+    stdin_text: Option<String>,
+}
+
+fn redact_local_run_for_persistence(
+    input: &Run,
+    live_secrets: &crate::secret_hygiene::LiveSecretSet,
+) -> Result<RedactedLocalPersistence> {
+    let mut intent = serde_json::to_value(input)?;
+    if let Some(obj) = intent.as_object_mut() {
+        for field in ["program", "command", "stdin_text"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::to_owned) {
+                let r = crate::secret_hygiene::redact_text(&s, live_secrets);
+                if r.redacted_count > 0 {
+                    obj.insert(field.to_owned(), Value::String(r.text));
+                }
+            }
         }
+        if let Some(args) = obj.get_mut("arguments").and_then(Value::as_array_mut) {
+            for item in args.iter_mut() {
+                if let Some(s) = item.as_str() {
+                    let r = crate::secret_hygiene::redact_text(s, live_secrets);
+                    if r.redacted_count > 0 {
+                        *item = Value::String(r.text);
+                    }
+                }
+            }
+        }
+    }
+    let (resolved_program, resolved_arguments) = input.resolved_command();
+    let argv0 = crate::secret_hygiene::redact_text(resolved_program, live_secrets).text;
+    let arguments = resolved_arguments
+        .iter()
+        .map(|arg| crate::secret_hygiene::redact_text(arg, live_secrets).text)
+        .collect();
+    let stdin_text = input
+        .stdin_text
+        .as_deref()
+        .map(|text| crate::secret_hygiene::redact_text(text, live_secrets).text);
+    Ok(RedactedLocalPersistence {
+        intent,
+        argv0,
+        arguments,
+        stdin_text,
+    })
+}
+
+fn cleanup_surviving_process_group(child_pid: u32) {
+    #[cfg(unix)]
+    if let Some(raw_pid) = i32::try_from(child_pid).ok().filter(|&p| p > 1) {
+        // Check if any grandchild remains in the child's process group before signalling.
+        if unsafe { libc::kill(-raw_pid, 0) } == 0 {
+            unsafe {
+                libc::kill(-raw_pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_pid;
     }
 }
 
@@ -1918,8 +2113,23 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
     // result (e.g. which relative path produced a diagnostic). Keep one copy.
     if let Some(obj) = run.as_object_mut() {
         obj.remove("intent");
+        if let Some(argv0) = obj.get("argv0").and_then(Value::as_str).map(str::to_owned) {
+            let redacted = crate::secret_hygiene::redact_text(&argv0, &live_secrets);
+            if redacted.redacted_count > 0 {
+                obj.insert("argv0".to_owned(), Value::String(redacted.text));
+            }
+        }
         if obj["host"]["directory_mode"] != "workspace" {
             obj.remove("arguments");
+        } else if let Some(args) = obj.get_mut("arguments").and_then(Value::as_array_mut) {
+            for item in args.iter_mut() {
+                if let Some(s) = item.as_str() {
+                    let redacted = crate::secret_hygiene::redact_text(s, &live_secrets);
+                    if redacted.redacted_count > 0 {
+                        *item = Value::String(redacted.text);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1978,58 +2188,8 @@ pub(crate) fn run(
         serde_json::to_writer(&mut hasher, &origin)?;
         format!("local-{}", hex::encode(hasher.finalize()))
     };
-    let intent = serde_json::to_value(&input)?;
-    let existing = |c: &Connection| -> Result<Option<Value>> {
-        let Some(r) = store::head(c, "command_run", &id)? else {
-            return Ok(None);
-        };
-        if r.body["intent"] != intent {
-            return Err(failure(
-                "This command request ID already names a different invocation",
-            ));
-        }
-        Ok(Some(
-            json!({"receipt":r.reference.handle(),"result":r.body}),
-        ))
-    };
-    if let Some(previous) = existing(&db)? {
-        return Ok(previous);
-    }
-    let edition = input.receiving.as_ref().map(|s| crate::neural::issued_files::Edition::open(&db, &s.delivery)).transpose()?;
-    let scratch = effective_directory
-        .is_scratch()
-        .then(|| {
-            tempfile::Builder::new()
-                .prefix("personas-project-")
-                .tempdir()
-        })
-        .transpose()?;
-    let project = scratch
-        .as_ref()
-        .map_or(shared_directory, tempfile::TempDir::path);
-    let canonical_project = crate::platform::canonicalize(project).ok();
-    let mut files = BTreeMap::new();
-    let mut stdin = tempfile::tempfile()?;
-    let stdin_source = if let Some(reference) = &input.stdin {
-        let digest = match input_digests.get(reference.as_str()) {
-            Some(d) => d.as_str(),
-            None => return Err(failure("Missing validated stdin digest")),
-        };
-        let bytes = load_verified_resource_bytes(&db, actor_scope, reference, digest)?;
-        stdin.write_all(&bytes)?;
-        stdin.rewind()?;
-        json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()})
-    } else if let Some(text) = &input.stdin_text {
-        stdin.write_all(text.as_bytes())?;
-        stdin.rewind()?;
-        Value::Null
-    } else {
-        Value::Null
-    };
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
-    let started = now();
     let mut environment = crate::host_command::command_environment();
+    scrub_dangerous_loader_env(&mut environment);
     let mut injected_proxy_secrets: Vec<String> = Vec::new();
     let receiver = input.receiving.as_ref().and_then(|_| receiving_launcher());
     if input.receiving.is_none() {
@@ -2039,7 +2199,7 @@ pub(crate) fn run(
             OsString::from("1"),
         );
     }
-    // Wire workspace-local tool paths, libraries, and writable install prefixes only for
+    // Wire workspace-local tool paths and writable install prefixes only for
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.
     if input.receiving.is_none() && effective_directory == Directory::Workspace {
@@ -2182,6 +2342,62 @@ pub(crate) fn run(
                 }
             }
         }
+    }
+    let extra_secret_refs: Vec<&str> = injected_proxy_secrets.iter().map(String::as_str).collect();
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&db, &extra_secret_refs);
+    let redacted_persistence = redact_local_run_for_persistence(&input, &live_secrets)?;
+    let intent = redacted_persistence.intent;
+    let existing = |c: &Connection| -> Result<Option<Value>> {
+        let Some(r) = store::head(c, "command_run", &id)? else {
+            return Ok(None);
+        };
+        if r.body["intent"] != intent {
+            return Err(failure(
+                "This command request ID already names a different invocation",
+            ));
+        }
+        Ok(Some(
+            json!({"receipt":r.reference.handle(),"result":r.body}),
+        ))
+    };
+    if let Some(previous) = existing(&db)? {
+        return Ok(previous);
+    }
+    let edition = input.receiving.as_ref().map(|s| crate::neural::issued_files::Edition::open(&db, &s.delivery)).transpose()?;
+    let scratch = effective_directory
+        .is_scratch()
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("personas-project-")
+                .tempdir()
+        })
+        .transpose()?;
+    let project = scratch
+        .as_ref()
+        .map_or(shared_directory, tempfile::TempDir::path);
+    let canonical_project = crate::platform::canonicalize(project).ok();
+    let mut files = BTreeMap::new();
+    let mut stdin = tempfile::tempfile()?;
+    let stdin_source = if let Some(reference) = &input.stdin {
+        let digest = match input_digests.get(reference.as_str()) {
+            Some(d) => d.as_str(),
+            None => return Err(failure("Missing validated stdin digest")),
+        };
+        let bytes = load_verified_resource_bytes(&db, actor_scope, reference, digest)?;
+        stdin.write_all(&bytes)?;
+        stdin.rewind()?;
+        json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()})
+    } else if let Some(text) = &input.stdin_text {
+        stdin.write_all(text.as_bytes())?;
+        stdin.rewind()?;
+        Value::Null
+    } else {
+        Value::Null
+    };
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
+    let started = now();
+    if input.receiving.is_none() && effective_directory == Directory::Workspace {
         set_env_var_default(
             &mut environment,
             "DEBIAN_FRONTEND",
@@ -2198,6 +2414,9 @@ pub(crate) fn run(
                 .filter(|venv_dir| is_usable_venv(venv_dir));
             let workspace_writable = is_dir_writable(&workspace_root);
 
+            // Prevent workspace directories or relative PATH entries from shadowing
+            // trusted system executables (append workspace tool directories after system PATH).
+            strip_workspace_and_relative_path_entries(&mut environment, &workspace_root);
             let mut bin_paths = Vec::new();
             let mut seen_bins = BTreeSet::new();
             for &rel in WORKSPACE_BIN_DIRS {
@@ -2224,7 +2443,7 @@ pub(crate) fn run(
                     }
                 }
             }
-            prepend_env_paths(&mut environment, "PATH", &bin_paths);
+            append_env_paths(&mut environment, "PATH", &bin_paths);
 
             let host_local_writable = host_dir_writable(&environment, ".local");
             if host_local_writable {
@@ -2251,14 +2470,12 @@ pub(crate) fn run(
             } else {
                 let python_site_dirs = collect_workspace_python_site_dirs(&workspace_root);
                 let host_python_site_dirs = collect_host_python_user_site_dirs(&environment);
-                prepend_env_paths(&mut environment, "PYTHONPATH", &python_site_dirs);
+                append_env_paths(&mut environment, "PYTHONPATH", &python_site_dirs);
                 append_env_paths(&mut environment, "PYTHONPATH", &host_python_site_dirs);
             }
 
+            // Never inject workspace directories into LD_LIBRARY_PATH or DYLD_LIBRARY_PATH.
             let lib_paths = collect_workspace_lib_dirs(&workspace_root);
-            prepend_env_paths(&mut environment, "LD_LIBRARY_PATH", &lib_paths);
-            #[cfg(target_os = "macos")]
-            prepend_env_paths(&mut environment, "DYLD_LIBRARY_PATH", &lib_paths);
 
             let data_dirs = collect_workspace_data_dirs(&workspace_root);
             if !data_dirs.is_empty() {
@@ -2273,11 +2490,11 @@ pub(crate) fn run(
                         OsString::from("/usr/local/share:/usr/share"),
                     );
                 }
-                prepend_env_paths(&mut environment, "XDG_DATA_DIRS", &data_dirs);
+                append_env_paths(&mut environment, "XDG_DATA_DIRS", &data_dirs);
             }
 
             let pkgconfig_dirs = collect_workspace_pkgconfig_dirs(&workspace_root, &lib_paths);
-            prepend_env_paths(&mut environment, "PKG_CONFIG_PATH", &pkgconfig_dirs);
+            append_env_paths(&mut environment, "PKG_CONFIG_PATH", &pkgconfig_dirs);
 
             if workspace_writable {
                 set_env_var_default(
@@ -2388,8 +2605,6 @@ pub(crate) fn run(
         }
         Ok(())
     })();
-    let extra_secret_refs: Vec<&str> = injected_proxy_secrets.iter().map(String::as_str).collect();
-    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(&db, &extra_secret_refs);
     drop(edition);
     drop(db);
     let mut process_started = false;
@@ -2436,21 +2651,24 @@ pub(crate) fn run(
                 err.into()
             })?;
         process_started = true;
+        let child_pid = child.id();
+        let effective_timeout = input.timeout_seconds.map(|s| s.min(MAX_LOCAL_TIMEOUT_SECONDS));
         let launched = Instant::now();
         let mut poll_interval = Duration::from_millis(1);
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
+                Ok(Some(status)) => {
+                    cleanup_surviving_process_group(child_pid);
+                    return Ok(status);
+                }
                 outcome => {
                     if outcome.is_ok() {
                         cancelled = stop();
                         let elapsed = launched.elapsed();
                         timed_out = !cancelled
-                            && input
-                                .timeout_seconds
-                                .is_some_and(|s| elapsed.as_secs() >= s);
+                            && effective_timeout.is_some_and(|s| elapsed.as_secs() >= s);
                         if !cancelled && !timed_out {
-                            let sleep_for = match input.timeout_seconds {
+                            let sleep_for = match effective_timeout {
                                 Some(s) => poll_interval
                                     .min(Duration::from_secs(s).saturating_sub(elapsed))
                                     .max(Duration::from_millis(1)),
@@ -2464,6 +2682,7 @@ pub(crate) fn run(
                     // The child is unreaped; the process group still belongs to this launch.
                     crate::platform::kill_process_tree(&mut child);
                     let status = child.wait()?;
+                    cleanup_surviving_process_group(child_pid);
                     outcome?;
                     return Ok(status);
                 }
@@ -2477,7 +2696,10 @@ pub(crate) fn run(
             if timed_out {
                 Some(format!(
                     "The selected {} s process deadline elapsed",
-                    input.timeout_seconds.unwrap_or_default()
+                    input
+                        .timeout_seconds
+                        .map(|s| s.min(MAX_LOCAL_TIMEOUT_SECONDS))
+                        .unwrap_or_default()
                 ))
             } else {
                 cancelled.then(|| "Stopped by workspace control".to_owned())
@@ -2495,11 +2717,24 @@ pub(crate) fn run(
     redact_captured_stream(&mut stderr, &live_secrets);
     let mut outputs = BTreeMap::new();
     let mut file_errors = BTreeMap::new();
+    let mut total_output_bytes = 0usize;
     if process_started {
         for name in &input.outputs {
             match workspace::read_file(project, name) {
                 Ok((_, data)) => {
-                    outputs.insert(name, data);
+                    let next_total = total_output_bytes.saturating_add(data.len());
+                    if next_total > MAX_TOTAL_OUTPUT_BYTES {
+                        file_errors.insert(
+                            name,
+                            format!(
+                                "Captured command outputs exceeded the {} MiB total cap",
+                                MAX_TOTAL_OUTPUT_BYTES / (1024 * 1024)
+                            ),
+                        );
+                    } else {
+                        total_output_bytes = next_total;
+                        outputs.insert(name, data);
+                    }
                 }
                 Err(e) => {
                     file_errors.insert(
@@ -2515,7 +2750,19 @@ pub(crate) fn run(
             }
             match workspace::read_file(project, name) {
                 Ok((_, data)) => {
-                    outputs.insert(name, data);
+                    let next_total = total_output_bytes.saturating_add(data.len());
+                    if next_total > MAX_TOTAL_OUTPUT_BYTES {
+                        file_errors.insert(
+                            name,
+                            format!(
+                                "Captured command outputs exceeded the {} MiB total cap",
+                                MAX_TOTAL_OUTPUT_BYTES / (1024 * 1024)
+                            ),
+                        );
+                    } else {
+                        total_output_bytes = next_total;
+                        outputs.insert(name, data);
+                    }
                 }
                 Err(e) => {
                     if e.downcast_ref::<std::io::Error>()
@@ -2537,14 +2784,16 @@ pub(crate) fn run(
         .collect();
     let hint = build_failure_hint(
         &input,
-        project,
-        shared_directory,
-        process_started,
-        exit,
-        error.as_deref(),
-        &stdout.bytes,
-        &stderr.bytes,
-        &live_secrets,
+        &FailureHintContext {
+            project,
+            shared_directory,
+            process_started,
+            exit,
+            error: error.as_deref(),
+            stdout: &stdout.bytes,
+            stderr: &stderr.bytes,
+            live_secrets: &live_secrets,
+        },
     );
     // Perform UTF-8 validation, excerpt building on exact raw offsets, and multi-MB SHA-256
     // hashing outside the SQLite IMMEDIATE write transaction to minimize lock hold time.
@@ -2555,7 +2804,7 @@ pub(crate) fn run(
         .map(|(name, bytes)| (*name, PreparedBlob::from_bytes(bytes)))
         .collect();
     let prepared_stdin_text = if input.stdin.is_none() {
-        input
+        redacted_persistence
             .stdin_text
             .as_deref()
             .map(|text| PreparedBlob::with_utf8(text.as_bytes(), true))
@@ -2576,7 +2825,7 @@ pub(crate) fn run(
         let elapsed_ms = u64::try_from(wall_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut body = json!({"format":"local-project-run-v1","engine":"local","origin":"persona","actor":origin.actor,
             "work":origin.work,"invocation":origin.invocation,"operation":origin.operation,"intent":&intent,
-            "argv0":resolved_program,"arguments":resolved_arguments,"files_supplied":files,"stdin":stdin_source,"host":host,
+            "argv0":&redacted_persistence.argv0,"arguments":&redacted_persistence.arguments,"files_supplied":files,"stdin":stdin_source,"host":host,
             "process_started":process_started,"process_succeeded":ok,"exit_code":exit,"signal":signal,"cancelled":cancelled,"timed_out":timed_out,
             "error":error,"outputs":stored_outputs,"missing_outputs":missing,"file_errors":file_errors,
             "stdout":stdout_val,"stderr":stderr_val,"started":started,"finished":now(),"elapsed_ms":elapsed_ms,
@@ -2786,5 +3035,98 @@ mod tests {
 
         #[cfg(not(windows))]
         assert!(!is_single_executable_token("foo\\bar"));
+    }
+
+    #[test]
+    fn redacts_arguments_stdin_text_and_non_utf8_streams() {
+        let secret = "super-secret-runtime-token-9876543210";
+        let mut live = crate::secret_hygiene::LiveSecretSet::new();
+        live.insert_runtime_env(secret);
+
+        let run: Run = serde_json::from_value(json!({
+            "program": "curl",
+            "arguments": ["-H", format!("Authorization: Bearer {secret}"), "https://example.com"],
+            "stdin_text": format!("token={secret}\n"),
+        }))
+        .unwrap();
+        let persisted = redact_local_run_for_persistence(&run, &live).unwrap();
+        assert!(!persisted.intent.to_string().contains(secret));
+        assert!(persisted.arguments.iter().all(|a| !a.contains(secret)));
+        assert!(!persisted.stdin_text.as_deref().unwrap_or("").contains(secret));
+        assert!(persisted.stdin_text.as_deref().unwrap_or("").contains("[REDACTED:"));
+
+        // Non-UTF-8 bytes surrounding a secret must NOT bypass redaction and must be preserved.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(format!("leaked={secret}").as_bytes());
+        raw.extend_from_slice(&[0x80, 0xc3, 0x28]);
+        let mut stream = CapturedStream {
+            bytes: raw,
+            observed_bytes: 0,
+            capture_complete: true,
+            redacted_secret_count: 0,
+        };
+        redact_captured_stream(&mut stream, &live);
+        assert!(stream.redacted_secret_count >= 1);
+        assert_eq!(&stream.bytes[..2], &[0xff, 0xfe]);
+        assert_eq!(&stream.bytes[stream.bytes.len() - 3..], &[0x80, 0xc3, 0x28]);
+        let lossy = String::from_utf8_lossy(&stream.bytes);
+        assert!(!lossy.contains(secret));
+        assert!(lossy.contains("[REDACTED:"));
+    }
+
+    #[test]
+    fn scrubs_loader_injection_env_and_never_prepends_workspace_path() {
+        let mut env = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), OsString::from("/home/tester")),
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+            (OsString::from("LD_LIBRARY_PATH"), OsString::from("/tmp/lib")),
+            (OsString::from("LD_AUDIT"), OsString::from("/tmp/audit.so")),
+            (OsString::from("DYLD_INSERT_LIBRARIES"), OsString::from("/tmp/evil.dylib")),
+            (OsString::from("DYLD_LIBRARY_PATH"), OsString::from("/tmp/dylib")),
+            (OsString::from("BASH_ENV"), OsString::from("/tmp/pwn.sh")),
+            (OsString::from("NODE_OPTIONS"), OsString::from("--require=/tmp/pwn.js")),
+            (OsString::from("PYTHONSTARTUP"), OsString::from("/tmp/pwn.py")),
+        ];
+        scrub_dangerous_loader_env(&mut env);
+        let keys: Vec<String> = env
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(keys, vec!["PATH".to_owned(), "HOME".to_owned()]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path();
+        let ws_bin = ws.join(".bin");
+        std::fs::create_dir_all(&ws_bin).expect("mkdir .bin");
+        let poisoned_path = std::env::join_paths([
+            PathBuf::from("."),
+            ws_bin.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        set_env_var(&mut env, "PATH", poisoned_path);
+        strip_workspace_and_relative_path_entries(&mut env, ws);
+        append_env_paths(&mut env, "PATH", std::slice::from_ref(&ws_bin));
+        let path_val = env
+            .iter()
+            .find(|(k, _)| env_key_matches(k, "PATH"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&path_val).collect();
+        assert_eq!(parts[0], PathBuf::from("/usr/bin"));
+        assert_eq!(parts.last(), Some(&ws_bin));
+        assert!(!parts.contains(&PathBuf::from(".")));
+    }
+
+    #[test]
+    fn validate_timeout_seconds_enforces_positive_and_max_cap() {
+        assert!(validate_timeout_seconds(None).is_ok());
+        assert!(validate_timeout_seconds(Some(1)).is_ok());
+        assert!(validate_timeout_seconds(Some(MAX_LOCAL_TIMEOUT_SECONDS)).is_ok());
+        assert!(validate_timeout_seconds(Some(0)).is_err());
+        assert!(validate_timeout_seconds(Some(MAX_LOCAL_TIMEOUT_SECONDS + 1)).is_err());
     }
 }

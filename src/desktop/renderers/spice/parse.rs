@@ -311,9 +311,7 @@ fn tokenize_spice_line(line: &str) -> Vec<String> {
     let mut brace_depth = 0usize;
     let mut in_single = false;
     let mut in_double = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
+    for ch in line.chars() {
         match ch {
             '\'' if !in_double => {
                 in_single = !in_single;
@@ -431,10 +429,8 @@ pub(super) fn parse_spice_netlist(source: &str, display_name: &str) -> Result<Sp
                 ".control" => {
                     in_control = true;
                 }
-                ".end" => {
-                    if active_subckt.is_none() {
-                        break;
-                    }
+                ".end" if active_subckt.is_none() => {
+                    break;
                 }
                 ".subckt" => {
                     if let Some(prev) = active_subckt.take() {
@@ -457,31 +453,29 @@ pub(super) fn parse_spice_netlist(source: &str, display_name: &str) -> Result<Sp
                         subckt_builders.push(sub);
                     }
                 }
-                ".model" => {
-                    if tokens.len() >= 3 {
-                        let mname = tokens[1].clone();
-                        let raw_kind = tokens[2].clone();
-                        let (mkind, inline_params) = if let Some(idx) = raw_kind.find('(') {
-                            (
-                                raw_kind[..idx].to_owned(),
-                                raw_kind[idx..].trim_matches(['(', ')']).to_owned(),
-                            )
-                        } else {
-                            (raw_kind, String::new())
-                        };
-                        let mut rest_parts = Vec::new();
-                        if !inline_params.is_empty() {
-                            rest_parts.push(inline_params);
-                        }
-                        for tok in tokens.iter().skip(3) {
-                            rest_parts.push(tok.trim_matches(['(', ')']).to_owned());
-                        }
-                        models.push(SpiceModel {
-                            name: mname,
-                            kind: mkind,
-                            params: rest_parts.join(" "),
-                        });
+                ".model" if tokens.len() >= 3 => {
+                    let mname = tokens[1].clone();
+                    let raw_kind = tokens[2].clone();
+                    let (mkind, inline_params) = if let Some(idx) = raw_kind.find('(') {
+                        (
+                            raw_kind[..idx].to_owned(),
+                            raw_kind[idx..].trim_matches(['(', ')']).to_owned(),
+                        )
+                    } else {
+                        (raw_kind, String::new())
+                    };
+                    let mut rest_parts = Vec::new();
+                    if !inline_params.is_empty() {
+                        rest_parts.push(inline_params);
                     }
+                    for tok in tokens.iter().skip(3) {
+                        rest_parts.push(tok.trim_matches(['(', ')']).to_owned());
+                    }
+                    models.push(SpiceModel {
+                        name: mname,
+                        kind: mkind,
+                        params: rest_parts.join(" "),
+                    });
                 }
                 ".tran" => sim_directives.push(SimDirective {
                     kind: SimKind::Tran,
@@ -617,21 +611,19 @@ fn parse_element_line(line: &str, scope: &mut ScopeBuilder) {
     };
 
     match first_ch {
-        'K' => {
+        'K' if tokens.len() >= 4 => {
             // Coupled inductors: `K1 L1 L2 [L3 ...] 0.99`
-            if tokens.len() >= 4 {
-                let k_val = tokens.last().cloned().unwrap_or_default();
-                let inductors: Vec<String> = tokens[1..tokens.len().saturating_sub(1)].to_vec();
-                let badge_label = format!("{refdes} · k={k_val}");
-                scope.couplings.push(SpiceCoupling {
-                    refdes,
-                    inductors,
-                    comp_indices: Vec::new(),
-                    k_value: k_val,
-                    badge_label,
-                    raw_line: line.to_owned(),
-                });
-            }
+            let k_val = tokens.last().cloned().unwrap_or_default();
+            let inductors: Vec<String> = tokens[1..tokens.len().saturating_sub(1)].to_vec();
+            let badge_label = format!("{refdes} · k={k_val}");
+            scope.couplings.push(SpiceCoupling {
+                refdes,
+                inductors,
+                comp_indices: Vec::new(),
+                k_value: k_val,
+                badge_label,
+                raw_line: line.to_owned(),
+            });
         }
         'R' | 'C' | 'L' => {
             if tokens.len() < 4 {

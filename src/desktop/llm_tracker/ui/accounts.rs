@@ -115,12 +115,13 @@ fn show_fabric_subscription_portfolio_card(
         PoolSurfaceKind::ChatgptCodexResponses,
     ];
 
-    let mut rows: Vec<(
+    type UnobservedSurfaceRow<'a> = (
         PoolSurfaceKind,
-        Option<&EnrolledSubscriptionSummary>,
-        Option<&SurfaceSafetySnapshot>,
+        Option<&'a EnrolledSubscriptionSummary>,
+        Option<&'a SurfaceSafetySnapshot>,
         (u64, u64),
-    )> = Vec::new();
+    );
+    let mut rows: Vec<UnobservedSurfaceRow<'_>> = Vec::new();
 
     for kind in ORDERED_SURFACES {
         if !is_subscription_surface(kind) || represented_surfaces.contains(&kind) {

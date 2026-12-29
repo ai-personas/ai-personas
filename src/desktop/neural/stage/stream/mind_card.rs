@@ -23,9 +23,10 @@ use super::{
     format_active_tool_only_chip, format_bytes, format_duration_ms, format_elapsed_at, format_rate,
     human_tool_verb, is_visual_delta, phosphor_caret_color,
     prose::{
-        fit_docked_prose_job, inline_markdown_galley, inline_markdown_galley_for_slot,
-        paint_cadence_wave_bars_only, paint_micro_cadence_spark, paint_top_scroll_fade,
-        repair_midword_truncation, sanitize_live_voice_prose, ProseBaseStyle,
+        fit_docked_prose_galley, fit_docked_quote_galley, inline_markdown_galley,
+        inline_markdown_galley_for_slot, paint_cadence_wave_bars_only, paint_micro_cadence_spark,
+        paint_top_scroll_fade, repair_midword_truncation, sanitize_live_voice_prose,
+        ProseBaseStyle,
     },
     resolve_work_status_chip, revision_headline_text, scoped_revision_count, short_format_badge,
     strip_workspace_prefixes, theater_pill_btn, throughput_summary, CardStripKind, DeltaBinStat,
@@ -48,6 +49,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
 use std::{
+    borrow::Cow,
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     sync::Arc,
@@ -178,7 +180,7 @@ pub(super) fn apply_mind_card_interaction(
     state: &mut StreamMonitorState,
     focus: &mut Focus,
     actions: &mut Actions,
-    mut output: Option<&mut DockOutput>,
+    output: Option<&mut DockOutput>,
 ) {
     if let Some(pref) = interaction.toggle_strip_pref {
         state.card_strip_pref.insert(persona_id.to_owned(), pref);
@@ -219,7 +221,7 @@ pub(super) fn apply_mind_card_interaction(
         }
     } else if let Some(rev_id) = interaction.open_rev_id {
         *focus = Focus::Persona(persona_id.to_owned());
-        if let Some(out) = output.as_deref_mut() {
+        if let Some(out) = output {
             out.select_revision = Some(rev_id);
             out.open_delta_on_stage = Some(rev_id);
         }
@@ -292,7 +294,10 @@ pub(super) fn show_mode_delta_sequence(
         let card_h = (strip_avail_h - rail_h - rail_gap - 2.0_f32).max(0.0_f32);
         let slot_h = (rail_h + rail_gap + card_h).min(strip_avail_h);
 
-        let (picked_strip, viewport_frac) = paint_delta_sequence_filmstrip(
+        let FilmstripOutput {
+            picked: picked_strip,
+            viewport_frac,
+        } = paint_delta_sequence_filmstrip(
             ui,
             false,
             view,
@@ -353,7 +358,10 @@ pub(super) fn show_mode_delta_sequence(
         122.0_f32.min((total_avail_h * 0.44_f32 - rail_h - rail_gap).max(112.0_f32));
     let slot_h = rail_h + rail_gap + strip_card_h;
 
-    let (mut selected_in_strip, viewport_frac) = paint_delta_sequence_filmstrip(
+    let FilmstripOutput {
+        picked: mut selected_in_strip,
+        viewport_frac,
+    } = paint_delta_sequence_filmstrip(
         ui,
         true,
         view,
@@ -540,6 +548,11 @@ pub(super) fn show_mode_delta_sequence(
     );
 }
 
+struct FilmstripOutput {
+    picked: Option<(u64, String, bool)>,
+    viewport_frac: Option<(f32, f32)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_delta_sequence_filmstrip(
     ui: &mut Ui,
@@ -556,10 +569,13 @@ fn paint_delta_sequence_filmstrip(
     delta_service: &mut DeltaService,
     p: theme::Palette,
     dark: bool,
-) -> (Option<(u64, String, bool)>, Option<(f32, f32)>) {
+) -> FilmstripOutput {
     let total_steps = slice.len();
     if total_steps == 0 {
-        return (None, None);
+        return FilmstripOutput {
+            picked: None,
+            viewport_frac: None,
+        };
     }
     let avail_w = ui.available_width().max(180.0_f32);
     let gap = 8.0_f32;
@@ -773,7 +789,10 @@ fn paint_delta_sequence_filmstrip(
     let f0 = (win.start_idx as f32 / total_steps as f32).clamp(0.0_f32, 1.0_f32);
     let f1 = ((win.start_idx.saturating_add(win.visible_count)) as f32 / total_steps as f32)
         .clamp(f0, 1.0_f32);
-    (picked, Some((f0, f1)))
+    FilmstripOutput {
+        picked,
+        viewport_frac: Some((f0, f1)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1973,7 +1992,7 @@ pub(super) fn paint_mind_card_with_delta(
 
                     // Row 4b: Embedded Visual Diff Strip (21px flat inline in Docked, 30px plaque in Expanded)
                     if show_rev {
-                        if let (Some(rev), Some(svc)) = (latest_rev, delta_service.as_deref_mut()) {
+                        if let (Some(rev), Some(svc)) = (latest_rev, delta_service) {
                             let (clicked_rev, flipped_to_cmd) = paint_persona_latest_change_strip(
                                 ui,
                                 rev,
@@ -2070,7 +2089,7 @@ pub(super) fn paint_mind_card_with_delta(
                                     }
                                     if let Some(ref short_m) = primary_model_short {
                                         let max_m_w =
-                                            ui.available_width().min(108.0_f32).max(0.0_f32);
+                                            ui.available_width().clamp(0.0_f32, 108.0_f32);
                                         if max_m_w >= 44.0_f32 {
                                             let mg = WidgetText::from(
                                                 RichText::new(short_m)
@@ -2691,16 +2710,17 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
         .filter(|s| !s.is_empty());
 
     // Sanitize raw voice strings so `[Turn N · ...]` and `Tools: peer.message · ` become clean eyebrows.
-    let reasoning_clean: Option<(String, String)> = raw_reasoning.and_then(|r| {
+    let reasoning_clean: Option<(String, Cow<'_, str>)> = raw_reasoning.and_then(|r| {
         let (hint, body) = sanitize_live_voice_prose(r);
-        let text = if body.is_empty() {
-            hint.clone().unwrap_or_default()
+        let text: Cow<'_, str> = if body.is_empty() {
+            hint.clone().unwrap_or(Cow::Borrowed(""))
         } else {
             body
         };
         (!text.is_empty()).then(|| {
             (
-                hint.unwrap_or_else(|| "THINKING".to_owned())
+                hint.as_deref()
+                    .unwrap_or("THINKING")
                     .to_ascii_uppercase(),
                 text,
             )
@@ -2735,11 +2755,12 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
         }
     };
 
-    let mut outward: Option<(String, String, Color32, bool, Option<String>)> = raw_reply_text
+    type OutwardSpeech<'a> = (Cow<'a, str>, String, Color32, bool, Option<String>);
+    let mut outward: Option<OutwardSpeech<'_>> = raw_reply_text
         .and_then(|rt| {
             let (_, body) = sanitize_live_voice_prose(rt);
-            let text = if body.is_empty() {
-                rt.to_owned()
+            let text: Cow<'_, str> = if body.is_empty() {
+                Cow::Borrowed(rt)
             } else {
                 body
             };
@@ -2756,8 +2777,8 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
         .or_else(|| {
             raw_peer_text.and_then(|pt| {
                 let (hint, body) = sanitize_live_voice_prose(pt);
-                let text = if body.is_empty() {
-                    hint.clone().unwrap_or_default()
+                let text: Cow<'_, str> = if body.is_empty() {
+                    hint.clone().unwrap_or(Cow::Borrowed(""))
                 } else {
                     body
                 };
@@ -2808,7 +2829,7 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
                     .as_ref()
                     .map(format_workcell_hover_tooltip);
                 outward = Some((
-                    raw_wc.to_owned(),
+                    Cow::Borrowed(raw_wc),
                     badge,
                     p.teal,
                     person.draft_truncated,
@@ -2819,7 +2840,7 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
     }
 
     // Fallback to legacy `live_draft` when neither typed channel is populated yet.
-    let mut thinking_fallback: Option<(String, String)> = None;
+    let mut thinking_fallback: Option<(String, Cow<'_, str>)> = None;
     if reasoning_clean.is_none() && outward.is_none() {
         if let Some(raw_legacy) = person
             .live_draft
@@ -2828,8 +2849,12 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
             .filter(|s| !s.is_empty())
         {
             let (hint, body) = sanitize_live_voice_prose(raw_legacy);
-            let text = if body.is_empty() {
-                hint.clone().unwrap_or_else(|| raw_legacy.to_owned())
+            let text: Cow<'_, str> = if body.is_empty() {
+                match &hint {
+                    Some(Cow::Borrowed(s)) => Cow::Borrowed(*s),
+                    Some(Cow::Owned(s)) => Cow::Owned(s.clone()),
+                    None => Cow::Borrowed(raw_legacy),
+                }
             } else {
                 body
             };
@@ -2841,7 +2866,7 @@ pub(in crate::desktop::neural::stage) fn paint_dual_channel_live_well(
                 if h_low.contains("invitation") || (stepping_in && h_low.contains("peer")) {
                     outward = Some((text, "Invitation".to_owned(), p.amber, false, None));
                 } else if h_low.contains("peer") {
-                    let (lbl, tone) = peer_target_badge(&h);
+                    let (lbl, tone) = peer_target_badge(h.as_ref());
                     outward = Some((text, lbl, tone, false, None));
                 } else {
                     thinking_fallback = Some((h.to_ascii_uppercase(), text));
@@ -4480,7 +4505,7 @@ fn paint_response_or_stance_well(
                                         ((remaining_h / body_line_h).floor() as usize).max(1);
                                     (rows, remaining_h.max(body_line_h))
                                 };
-                                let (body_job, measured_h) = fit_docked_prose_job(
+                                let body_galley = fit_docked_prose_galley(
                                     ui,
                                     body,
                                     11.8_f32,
@@ -4492,8 +4517,9 @@ fn paint_response_or_stance_well(
                                     p,
                                     dark,
                                 );
+                                let measured_h = body_galley.size().y;
                                 let body_resp =
-                                    ui.add(egui::Label::new(body_job).wrap().selectable(true));
+                                    ui.add(egui::Label::new(body_galley).selectable(true));
                                 let mut used_h = body_resp.rect.height().max(measured_h);
 
                                 if let Some(ref sub) = resp_sub {
@@ -4501,7 +4527,7 @@ fn paint_response_or_stance_well(
                                     if sub_avail >= sub_line_h + 0.5_f32 {
                                         let max_sub_rows =
                                             ((sub_avail / sub_line_h).floor() as usize).max(1);
-                                        let (sub_job, sub_h) = fit_docked_prose_job(
+                                        let sub_galley = fit_docked_prose_galley(
                                             ui,
                                             sub,
                                             10.5_f32,
@@ -4513,8 +4539,9 @@ fn paint_response_or_stance_well(
                                             p,
                                             dark,
                                         );
+                                        let sub_h = sub_galley.size().y;
                                         let sr = ui.add(
-                                            egui::Label::new(sub_job).wrap().selectable(true),
+                                            egui::Label::new(sub_galley).selectable(true),
                                         );
                                         used_h += item_gap + sr.rect.height().max(sub_h);
                                     }
@@ -4594,7 +4621,7 @@ fn paint_response_or_stance_well(
                                         .max(14.5_f32);
                                     let max_rows =
                                         ((remaining_h / fb_line_h).floor() as usize).max(1);
-                                    let (job, used_h) = fit_docked_prose_job(
+                                    let galley = fit_docked_prose_galley(
                                         ui,
                                         doing,
                                         11.8_f32,
@@ -4606,7 +4633,8 @@ fn paint_response_or_stance_well(
                                         p,
                                         dark,
                                     );
-                                    let r = ui.add(egui::Label::new(job).wrap().selectable(true));
+                                    let used_h = galley.size().y;
+                                    let r = ui.add(egui::Label::new(galley).selectable(true));
                                     remaining_h = (remaining_h
                                         - r.rect.height().max(used_h)
                                         - item_gap)
@@ -4620,76 +4648,28 @@ fn paint_response_or_stance_well(
                                         p.muted,
                                         if dark { 0.18_f32 } else { 0.12_f32 },
                                     );
-                                    let clean_quote =
-                                        document::excerpt(quote, if expanded { 2000 } else { 220 });
-                                    if !clean_quote.is_empty() {
-                                        let full_rt = design::italic(
-                                            format!("“{clean_quote}”"),
-                                            theme::BODY_TEXT,
-                                        )
-                                        .color(quote_col);
-                                        if expanded {
+                                    if expanded {
+                                        let clean_quote = document::excerpt(quote, 2000);
+                                        if !clean_quote.is_empty() {
+                                            let full_rt = design::italic(
+                                                format!("“{clean_quote}”"),
+                                                theme::BODY_TEXT,
+                                            )
+                                            .color(quote_col);
                                             ui.add(
                                                 egui::Label::new(full_rt).wrap().selectable(true),
                                             );
-                                        } else {
-                                            let full_g = WidgetText::from(full_rt.clone())
-                                                .into_galley(
-                                                    ui,
-                                                    Some(TextWrapMode::Wrap),
-                                                    wrap_w,
-                                                    TextStyle::Body,
-                                                );
-                                            if full_g.size().y <= remaining_h + 0.5_f32 {
-                                                ui.add(
-                                                    egui::Label::new(full_rt)
-                                                        .wrap()
-                                                        .selectable(true),
-                                                );
-                                            } else {
-                                                let words: Vec<&str> =
-                                                    clean_quote.split_whitespace().collect();
-                                                let mut fitted_rt = full_rt;
-                                                if words.len() > 1 {
-                                                    let mut lo = 1usize;
-                                                    let mut hi = words.len() - 1;
-                                                    while lo <= hi {
-                                                        let mid = lo + (hi - lo) / 2;
-                                                        let joined = words[..mid].join(" ");
-                                                        let trimmed = joined.trim_end_matches([
-                                                            '…', ',', ';', ':', '.', '—', '–', '-',
-                                                            '(', '[', '"', '\'', ' ',
-                                                        ]);
-                                                        let cand = if trimmed.is_empty() {
-                                                            format!("“{}…”", joined.trim_end())
-                                                        } else {
-                                                            format!("“{trimmed}…”")
-                                                        };
-                                                        let rt =
-                                                            design::italic(cand, theme::BODY_TEXT)
-                                                                .color(quote_col);
-                                                        let g = WidgetText::from(rt.clone())
-                                                            .into_galley(
-                                                                ui,
-                                                                Some(TextWrapMode::Wrap),
-                                                                wrap_w,
-                                                                TextStyle::Body,
-                                                            );
-                                                        if g.size().y <= remaining_h + 0.5_f32 {
-                                                            fitted_rt = rt;
-                                                            lo = mid + 1;
-                                                        } else {
-                                                            hi = mid.saturating_sub(1);
-                                                        }
-                                                    }
-                                                }
-                                                ui.add(
-                                                    egui::Label::new(fitted_rt)
-                                                        .wrap()
-                                                        .selectable(true),
-                                                );
-                                            }
                                         }
+                                    } else if let Some(galley) = fit_docked_quote_galley(
+                                        ui,
+                                        quote,
+                                        theme::BODY_TEXT,
+                                        quote_col,
+                                        wrap_w,
+                                        remaining_h,
+                                        220,
+                                    ) {
+                                        ui.add(egui::Label::new(galley).selectable(true));
                                     }
                                 }
                             } else if fallback_line.is_none() && !peer_preview_shown {
@@ -5220,12 +5200,14 @@ fn paint_semantic_delta_stat_plaque(
     painter.galley(pos2(rect.left() + pad_x, tag_y), tag_g, fmt_ink);
 
     // Line 2 (lower half above 2px bar): crisp signed delta stat (`+111 −19`)
-    let mut stat_job = egui::text::LayoutJob::default();
-    stat_job.wrap = egui::text::TextWrapping {
-        max_width: max_text_w,
-        max_rows: 1,
-        break_anywhere: false,
-        overflow_character: Some('…'),
+    let mut stat_job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: max_text_w,
+            max_rows: 1,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        },
+        ..Default::default()
     };
     let stat_font = FontId::new(8.2_f32, theme::font_mono_bold());
     if add_str.is_some() || del_str.is_some() {
@@ -5493,13 +5475,13 @@ fn paint_persona_latest_change_strip(
                 _ => None,
             })
             .or_else(|| {
-                rev.byte_delta().and_then(|bd| {
+                rev.byte_delta().map(|bd| {
                     if bd > 0 {
-                        Some((format!("+{}", compact_byte_stat(bd.unsigned_abs())), theme::GREEN))
+                        (format!("+{}", compact_byte_stat(bd.unsigned_abs())), theme::GREEN)
                     } else if bd < 0 {
-                        Some((format!("−{}", compact_byte_stat(bd.unsigned_abs())), CORAL))
+                        (format!("−{}", compact_byte_stat(bd.unsigned_abs())), CORAL)
                     } else {
-                        Some((badge.clone(), p.muted))
+                        (badge.clone(), p.muted)
                     }
                 })
             });
@@ -6745,7 +6727,7 @@ fn paint_delta_density_rail(
             && c.newest_first == newest_first
     });
     if !cache_valid {
-        let bins = total.min(48).max(1);
+        let bins = total.clamp(1, 48);
         let mut stats: Vec<DeltaBinStat> = Vec::with_capacity(bins);
         let mut max_magnitude = 0.0_f32;
         let mut min_magnitude = f32::INFINITY;
@@ -6811,9 +6793,7 @@ fn paint_delta_density_rail(
         });
     }
 
-    let Some(cache) = state.delta_density_cache.as_ref() else {
-        return None;
-    };
+    let cache = state.delta_density_cache.as_ref()?;
     let stats = &cache.bins;
     let bins = stats.len();
     if bins == 0 {

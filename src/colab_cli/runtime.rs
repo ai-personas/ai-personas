@@ -273,8 +273,8 @@ fn ssh_blacklist_path() -> Option<PathBuf> {
 
 fn load_ssh_blacklist_map() -> HashMap<String, u64> {
     ssh_blacklist_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|p| read_private_file_capped(&p, 64 * 1024, false).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
@@ -308,20 +308,55 @@ fn record_ssh_failure_for_endpoint(endpoint_id: Option<&str>) {
         map.clone()
     };
     if let Some(path) = ssh_blacklist_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = write_file_atomic_private(&path, &bytes);
         }
+    }
+}
+
+fn dispatch_remote_prefetch_blocking(
+    url: String,
+    api_key: String,
+    body: String,
+) -> Result<(), String> {
+    let run = move || -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            if let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+            {
+                let mut req = client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(body);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(&api_key);
+                }
+                let _ = req.send().await;
+            }
+        });
+        Ok(())
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::Builder::new()
+            .name("colab-prefetch".into())
+            .spawn(run)
+            .map_err(|e| format!("Failed spawning Colab prefetch thread: {e}"))?
+            .join()
+            .map_err(|_| "Colab prefetch thread panicked".to_owned())?
+    } else {
+        run()
     }
 }
 
 /// Best-effort remote model weight prefetch notification over the live loopback bridge.
 /// Returns `Ok(())` when acknowledged or silently skips if the remote listener doesn't expose `/_ap/prefetch`.
+/// Safe to call from both synchronous threads and inside an active Tokio runtime.
 pub fn request_remote_prefetch_blocking(
     endpoint_base: &str,
     model_id: &str,
@@ -339,24 +374,7 @@ pub fn request_remote_prefetch_blocking(
         "hf_repo": hf_repo,
         "hf_file": hf_file,
     });
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(async move {
-        if let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-        {
-            let mut req = client.post(&url).header("content-type", "application/json").body(body.to_string());
-            if !api_key.is_empty() {
-                req = req.bearer_auth(&api_key);
-            }
-            let _ = req.send().await;
-        }
-    });
-    Ok(())
+    dispatch_remote_prefetch_blocking(url, api_key, body.to_string())
 }
 
 /// Store or clear an in-memory Hugging Face token for the current process
@@ -705,6 +723,9 @@ pub fn normalize_colab_endpoint_base(raw: &str) -> Result<String, String> {
         );
     }
     let port = parsed.port().unwrap_or(DEFAULT_COLAB_CLI_PORT);
+    if port == 0 {
+        return Err("Colab loopback endpoint port must be between 1 and 65535.".into());
+    }
     let path = parsed.path().trim_end_matches('/');
     let stripped = path.strip_suffix("/chat/completions").unwrap_or(path);
     let base_path = if stripped.is_empty() { "/v1" } else { stripped };
@@ -740,7 +761,6 @@ fn pending_provision_path() -> Option<PathBuf> {
     super::state_dir().map(|d| d.join("pending_provision.json"))
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingProvisionRecord {
     session_name: String,
@@ -755,25 +775,65 @@ struct PendingProvisionRecord {
     owner_pid: Option<u32>,
 }
 
+fn save_pending_provision_to(path: &Path, record: &PendingProvisionRecord) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(record) {
+        let _ = write_file_atomic_private(path, &bytes);
+    }
+}
+
 fn save_pending_provision(record: &PendingProvisionRecord) {
     let Some(path) = pending_provision_path() else {
         return;
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(record) {
-        let _ = write_file_atomic_private(&path, &bytes);
-    }
+    save_pending_provision_to(&path, record);
+}
+
+fn load_pending_provision_from(path: &Path) -> Option<PendingProvisionRecord> {
+    let bytes = read_private_file_capped(path, 64 * 1024, false).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn load_pending_provision() -> Option<PendingProvisionRecord> {
     let path = pending_provision_path()?;
-    let bytes = read_private_file_capped(&path, 64 * 1024, false).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_pending_provision_from(&path)
+}
+
+fn remove_pending_provision_at(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 fn remove_pending_provision() {
     if let Some(path) = pending_provision_path() {
-        let _ = fs::remove_file(path);
+        remove_pending_provision_at(&path);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopIfOwnedTarget {
+    None,
+    ManagedState { stop_remote_vm: bool },
+    PendingProvision,
+}
+
+fn decide_stop_if_owned_target(
+    state: Option<&ManagedColabState>,
+    pending: Option<&PendingProvisionRecord>,
+    pid: u32,
+) -> StopIfOwnedTarget {
+    if let Some(st) = state {
+        if can_own_state(st.owner_pid, pid) {
+            return StopIfOwnedTarget::ManagedState {
+                stop_remote_vm: st.auto_stop_on_exit,
+            };
+        }
+        return StopIfOwnedTarget::None;
+    }
+    if let Some(p) = pending {
+        if can_own_state(p.owner_pid, pid) {
+            return StopIfOwnedTarget::PendingProvision;
+        }
+    }
+    StopIfOwnedTarget::None
 }
 
 fn now_unix() -> u64 {
@@ -809,7 +869,7 @@ fn ensure_private_state_dir(dir: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
             return Err(format!(
@@ -817,7 +877,13 @@ fn ensure_private_state_dir(dir: &Path) -> Result<(), String> {
                 dir.display()
             ));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(dir)
+            .map_err(|e| format!("Failed opening colab-cli state dir without following symlinks: {e}"))?;
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("Failed setting permissions on colab-cli state dir: {e}"))?;
     }
     Ok(())
@@ -871,6 +937,15 @@ fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         #[cfg(windows)]
         {
             let _ = e;
+            if let Ok(target_meta) = fs::symlink_metadata(path) {
+                if crate::platform::is_reparse_or_symlink(&target_meta) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "Refusing to overwrite symlinked state file {}",
+                        path.display()
+                    ));
+                }
+            }
             let _ = fs::remove_file(path);
             if let Err(e2) = fs::rename(&tmp, path) {
                 let _ = fs::remove_file(&tmp);
@@ -2949,11 +3024,21 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                             }
                         }
                     }
+                    if let Some(ref pending) = pending_provision {
+                        let p_name = pending.session_name.trim();
+                        let marked_inactive = inactive_names.iter().any(|n| n == p_name);
+                        if !p_name.is_empty()
+                            && !marked_inactive
+                            && !managed_names.iter().any(|n| n == p_name)
+                        {
+                            managed_names.push(p_name.to_owned());
+                        }
+                    }
 
                     let mut stopped_labels: Vec<String> = Vec::new();
                     let mut failures: Vec<String> = Vec::new();
 
-                    if config_exists && !managed_names.is_empty() {
+                    if (config_exists || pending_provision.is_some()) && !managed_names.is_empty() {
                         let alt_auth = match active_auth {
                             ColabAuthMode::OAuth2 => ColabAuthMode::Adc,
                             ColabAuthMode::Adc => ColabAuthMode::OAuth2,
@@ -3046,6 +3131,16 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                             failures.join("; ")
                         ));
                     }
+                    let pending_age_note = pending_provision
+                        .as_ref()
+                        .filter(|p| p.started_unix > 0)
+                        .map(|p| {
+                            format!(
+                                " (mid-provision cleanup after {}s)",
+                                now_unix().saturating_sub(p.started_unix)
+                            )
+                        })
+                        .unwrap_or_default();
                     remove_pending_provision();
                     if !stopped_labels.is_empty() {
                         return Ok(ColabStopOutcome {
@@ -3053,13 +3148,15 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                             remote_vm_stopped: true,
                             message: if stopped_orphan_bridge {
                                 format!(
-                                    "Stopped orphaned local Colab bridge and terminated active remote Colab session(s): {}.",
-                                    stopped_labels.join(", ")
+                                    "Stopped orphaned local Colab bridge and terminated active remote Colab session(s): {}{}.",
+                                    stopped_labels.join(", "),
+                                    pending_age_note
                                 )
                             } else {
                                 format!(
-                                    "Terminated active remote Colab session(s): {}.",
-                                    stopped_labels.join(", ")
+                                    "Terminated active remote Colab session(s): {}{}.",
+                                    stopped_labels.join(", "),
+                                    pending_age_note
                                 )
                             },
                         });
@@ -3335,7 +3432,9 @@ pub fn update_live_auto_stop_on_exit(auto_stop_on_exit: bool) {
 /// Stop the managed Colab bridge (and remote VM if `auto_stop_on_exit` is `true`)
 /// when `session.json` records `owner_pid == Some(pid)`, `owner_pid == None`, or a
 /// dead `owner_pid` (adopting ownership so closing Studio never silently no-ops),
-/// while preserving sessions actively owned by another live process.
+/// OR when a mid-provision VM is recorded in `pending_provision.json` for `pid`
+/// (preventing CU leaks if provisioning is cancelled or crashes before `session.json`
+/// is written), while preserving sessions actively owned by another live process.
 pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
     let signalled = if pid == std::process::id() {
         cancel_in_flight_colab_boot()
@@ -3343,10 +3442,11 @@ pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
         false
     };
     if !signalled {
-        let Some(state) = load_colab_state() else {
-            return Ok(false);
-        };
-        if !can_own_state(state.owner_pid, pid) {
+        let state = load_colab_state();
+        let pending = load_pending_provision();
+        if decide_stop_if_owned_target(state.as_ref(), pending.as_ref(), pid)
+            == StopIfOwnedTarget::None
+        {
             return Ok(false);
         }
     }
@@ -3356,19 +3456,32 @@ pub fn stop_if_owned_by_pid(pid: u32) -> Result<bool, String> {
         Duration::from_secs(5)
     };
     let _lock = CrossProcessLock::acquire_blocking(Some(timeout))?;
-    let Some(mut current) = load_colab_state() else {
-        return Ok(false);
-    };
-    if !can_own_state(current.owner_pid, pid) {
-        return Ok(false);
+    let mut current_opt = load_colab_state();
+    let pending_opt = load_pending_provision();
+    match decide_stop_if_owned_target(current_opt.as_ref(), pending_opt.as_ref(), pid) {
+        StopIfOwnedTarget::None => Ok(false),
+        StopIfOwnedTarget::ManagedState { stop_remote_vm } => {
+            if let Some(ref mut current) = current_opt {
+                if current.owner_pid != Some(pid) {
+                    current.owner_pid = Some(pid);
+                    let _ = save_colab_state(current);
+                }
+            }
+            let _ = stop_colab_session_locked(stop_remote_vm)?;
+            if pending_opt
+                .as_ref()
+                .is_some_and(|p| can_own_state(p.owner_pid, pid))
+            {
+                remove_pending_provision();
+            }
+            Ok(true)
+        }
+        StopIfOwnedTarget::PendingProvision => {
+            let _ = stop_colab_session_locked(true)?;
+            remove_pending_provision();
+            Ok(true)
+        }
     }
-    if current.owner_pid != Some(pid) {
-        current.owner_pid = Some(pid);
-        let _ = save_colab_state(&current);
-    }
-    let stop_remote_vm = current.auto_stop_on_exit;
-    let _ = stop_colab_session_locked(stop_remote_vm)?;
-    Ok(true)
 }
 
 fn check_cancelled(cancel: &AtomicBool, action: &str) -> Result<(), String> {
@@ -4047,7 +4160,7 @@ fn session_matches_request(
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
             .collect();
-        let token_exact = tokens.iter().any(|&tok| tok == req_hw.as_str())
+        let token_exact = tokens.contains(&req_hw.as_str())
             || tokens
                 .windows(2)
                 .any(|pair| format!("{}{}", pair[0], pair[1]) == req_hw);
@@ -5051,18 +5164,14 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                 }
             }
 
-            if (inspected_fp8
-                || super::accelerators::model_looks_fp8(
-                    &hf_repo,
-                    chosen_preset.as_ref().map(|p| p.quant.as_str()),
-                ))
-                && !req.accelerator.supports_fp8()
-            {
-                return Err(format!(
-                    "Model '{hf_repo}' uses FP8 quantization, which is not supported on Google Colab {}. Choose a BF16 or GGUF model (via llama-server), or switch to an FP8-capable accelerator (L4, G4, H100, or Cloud TPU v6e-1).",
-                    req.accelerator.display_label(high_mem)
-                ));
-            }
+            validate_quant_for_accelerator(
+                req.accelerator,
+                high_mem,
+                &hf_repo,
+                &model_id,
+                chosen_preset.as_ref().map(|p| p.quant.as_str()),
+                inspected_fp8,
+            )?;
 
             let (ctx_size, parallel_slots) = compute_colab_ctx_and_slots(
                 req.accelerator,
@@ -5124,6 +5233,49 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
 
         ColabServingEngine::Auto => Err("Internal error: ColabServingEngine::resolve returned Auto.".into()),
     }
+}
+
+/// Reject FP8, NVFP4, and MXFP4 checkpoints upfront before allocating a Colab VM
+/// or downloading multi-GB weights on accelerators lacking hardware support.
+fn validate_quant_for_accelerator(
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    hf_repo: &str,
+    model_id: &str,
+    preset_quant: Option<&str>,
+    inspected_fp8: bool,
+) -> Result<(), String> {
+    if (inspected_fp8
+        || super::accelerators::model_looks_fp8(hf_repo, preset_quant)
+        || super::accelerators::model_looks_fp8(model_id, preset_quant))
+        && !accelerator.supports_fp8()
+    {
+        return Err(format!(
+            "Model '{hf_repo}' uses FP8 quantization, which is not supported on Google Colab {}. Choose a BF16 or GGUF model (via llama-server), or switch to an FP8-capable accelerator (L4, G4, H100, or Cloud TPU v6e-1).",
+            accelerator.display_label(high_mem)
+        ));
+    }
+    if (preset_quant.is_some_and(super::accelerators::model_looks_nvfp4)
+        || super::accelerators::model_looks_nvfp4(hf_repo)
+        || super::accelerators::model_looks_nvfp4(model_id))
+        && !accelerator.supports_nvfp4()
+    {
+        return Err(format!(
+            "Model '{hf_repo}' uses NVFP4 quantization, which requires an NVIDIA Blackwell GPU (G4) and is not supported on Google Colab {}. Choose a BF16/FP8/GGUF model or switch to Colab G4.",
+            accelerator.display_label(high_mem)
+        ));
+    }
+    if (preset_quant.is_some_and(super::accelerators::model_looks_mxfp4)
+        || super::accelerators::model_looks_mxfp4(hf_repo)
+        || super::accelerators::model_looks_mxfp4(model_id))
+        && !accelerator.supports_mxfp4()
+    {
+        return Err(format!(
+            "Model '{hf_repo}' uses MXFP4 quantization, which requires an Ampere/Ada/Hopper/Blackwell GPU (L4, A100, H100, or G4) and is not supported on Google Colab {}. Choose a BF16/GGUF model or switch to a supported GPU tier.",
+            accelerator.display_label(high_mem)
+        ));
+    }
+    Ok(())
 }
 
 async fn wait_for_port_available(
@@ -5465,6 +5617,69 @@ fn spawn_ssh_tunnel(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_ssh_tunnel_watchdog(
+    colab_python: &Path,
+    colab_bin: &Path,
+    proxy_script: &Path,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    endpoint_id: Option<&str>,
+    local_key_path: &Path,
+    local_port: u16,
+    ssh_pid: u32,
+    log_path: &Path,
+    parent_pid: Option<u32>,
+    auto_stop_default: bool,
+) -> Result<Child, String> {
+    let log_file = open_bridge_log(log_path, true, Some("OpenSSH tunnel watchdog launch"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning bridge log handle: {e}"))?;
+
+    let mut cmd = Command::new(colab_python);
+    cmd.arg(proxy_script)
+        .arg("--ssh-watchdog")
+        .arg("--watch-pid")
+        .arg(ssh_pid.to_string())
+        .arg("--listen-port")
+        .arg(local_port.to_string())
+        .arg("--session")
+        .arg(session_name)
+        .arg("--config")
+        .arg(config_path)
+        .arg("--auth")
+        .arg(auth_mode.cli_value())
+        .arg("--local-key-file")
+        .arg(local_key_path)
+        .arg("--vm-idle-stop-secs")
+        .arg("1800")
+        .arg("--colab-bin")
+        .arg(colab_bin);
+    if let Some(ep) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--endpoint-id").arg(ep);
+    }
+    if let Some(ppid) = parent_pid {
+        cmd.arg("--parent-pid")
+            .arg(ppid.to_string())
+            .arg("--stop-session-on-parent-exit");
+        if auto_stop_default {
+            cmd.arg("--auto-stop-default");
+        }
+    }
+    super::cli_bridge::apply_bridge_subprocess_env(&mut cmd);
+    cmd.env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    configure_detached_process(&mut cmd);
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching OpenSSH tunnel watchdog: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_kernel_proxy(
     colab_python: &Path,
     colab_bin: &Path,
@@ -5472,6 +5687,7 @@ fn spawn_kernel_proxy(
     auth_mode: ColabAuthMode,
     config_path: &Path,
     session_name: &str,
+    endpoint_id: Option<&str>,
     local_key_path: &Path,
     local_port: u16,
     remote_port: u16,
@@ -5481,6 +5697,7 @@ fn spawn_kernel_proxy(
     append_log: bool,
     fresh_kernel: bool,
     parent_pid: Option<u32>,
+    auto_stop_default: bool,
 ) -> Result<Child, String> {
     let banner = if append_log {
         Some("Jupyter kernel proxy fallback launch")
@@ -5525,10 +5742,16 @@ fn spawn_kernel_proxy(
         .arg("1800")
         .arg("--colab-bin")
         .arg(colab_bin);
+    if let Some(ep) = endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--endpoint-id").arg(ep);
+    }
     if let Some(ppid) = parent_pid {
         cmd.arg("--parent-pid")
             .arg(ppid.to_string())
             .arg("--stop-session-on-parent-exit");
+        if auto_stop_default {
+            cmd.arg("--auto-stop-default");
+        }
     }
     if !default_model.trim().is_empty() {
         cmd.arg("--default-model").arg(default_model.trim());
@@ -5802,9 +6025,9 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
                     .hf_file
                     .as_deref()
                     .is_some_and(|sf| sf.eq_ignore_ascii_case(&cur.hf_file));
-                return (state.model_id.eq_ignore_ascii_case(&cur.model_id)
-                    && (state.hf_file.is_none() || file_matches))
-                    || file_matches;
+                return file_matches
+                    || (state.model_id.eq_ignore_ascii_case(&cur.model_id)
+                        && state.hf_file.is_none());
             }
         }
         return true;
@@ -5850,8 +6073,7 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
                     .as_ref()
                     .is_some_and(|cm| cm.model_id.eq_ignore_ascii_case(&cur.model_id));
                 if model_identifies_cur {
-                    return (id_matches_cur && (state.hf_file.is_none() || file_matches))
-                        || file_matches;
+                    return file_matches || (id_matches_cur && state.hf_file.is_none());
                 }
                 return state.model_id.eq_ignore_ascii_case(req_model)
                     && state_repo_matches
@@ -6130,11 +6352,11 @@ fn candidate_fits_launch_for_request(
     if !cand_is_accel || (!cand_accel.is_high_end() && !req.allow_low_tier_fallback) {
         return false;
     }
-    if !launch.engine.is_vllm_or_sglang()
-        && !(cand_accel == ColabAccelerator::T4
+    if !(launch.engine.is_vllm_or_sglang()
+        || (cand_accel == ColabAccelerator::T4
             && launch.engine == ColabServingEngine::LlamaServer
             && req.allow_fallback_model_reselect
-            && req.accelerator.is_high_end())
+            && req.accelerator.is_high_end()))
     {
         return false;
     }
@@ -6447,7 +6669,7 @@ fn fallback_assign_budget(
             )),
             assign_retries: Some(0),
         }
-    } else if cand_accel.is_high_end() {
+    } else {
         cli_bridge::ColabAssignBudget {
             accelerator: cand_accel,
             high_mem: cand_hm,
@@ -6455,13 +6677,6 @@ fn fallback_assign_budget(
             // Parallel race waves always pass COLAB_CLI_ASSIGN_RETRIES=0 (unless the user
             // explicitly overrode it) so A100/H100 30s HTTP 503 timeouts fast-fail cleanly
             // instead of stalling for 190s.
-            assign_retries: Some(0),
-        }
-    } else {
-        cli_bridge::ColabAssignBudget {
-            accelerator: cand_accel,
-            high_mem: cand_hm,
-            req_timeout_secs: Some(60),
             assign_retries: Some(0),
         }
     }
@@ -7335,9 +7550,8 @@ where
 
     loop {
         // Consume any completed parallel `list_sessions` poll (catches hung TPU/GPU POSTs).
-        let maybe_poll_done = if let Some(ref mut ph) = guard.poll_handle {
-            if ph.is_finished() {
-                let finished = guard.poll_handle.take().unwrap();
+        let maybe_poll_done = if guard.poll_handle.as_ref().is_some_and(|ph| ph.is_finished()) {
+            if let Some(finished) = guard.poll_handle.take() {
                 Some(finished.await.unwrap_or_default())
             } else {
                 None
@@ -7385,17 +7599,16 @@ where
             let all_resolved = running_meta
                 .iter()
                 .all(|m| m.finished || m.polled_winner_detected);
-            if (all_resolved && !winners.is_empty())
+            if ((all_resolved && !winners.is_empty())
                 || should_cancel_remaining_wave_workers(
                     best_rank,
                     &still_running_ranks,
                     first_winner_at.map(|t| t.elapsed()),
                     PARALLEL_FALLBACK_BETTER_TIER_GRACE,
-                )
+                ))
+                && !wave_cancel.swap(true, Ordering::AcqRel)
             {
-                if !wave_cancel.swap(true, Ordering::AcqRel) {
-                    wave_cancel_triggered_at = Some(Instant::now());
-                }
+                wave_cancel_triggered_at = Some(Instant::now());
             }
         }
 
@@ -7499,7 +7712,7 @@ where
                         .iter()
                         .all(|m| m.finished || m.polled_winner_detected);
                     let any_unexited = running_meta.iter().any(|m| !m.finished);
-                    if (all_resolved
+                    if ((all_resolved
                         && any_unexited
                         && (!winners.is_empty() || !succeeded_without_endpoint.is_empty()))
                         || should_cancel_remaining_wave_workers(
@@ -7507,11 +7720,10 @@ where
                             &still_running_ranks,
                             first_winner_at.map(|t| t.elapsed()),
                             PARALLEL_FALLBACK_BETTER_TIER_GRACE,
-                        )
+                        ))
+                        && !wave_cancel.swap(true, Ordering::AcqRel)
                     {
-                        if !wave_cancel.swap(true, Ordering::AcqRel) {
-                            wave_cancel_triggered_at = Some(Instant::now());
-                        }
+                        wave_cancel_triggered_at = Some(Instant::now());
                     }
                 }
                 if wave_cancel_triggered_at
@@ -8123,9 +8335,12 @@ where
     let mut user_cancel_seen_at: Option<Instant> = None;
 
     loop {
-        let maybe_poll_done = if let Some(ref mut ph) = drop_guard.poll_handle {
-            if ph.is_finished() {
-                let finished = drop_guard.poll_handle.take().unwrap();
+        let maybe_poll_done = if drop_guard
+            .poll_handle
+            .as_ref()
+            .is_some_and(|ph| ph.is_finished())
+        {
+            if let Some(finished) = drop_guard.poll_handle.take() {
                 Some(finished.await.unwrap_or_default())
             } else {
                 None
@@ -8902,6 +9117,7 @@ where
         state.auth_mode,
         &config_path,
         &state.colab_session_name,
+        state.colab_endpoint_id.as_deref(),
         &key_path,
         port,
         state.remote_port,
@@ -8911,6 +9127,7 @@ where
         false,
         true,
         Some(std::process::id()),
+        req.auto_stop_on_exit,
     )?;
     let mut child_guard = BridgeChildGuard::new(proxy_child);
     state.bridge_pid = child_guard.pid();
@@ -9319,6 +9536,141 @@ where
         .or_else(|| prior_state_live_endpoint.clone());
     let mut stopped_prior_endpoints: Vec<String> = Vec::new();
 
+    struct ProvisionedVmRollbackGuard {
+        armed: bool,
+        colab_bin: String,
+        auth_mode: ColabAuthMode,
+        config_path: PathBuf,
+        session_name: String,
+        endpoint_id: Option<String>,
+        port: u16,
+    }
+    impl ProvisionedVmRollbackGuard {
+        fn new_disarmed(
+            colab_bin: String,
+            auth_mode: ColabAuthMode,
+            config_path: PathBuf,
+            session_name: String,
+            port: u16,
+        ) -> Self {
+            Self {
+                armed: false,
+                colab_bin,
+                auth_mode,
+                config_path,
+                session_name,
+                endpoint_id: None,
+                port,
+            }
+        }
+        fn arm(&mut self, session_name: String, endpoint_id: Option<String>) {
+            self.session_name = session_name;
+            if endpoint_id.is_some() {
+                self.endpoint_id = endpoint_id;
+            }
+            self.armed = true;
+        }
+        fn set_endpoint_id(&mut self, endpoint_id: Option<String>) {
+            if endpoint_id.is_some() {
+                self.endpoint_id = endpoint_id;
+            }
+        }
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for ProvisionedVmRollbackGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let run_cleanup = || {
+                let _critical = crate::process_control::enter_critical_cleanup();
+                // Always clean up any local/orphaned Colab bridge on `self.port` before
+                // removing `server.key` so rollback never leaves an old proxy returning HTTP 401.
+                let _ = stop_local_bridge_processes(Some(self.port), None);
+                let name_stop_res = cli_bridge::stop_session(
+                    Some(self.colab_bin.as_str()),
+                    self.auth_mode,
+                    &self.config_path,
+                    &self.session_name,
+                );
+                let stop_ok = match name_stop_res {
+                    Ok(_) => true,
+                    Err(err) => {
+                        if let Some(ep) = self
+                            .endpoint_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|ep| looks_like_colab_endpoint_id(ep))
+                        {
+                            match cli_bridge::stop_session(
+                                Some(self.colab_bin.as_str()),
+                                self.auth_mode,
+                                &self.config_path,
+                                ep,
+                            ) {
+                                Ok(_) => true,
+                                Err(_) => {
+                                    const ROLLBACK_SESSION: &str = "colab-rollback-cleanup";
+                                    match cli_bridge::adopt_orphan_session(
+                                        Some(self.colab_bin.as_str()),
+                                        self.auth_mode,
+                                        &self.config_path,
+                                        ROLLBACK_SESSION,
+                                        ep,
+                                        None,
+                                    ) {
+                                        Ok(_) => match cli_bridge::stop_session(
+                                            Some(self.colab_bin.as_str()),
+                                            self.auth_mode,
+                                            &self.config_path,
+                                            ROLLBACK_SESSION,
+                                        ) {
+                                            Ok(_) => true,
+                                            Err(e2) => is_session_already_gone_error(&e2),
+                                        },
+                                        Err(e_adopt) => is_session_already_gone_error(&e_adopt),
+                                    }
+                                }
+                            }
+                        } else {
+                            is_session_already_gone_error(&err)
+                        }
+                    }
+                };
+                if stop_ok {
+                    remove_colab_state();
+                    remove_server_key();
+                    remove_pending_provision();
+                } else if let Some(mut st) = load_colab_state() {
+                    if st.colab_session_name == self.session_name {
+                        st.bridge_pid = 0;
+                        st.status = "rollback_failed".into();
+                        st.bootstrap_stage = None;
+                        let _ = save_colab_state(&st);
+                    }
+                }
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(run_cleanup);
+                }
+                _ => run_cleanup(),
+            }
+        }
+    }
+
+    let mut vm_rollback = ProvisionedVmRollbackGuard::new_disarmed(
+        bin_str.clone(),
+        auth_mode,
+        config_path.clone(),
+        session_name.clone(),
+        port,
+    );
+
     let active_session_name: String;
     let mut reused_existing_session = false;
     let colab_endpoint_id = if let Some(entry) = matching_existing {
@@ -9392,7 +9744,8 @@ where
         // allocate the new target under a staging session name (`*-next` / `*-upgrade`).
         // Only stop the old VM AFTER the new target succeeds (or immediately if
         // Google returns HTTP 412 / active-session cap).
-        let preserved_old_vm: Option<(String, Option<(ColabAccelerator, bool)>, String)> =
+        type PreservedVmInfo = (String, Option<(ColabAccelerator, bool)>, String);
+        let preserved_old_vm: Option<PreservedVmInfo> =
             if let Some(mismatched) = same_name_mismatched_entry {
                 if is_entry_live_and_healthy(&mismatched) {
                     let old_accel_hm = infer_session_entry_accelerator(&mismatched);
@@ -9532,6 +9885,7 @@ where
         }
 
         if let Some(adopted_ep) = adopted_endpoint {
+            vm_rollback.arm(provision_session_name.clone(), Some(adopted_ep.clone()));
             if !old_vm_stopped {
                 if let Some((ref old_name, _, ref old_label)) = preserved_old_vm {
                     emit_progress(
@@ -10764,6 +11118,13 @@ where
 
             active_session_name = provision_session_name;
             let created_out = provisioned_out.unwrap_or_default();
+            // Arm the rollback guard IMMEDIATELY upon VM allocation (closing the
+            // pre-guard cancellation window before post-provision refresh & cleanup).
+            let initial_ep_hint = {
+                let trimmed = created_out.trim();
+                looks_like_colab_endpoint_id(trimmed).then(|| trimmed.to_owned())
+            };
+            vm_rollback.arm(active_session_name.clone(), initial_ep_hint);
 
             // Provisioning succeeded! If we kept the previous VM alive during upgrade,
             // stop it cleanly by session name first (never stopping `active_session_name`).
@@ -10840,6 +11201,7 @@ where
                         None
                     }
                 });
+            vm_rollback.set_endpoint_id(new_endpoint_id.clone());
 
             // Endpoint-ID-backed teardown guarantee:
             // If an old endpoint ID differs from the newly assigned endpoint ID, AND either
@@ -10960,51 +11322,6 @@ where
 
     clear_tpu_capacity_cooldown(actual_accel);
 
-    struct ProvisionedVmRollbackGuard {
-        armed: bool,
-        colab_bin: String,
-        auth_mode: ColabAuthMode,
-        config_path: PathBuf,
-        session_name: String,
-        port: u16,
-    }
-    impl ProvisionedVmRollbackGuard {
-        fn disarm(&mut self) {
-            self.armed = false;
-        }
-    }
-    impl Drop for ProvisionedVmRollbackGuard {
-        fn drop(&mut self) {
-            if !self.armed {
-                return;
-            }
-            let _critical = crate::process_control::enter_critical_cleanup();
-            // Always clean up any local/orphaned Colab bridge on `self.port` before
-            // removing `server.key` so rollback never leaves an old proxy returning HTTP 401.
-            let _ = stop_local_bridge_processes(Some(self.port), None);
-            let stop_ok = match cli_bridge::stop_session(
-                Some(self.colab_bin.as_str()),
-                self.auth_mode,
-                &self.config_path,
-                &self.session_name,
-            ) {
-                Ok(_) => true,
-                Err(err) => is_session_already_gone_error(&err),
-            };
-            if stop_ok {
-                remove_colab_state();
-                remove_server_key();
-            } else if let Some(mut st) = load_colab_state() {
-                if st.colab_session_name == self.session_name {
-                    st.bridge_pid = 0;
-                    st.status = "rollback_failed".into();
-                    st.bootstrap_stage = None;
-                    let _ = save_colab_state(&st);
-                }
-            }
-        }
-    }
-
     // Whenever starting or switching to a newly assigned VM or a different
     // `(accelerator, high_mem)` than the prior session, NEVER inherit the pre-assignment
     // VM's `cu_rate_hourly` or `cu_rate_is_live: true`. Reset immediately to the actual
@@ -11034,14 +11351,6 @@ where
         cu_rate_is_live = false;
     }
 
-    let mut vm_rollback = ProvisionedVmRollbackGuard {
-        armed: !reused_existing_session,
-        colab_bin: bin_str.clone(),
-        auth_mode,
-        config_path: config_path.clone(),
-        session_name: active_session_name.clone(),
-        port,
-    };
     if !reused_existing_session {
         // Stop any previous local bridge process (using on-disk `session.json`,
         // the pre-provisioning `prior_state` snapshot, and port reclamation)
@@ -11575,9 +11884,8 @@ where
         > = None;
         let mut usage_probe_launched = false;
         let exec_stdout = loop {
-            if let Some(ref handle) = usage_probe_handle {
-                if handle.is_finished() {
-                    let finished = usage_probe_handle.take().unwrap();
+            if usage_probe_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                if let Some(finished) = usage_probe_handle.take() {
                     if let Ok(Some(fresh)) = finished.await {
                         cu_balance_snapshot = Some(fresh.balance_compute_units);
                         let fresh_rate = Some(fresh.consumption_rate_hourly)
@@ -12044,6 +12352,7 @@ where
             auth_mode,
             &config_path,
             &active_session_name,
+            colab_endpoint_id.as_deref(),
             &key_path,
             port,
             actual_remote_port,
@@ -12053,6 +12362,7 @@ where
             tried_ssh,
             true,
             Some(std::process::id()),
+            req.auto_stop_on_exit,
         )?;
         kernel_proxy_paths = Some((colab_python, proxy_script));
         active_bridge = Some((BridgeChildGuard::new(proxy_child), ColabBridgeKind::KernelProxy, false));
@@ -12068,6 +12378,8 @@ where
             return Err("Failed launching Colab loopback bridge.".into());
         };
 
+    let spawned_fresh_ssh =
+        preserved_bridge_info.is_none() && bridge_kind == ColabBridgeKind::SshTunnel;
     let started_unix = now_unix();
     let same_vm_prior = prior_state
         .as_ref()
@@ -12219,6 +12531,7 @@ where
                     auth_mode,
                     &config_path,
                     &state.colab_session_name,
+                    state.colab_endpoint_id.as_deref(),
                     &key_path,
                     port,
                     actual_remote_port,
@@ -12228,6 +12541,7 @@ where
                     true,
                     true,
                     Some(std::process::id()),
+                    req.auto_stop_on_exit,
                 )
                 .map_err(|e| {
                     format!(
@@ -12376,6 +12690,40 @@ where
     state.bootstrap_stage = None;
     save_colab_state(&state)?;
 
+    // Spawn a detached parent-exit + idle CU-leak watchdog for fresh OpenSSH tunnels
+    // matching kernel_proxy.py's auto-stop semantics so a SIGKILL/crash or idle tunnel
+    // never burns Colab Compute Units indefinitely.
+    let ssh_watchdog_child: Option<Child> = if spawned_fresh_ssh && state.bridge_pid > 1 {
+        ensure_kernel_proxy_script(&state_dir)
+            .and_then(|p| absolutize_path(&p))
+            .ok()
+            .and_then(|proxy_script| {
+                cli_bridge::find_colab_python(&colab_bin)
+                    .and_then(|py| absolutize_path(&py).ok())
+                    .map(|py| (py, proxy_script))
+            })
+            .and_then(|(colab_python, proxy_script)| {
+                spawn_ssh_tunnel_watchdog(
+                    &colab_python,
+                    &colab_bin,
+                    &proxy_script,
+                    auth_mode,
+                    &config_path,
+                    &state.colab_session_name,
+                    state.colab_endpoint_id.as_deref(),
+                    &key_path,
+                    port,
+                    state.bridge_pid,
+                    &log_path,
+                    Some(std::process::id()),
+                    req.auto_stop_on_exit,
+                )
+                .ok()
+            })
+    } else {
+        None
+    };
+
     let maybe_child = child_guard_opt.and_then(|cg| cg.disarm());
     clear_bootstrap_stage.disarm();
     state_cleanup.disarm();
@@ -12446,12 +12794,19 @@ where
         });
     }
 
-    // Reap the detached bridge child when it eventually exits so it never becomes a zombie.
+    // Reap the detached bridge child (and any SSH tunnel watchdog) when they exit.
     if let Some(mut child) = maybe_child {
         let _ = std::thread::Builder::new()
             .name("colab-bridge-reaper".into())
             .spawn(move || {
                 let _ = child.wait();
+            });
+    }
+    if let Some(mut watchdog) = ssh_watchdog_child {
+        let _ = std::thread::Builder::new()
+            .name("colab-ssh-watchdog-reaper".into())
+            .spawn(move || {
+                let _ = watchdog.wait();
             });
     }
 
@@ -12474,4 +12829,351 @@ where
     );
 
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_managed_state(owner_pid: Option<u32>, auto_stop_on_exit: bool) -> ManagedColabState {
+        ManagedColabState {
+            bridge_pid: 0,
+            bridge_kind: ColabBridgeKind::KernelProxy,
+            colab_session_name: "ai-personas".into(),
+            colab_endpoint_id: Some("m-s-testendpoint123".into()),
+            colab_config_path: "/tmp/colab-sessions.json".into(),
+            colab_binary: "/usr/bin/colab".into(),
+            auth_mode: ColabAuthMode::OAuth2,
+            accelerator: ColabAccelerator::L4,
+            high_mem: false,
+            engine: ColabServingEngine::Vllm,
+            host: "127.0.0.1".into(),
+            port: DEFAULT_COLAB_CLI_PORT,
+            remote_port: DEFAULT_COLAB_REMOTE_PORT,
+            endpoint_base: default_endpoint_base(DEFAULT_COLAB_CLI_PORT),
+            chat_completions_url: chat_completions_url_from_base(&default_endpoint_base(
+                DEFAULT_COLAB_CLI_PORT,
+            )),
+            model_id: "Qwen/Qwen3-8B".into(),
+            hf_repo: "Qwen/Qwen3-8B".into(),
+            hf_file: None,
+            ctx_size: 8192,
+            parallel_slots: 2,
+            started_unix: 1_700_000_000,
+            vm_started_unix: Some(1_700_000_000),
+            auth_enabled: true,
+            status: "running".into(),
+            bootstrap_stage: None,
+            owner_pid,
+            auto_stop_on_exit,
+            account_email: None,
+            cu_rate_hourly: None,
+            cu_rate_is_live: false,
+            cu_balance_snapshot: None,
+            remote_gpu_name: None,
+            remote_vram_gb: None,
+            requested_accelerator: None,
+            requested_high_mem: None,
+            requested_model_id: None,
+            fallback_note: None,
+            prefix_caching: None,
+            kv_cache_dtype: None,
+            proxy_script_sha256: None,
+        }
+    }
+
+    fn sample_pending_record(owner_pid: Option<u32>) -> PendingProvisionRecord {
+        PendingProvisionRecord {
+            session_name: "ai-personas-upgrade".into(),
+            endpoint: Some("m-s-pending123456".into()),
+            auth_mode: ColabAuthMode::OAuth2,
+            colab_binary: "/usr/bin/colab".into(),
+            started_unix: 1_700_000_000,
+            owner_pid,
+        }
+    }
+
+    #[test]
+    fn pending_provision_ownership_and_cleanup_logic() {
+        let my_pid = std::process::id();
+        let other_dead_pid = u32::MAX - 1;
+
+        // 1. Owned managed state takes precedence and honors auto_stop_on_exit.
+        let owned_state = sample_managed_state(Some(my_pid), true);
+        let owned_pending = sample_pending_record(Some(my_pid));
+        assert_eq!(
+            decide_stop_if_owned_target(Some(&owned_state), Some(&owned_pending), my_pid),
+            StopIfOwnedTarget::ManagedState {
+                stop_remote_vm: true
+            }
+        );
+
+        let keepalive_state = sample_managed_state(Some(my_pid), false);
+        assert_eq!(
+            decide_stop_if_owned_target(Some(&keepalive_state), None, my_pid),
+            StopIfOwnedTarget::ManagedState {
+                stop_remote_vm: false
+            }
+        );
+
+        // 2. When session.json is absent (mid-provision crash/cancel), owned or unowned
+        //    or dead-PID pending_provision.json MUST trigger PendingProvision cleanup.
+        assert_eq!(
+            decide_stop_if_owned_target(None, Some(&owned_pending), my_pid),
+            StopIfOwnedTarget::PendingProvision
+        );
+        let unowned_pending = sample_pending_record(None);
+        assert_eq!(
+            decide_stop_if_owned_target(None, Some(&unowned_pending), my_pid),
+            StopIfOwnedTarget::PendingProvision
+        );
+        let dead_pending = sample_pending_record(Some(other_dead_pid));
+        assert_eq!(
+            decide_stop_if_owned_target(None, Some(&dead_pending), my_pid),
+            StopIfOwnedTarget::PendingProvision
+        );
+
+        // 3. Pending provision owned by ANOTHER live process (self PID != caller PID) is preserved.
+        let live_other_pending = sample_pending_record(Some(my_pid));
+        assert_eq!(
+            decide_stop_if_owned_target(None, Some(&live_other_pending), my_pid.wrapping_add(99_999)),
+            StopIfOwnedTarget::None
+        );
+
+        // 4. Absent both session.json and pending_provision.json -> None.
+        assert_eq!(decide_stop_if_owned_target(None, None, my_pid), StopIfOwnedTarget::None);
+
+        // 5. Disk roundtrip & removal with private 0o600 permissions.
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let pending_path = tmp_dir.path().join("pending_provision.json");
+        save_pending_provision_to(&pending_path, &owned_pending);
+        let loaded = load_pending_provision_from(&pending_path).expect("load saved pending");
+        assert_eq!(loaded.session_name, "ai-personas-upgrade");
+        assert_eq!(loaded.endpoint.as_deref(), Some("m-s-pending123456"));
+        assert_eq!(loaded.owner_pid, Some(my_pid));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&pending_path)
+                .expect("stat pending_provision.json")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        remove_pending_provision_at(&pending_path);
+        assert!(load_pending_provision_from(&pending_path).is_none());
+    }
+
+    #[test]
+    fn request_remote_prefetch_blocking_does_not_panic_inside_tokio() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let server_thread = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        received.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+            received
+        });
+
+        let url = format!("http://127.0.0.1:{port}/_ap/prefetch");
+        let ep_base = format!("http://127.0.0.1:{port}/v1");
+
+        // 1. Inside a current_thread Tokio runtime (previously panicked with
+        //    "Cannot start a runtime from within a runtime").
+        let rt_curr = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current_thread runtime");
+        let url_c = url.clone();
+        let ep_c = ep_base.clone();
+        rt_curr.block_on(async move {
+            let res = request_remote_prefetch_blocking(&ep_c, "qwen3", Some("Qwen/Qwen3-8B"), None);
+            assert!(res.is_ok(), "public helper failed inside current_thread runtime: {res:?}");
+            let res2 = dispatch_remote_prefetch_blocking(
+                url_c,
+                "prefetch-test-token".into(),
+                r#"{"model_id":"qwen3"}"#.into(),
+            );
+            assert!(res2.is_ok(), "dispatch failed inside current_thread runtime: {res2:?}");
+        });
+
+        // 2. Inside a multi_thread Tokio runtime.
+        let rt_multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi_thread runtime");
+        let url_m = url.clone();
+        rt_multi.block_on(async move {
+            let res = dispatch_remote_prefetch_blocking(
+                url_m,
+                "prefetch-test-token".into(),
+                r#"{"model_id":"qwen3"}"#.into(),
+            );
+            assert!(res.is_ok(), "dispatch failed inside multi_thread runtime: {res:?}");
+        });
+
+        let reqs = server_thread.join().expect("join mock server");
+        assert_eq!(reqs.len(), 2);
+        for req_txt in &reqs {
+            assert!(req_txt.starts_with("POST /_ap/prefetch HTTP/1.1"));
+            assert!(req_txt
+                .to_ascii_lowercase()
+                .contains("authorization: bearer prefetch-test-token"));
+        }
+    }
+
+    #[test]
+    fn upfront_quant_validation_rejects_unsupported_fp8_nvfp4_mxfp4() {
+        // FP8 rejected on T4, A100, TPU v5e-1, CPU; allowed on L4, G4, H100, TPU v6e-1.
+        for bad in [
+            ColabAccelerator::T4,
+            ColabAccelerator::A100,
+            ColabAccelerator::TpuV5e1,
+            ColabAccelerator::Cpu,
+        ] {
+            let err = validate_quant_for_accelerator(
+                bad,
+                false,
+                "Qwen/Qwen3-30B-A3B-FP8",
+                "qwen3-30b-fp8",
+                Some("FP8"),
+                false,
+            )
+            .expect_err("FP8 must be rejected on non-FP8 accelerator");
+            assert!(err.contains("FP8"));
+        }
+        assert!(validate_quant_for_accelerator(
+            ColabAccelerator::TpuV6e1,
+            false,
+            "Qwen/Qwen3-30B-A3B-FP8",
+            "qwen3-30b-fp8",
+            Some("FP8"),
+            false,
+        )
+        .is_ok());
+
+        // NVFP4 rejected everywhere except Blackwell G4.
+        for bad in [
+            ColabAccelerator::T4,
+            ColabAccelerator::L4,
+            ColabAccelerator::A100,
+            ColabAccelerator::H100,
+            ColabAccelerator::TpuV5e1,
+            ColabAccelerator::TpuV6e1,
+            ColabAccelerator::Cpu,
+        ] {
+            let err = validate_quant_for_accelerator(
+                bad,
+                false,
+                "nvidia/Qwen3-30B-NVFP4",
+                "qwen3-nvfp4",
+                Some("NVFP4"),
+                false,
+            )
+            .expect_err("NVFP4 must be rejected on non-Blackwell accelerator");
+            assert!(err.contains("NVFP4"));
+        }
+        assert!(validate_quant_for_accelerator(
+            ColabAccelerator::G4,
+            false,
+            "nvidia/Qwen3-30B-NVFP4",
+            "qwen3-nvfp4",
+            Some("NVFP4"),
+            false,
+        )
+        .is_ok());
+
+        // MXFP4 rejected on T4, TPUs, and CPU; allowed on L4/A100/H100/G4.
+        for bad in [
+            ColabAccelerator::T4,
+            ColabAccelerator::TpuV5e1,
+            ColabAccelerator::TpuV6e1,
+            ColabAccelerator::Cpu,
+        ] {
+            let err = validate_quant_for_accelerator(
+                bad,
+                false,
+                "openai/gpt-oss-20b-MXFP4",
+                "gpt-oss-20b-mxfp4",
+                Some("MXFP4"),
+                false,
+            )
+            .expect_err("MXFP4 must be rejected on unsupported accelerator");
+            assert!(err.contains("MXFP4"));
+        }
+        assert!(validate_quant_for_accelerator(
+            ColabAccelerator::H100,
+            false,
+            "openai/gpt-oss-20b-MXFP4",
+            "gpt-oss-20b-mxfp4",
+            Some("MXFP4"),
+            false,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn normalize_colab_endpoint_base_rejects_port_zero_and_non_loopback() {
+        assert_eq!(
+            normalize_colab_endpoint_base("http://127.0.0.1:18081/v1").expect("valid loopback"),
+            "http://127.0.0.1:18081/v1"
+        );
+        assert!(normalize_colab_endpoint_base("http://127.0.0.1:0/v1").is_err());
+        assert!(normalize_colab_endpoint_base("http://example.com:18081/v1").is_err());
+        assert!(normalize_colab_endpoint_base("https://127.0.0.1:18081/v1").is_err());
+    }
+
+    #[test]
+    fn kernel_proxy_req_id_traversal_validation_and_header_auth_invariants() {
+        let kp = remote_server::KERNEL_PROXY_PY;
+        assert!(kp.contains(r#"_REQ_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")"#));
+        assert!(kp.contains("def _is_valid_req_id(req_id: str) -> bool:"));
+        assert!(kp.contains("def _runtime_request("));
+        assert!(kp.contains("headers = {\"X-Colab-Runtime-Proxy-Token\": token}"));
+        assert!(kp.contains("--ssh-watchdog"));
+        assert!(kp.contains("selectors.DefaultSelector()"));
+
+        let harness = r#"
+import re, sys
+src = sys.stdin.read()
+compile(src, "kernel_proxy.py", "exec")
+m = re.search(r'_REQ_ID_RE = re\.compile\(r"([^"]+)"\)', src)
+assert m is not None, "_REQ_ID_RE missing"
+rx = re.compile(m.group(1))
+for good in ("ex_12345_abcdef", "ht_99-01_az", "A1"):
+    assert rx.fullmatch(good), f"expected valid req_id: {good}"
+for bad in ("", "../escape", "../../etc/passwd", "a/b", "a\\b", "foo.json", "foo bar", "a" * 97):
+    assert not rx.fullmatch(bad), f"expected rejected traversal/invalid req_id: {bad!r}"
+"#;
+        if let Ok(mut child) = Command::new("python3")
+            .arg("-c")
+            .arg(harness)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(kp.as_bytes()).expect("write kernel_proxy.py");
+            }
+            let output = child.wait_with_output().expect("wait python3");
+            assert!(
+                output.status.success(),
+                "python3 kernel_proxy validation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }

@@ -156,9 +156,6 @@ fn resolve_binding(
 }
 
 fn load_brief_editions(db: &Connection, owner: &str) -> Result<Vec<BriefEdition>, String> {
-    let _ = db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
-    );
     let known: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM versions WHERE kind = 'persona' AND id = ?1)",

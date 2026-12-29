@@ -53,7 +53,9 @@ pub(in crate::neural) fn search(
         if previous.as_ref().is_none_or(|s| s.invocation != call) {
             previous = Some(crate::neural::store::object(db, row.get_ref(2)?.as_str()?)?);
         }
-        let s = previous.as_ref().expect("read above");
+        let Some(s) = previous.as_ref() else {
+            continue;
+        };
         if s.actor != owner || s.invocation != call || s.work != work {
             return Err(failure("Consideration has a different source identity"));
         }

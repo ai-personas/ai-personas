@@ -119,17 +119,39 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    fn queue(&mut self) -> mpsc::Sender<Job> {
-        let (queue, _) = self.thread.get_or_insert_with(|| {
-            let (queue, jobs) = mpsc::channel::<Job>();
-            let worker = std::thread::spawn(move || {
-                for job in jobs {
-                    job();
-                }
-            });
-            (queue, worker)
+    fn spawn_thread() -> (mpsc::Sender<Job>, std::thread::JoinHandle<()>) {
+        let (queue, jobs) = mpsc::channel::<Job>();
+        let worker = std::thread::spawn(move || {
+            for job in jobs {
+                job();
+            }
         });
-        queue.clone()
+        (queue, worker)
+    }
+
+    fn send(&mut self, job: Job) -> Result<(), mpsc::SendError<Job>> {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|(_, handle)| handle.is_finished())
+        {
+            if let Some((queue, handle)) = self.thread.take() {
+                drop(queue);
+                let _ = handle.join();
+            }
+        }
+        let (queue, _) = self.thread.get_or_insert_with(Self::spawn_thread);
+        match queue.send(job) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(job)) => {
+                if let Some((old_queue, handle)) = self.thread.take() {
+                    drop(old_queue);
+                    let _ = handle.join();
+                }
+                let (fresh_queue, _) = self.thread.get_or_insert_with(Self::spawn_thread);
+                fresh_queue.send(job)
+            }
+        }
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -146,6 +168,28 @@ impl Drop for Worker {
     }
 }
 
+struct JobGuard {
+    tx: Option<mpsc::Sender<Result<Output, String>>>,
+    ctx: egui::Context,
+}
+
+impl JobGuard {
+    fn finish(mut self, result: Result<Output, String>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        // Close the result channel before requesting a repaint so the UI thread
+        // immediately observes `Disconnected` if the worker panicked while unwinding.
+        self.tx.take();
+        self.ctx.request_repaint();
+    }
+}
+
 struct Task {
     stop: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Output, String>>,
@@ -153,7 +197,7 @@ struct Task {
 
 impl Task {
     fn start(
-        queue: &mpsc::Sender<Job>,
+        worker: &mut Worker,
         ctx: &egui::Context,
         work: impl FnOnce(&AtomicBool) -> neural::Result<Output> + Send + 'static,
     ) -> Self {
@@ -161,10 +205,14 @@ impl Task {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let ctx = ctx.clone();
-        let _ = queue.send(Box::new(move || {
+        let _ = worker.send(Box::new(move || {
             if !flag.load(Ordering::Relaxed) {
-                let _ = tx.send(work(&flag).map_err(|error| error.to_string()));
-                ctx.request_repaint();
+                let guard = JobGuard {
+                    tx: Some(tx),
+                    ctx,
+                };
+                let outcome = work(&flag).map_err(|error| error.to_string());
+                guard.finish(outcome);
             }
         }));
         Self { stop, result }
@@ -185,7 +233,6 @@ enum State {
 }
 
 pub(super) struct Preview {
-    queue: mpsc::Sender<Job>,
     source: Source,
     on_desk: bool,
     document: Option<Document>,
@@ -198,13 +245,13 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    fn request(&mut self, ctx: &egui::Context, root: &Path) {
+    fn request(&mut self, ctx: &egui::Context, root: &Path, worker: &mut Worker) {
         self.state = State::Working(if let Some(doc) = &self.document {
             let pdf = doc.pdf.clone();
             let count = doc.pages;
             let page = self.pages.page;
             let max_side = ctx.input(|input| input.max_texture_side);
-            Task::start(&self.queue, ctx, move |stop| {
+            Task::start(worker, ctx, move |stop| {
                 let (pixels, actual) =
                     pdf_pages::render(&pdf, page, max_side, || stop.load(Ordering::Relaxed))?;
                 if actual != count {
@@ -215,14 +262,14 @@ impl Preview {
         } else {
             let root = root.to_owned();
             let source = self.source.clone();
-            Task::start(&self.queue, ctx, move |stop| {
+            Task::start(worker, ctx, move |stop| {
                 print(&root, &source, stop).map(Output::Document)
             })
         });
         ctx.request_repaint();
     }
 
-    fn poll(&mut self, ctx: &egui::Context, root: &Path) {
+    fn poll(&mut self, ctx: &egui::Context, root: &Path, worker: &mut Worker) {
         let State::Working(task) = &self.state else {
             return;
         };
@@ -230,7 +277,7 @@ impl Preview {
             Ok(Ok(Output::Document(doc))) => {
                 self.pages.count = Some(doc.pages);
                 self.document = Some(doc);
-                self.request(ctx, root);
+                self.request(ctx, root, worker);
             }
             Ok(Ok(Output::Page(image))) => {
                 self.state =
@@ -251,8 +298,14 @@ impl Preview {
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context, root: &Path, exporting: bool) -> (bool, bool) {
-        self.poll(ctx, root);
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        exporting: bool,
+        worker: &mut Worker,
+    ) -> (bool, bool) {
+        self.poll(ctx, root, worker);
         let popup_open_before = egui::Popup::is_any_open(ctx);
         let origin = if self.source.package.is_some() {
             "Issued package"
@@ -361,7 +414,7 @@ impl Preview {
                             }
                             self.pages.navigation(ui, &self.source.reference);
                             if self.pages.page != original {
-                                self.request(ctx, root);
+                                self.request(ctx, root, worker);
                             }
                         }
                         ui.add_space(5.0_f32);
@@ -400,13 +453,13 @@ impl Preview {
                                 );
                                 ui.add(egui::Label::new(reason).wrap());
                                 if ui.button("Retry rendering").clicked() {
-                                    self.request(ctx, root);
+                                    self.request(ctx, root, worker);
                                 }
                             }
                             State::Cancelled => {
                                 ui.label("Rendering cancelled.");
                                 if ui.button("Resume preview").clicked() {
-                                    self.request(ctx, root);
+                                    self.request(ctx, root, worker);
                                 }
                             }
                         }
@@ -427,7 +480,6 @@ impl App {
         trigger: Option<egui::Id>,
     ) {
         let mut preview = Preview {
-            queue: self.print_worker.queue(),
             source: Source {
                 path: path.into(),
                 reference: reference.into(),
@@ -442,7 +494,7 @@ impl App {
             export: None,
             saved_to: None,
         };
-        preview.request(ctx, &self.root);
+        preview.request(ctx, &self.root, &mut self.print_worker);
         self.print_preview = Some(preview);
     }
 
@@ -463,7 +515,12 @@ impl App {
         if !active {
             return;
         }
-        let (open, save) = preview.show(ctx, &self.root, self.export_dialog.is_some());
+        let (open, save) = preview.show(
+            ctx,
+            &self.root,
+            self.export_dialog.is_some(),
+            &mut self.print_worker,
+        );
         if !open {
             if let Some(id) = preview
                 .trigger

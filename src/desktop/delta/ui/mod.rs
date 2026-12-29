@@ -532,11 +532,9 @@ pub fn paint_delta_inspector(
     let has_diff_view = delta.is_some_and(delta_has_diff_view);
     let can_toggle_mode = preview_payload.is_some() && has_diff_view;
     let mut active_mode = match preview_payload {
-        Some(payload) if can_toggle_mode => state.inspect_mode.unwrap_or_else(|| {
-            match &payload.default_mode {
-                DefaultInspectMode::PreviewFirst => InspectMode::Preview,
-                DefaultInspectMode::DiffFirst => InspectMode::Diff,
-            }
+        Some(payload) if can_toggle_mode => state.inspect_mode.unwrap_or(match payload.default_mode {
+            DefaultInspectMode::PreviewFirst => InspectMode::Preview,
+            DefaultInspectMode::DiffFirst => InspectMode::Diff,
         }),
         Some(_) => InspectMode::Preview,
         None => InspectMode::Diff,
@@ -1694,7 +1692,7 @@ fn paint_preview_loading_body(
     dark: bool,
 ) {
     let avail_w = ui.available_width().max(140.0_f32);
-    let card_h = body_h.min(124.0_f32).max(76.0_f32);
+    let card_h = body_h.clamp(76.0_f32, 124.0_f32);
     let pres = payload.probe.presentation;
     egui::Frame::new()
         .fill(p.plinth)
@@ -1769,7 +1767,7 @@ fn paint_preview_failed_body(
     dark: bool,
 ) -> bool {
     let avail_w = ui.available_width().max(140.0_f32);
-    let card_h = body_h.min(136.0_f32).max(84.0_f32);
+    let card_h = body_h.clamp(84.0_f32, 136.0_f32);
     let pres = payload.probe.presentation;
     let mut retry_clicked = false;
     egui::Frame::new()
@@ -1862,7 +1860,7 @@ fn paint_preview_oversize_body(
     dark: bool,
 ) {
     let avail_w = ui.available_width().max(140.0_f32);
-    let card_h = body_h.min(124.0_f32).max(76.0_f32);
+    let card_h = body_h.clamp(76.0_f32, 124.0_f32);
     egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(

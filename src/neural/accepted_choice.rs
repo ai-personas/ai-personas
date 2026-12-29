@@ -24,9 +24,7 @@ fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
                 if key == "parameters" {
                     continue;
                 }
-                if operations::RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
-                    collect_value_alias_refs(v, out);
-                } else if v.is_object() {
+                if operations::RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) || v.is_object() {
                     collect_value_alias_refs(v, out);
                 } else if let Value::Array(items) = v {
                     for item in items.iter().filter(|item| item.is_object()) {
@@ -72,7 +70,7 @@ fn can_bind_same_turn_alias(raw: &Value) -> bool {
 /// Mirror `operations::adopt`'s stable topological `$id` ordering (Kahn's
 /// algorithm with a min-heap on original ordinal) so proof replay inspects
 /// operations in the exact producer-first order in which they were adopted.
-fn execution_order(ops: &[Value]) -> Result<Vec<usize>> {
+pub(in crate::neural) fn execution_order(ops: &[Value]) -> Result<Vec<usize>> {
     let n = ops.len();
     if n <= 1 {
         return Ok((0..n).collect());
@@ -203,7 +201,9 @@ pub(super) fn matches_document_effect(
             let s = &accepted.snapshot;
             issued = Some(Choice::recorded(db, &s.actor, &s.invocation)?);
         }
-        let choice = issued.as_ref().unwrap();
+        let Some(choice) = issued.as_ref() else {
+            return Err(failure("Missing recorded choice"));
+        };
         let (writer, receipt, seq) = choice.operation(db, tool, "reference", actual)?;
         if seq >= event
             || writer.id != alias
@@ -246,6 +246,9 @@ enum ResultMatch<'a> {
     Field(&'a str, &'a Value),
     Sequence(i64),
 }
+
+type MatchedOperation = (Operation, Value, i64);
+type PrefixResolution = (Option<MatchedOperation>, BTreeMap<String, String>);
 
 pub(super) struct Choice {
     pub accepted: provider_evidence::Accepted,
@@ -351,7 +354,7 @@ impl Choice {
         db: &Connection,
         stop_before_ordinal: Option<usize>,
         wanted: Option<(&str, ResultMatch<'_>)>,
-    ) -> Result<(Option<(Operation, Value, i64)>, BTreeMap<String, String>)> {
+    ) -> Result<PrefixResolution> {
         let s = &self.accepted.snapshot;
         let mut q = db.prepare("SELECT seq,digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=?3 AND kind='tool_result' ORDER BY seq")?;
         let mut rows = q.query(params![s.invocation, s.work, s.actor])?;

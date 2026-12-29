@@ -196,8 +196,8 @@ pub(super) fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
         comp_row[comp_idx] = ri;
     }
 
-    for ci in 1..columns.len() {
-        let mut scored: Vec<(usize, f32)> = columns[ci]
+    for (ci, col) in columns.iter_mut().enumerate().skip(1) {
+        let mut scored: Vec<(usize, f32)> = col
             .iter()
             .map(|&u| {
                 let mut sum = 0.0_f32;
@@ -226,8 +226,8 @@ pub(super) fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
             a.1.total_cmp(&b.1)
                 .then_with(|| scope.components[a.0].refdes.cmp(&scope.components[b.0].refdes))
         });
-        columns[ci] = scored.into_iter().map(|(u, _)| u).collect();
-        for (ri, &comp_idx) in columns[ci].iter().enumerate() {
+        *col = scored.into_iter().map(|(u, _)| u).collect();
+        for (ri, &comp_idx) in col.iter().enumerate() {
             comp_row[comp_idx] = ri;
         }
     }
@@ -1087,12 +1087,18 @@ fn rect_clearance(a: Rect, b: Rect) -> f32 {
     dx.hypot(dy)
 }
 
+const MAX_EXHAUSTIVE_LABEL_COMPONENTS: usize = 512;
+const MAX_EXHAUSTIVE_LABEL_OBSTACLES: usize = 256;
+
 fn resolve_signal_net_label_positions(
     scope: &SpiceScope,
     placed_components: &[PlacedComponent],
     placed_couplings: &[PlacedCoupling],
     routed_nets: &mut [RoutedNet],
 ) {
+    if placed_components.len() > MAX_EXHAUSTIVE_LABEL_COMPONENTS {
+        return;
+    }
     let mut obstacles: Vec<Rect> = Vec::with_capacity(placed_components.len() * 3 + placed_couplings.len() + 8);
     let mut comp_centers: Vec<Pos2> = Vec::with_capacity(placed_components.len());
 
@@ -1163,6 +1169,10 @@ fn resolve_signal_net_label_positions(
                 }
             }
         }
+    }
+
+    if obstacles.len() > MAX_EXHAUSTIVE_LABEL_OBSTACLES {
+        return;
     }
 
     // Place named signal nets first so they claim the cleanest open wire spans,

@@ -331,6 +331,7 @@ pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
 pub(crate) use crate::desktop::renderers::probe::is_numbered_gerber_ext;
 
 /// Paint a crisp 12-axis radial Character Compass / Radar Star.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_radar(
     painter: &egui::Painter,
     center: Pos2,
@@ -1121,6 +1122,7 @@ pub(super) fn paint_seal_medallion(
     paint_seal_medallion_styled(painter, center, diameter, ink, wash, p, dark, is_issue);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_seal_medallion_styled(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -1686,7 +1688,7 @@ pub(super) fn classify_receiving_check(check: &Value) -> (String, bool) {
         let has_error = !check["error"].is_null()
             && check["error"]
                 .as_str()
-                .map_or(true, |e| !e.trim().is_empty());
+                .is_none_or(|e| !e.trim().is_empty());
         if missing {
             (format!("Exit {code} · missing output"), false)
         } else if has_error {

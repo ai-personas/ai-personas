@@ -104,7 +104,7 @@ fn record_matches_reference(record: &Value, reference: &str) -> bool {
         let mut buf = [0u8; 24];
         return format_i64(rev, &mut buf) == rest;
     }
-    rf["revision"].to_string() == rest
+    rf["revision"] == rest
 }
 
 fn with_rev(base: &str, rev: Option<&str>) -> String {

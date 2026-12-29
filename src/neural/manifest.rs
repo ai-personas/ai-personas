@@ -373,10 +373,11 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
             } else if persona.model.is_some() {
                 active_personas += 1;
                 if let Some(model_digest) = persona.model.as_deref().filter(|d| is_sha256_hex(d)) {
-                    distinct_models.insert(model_digest.to_owned());
-                    if let Ok(package) = store::object::<ModelPackage>(db, model_digest) {
-                        if let Ok(weight_digest) = package.numerical_digest(contract) {
-                            distinct_weights.insert(weight_digest);
+                    if distinct_models.insert(model_digest.to_owned()) {
+                        if let Ok(package) = store::object::<ModelPackage>(db, model_digest) {
+                            if let Ok(weight_digest) = package.numerical_digest(contract) {
+                                distinct_weights.insert(weight_digest);
+                            }
                         }
                     }
                 }
@@ -427,10 +428,11 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
                 retired_personas += 1;
             } else if let Some(d) = active_model {
                 active_personas += 1;
-                distinct_models.insert(d.to_owned());
-                if let Ok(package) = store::object::<ModelPackage>(db, d) {
-                    if let Ok(weight_digest) = package.numerical_digest(contract) {
-                        distinct_weights.insert(weight_digest);
+                if distinct_models.insert(d.to_owned()) {
+                    if let Ok(package) = store::object::<ModelPackage>(db, d) {
+                        if let Ok(weight_digest) = package.numerical_digest(contract) {
+                            distinct_weights.insert(weight_digest);
+                        }
                     }
                 }
             } else {
@@ -531,30 +533,38 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
         rows
     };
 
-    // Participation sleeping stops count.
-    let mut sleeping_stops = 0usize;
-    let mut total_participations = 0usize;
-    for part in store::list(db, "participation")? {
-        total_participations += 1;
-        if part.body["continuation"]["kind"].as_str() == Some("stop")
-            && part.body["pending_resume"].is_null()
-        {
-            sleeping_stops += 1;
-        }
-    }
+    // Participation sleeping stops count (single SQL aggregate, avoiding N+1 loads).
+    let (total_participations, sleeping_stops): (i64, i64) = db.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE
+                 WHEN json_valid(CAST(o.bytes AS TEXT))
+                  AND json_extract(CAST(o.bytes AS TEXT), '$.continuation.kind') = 'stop'
+                  AND json_extract(CAST(o.bytes AS TEXT), '$.pending_resume') IS NULL
+                 THEN 1 ELSE 0 END), 0)
+         FROM heads h
+         JOIN objects o ON o.digest = h.digest
+         WHERE h.kind = 'participation'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
 
     // Development items (open vs closed) & relationships & events.
     let event_count: i64 = db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-    let mut open_development_items = 0usize;
-    let mut closed_development_items = 0usize;
-    for dev in store::list(db, "development")? {
-        let disposition = dev.body["interpretation"]["disposition"].as_str();
-        if matches!(disposition, Some("closed_no_change" | "rejected")) {
-            closed_development_items += 1;
-        } else {
-            open_development_items += 1;
-        }
-    }
+    let (total_development_items, closed_development_items): (i64, i64) = db.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE
+                 WHEN json_valid(CAST(o.bytes AS TEXT))
+                  AND json_extract(CAST(o.bytes AS TEXT), '$.interpretation.disposition') IN ('closed_no_change', 'rejected')
+                 THEN 1 ELSE 0 END), 0)
+         FROM heads h
+         JOIN objects o ON o.digest = h.digest
+         WHERE h.kind = 'development'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let open_development_items = total_development_items.saturating_sub(closed_development_items);
     let relationship_count = count_heads(db, "relationship")?;
 
     // Assessments & candidates.
@@ -658,6 +668,35 @@ fn describe_runtime_route(config: Option<&Config>) -> Value {
             "hf_file": colab.hf_file,
         });
     }
+    if let Some(acp) = cfg.acp_cli.as_ref() {
+        return json!({
+            "kind": "acp_cli",
+            "configured": true,
+            "agent": acp.agent,
+            "model": acp.model,
+        });
+    }
+    if let Some(remote) = cfg.remote_endpoint.as_ref() {
+        let safe_base = crate::provider::capability_probe::normalize_remote_endpoint_base(
+            &remote.endpoint_base,
+        )
+        .ok()
+        .map(|url| crate::secret_hygiene::strip_url_userinfo(&url).unwrap_or(url));
+        let auth_source = if remote.key_file.is_some() {
+            "key_file"
+        } else if remote.api_key_env.is_some() {
+            "env"
+        } else {
+            "none"
+        };
+        return json!({
+            "kind": "remote_endpoint",
+            "configured": true,
+            "endpoint_base": safe_base,
+            "auth_source": auth_source,
+            "custom_header_count": remote.custom_headers.len(),
+        });
+    }
     if cfg.auth_route.is_some() {
         return json!({
             "kind": "oauth_auth_helper",
@@ -674,6 +713,18 @@ fn describe_runtime_route(config: Option<&Config>) -> Value {
     if cfg.openrouter_key_file.is_some() {
         return json!({
             "kind": "openrouter_api_key_file",
+            "configured": true,
+        });
+    }
+    if cfg.anthropic_key_file.is_some() {
+        return json!({
+            "kind": "anthropic_api_key_file",
+            "configured": true,
+        });
+    }
+    if cfg.gemini_key_file.is_some() {
+        return json!({
+            "kind": "gemini_api_key_file",
             "configured": true,
         });
     }
@@ -698,20 +749,20 @@ fn count_heads(db: &Connection, kind: &str) -> Result<i64> {
 
 fn count_pegboard_warnings(db: &Connection) -> Result<(usize, usize)> {
     let mut stmt = db.prepare(
-        "SELECT v.id, v.revision, v.digest
+        "SELECT v.id, v.revision, v.digest, o.bytes
          FROM versions v
          JOIN objects o ON o.digest = v.digest
          WHERE v.kind = 'asset_feedback'
            AND json_valid(CAST(o.bytes AS TEXT))
          ORDER BY v.rowid ASC",
     )?;
-    let rows: Vec<(String, i64, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, i64, String, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut warning_refs = BTreeSet::<String>::new();
     let mut resolved_refs = BTreeSet::<String>::new();
-    for (id, revision, digest) in rows {
-        let Ok(report) = store::object::<Value>(db, &digest) else {
+    for (id, revision, digest, bytes) in rows {
+        let Ok(report) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         match report["kind"].as_str() {
@@ -739,4 +790,71 @@ fn count_pegboard_warnings(db: &Connection) -> Result<(usize, usize)> {
         .count();
     let active_count = warning_refs.len().saturating_sub(resolved_count);
     Ok((active_count, resolved_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn base_config() -> Config {
+        Config {
+            working_directory: PathBuf::from("/tmp/project"),
+            auth_route: None,
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            local_llm: None,
+            colab_cli: None,
+            acp_cli: None,
+            allow_local_proxy_env: false,
+            confidential_workspace: false,
+            auto_direct_wire_failover_disabled: false,
+            elastic_pool_routing: false,
+            provider_bindings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn describe_runtime_route_reports_all_configured_routes_without_leaking_secrets() {
+        let mut anthropic_cfg = base_config();
+        anthropic_cfg.anthropic_key_file = Some(PathBuf::from("/secret/anthropic.key"));
+        let anthropic_desc = describe_runtime_route(Some(&anthropic_cfg));
+        assert_eq!(anthropic_desc["kind"], "anthropic_api_key_file");
+        assert!(!anthropic_desc.to_string().contains("/secret/anthropic.key"));
+
+        let mut gemini_cfg = base_config();
+        gemini_cfg.gemini_key_file = Some(PathBuf::from("/secret/gemini.key"));
+        let gemini_desc = describe_runtime_route(Some(&gemini_cfg));
+        assert_eq!(gemini_desc["kind"], "gemini_api_key_file");
+        assert!(!gemini_desc.to_string().contains("/secret/gemini.key"));
+
+        let mut acp_cfg = base_config();
+        acp_cfg.acp_cli = Some(crate::neural::runner::WorkspaceAcpConfig {
+            agent: Some("opencode".to_owned()),
+            model: Some("default".to_owned()),
+        });
+        let acp_desc = describe_runtime_route(Some(&acp_cfg));
+        assert_eq!(acp_desc["kind"], "acp_cli");
+        assert_eq!(acp_desc["agent"], "opencode");
+
+        let mut remote_cfg = base_config();
+        let mut headers = BTreeMap::new();
+        headers.insert("X-API-Key".to_owned(), "super-secret-header-value".to_owned());
+        remote_cfg.remote_endpoint = Some(crate::neural::runner::WorkspaceRemoteEndpointConfig {
+            endpoint_base: "https://gpu.example.com/v1".to_owned(),
+            key_file: Some(PathBuf::from("/secret/remote.key")),
+            api_key_env: None,
+            custom_headers: headers,
+        });
+        let remote_desc = describe_runtime_route(Some(&remote_cfg));
+        assert_eq!(remote_desc["kind"], "remote_endpoint");
+        assert_eq!(remote_desc["auth_source"], "key_file");
+        assert_eq!(remote_desc["custom_header_count"], 1);
+        let remote_str = remote_desc.to_string();
+        assert!(!remote_str.contains("/secret/remote.key"));
+        assert!(!remote_str.contains("super-secret-header-value"));
+    }
 }

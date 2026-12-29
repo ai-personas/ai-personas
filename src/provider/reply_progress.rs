@@ -82,8 +82,52 @@ impl ReplyProgress {
 struct ItemPrefix {
     index: usize,
     bytes: usize,
+    head: [u8; 16],
+    head_len: u8,
+    tail: [u8; 16],
+    tail_len: u8,
     finished: bool,
     parser: PublicReply,
+}
+
+impl ItemPrefix {
+    fn new(index: usize, invocation: &str) -> Self {
+        Self {
+            index,
+            bytes: 0,
+            head: [0; 16],
+            head_len: 0,
+            tail: [0; 16],
+            tail_len: 0,
+            finished: false,
+            parser: PublicReply::new(invocation),
+        }
+    }
+
+    fn matches_prefix(&self, text: &str) -> bool {
+        if self.bytes == 0 {
+            return true;
+        }
+        if text.len() < self.bytes || !text.is_char_boundary(self.bytes) {
+            return false;
+        }
+        let raw = text.as_bytes();
+        let head_len = usize::from(self.head_len);
+        let tail_len = usize::from(self.tail_len);
+        raw.get(..head_len) == Some(&self.head[..head_len])
+            && raw.get(self.bytes - tail_len..self.bytes) == Some(&self.tail[..tail_len])
+    }
+
+    fn record_snapshot(&mut self, text: &str) {
+        let raw = text.as_bytes();
+        let head_len = raw.len().min(self.head.len());
+        self.head[..head_len].copy_from_slice(&raw[..head_len]);
+        self.head_len = head_len as u8;
+        let tail_len = raw.len().min(self.tail.len());
+        self.tail[..tail_len].copy_from_slice(&raw[raw.len() - tail_len..]);
+        self.tail_len = tail_len as u8;
+        self.bytes = raw.len();
+    }
 }
 
 pub(super) struct Projection {
@@ -107,22 +151,21 @@ impl Projection {
     }
 
     pub(super) fn observe_item_buffered(&mut self, index: usize, text: &str, complete: bool) {
-        if self.item.as_ref().is_none_or(|item| item.index != index) {
+        let needs_reset = self
+            .item
+            .as_ref()
+            .is_none_or(|item| item.index != index || !item.matches_prefix(text));
+        if needs_reset {
             self.unbind_item_buffered();
-            self.item = Some(ItemPrefix {
-                index,
-                bytes: 0,
-                finished: false,
-                parser: PublicReply::new(&self.observer.invocation),
-            });
+            self.item = Some(ItemPrefix::new(index, &self.observer.invocation));
         }
-        let item = self.item.as_mut().unwrap();
-        // Collector reconciliation makes repeated snapshots identical and a
-        // selected carrier's deltas monotonically append at UTF-8 boundaries.
+        let item = self
+            .item
+            .get_or_insert_with(|| ItemPrefix::new(index, &self.observer.invocation));
         let mut changed = false;
-        if text.len() > item.bytes {
-            changed = item.parser.push(&text[item.bytes..]);
-            item.bytes = text.len();
+        if let Some(delta) = text.get(item.bytes..).filter(|d| !d.is_empty()) {
+            changed = item.parser.push(delta);
+            item.record_snapshot(text);
         }
         if complete && !item.finished {
             changed |= item.parser.finish();
@@ -156,5 +199,70 @@ impl Projection {
 impl Drop for Projection {
     fn drop(&mut self) {
         self.observer.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observe_item_buffered_handles_utf8_boundary_mismatch_without_panic() {
+        let progress = Arc::new(ReplyProgress::new("inv-utf8"));
+        let mut proj = progress.bind("inv-utf8", "medium").expect("bind");
+
+        // Snapshot 1 ends at a byte offset (46) that lands inside a 4-byte emoji in Snapshot 2.
+        let snap1 = r#"{"version":5,"invocation":"inv-utf8","reply":"abcde"}"#;
+        let prefix_before_emoji = r#"{"version":5,"invocation":"inv-utf8","reply":"abcd"#;
+        // Pick an exact prefix length inside the 4-byte emoji '🚀' (bytes len..len+4).
+        let snap1_short = &snap1[..prefix_before_emoji.len() + 1]; // ends mid-emoji in snap2
+        let snap2 = format!("{prefix_before_emoji}🚀 world\"}}");
+        assert!(
+            !snap2.is_char_boundary(snap1_short.len()),
+            "test setup must place previous byte offset inside multi-byte UTF-8 sequence"
+        );
+
+        proj.observe_item_buffered(0, snap1_short, false);
+        proj.flush();
+        let (rev1, reply1) = progress.since(0).expect("first publish");
+        assert_eq!(reply1, Some(("abcde".to_owned(), false)));
+
+        // Non-monotonic replacement where previous byte offset is NOT a UTF-8 char boundary
+        // must cleanly reset and parse snap2 without panicking.
+        proj.observe_item_buffered(0, &snap2, true);
+        proj.flush();
+        let (rev2, reply2) = progress.since(rev1).expect("second publish");
+        assert_eq!(reply2, Some(("abcd🚀 world".to_owned(), false)));
+
+        // Shorter replacement with invalid JSON withdraws the preview cleanly.
+        proj.observe_item_buffered(0, "{broken", false);
+        proj.flush();
+        let (_, reply3) = progress.since(rev2).expect("withdraw publish");
+        assert_eq!(reply3, None);
+    }
+
+    #[test]
+    fn observe_item_buffered_monotonic_decision_v5_append_and_distinct_index_switch() {
+        let progress = Arc::new(ReplyProgress::new("inv-v5"));
+        let mut proj = progress.bind("inv-v5", "low").expect("bind");
+
+        let part1 = r#"{"version":5,"invocation":"inv-v5","reply":"Café "#;
+        let full = r#"{"version":5,"invocation":"inv-v5","reply":"Café résumé"}"#;
+        proj.observe_item_buffered(0, part1, false);
+        proj.flush();
+        let (rev1, r1) = progress.since(0).expect("rev1");
+        assert_eq!(r1, Some(("Café ".to_owned(), false)));
+
+        proj.observe_item_buffered(0, full, true);
+        proj.flush();
+        let (rev2, r2) = progress.since(rev1).expect("rev2");
+        assert_eq!(r2, Some(("Café résumé".to_owned(), false)));
+
+        // Switching to a distinct item index resets cleanly.
+        let other = r#"{"version":5,"invocation":"inv-v5","reply":"From tool"}"#;
+        proj.observe_item_buffered(1, other, true);
+        proj.flush();
+        let (_, r3) = progress.since(rev2).expect("rev3");
+        assert_eq!(r3, Some(("From tool".to_owned(), false)));
     }
 }

@@ -357,6 +357,8 @@ pub struct PcbVia {
     pub net_id: i32,
 }
 
+pub type TriangulatedPoly = (Vec<[f64; 2]>, Vec<[u32; 3]>);
+
 #[derive(Clone, Debug)]
 pub struct PcbZone {
     pub uuid: String,
@@ -365,7 +367,7 @@ pub struct PcbZone {
     pub layer: String,
     pub keepout: bool,
     pub outline: Vec<[f64; 2]>,
-    pub filled_polys: Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)>,
+    pub filled_polys: Vec<TriangulatedPoly>,
     pub bbox: BBox,
 }
 

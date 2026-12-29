@@ -195,8 +195,6 @@ pub fn classify_local_acp_pacing_backoff(
                     || detail_lower.contains("velocity budget")
                 {
                     saw_local_pacing = true;
-                } else if detail_lower.contains("exhausted") {
-                    return SyntheticAcp429BackoffDisposition::NotLocalPacing;
                 } else {
                     return SyntheticAcp429BackoffDisposition::NotLocalPacing;
                 }
@@ -207,7 +205,8 @@ pub fn classify_local_acp_pacing_backoff(
             | "lease_registry_unavailable"
             | "non_json_output"
             | "malformed_decision_json"
-            | "empty_final_text" => {}
+            | "empty_final_text"
+            | "oversized_output" => {}
             "timeout" | "failed" => {
                 saw_non_quota_failure = true;
                 saw_transport_failure = true;
@@ -280,7 +279,11 @@ struct AcpErrorMetadata {
     outcome_tag: &'static str,
 }
 
-fn find_key_value_token<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
+fn for_each_key_value_token<'a>(
+    text: &'a str,
+    keys: &[&str],
+    mut visit: impl FnMut(&'a str) -> bool,
+) {
     let lower = text.to_ascii_lowercase();
     for key in keys {
         let key_low = key.to_ascii_lowercase();
@@ -309,8 +312,8 @@ fn find_key_value_token<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
             if let Some(after_open_q) = rest.strip_prefix('"') {
                 if let Some(close_q) = after_open_q.find('"') {
                     let val = after_open_q[..close_q].trim();
-                    if !val.is_empty() {
-                        return Some(val);
+                    if !val.is_empty() && visit(val) {
+                        return;
                     }
                 }
             } else {
@@ -320,14 +323,22 @@ fn find_key_value_token<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
                     })
                     .unwrap_or(rest.len());
                 let val = rest[..tok_end].trim().trim_end_matches('.');
-                if !val.is_empty() {
-                    return Some(val);
+                if !val.is_empty() && visit(val) {
+                    return;
                 }
             }
             from = end;
         }
     }
-    None
+}
+
+fn find_key_value_token<'a>(text: &'a str, keys: &[&str]) -> Option<&'a str> {
+    let mut found = None;
+    for_each_key_value_token(text, keys, |val| {
+        found = Some(val);
+        true
+    });
+    found
 }
 
 fn parse_acp_duration_ms(raw: &str, require_entire: bool) -> Option<u64> {
@@ -449,14 +460,24 @@ fn parse_acp_duration_secs(raw: &str, default_unit_is_ms: bool) -> Option<u64> {
 }
 
 fn extract_acp_http_status(err: &str) -> Option<u16> {
-    if let Some(raw) = find_key_value_token(err, &["status", "http_status", "statusCode", "code"])
-    {
-        if let Ok(code) = raw.parse::<u16>() {
-            if (400..=599).contains(&code) {
-                return Some(code);
+    let mut numeric_status: Option<u16> = None;
+    for_each_key_value_token(
+        err,
+        &["http_status", "statusCode", "status_code", "status", "code"],
+        |raw| {
+            if let Ok(code) = raw.parse::<u16>() {
+                if (400..=599).contains(&code) {
+                    numeric_status = Some(code);
+                    return true;
+                }
             }
-        }
+            false
+        },
+    );
+    if numeric_status.is_some() {
+        return numeric_status;
     }
+
     let low = err.to_ascii_lowercase();
     for (status, patterns) in [
         (429u16, &["http 429", "status 429", "429 too many requests"][..]),
@@ -467,12 +488,32 @@ fn extract_acp_http_status(err: &str) -> Option<u16> {
         (502u16, &["http 502", "status 502", "502 bad gateway"][..]),
         (504u16, &["http 504", "status 504", "504 gateway timeout"][..]),
         (529u16, &["http 529", "status 529"][..]),
+        (500u16, &["http 500", "status 500", "500 internal server error"][..]),
     ] {
         if patterns.iter().any(|p| low.contains(p)) {
             return Some(status);
         }
     }
-    None
+
+    // Map Gemini / Google gRPC canonical `"status"` strings when no numeric HTTP code was present.
+    let mut grpc_status: Option<u16> = None;
+    for_each_key_value_token(err, &["status"], |raw| {
+        let mapped = match raw.to_ascii_uppercase().as_str() {
+            "UNAVAILABLE" => Some(503),
+            "RESOURCE_EXHAUSTED" => Some(429),
+            "UNAUTHENTICATED" => Some(401),
+            "PERMISSION_DENIED" => Some(403),
+            "DEADLINE_EXCEEDED" => Some(504),
+            "INTERNAL" => Some(500),
+            _ => None,
+        };
+        if let Some(code) = mapped {
+            grpc_status = Some(code);
+            return true;
+        }
+        false
+    });
+    grpc_status
 }
 
 fn extract_acp_retry_after_secs(err: &str, now_unix: u64) -> Option<u64> {
@@ -1746,9 +1787,7 @@ fn repair_invalid_json_string_escapes(
     }
     let repaired = String::from_utf8(out).ok()?;
     let val: Value = serde_json::from_str(&repaired).ok()?;
-    let Some(obj) = val.as_object() else {
-        return None;
-    };
+    let obj = val.as_object()?;
     if prefer_decision && !(obj.contains_key("version") || obj.contains_key("invocation")) {
         return None;
     }
@@ -1776,7 +1815,7 @@ fn select_json_candidate(candidates: Vec<(String, Value)>, prefer_decision: bool
         }
         return None;
     }
-    candidates.into_iter().rev().next().map(|(slice, _)| slice)
+    candidates.into_iter().next_back().map(|(slice, _)| slice)
 }
 
 fn extract_prose_fenced_json_candidate(cleaned: &str, prefer_decision: bool) -> Option<String> {
@@ -2111,6 +2150,8 @@ fn classify_acp_failure(err: &str) -> (Failure, &'static str) {
         (Failure::Network, "acp_spawn_failed")
     } else if low.contains("closed stdout") || low.contains("empty final") {
         (Failure::Protocol, "acp_empty_or_eof")
+    } else if low.contains("exceeded maximum carrier output size") {
+        (Failure::Protocol, "acp_oversized_output")
     } else if low.contains("non-json")
         || low.contains("non_json")
         || low.contains("malformed decisionv5 json")
@@ -2440,28 +2481,30 @@ impl AcpPreparedCall {
             // Pass 0 tries immediately-acquirable healthy candidates in load-balanced spread
             // order and defers any candidate hitting `LaunchSpacingWait` when an equal/better
             // tier peer (or reliable overflow beyond 5s wait) can run immediately. Pass 1 sleeps
-            // up to 5s (honoring cancellation) for the shortest deferred spacing wait and retries
-            // acquire once.
-            let mut deferred_spacing: Vec<(usize, AcpAgentDescriptor, u64)> = Vec::new();
+            // only for the remaining monotonic deadline (up to 5s, honoring cancellation) and
+            // retries acquire once.
+            let mut deferred_spacing: Vec<(usize, AcpAgentDescriptor, tokio::time::Instant)> =
+                Vec::new();
 
             'outer: for pass in 0..2 {
-                let pass_items: Vec<(usize, AcpAgentDescriptor, Option<u64>)> = if pass == 0 {
-                    candidates
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .map(|(i, a)| (i, a, None))
-                        .collect()
-                } else {
-                    if deferred_spacing.is_empty() {
-                        break;
-                    }
-                    deferred_spacing.sort_by_key(|(_, _, wait_ms)| *wait_ms);
-                    deferred_spacing
-                        .drain(..)
-                        .map(|(orig_idx, agent, wait_ms)| (orig_idx, agent, Some(wait_ms)))
-                        .collect()
-                };
+                let pass_items: Vec<(usize, AcpAgentDescriptor, Option<tokio::time::Instant>)> =
+                    if pass == 0 {
+                        candidates
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(i, a)| (i, a, None))
+                            .collect()
+                    } else {
+                        if deferred_spacing.is_empty() {
+                            break;
+                        }
+                        deferred_spacing.sort_by_key(|(_, _, deadline)| *deadline);
+                        deferred_spacing
+                            .drain(..)
+                            .map(|(orig_idx, agent, deadline)| (orig_idx, agent, Some(deadline)))
+                            .collect()
+                    };
 
                 let pass_tiers: Vec<AcpCandidateRoutingTier> = pass_items
                     .iter()
@@ -2477,7 +2520,7 @@ impl AcpPreparedCall {
                     })
                     .collect();
 
-                for (item_pos, (attempt_idx, agent, deferred_wait_ms)) in
+                for (item_pos, (attempt_idx, agent, deferred_deadline)) in
                     pass_items.into_iter().enumerate()
                 {
                     if cancellation.is_cancelled() || cancel_flag.load(Ordering::Relaxed) {
@@ -2524,14 +2567,17 @@ impl AcpPreparedCall {
                     let mut lease: Option<SurfaceLeaseGuard> = None;
 
                     if let Some(kind) = surface_kind {
-                        if let Some(wait_ms) = deferred_wait_ms {
-                            let sleep_ms = wait_ms.min(ACP_BRAIN_MAX_SPACING_WAIT_MS).max(10);
-                            tokio::select! {
-                                _ = cancellation.cancelled() => {
-                                    last_error = Some("ACP persona turn cancelled".to_owned());
-                                    break 'outer;
+                        if let Some(deadline) = deferred_deadline {
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if !remaining.is_zero() {
+                                tokio::select! {
+                                    _ = cancellation.cancelled() => {
+                                        last_error = Some("ACP persona turn cancelled".to_owned());
+                                        break 'outer;
+                                    }
+                                    _ = tokio::time::sleep(remaining) => {}
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                             }
                         }
 
@@ -2546,12 +2592,16 @@ impl AcpPreparedCall {
                                     remaining_pass_tiers,
                                     wait_ms,
                                 ) {
-                                    deferred_spacing.push((attempt_idx, agent, wait_ms));
+                                    let bounded_ms =
+                                        wait_ms.clamp(10, ACP_BRAIN_MAX_SPACING_WAIT_MS);
+                                    let deadline = tokio::time::Instant::now()
+                                        + Duration::from_millis(bounded_ms);
+                                    deferred_spacing.push((attempt_idx, agent, deadline));
                                     continue;
                                 }
-                                if deferred_wait_ms.is_none() {
+                                if deferred_deadline.is_none() {
                                     let sleep_ms =
-                                        wait_ms.min(ACP_BRAIN_MAX_SPACING_WAIT_MS).max(10);
+                                        wait_ms.clamp(10, ACP_BRAIN_MAX_SPACING_WAIT_MS);
                                     tokio::select! {
                                         _ = cancellation.cancelled() => {
                                             last_error =
@@ -2805,7 +2855,9 @@ impl AcpPreparedCall {
 
                     let mut live_preview = public_reply::LivePreviewTracker::new();
                     let mut message_text = String::with_capacity(4096);
+                    let mut message_text_truncated = false;
                     let mut reasoning_text = String::new();
+                    let mut reasoning_text_truncated = false;
                     let mut json_tail_offset: Option<usize> = None;
                     let mut event_count: u64 = 0;
                     let mut bytes_observed: u64 = 0;
@@ -2821,23 +2873,33 @@ impl AcpPreparedCall {
                         fabric_preferred_model.as_deref(),
                     );
 
-                    let mut cfg = StdioAcpSessionConfig::default();
                     let has_fallback_candidate = !remaining_pass_tiers.is_empty()
                         || (pass == 0 && !deferred_spacing.is_empty());
-                    cfg.prompt_timeout = acp_brain_prompt_timeout_for_attempt(
-                        &agent.id,
-                        audit.prompt_bytes,
-                        has_fallback_candidate,
-                    );
-                    if !has_fallback_candidate || !is_opencode_agent(&agent.id) {
-                        cfg.prompt_timeout_hard_cap = Some(ACP_BRAIN_PROMPT_HARD_CAP);
-                        cfg.prompt_active_extension = ACP_BRAIN_PROMPT_ACTIVE_EXTENSION;
-                    }
-                    cfg.first_progress_timeout = scaled_first_progress_timeout(audit.prompt_bytes);
-                    cfg.idle_stream_timeout = ACP_BRAIN_IDLE_STREAM_TIMEOUT;
-                    cfg.allow_fs_read = false;
-                    cfg.permission_policy = AcpPermissionPolicy::DenyAll;
-                    cfg.cancel_flag = Some(Arc::clone(&cancel_flag));
+                    let default_cfg = StdioAcpSessionConfig::default();
+                    let (prompt_timeout_hard_cap, prompt_active_extension) =
+                        if !has_fallback_candidate || !is_opencode_agent(&agent.id) {
+                            (
+                                Some(ACP_BRAIN_PROMPT_HARD_CAP),
+                                ACP_BRAIN_PROMPT_ACTIVE_EXTENSION,
+                            )
+                        } else {
+                            (None, default_cfg.prompt_active_extension)
+                        };
+                    let cfg = StdioAcpSessionConfig {
+                        prompt_timeout: acp_brain_prompt_timeout_for_attempt(
+                            &agent.id,
+                            audit.prompt_bytes,
+                            has_fallback_candidate,
+                        ),
+                        prompt_timeout_hard_cap,
+                        prompt_active_extension,
+                        first_progress_timeout: scaled_first_progress_timeout(audit.prompt_bytes),
+                        idle_stream_timeout: ACP_BRAIN_IDLE_STREAM_TIMEOUT,
+                        allow_fs_read: false,
+                        permission_policy: AcpPermissionPolicy::DenyAll,
+                        cancel_flag: Some(Arc::clone(&cancel_flag)),
+                        ..default_cfg
+                    };
 
                     let lease_renew = lease.as_ref().map(|g| Arc::new(g.renew_handle()));
                     let mut last_lease_heartbeat = tokio::time::Instant::now();
@@ -2846,7 +2908,9 @@ impl AcpPreparedCall {
                         let mut on_update = |notif: &Value| {
                             if is_acp_attempt_reset_notification(notif) {
                                 message_text.clear();
+                                message_text_truncated = false;
                                 reasoning_text.clear();
+                                reasoning_text_truncated = false;
                                 json_tail_offset = None;
                                 live_preview = public_reply::LivePreviewTracker::new();
                                 if let Some(ref mut pr) = public_reply {
@@ -2883,10 +2947,14 @@ impl AcpPreparedCall {
                                 .fetch_add(delta_len, Ordering::Relaxed);
 
                             if chunk.is_thought {
-                                if reasoning_text.len().saturating_add(chunk.text.len())
-                                    <= sse::MAX_CARRIER_TEXT_BYTES
-                                {
-                                    reasoning_text.push_str(&chunk.text);
+                                if !reasoning_text_truncated {
+                                    if reasoning_text.len().saturating_add(chunk.text.len())
+                                        <= sse::MAX_CARRIER_TEXT_BYTES
+                                    {
+                                        reasoning_text.push_str(&chunk.text);
+                                    } else {
+                                        reasoning_text_truncated = true;
+                                    }
                                 }
                                 if json_tail_offset.is_none()
                                     && !public_reply
@@ -2896,10 +2964,14 @@ impl AcpPreparedCall {
                                     live_preview.observe_reasoning(&cancellation, &reasoning_text);
                                 }
                             } else {
-                                if message_text.len().saturating_add(chunk.text.len())
-                                    <= sse::MAX_CARRIER_TEXT_BYTES
-                                {
-                                    message_text.push_str(&chunk.text);
+                                if !message_text_truncated {
+                                    if message_text.len().saturating_add(chunk.text.len())
+                                        <= sse::MAX_CARRIER_TEXT_BYTES
+                                    {
+                                        message_text.push_str(&chunk.text);
+                                    } else {
+                                        message_text_truncated = true;
+                                    }
                                 }
                                 if !reasoning_text.is_empty() {
                                     live_preview
@@ -2916,7 +2988,9 @@ impl AcpPreparedCall {
                                 } else {
                                     None
                                 };
-                                if let (Some(pr), Some(off)) = (&mut public_reply, off) {
+                                if let (false, Some(pr), Some(off)) =
+                                    (message_text_truncated, &mut public_reply, off)
+                                {
                                     pr.observe_item_buffered(0, &message_text[off..], false);
                                     pr.flush();
                                 }
@@ -2925,8 +2999,9 @@ impl AcpPreparedCall {
                                     .is_some_and(reply_progress::Projection::has_active_reply);
                                 if has_active_reply {
                                     live_preview.note_reply_streaming(&cancellation);
-                                } else if let Some(off) = off {
-                                    live_preview.observe_json(&cancellation, &message_text[off..]);
+                                } else if let (false, Some(off)) = (message_text_truncated, off) {
+                                    live_preview
+                                        .observe_json(&cancellation, &message_text[off..]);
                                 }
                             }
                         };
@@ -2986,6 +3061,33 @@ impl AcpPreparedCall {
                                     "http_status": Value::Null,
                                     "retry_after_secs": Value::Null,
                                     "error": err_msg,
+                                }));
+                                last_error = Some(err_msg);
+                                continue;
+                            }
+
+                            if message_text_truncated {
+                                receipt.stream_bytes_observed =
+                                    receipt.stream_bytes_observed.max(bytes_observed);
+                                receipt.event_count = receipt.event_count.max(event_count);
+                                let err_msg = format!(
+                                    "ACP agent `{}` exceeded maximum carrier output size ({} bytes; prompt_bytes={})",
+                                    agent.id,
+                                    sse::MAX_CARRIER_TEXT_BYTES,
+                                    audit.prompt_bytes
+                                );
+                                if let Some(guard) = lease.take() {
+                                    guard.complete("oversized_output", Some(200), Some(&err_msg));
+                                }
+                                non_breaker_outcomes += 1;
+                                saw_non_throttle_failure = true;
+                                saw_output_format_failure = true;
+                                attempted_agents.push(json!({
+                                    "agent": agent.id,
+                                    "status": "oversized_output",
+                                    "stream_bytes_observed": bytes_observed,
+                                    "max_carrier_bytes": sse::MAX_CARRIER_TEXT_BYTES,
+                                    "prompt_bytes": audit.prompt_bytes,
                                 }));
                                 last_error = Some(err_msg);
                                 continue;
@@ -5484,5 +5586,60 @@ mod tests {
         };
         let framed_custom = build_stateless_acp_prompt(&custom_req).expect("custom framed prompt");
         assert!(!framed_custom.contains("having ONLY the 10 DecisionV5 keys"));
+    }
+
+    #[test]
+    fn extract_acp_http_status_recognizes_gemini_grpc_unavailable_and_nested_codes() {
+        // Standard Gemini / Google gRPC error where `"status":"UNAVAILABLE"` precedes or follows `"code":503`.
+        let grpc_503 = r#"ACP RPC error (id=3): {"error":{"status":"UNAVAILABLE","code":503,"message":"The model is overloaded. Please try again later."}}"#;
+        assert_eq!(extract_acp_http_status(grpc_503), Some(503));
+
+        // Nested JSON-RPC outer `"code":-32603` must NOT mask inner HTTP `"code":503` or `"code":429`.
+        let nested_503 = r#"ACP RPC error (id=4): {"code":-32603,"message":"Internal error","data":{"error":{"code":503,"status":"UNAVAILABLE"}}}"#;
+        assert_eq!(extract_acp_http_status(nested_503), Some(503));
+
+        let nested_429 = r#"ACP RPC error (id=5): {"code":-32603,"data":{"error":{"status":"RESOURCE_EXHAUSTED","code":429,"message":"quota exceeded"}}}"#;
+        assert_eq!(extract_acp_http_status(nested_429), Some(429));
+
+        // 401 UNAUTHENTICATED classifies as `"unauthenticated"` rather than `"failed"`.
+        let grpc_401 = r#"ACP RPC error: {"error":{"status":"UNAUTHENTICATED","code":401,"message":"Invalid credentials"}}"#;
+        assert_eq!(extract_acp_http_status(grpc_401), Some(401));
+        let meta_401 = parse_acp_error_metadata(grpc_401, 1_800_000_000);
+        assert_eq!(meta_401.http_status, Some(401));
+        assert_eq!(meta_401.outcome_tag, "unauthenticated");
+
+        // Status-only gRPC payloads without numeric `"code"` still map cleanly.
+        assert_eq!(
+            extract_acp_http_status(r#"{"error":{"status":"UNAVAILABLE","message":"high demand"}}"#),
+            Some(503)
+        );
+        assert_eq!(
+            extract_acp_http_status(r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#),
+            Some(429)
+        );
+        assert_eq!(
+            extract_acp_http_status(r#"{"error":{"status":"UNAUTHENTICATED"}}"#),
+            Some(401)
+        );
+        assert_eq!(
+            extract_acp_http_status(r#"{"error":{"status":"PERMISSION_DENIED"}}"#),
+            Some(403)
+        );
+        assert_eq!(
+            extract_acp_http_status(r#"{"error":{"status":"DEADLINE_EXCEEDED"}}"#),
+            Some(504)
+        );
+        assert_eq!(
+            extract_acp_http_status(r#"{"status":"ok","message":"unrelated"}"#),
+            None
+        );
+
+        // Oversized carrier output classifies cleanly as Protocol / acp_oversized_output.
+        assert_eq!(
+            classify_acp_failure(
+                "ACP agent `opencode` exceeded maximum carrier output size (262144 bytes; prompt_bytes=12000)"
+            ),
+            (Failure::Protocol, "acp_oversized_output")
+        );
     }
 }

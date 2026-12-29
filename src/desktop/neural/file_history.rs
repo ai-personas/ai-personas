@@ -553,9 +553,9 @@ fn read_history_page(
         versions.insert(row.revision, Some(row));
     }
     if let Some(min_r) = min_rev.filter(|&r| r > 1) {
-        if !versions.contains_key(&(min_r - 1)) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = versions.entry(min_r - 1) {
             let pred = load_version_row(db, id, min_r - 1)?;
-            versions.insert(min_r - 1, pred);
+            slot.insert(pred);
         }
     }
 
@@ -757,7 +757,7 @@ fn read_history_page(
             "record_verified": body_is_object,
             "bytes_verified": size.is_some(),
             "bytes": size,
-            "sha256": size.and_then(|_| blob.as_deref()),
+            "sha256": size.and(blob.as_deref()),
             "media": media,
             "tool": editor["tool"],
             "editor": editor,
@@ -875,12 +875,14 @@ struct CachedPreview {
     provenance: Option<ProvenanceBadge>,
 }
 
+type PendingPreviewRx = (u64, mpsc::Receiver<(u64, Result<PreparedPreview, String>)>);
+
 #[derive(Default)]
 struct PreviewSlot {
     target_ref: String,
     loaded_ref: String,
     serial: u64,
-    pending: Option<(u64, mpsc::Receiver<(u64, Result<PreparedPreview, String>)>)>,
+    pending: Option<PendingPreviewRx>,
     error: Option<String>,
     lru: VecDeque<(String, CachedPreview)>,
 }
@@ -1455,9 +1457,9 @@ impl History {
             self.default_tab_applied_for = self.selected.clone();
             let media_opt = row_media.as_deref();
             let has_changed_diff = has_prev && change.as_deref() == Some("changed");
-            let preview_first = if has_changed_diff && !is_binary_media(&row_path, media_opt) {
-                false
-            } else if has_changed_diff && is_visual_media_path(&row_path) {
+            let preview_first = if has_changed_diff
+                && (!is_binary_media(&row_path, media_opt) || is_visual_media_path(&row_path))
+            {
                 false
             } else {
                 is_preview_first_path(&row_path)

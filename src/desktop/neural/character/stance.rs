@@ -35,7 +35,7 @@ fn parse_shifts(state: &Value, key: &str, from_key: &str, reversed_key: &str) ->
             let reversed = item
                 .get(reversed_key)
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| (from * current) < 0.0);
+                .unwrap_or((from * current) < 0.0);
             let driven_by = item
                 .get("driven_by")
                 .and_then(Value::as_array)
@@ -2247,7 +2247,7 @@ impl App {
             } else {
                 neg_color
             };
-            let row_w = ui.available_width().min(318.0_f32).max(196.0_f32);
+            let row_w = ui.available_width().clamp(196.0_f32, 318.0_f32);
             let label_w = 94.0_f32;
             let val_w = 48.0_f32;
             let gap = 6.0_f32;

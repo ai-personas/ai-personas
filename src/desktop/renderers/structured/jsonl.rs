@@ -13,6 +13,131 @@ use crate::desktop::{data_view, design, theme};
 use eframe::egui::{self, RichText, Stroke, Ui};
 use std::collections::BTreeSet;
 
+const MAX_JSONL_COLS: usize = 256;
+const MAX_JSONL_CELLS: usize = 500_000;
+const MAX_JSONL_RECORDS: usize = 100_000;
+
+struct ParsedJsonlStream {
+    rows: Vec<Vec<String>>,
+    records: Vec<(usize, serde_json::Value)>,
+    parse_errors: Vec<(usize, String, String)>,
+    total_parse_errors: usize,
+    key_count: usize,
+    cols_capped: bool,
+    rows_capped: bool,
+    records_capped: bool,
+    total_records_seen: usize,
+}
+
+fn parse_jsonl_stream(text: &str) -> Result<ParsedJsonlStream, String> {
+    let mut records: Vec<(usize, serde_json::Value)> = Vec::new();
+    let mut parse_errors: Vec<(usize, String, String)> = Vec::new();
+    let mut total_parse_errors: usize = 0;
+    let mut total_records_seen: usize = 0;
+    let mut records_capped = false;
+    let mut cols_capped = false;
+    let mut key_order: Vec<String> = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    let mut has_non_object = false;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(val) => {
+                total_records_seen = total_records_seen.saturating_add(1);
+                if records.len() >= MAX_JSONL_RECORDS {
+                    records_capped = true;
+                    continue;
+                }
+                if let Some(map) = val.as_object() {
+                    for k in map.keys() {
+                        if seen_keys.contains(k) {
+                            continue;
+                        }
+                        if key_order.len() < MAX_JSONL_COLS {
+                            seen_keys.insert(k.clone());
+                            key_order.push(k.clone());
+                        } else {
+                            cols_capped = true;
+                        }
+                    }
+                } else {
+                    has_non_object = true;
+                }
+                records.push((idx + 1, val));
+            }
+            Err(err) => {
+                total_parse_errors = total_parse_errors.saturating_add(1);
+                if parse_errors.len() < 100 {
+                    parse_errors.push((
+                        idx + 1,
+                        err.to_string(),
+                        single_line_excerpt(trimmed, 80),
+                    ));
+                }
+            }
+        }
+    }
+
+    if records.is_empty() {
+        return Err("No valid JSON records found in JSONL stream.".into());
+    }
+    if has_non_object && !seen_keys.contains("_value") {
+        if key_order.len() < MAX_JSONL_COLS {
+            seen_keys.insert("_value".to_owned());
+            key_order.push("_value".to_owned());
+        } else {
+            cols_capped = true;
+        }
+    }
+    if key_order.is_empty() {
+        key_order.push("_value".to_owned());
+    }
+
+    let col_count = key_order.len().max(1);
+    let max_table_rows = (MAX_JSONL_CELLS / col_count).max(1).min(records.len());
+    let rows_capped = max_table_rows < records.len();
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(max_table_rows + 1);
+    rows.push(key_order.clone());
+    for (_, val) in records.iter().take(max_table_rows) {
+        let mut row = Vec::with_capacity(key_order.len());
+        match val {
+            serde_json::Value::Object(map) => {
+                for k in &key_order {
+                    let cell = map.get(k).map(json_scalar_cell).unwrap_or_default();
+                    row.push(cell);
+                }
+            }
+            other => {
+                for k in &key_order {
+                    if k == "_value" {
+                        row.push(json_scalar_cell(other));
+                    } else {
+                        row.push(String::new());
+                    }
+                }
+            }
+        }
+        rows.push(row);
+    }
+
+    Ok(ParsedJsonlStream {
+        key_count: key_order.len(),
+        rows,
+        records,
+        parse_errors,
+        total_parse_errors,
+        cols_capped,
+        rows_capped,
+        records_capped,
+        total_records_seen,
+    })
+}
+
 pub struct JsonlRenderer {
     descriptor: RendererDescriptor,
 }
@@ -64,92 +189,38 @@ impl FileRenderer for JsonlRenderer {
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
         let (text, truncated) = input.read_text_capped(MAX_STRUCTURED_BYTES)?;
-        let mut records: Vec<(usize, serde_json::Value)> = Vec::new();
-        let mut parse_errors: Vec<(usize, String, String)> = Vec::new();
-        let mut total_parse_errors: usize = 0;
-        let mut key_order: Vec<String> = Vec::new();
-        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
-        let mut has_non_object = false;
-
-        for (idx, raw_line) in text.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(val) => {
-                    if let Some(map) = val.as_object() {
-                        for k in map.keys() {
-                            if seen_keys.insert(k.clone()) {
-                                key_order.push(k.clone());
-                            }
-                        }
-                    } else {
-                        has_non_object = true;
-                    }
-                    records.push((idx + 1, val));
-                }
-                Err(err) => {
-                    total_parse_errors = total_parse_errors.saturating_add(1);
-                    if parse_errors.len() < 100 {
-                        parse_errors.push((
-                            idx + 1,
-                            err.to_string(),
-                            single_line_excerpt(trimmed, 80),
-                        ));
-                    }
-                }
-            }
-        }
-
-        if records.is_empty() {
-            return Err("No valid JSON records found in JSONL stream.".into());
-        }
-        if has_non_object && seen_keys.insert("_value".to_owned()) {
-            key_order.push("_value".to_owned());
-        }
-        if key_order.is_empty() {
-            key_order.push("_value".to_owned());
-        }
-
-        let mut rows: Vec<Vec<String>> = Vec::with_capacity(records.len() + 1);
-        rows.push(key_order.clone());
-        for (_, val) in &records {
-            let mut row = Vec::with_capacity(key_order.len());
-            match val {
-                serde_json::Value::Object(map) => {
-                    for k in &key_order {
-                        let cell = map.get(k).map(json_scalar_cell).unwrap_or_default();
-                        row.push(cell);
-                    }
-                }
-                other => {
-                    for k in &key_order {
-                        if k == "_value" {
-                            row.push(json_scalar_cell(other));
-                        } else {
-                            row.push(String::new());
-                        }
-                    }
-                }
-            }
-            rows.push(row);
-        }
+        let parsed = parse_jsonl_stream(&text)?;
+        let table_rows_shown = parsed.rows.len().saturating_sub(1);
 
         let mut cached_chips = vec![
-            MetadataChip::plain(counted(records.len(), "record", "records")),
-            MetadataChip::plain(counted(key_order.len(), "key", "keys")),
+            MetadataChip::plain(counted(parsed.records.len(), "record", "records")),
+            MetadataChip::plain(counted(parsed.key_count, "key", "keys")),
         ];
-        if total_parse_errors > 0 {
-            let err_chip = if total_parse_errors > parse_errors.len() {
+        if parsed.total_parse_errors > 0 {
+            let err_chip = if parsed.total_parse_errors > parsed.parse_errors.len() {
                 format!(
-                    "{total_parse_errors} malformed lines (showing first {})",
-                    parse_errors.len()
+                    "{} malformed lines (showing first {})",
+                    parsed.total_parse_errors,
+                    parsed.parse_errors.len()
                 )
             } else {
-                counted(total_parse_errors, "malformed line", "malformed lines")
+                counted(parsed.total_parse_errors, "malformed line", "malformed lines")
             };
             cached_chips.push(MetadataChip::tinted(err_chip, chrome_kit::AMBER_TONE));
+        }
+        if parsed.cols_capped || parsed.rows_capped || parsed.records_capped {
+            let cap_chip = match (parsed.cols_capped, parsed.rows_capped || parsed.records_capped) {
+                (true, true) => format!(
+                    "Capped ({} cols · {table_rows_shown} rows)",
+                    parsed.key_count
+                ),
+                (true, false) => format!("Cols capped at {}", parsed.key_count),
+                (false, true) => format!("Table capped at {table_rows_shown} rows"),
+                (false, false) => String::new(),
+            };
+            if !cap_chip.is_empty() {
+                cached_chips.push(MetadataChip::tinted(cap_chip, chrome_kit::AMBER_TONE));
+            }
         }
         if truncated {
             cached_chips.push(MetadataChip::tinted(
@@ -159,11 +230,15 @@ impl FileRenderer for JsonlRenderer {
         }
 
         Ok(Box::new(JsonlView {
-            rows,
-            records,
-            parse_errors,
-            total_parse_errors,
+            rows: parsed.rows,
+            records: parsed.records,
+            parse_errors: parsed.parse_errors,
+            total_parse_errors: parsed.total_parse_errors,
             truncated,
+            cols_capped: parsed.cols_capped,
+            rows_capped: parsed.rows_capped,
+            records_capped: parsed.records_capped,
+            total_records_seen: parsed.total_records_seen,
             cached_chips,
             mode: JsonlMode::Table,
             inspector_index: 0,
@@ -191,6 +266,10 @@ struct JsonlView {
     parse_errors: Vec<(usize, String, String)>,
     total_parse_errors: usize,
     truncated: bool,
+    cols_capped: bool,
+    rows_capped: bool,
+    records_capped: bool,
+    total_records_seen: usize,
     cached_chips: Vec<MetadataChip>,
     mode: JsonlMode,
     inspector_index: usize,
@@ -351,13 +430,33 @@ impl RenderedView for JsonlView {
     }
 
     fn truncation_notice(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
         if self.truncated {
-            Some(
-                "Showing first 24 MiB of JSONL stream — record counts, schema union, and parse errors reflect only the loaded prefix."
-                    .to_owned(),
-            )
-        } else {
+            parts.push("input truncated at 24 MiB".to_owned());
+        }
+        if self.records_capped {
+            parts.push(format!(
+                "showing {} of {} records ({}-record cap)",
+                format_count(self.records.len()),
+                format_count(self.total_records_seen),
+                format_count(MAX_JSONL_RECORDS),
+            ));
+        }
+        if self.cols_capped {
+            parts.push(format!("columns capped at {MAX_JSONL_COLS}"));
+        }
+        if self.rows_capped {
+            parts.push(format!(
+                "table showing {} of {} records ({}-cell cap)",
+                format_count(self.rows.len().saturating_sub(1)),
+                format_count(self.records.len()),
+                format_count(MAX_JSONL_CELLS),
+            ));
+        }
+        if parts.is_empty() {
             None
+        } else {
+            Some(format!("JSONL projection truncated — {}.", parts.join(" · ")))
         }
     }
 
@@ -710,5 +809,24 @@ impl RenderedView for JsonlView {
                     });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_jsonl_stream_caps_sparse_columns_and_total_cells() {
+        let mut src = String::new();
+        for i in 0..3_000 {
+            src.push_str(&format!("{{\"k{i}\": {i}}}\n"));
+        }
+        let parsed = parse_jsonl_stream(&src).expect("sparse JSONL should parse within cap");
+        assert!(parsed.cols_capped);
+        assert_eq!(parsed.key_count, MAX_JSONL_COLS);
+        let data_rows = parsed.rows.len().saturating_sub(1);
+        assert!(data_rows * parsed.key_count <= MAX_JSONL_CELLS);
+        assert!(parsed.rows_capped);
     }
 }

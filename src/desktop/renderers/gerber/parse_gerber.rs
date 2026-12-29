@@ -294,31 +294,23 @@ impl GerberParserState {
                     self.coord_mode = CoordMode::Incremental;
                     i += 1;
                 }
-                b'X' => {
-                    if i + 2 < bytes.len()
-                        && bytes[i + 1].is_ascii_digit()
-                        && bytes[i + 2].is_ascii_digit()
-                    {
-                        self.x_int = (bytes[i + 1] - b'0').min(9);
-                        self.x_dec = (bytes[i + 2] - b'0').min(9);
-                        parsed_xy = true;
-                        i += 3;
-                    } else {
-                        i += 1;
-                    }
+                b'X' if i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2].is_ascii_digit() =>
+                {
+                    self.x_int = (bytes[i + 1] - b'0').min(9);
+                    self.x_dec = (bytes[i + 2] - b'0').min(9);
+                    parsed_xy = true;
+                    i += 3;
                 }
-                b'Y' => {
-                    if i + 2 < bytes.len()
-                        && bytes[i + 1].is_ascii_digit()
-                        && bytes[i + 2].is_ascii_digit()
-                    {
-                        self.y_int = (bytes[i + 1] - b'0').min(9);
-                        self.y_dec = (bytes[i + 2] - b'0').min(9);
-                        parsed_xy = true;
-                        i += 3;
-                    } else {
-                        i += 1;
-                    }
+                b'Y' if i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2].is_ascii_digit() =>
+                {
+                    self.y_int = (bytes[i + 1] - b'0').min(9);
+                    self.y_dec = (bytes[i + 2] - b'0').min(9);
+                    parsed_xy = true;
+                    i += 3;
                 }
                 _ => {
                     i += 1;
@@ -367,18 +359,22 @@ impl GerberParserState {
             })
             .unwrap_or_default();
 
+        let scale_dim = |v: f64, fallback: f64| -> f64 {
+            let s = v.abs() * scale;
+            if s.is_finite() { s } else { fallback }
+        };
         let aperture = match tmpl_raw {
             "C" | "c" => {
-                let diameter = params.first().copied().unwrap_or(0.2).abs() * scale;
-                let hole = params.get(1).copied().unwrap_or(0.0).abs() * scale;
+                let diameter = scale_dim(params.first().copied().unwrap_or(0.2), 0.2 * scale);
+                let hole = scale_dim(params.get(1).copied().unwrap_or(0.0), 0.0);
                 Aperture::Circle { diameter, hole }
             }
             "R" | "r" => {
                 let raw_w = params.first().copied().unwrap_or(0.2).abs();
                 let raw_h = params.get(1).copied().unwrap_or(raw_w).abs();
-                let width = raw_w * scale;
-                let height = raw_h * scale;
-                let hole = params.get(2).copied().unwrap_or(0.0).abs() * scale;
+                let width = scale_dim(raw_w, 0.2 * scale);
+                let height = scale_dim(raw_h, width);
+                let hole = scale_dim(params.get(2).copied().unwrap_or(0.0), 0.0);
                 Aperture::Rect {
                     width,
                     height,
@@ -388,9 +384,9 @@ impl GerberParserState {
             "O" | "o" => {
                 let raw_w = params.first().copied().unwrap_or(0.2).abs();
                 let raw_h = params.get(1).copied().unwrap_or(raw_w).abs();
-                let width = raw_w * scale;
-                let height = raw_h * scale;
-                let hole = params.get(2).copied().unwrap_or(0.0).abs() * scale;
+                let width = scale_dim(raw_w, 0.2 * scale);
+                let height = scale_dim(raw_h, width);
+                let hole = scale_dim(params.get(2).copied().unwrap_or(0.0), 0.0);
                 Aperture::Obround {
                     width,
                     height,
@@ -398,15 +394,19 @@ impl GerberParserState {
                 }
             }
             "P" | "p" => {
-                let outer_diam = params.first().copied().unwrap_or(0.2).abs() * scale;
+                let outer_diam = scale_dim(params.first().copied().unwrap_or(0.2), 0.2 * scale);
                 let vertices = params
                     .get(1)
                     .copied()
                     .unwrap_or(6.0)
                     .round()
                     .clamp(3.0, 64.0) as usize;
-                let rotation_deg = params.get(2).copied().unwrap_or(0.0);
-                let hole = params.get(3).copied().unwrap_or(0.0).abs() * scale;
+                let rotation_deg = params
+                    .get(2)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let hole = scale_dim(params.get(3).copied().unwrap_or(0.0), 0.0);
                 Aperture::Polygon {
                     outer_diam,
                     vertices,
@@ -421,7 +421,10 @@ impl GerberParserState {
                     .iter()
                     .copied()
                     .find(|v| *v > 0.0)
-                    .map(|v| (v * scale).clamp(0.08, 25.0))
+                    .and_then(|v| {
+                        let s = v * scale;
+                        s.is_finite().then_some(s.clamp(0.08, 25.0))
+                    })
                     .unwrap_or(0.35);
                 Aperture::Circle {
                     diameter: approx_diam,
@@ -588,7 +591,7 @@ impl GerberParserState {
         };
 
         if let Some(op) = effective_op {
-            let (nx, ny) = match self.coord_mode {
+            let (raw_nx, raw_ny) = match self.coord_mode {
                 CoordMode::Absolute => (
                     parsed_x.unwrap_or(self.cur_x),
                     parsed_y.unwrap_or(self.cur_y),
@@ -598,6 +601,8 @@ impl GerberParserState {
                     self.cur_y + parsed_y.unwrap_or(0.0),
                 ),
             };
+            let nx = if raw_nx.is_finite() { raw_nx } else { self.cur_x };
+            let ny = if raw_ny.is_finite() { raw_ny } else { self.cur_y };
             match op {
                 2 => {
                     if self.in_region {

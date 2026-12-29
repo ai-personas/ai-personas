@@ -17,18 +17,22 @@ const MAX_IN_FLIGHT_RECEIVING: usize = 4;
 
 static IN_FLIGHT_RECEIVING: AtomicUsize = AtomicUsize::new(0);
 
+fn try_acquire_slot(counter: &AtomicUsize, max: usize) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < max).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
 struct InFlightGuard {
     ctx: egui::Context,
 }
 
 impl InFlightGuard {
     fn try_acquire(ctx: &egui::Context) -> Option<Self> {
-        IN_FLIGHT_RECEIVING
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_IN_FLIGHT_RECEIVING).then_some(cur + 1)
-            })
-            .ok()
-            .map(|_| Self { ctx: ctx.clone() })
+        try_acquire_slot(&IN_FLIGHT_RECEIVING, MAX_IN_FLIGHT_RECEIVING)
+            .then(|| Self { ctx: ctx.clone() })
     }
 }
 
@@ -902,5 +906,65 @@ impl App {
         } else if let Some(work) = activity {
             self.open_home_activity(&work);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn try_acquire_slot_enforces_cap_and_releases() {
+        let counter = AtomicUsize::new(0);
+        for _ in 0..MAX_IN_FLIGHT_RECEIVING {
+            assert!(try_acquire_slot(&counter, MAX_IN_FLIGHT_RECEIVING));
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_IN_FLIGHT_RECEIVING);
+        assert!(!try_acquire_slot(&counter, MAX_IN_FLIGHT_RECEIVING));
+
+        counter.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_slot(&counter, MAX_IN_FLIGHT_RECEIVING));
+        assert!(!try_acquire_slot(&counter, MAX_IN_FLIGHT_RECEIVING));
+    }
+
+    #[test]
+    fn try_acquire_slot_concurrent_never_exceeds_cap() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let threads = 12;
+        let rounds_per_thread = 40;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let counter = Arc::clone(&counter);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut done = 0usize;
+                while done < rounds_per_thread {
+                    if try_acquire_slot(&counter, MAX_IN_FLIGHT_RECEIVING) {
+                        let cur = counter.load(Ordering::Acquire);
+                        peak.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::yield_now();
+                        counter.fetch_sub(1, Ordering::AcqRel);
+                        done += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                completed.fetch_add(done, Ordering::AcqRel);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread joined");
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert!(peak.load(Ordering::Acquire) <= MAX_IN_FLIGHT_RECEIVING);
+        assert_eq!(completed.load(Ordering::Acquire), threads * rounds_per_thread);
     }
 }

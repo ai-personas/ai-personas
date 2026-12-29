@@ -1182,9 +1182,8 @@ fn highlight_code_job(
             let is_macro = family == SyntaxFamily::CStyle && bytes.get(i) == Some(&b'!');
             let style = if is_keyword(family, word) {
                 TokenStyle::Keyword
-            } else if after_open_paren && family == SyntaxFamily::SExpr {
-                TokenStyle::Type
-            } else if is_mapping_key
+            } else if (after_open_paren && family == SyntaxFamily::SExpr)
+                || is_mapping_key
                 || is_primitive_type(word)
                 || is_pascal_type
                 || is_macro

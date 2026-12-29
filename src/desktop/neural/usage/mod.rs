@@ -237,7 +237,7 @@ impl Panel {
         let due = force_stat
             || self
                 .last_stamp_check
-                .map_or(true, |at| now.duration_since(at) >= STAMP_RECHECK_INTERVAL);
+                .is_none_or(|at| now.duration_since(at) >= STAMP_RECHECK_INTERVAL);
         if !due {
             return;
         }
@@ -453,6 +453,7 @@ impl Panel {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,

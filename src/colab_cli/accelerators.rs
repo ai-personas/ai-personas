@@ -782,9 +782,7 @@ impl ColabServingEngine {
                     } else {
                         Self::VllmTpu
                     }
-                } else if accelerator.is_cpu() {
-                    Self::LlamaServer
-                } else if is_gguf {
+                } else if accelerator.is_cpu() || is_gguf {
                     Self::LlamaServer
                 } else if accelerator == ColabAccelerator::T4 {
                     let trimmed = model_id.trim();
@@ -2085,5 +2083,87 @@ fn recompute_colab_ranking_and_badges(ranked: &mut [RankedLocalModel]) {
         if ranked[idx].badge.is_none() {
             ranked[idx].badge = Some("HIGHEST QUALITY".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accelerator_quant_capabilities_match_hardware() {
+        assert!(!ColabAccelerator::T4.supports_fp8());
+        assert!(!ColabAccelerator::A100.supports_fp8());
+        assert!(!ColabAccelerator::TpuV5e1.supports_fp8());
+        assert!(!ColabAccelerator::Cpu.supports_fp8());
+        assert!(ColabAccelerator::L4.supports_fp8());
+        assert!(ColabAccelerator::G4.supports_fp8());
+        assert!(ColabAccelerator::H100.supports_fp8());
+        assert!(ColabAccelerator::TpuV6e1.supports_fp8());
+
+        assert!(ColabAccelerator::G4.supports_nvfp4());
+        for accel in [
+            ColabAccelerator::T4,
+            ColabAccelerator::L4,
+            ColabAccelerator::A100,
+            ColabAccelerator::H100,
+            ColabAccelerator::TpuV5e1,
+            ColabAccelerator::TpuV6e1,
+            ColabAccelerator::Cpu,
+        ] {
+            assert!(!accel.supports_nvfp4(), "{accel:?} should not support NVFP4");
+        }
+
+        assert!(ColabAccelerator::L4.supports_mxfp4());
+        assert!(ColabAccelerator::A100.supports_mxfp4());
+        assert!(ColabAccelerator::H100.supports_mxfp4());
+        assert!(ColabAccelerator::G4.supports_mxfp4());
+        assert!(!ColabAccelerator::T4.supports_mxfp4());
+        assert!(!ColabAccelerator::TpuV5e1.supports_mxfp4());
+        assert!(!ColabAccelerator::TpuV6e1.supports_mxfp4());
+        assert!(!ColabAccelerator::Cpu.supports_mxfp4());
+    }
+
+    #[test]
+    fn quant_detectors_identify_fp8_nvfp4_and_mxfp4() {
+        assert!(model_looks_fp8("Qwen/Qwen3-30B-A3B-FP8", None));
+        assert!(model_looks_fp8("org/model", Some("FP8")));
+        assert!(!model_looks_fp8("Qwen/Qwen3-8B", Some("BF16")));
+
+        assert!(model_looks_nvfp4("nvidia/Qwen3-30B-NVFP4"));
+        assert!(model_looks_nvfp4("NVFP4"));
+        assert!(!model_looks_nvfp4("Qwen/Qwen3-8B"));
+
+        assert!(model_looks_mxfp4("openai/gpt-oss-20b-MXFP4"));
+        assert!(model_looks_mxfp4("MXFP4"));
+        assert!(!model_looks_mxfp4("Qwen/Qwen3-8B"));
+    }
+
+    #[test]
+    fn serving_engine_resolve_matches_accelerator_and_format() {
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::Cpu, false, "Qwen/Qwen3-8B"),
+            ColabServingEngine::LlamaServer
+        );
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::H100, true, "qwen3-8b-q4km"),
+            ColabServingEngine::LlamaServer
+        );
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::TpuV6e1, false, "Qwen/Qwen3-8B"),
+            ColabServingEngine::VllmTpu
+        );
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::T4, false, "auto"),
+            ColabServingEngine::LlamaServer
+        );
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::L4, false, "Qwen/Qwen3-8B"),
+            ColabServingEngine::Vllm
+        );
+        assert_eq!(
+            ColabServingEngine::Auto.resolve(ColabAccelerator::L4, false, "ollama:qwen2.5:7b"),
+            ColabServingEngine::Ollama
+        );
     }
 }

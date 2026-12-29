@@ -306,9 +306,7 @@ impl App {
                                 } else {
                                     colors.field
                                 };
-                                let stroke = if is_selected {
-                                    Stroke::new(1.2_f32, colors.accent)
-                                } else if row_resp.has_focus() {
+                                let stroke = if is_selected || row_resp.has_focus() {
                                     Stroke::new(1.2_f32, colors.accent)
                                 } else if hovered {
                                     Stroke::new(

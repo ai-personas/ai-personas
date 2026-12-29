@@ -12,12 +12,32 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$checkout = (Resolve-Path (Join-Path $scriptDir "..")).Path
+$checkout = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
 $issPath = Join-Path $checkout "packaging\windows\personas.iss"
 
-$resolvedBundle = (Resolve-Path $BundleDir).Path
+function Format-IsccDirArg([string]$PathValue) {
+    $trimmed = $PathValue.TrimEnd('\', '/')
+    if ($trimmed -match '^[A-Za-z]:$') {
+        return "$trimmed\."
+    }
+    return $trimmed
+}
+
+$resolvedBundle = Format-IsccDirArg ((Resolve-Path -LiteralPath $BundleDir).Path)
 if (-not (Test-Path -LiteralPath (Join-Path $resolvedBundle "bin\personas-desktop.exe") -PathType Leaf)) {
     throw "Missing bin\personas-desktop.exe in bundle: $resolvedBundle"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $resolvedBundle "bin\scripts\browser_acp_bridge.py") -PathType Leaf)) {
+    throw "Missing bin\scripts\browser_acp_bridge.py in bundle: $resolvedBundle"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $resolvedBundle "bin\extensions\gemini-acp-bridge\manifest.json") -PathType Leaf)) {
+    throw "Missing bin\extensions\gemini-acp-bridge\manifest.json in bundle: $resolvedBundle"
+}
+if (Test-Path -LiteralPath (Join-Path $resolvedBundle "bin\extensions\gemini-acp-bridge\bridge.test.mjs")) {
+    throw "Test file bridge.test.mjs must not be shipped in bundle: $resolvedBundle"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $resolvedBundle "NOTICE") -PathType Leaf)) {
+    throw "Missing NOTICE in bundle: $resolvedBundle"
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -29,7 +49,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = "0.3.0"
+        $Version = "0.4.0"
     }
 }
 
@@ -55,7 +75,7 @@ if (-not $iscc) {
 }
 
 $outFull = [System.IO.Path]::GetFullPath($OutputExe)
-$outDir = Split-Path -Parent $outFull
+$outDir = Format-IsccDirArg (Split-Path -Parent $outFull)
 $outBase = [System.IO.Path]::GetFileNameWithoutExtension($outFull)
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 

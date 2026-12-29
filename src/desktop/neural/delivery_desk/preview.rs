@@ -37,6 +37,7 @@ const WORKER_BLOB_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WORKER_MEMBER_CAP: usize = 8;
 const WORKER_MEMBER_MAX_BYTES: usize = 32 * 1024 * 1024;
 const WORKER_STUDIO_CAP: usize = 4;
+const WORKER_IDLE_EVICT_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -738,8 +739,13 @@ impl<K: PartialEq, V: Clone> LruCache<K, V> {
         self.entries.push_back((key, val));
     }
 
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
     }
 }
 
@@ -758,6 +764,10 @@ impl<K: PartialEq, V: Clone> ByteLru<K, V> {
             max_bytes,
             total_bytes: 0,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     fn get_cloned(&mut self, key: &K) -> Option<V> {
@@ -792,6 +802,7 @@ impl<K: PartialEq, V: Clone> ByteLru<K, V> {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.total_bytes = 0;
     }
 }
@@ -803,13 +814,16 @@ struct CachedEdition {
     members: BTreeSet<String>,
 }
 
+type MemberCacheKey = (String, usize, u32);
+type MemberCacheValue = (Arc<[u8]>, String);
+
 struct WorkerState {
     db: Option<rusqlite::Connection>,
     db_root: Option<PathBuf>,
     edition: Option<CachedEdition>,
     provenance: LruCache<(String, String), ProvenanceSummary>,
     blobs: ByteLru<String, Arc<[u8]>>,
-    members: ByteLru<(String, usize, u32), (Arc<[u8]>, String)>,
+    members: ByteLru<MemberCacheKey, MemberCacheValue>,
     studio_snapshots: LruCache<(String, String), (Arc<tempfile::TempDir>, PathBuf)>,
 }
 
@@ -828,14 +842,47 @@ impl Default for WorkerState {
 }
 
 impl WorkerState {
-    fn reset_for_root(&mut self, root: &Path) {
+    fn has_cached_resources(&self) -> bool {
+        self.db.is_some()
+            || self.edition.is_some()
+            || !self.provenance.is_empty()
+            || !self.blobs.is_empty()
+            || !self.members.is_empty()
+            || !self.studio_snapshots.is_empty()
+    }
+
+    fn evict_idle(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            let _ = db.execute_batch("PRAGMA shrink_memory;");
+        }
         self.db = None;
-        self.db_root = Some(root.to_path_buf());
+        self.db_root = None;
         self.edition = None;
         self.provenance.clear();
         self.blobs.clear();
         self.members.clear();
         self.studio_snapshots.clear();
+    }
+
+    fn reset_for_root(&mut self, root: &Path) {
+        self.evict_idle();
+        self.db_root = Some(root.to_path_buf());
+    }
+}
+
+struct WorkerPanicGuard {
+    out: Option<mpsc::Sender<Answer>>,
+    ctx: Option<egui::Context>,
+}
+
+impl Drop for WorkerPanicGuard {
+    fn drop(&mut self) {
+        // Close the answer channel BEFORE requesting repaint so the UI thread
+        // immediately observes `TryRecvError::Disconnected` if the worker panics.
+        self.out.take();
+        if let Some(ctx) = self.ctx.take() {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -850,7 +897,26 @@ impl Worker {
         let (out, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut state = WorkerState::default();
-            while let Ok(first) = jobs.recv() {
+            let mut guard = WorkerPanicGuard {
+                out: Some(out),
+                ctx: None,
+            };
+            loop {
+                let first = if state.has_cached_resources() {
+                    match jobs.recv_timeout(WORKER_IDLE_EVICT_AFTER) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            state.evict_idle();
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                };
                 let job = jobs.try_iter().last().unwrap_or(first);
                 let cancelled = || {
                     latest.load(Ordering::Relaxed) != job.serial || job.cam_cancel.is_cancelled()
@@ -858,11 +924,17 @@ impl Worker {
                 if cancelled() {
                     continue;
                 }
+                guard.ctx = Some(job.ctx.clone());
                 let answer = fast_load(&mut state, &job, cancelled);
+                guard.ctx = None;
                 if cancelled() {
                     continue;
                 }
-                if out.send((job.serial, answer)).is_err() {
+                if let Some(sender) = guard.out.as_ref() {
+                    if sender.send((job.serial, answer)).is_err() {
+                        break;
+                    }
+                } else {
                     break;
                 }
                 job.ctx.request_repaint();
@@ -1473,10 +1545,18 @@ impl Inline {
                     force_hex: effective_force_hex,
                     package_paths: markdown_paths,
                 };
-                if worker.tx.send(job).is_ok() {
+                let send_result = match worker.tx.send(job) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::SendError(job)) => {
+                        let fresh = self.worker.insert(Worker::new(self.latest.clone()));
+                        fresh.tx.send(job)
+                    }
+                };
+                if send_result.is_ok() {
                     self.pending_key = Some((serial, view_key));
                     View::Pending
                 } else {
+                    self.worker = None;
                     View::Note("The file preview worker is unavailable.".into())
                 }
             }
@@ -1534,8 +1614,17 @@ impl Inline {
             .as_ref()
             .map_or(file.path.as_str(), |m| m.path.as_str());
         let kind = self.member.as_ref().map_or(file.format.kind, |m| m.kind);
+        let mut worker_disconnected = false;
         if let Some(worker) = &self.worker {
-            for (serial, result) in worker.rx.try_iter() {
+            loop {
+                let (serial, result) = match worker.rx.try_recv() {
+                    Ok(item) => item,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        worker_disconnected = true;
+                        break;
+                    }
+                };
                 if serial != self.latest.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -1649,6 +1738,19 @@ impl Inline {
                         View::Note(format!("Preview unavailable. {e}"))
                     }
                 };
+            }
+        }
+        if worker_disconnected {
+            self.worker = None;
+            self.pending_key = None;
+            if matches!(self.view, View::Pending) {
+                self.active_key = None;
+                self.resolved_renderer = None;
+                self.is_default_renderer = false;
+                self.view = View::Note(
+                    "The file preview worker stopped unexpectedly. Select or retry the file to reload."
+                        .into(),
+                );
             }
         }
     }
@@ -3096,10 +3198,7 @@ fn fetch_provenance(
                     "Could not confirm the source of issued file {reference}"
                 )));
             }
-            if !p_body["organized_by"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            {
+            if p_body["organized_by"].as_str().is_none_or(str::is_empty) {
                 let author = p_body["last_content_author"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -3304,7 +3403,7 @@ fn fast_load(
         && matches!(job.kind, Kind::Markdown)
         && job.member.is_none()
         && payload_bytes.len() <= issued_document::LIMIT)
-        .then(|| job.package_paths.as_deref())
+        .then_some(job.package_paths.as_deref())
         .flatten();
 
     let content = render(
@@ -3499,5 +3598,48 @@ fn render(
             render_via_registry(job, bytes, true)
         }
         Kind::Other => studio_snapshot(state, job, &bytes, sha256),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_lru_evicts_oldest_within_byte_budget_and_clears() {
+        let mut lru: ByteLru<String, Arc<[u8]>> = ByteLru::new(4, 10);
+        lru.insert("a".into(), Arc::from(&[1u8; 6][..]), 6);
+        lru.insert("b".into(), Arc::from(&[2u8; 4][..]), 4);
+        assert_eq!(lru.total_bytes, 10);
+        // Touch "a" so "b" becomes LRU, then insert 5 bytes forcing "b" out.
+        assert!(lru.get_cloned(&"a".to_owned()).is_some());
+        lru.insert("c".into(), Arc::from(&[3u8; 4][..]), 4);
+        assert!(lru.get_cloned(&"b".to_owned()).is_none());
+        assert!(lru.get_cloned(&"a".to_owned()).is_some());
+        assert!(lru.get_cloned(&"c".to_owned()).is_some());
+        assert_eq!(lru.total_bytes, 10);
+
+        lru.clear();
+        assert!(lru.is_empty());
+        assert_eq!(lru.total_bytes, 0);
+    }
+
+    #[test]
+    fn worker_state_evict_idle_releases_caches_and_db() {
+        let mut state = WorkerState {
+            db: Some(
+                rusqlite::Connection::open_in_memory().expect("open in-memory sqlite connection"),
+            ),
+            db_root: Some(PathBuf::from("/tmp/fake-workspace")),
+            ..Default::default()
+        };
+        state.blobs.insert("d1".into(), Arc::from(&[9u8; 16][..]), 16);
+        assert!(state.has_cached_resources());
+
+        state.evict_idle();
+        assert!(!state.has_cached_resources());
+        assert!(state.db.is_none());
+        assert!(state.db_root.is_none());
+        assert!(state.blobs.is_empty());
     }
 }

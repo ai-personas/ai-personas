@@ -27,6 +27,9 @@ const PYTHON_URL: &str = "https://github.com/vmware-labs/webassembly-language-ru
 const PYTHON_SHA: &str = "e5dc5a398b07b54ea8fdb503bf68fb583d533f10ec3f930963e02b9505f7a763";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WORKER_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INSTALL_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+const INSTALL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 3_600;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, clap::ValueEnum, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +107,7 @@ fn relative(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_run_paths(arguments: &[String], inputs: &BTreeMap<String, String>, outputs: &[String]) -> Result<()> {
+pub(super) fn check_run_paths(arguments: &[String], inputs: &BTreeMap<String, String>, outputs: &[String]) -> Result<()> {
     let mut files = BTreeSet::new();
     for name in inputs.keys().chain(outputs) {
         relative(name)?;
@@ -160,12 +163,20 @@ fn installation(db: &Connection, reference: &str) -> Result<(store::Record, Engi
     Ok((record, engine, digest))
 }
 
-pub(super) fn validate_run(db: &Connection, run: &Run) -> Result<()> {
-    if run.timeout_seconds == Some(0) {
-        return Err(failure(
+pub(super) fn validate_run_timeout(timeout_seconds: Option<u64>) -> Result<()> {
+    match timeout_seconds {
+        Some(0) => Err(failure(
             "Choose a positive timeout_seconds or omit the deadline",
-        ));
+        )),
+        Some(t) if t > MAX_COMMAND_TIMEOUT_SECONDS => Err(failure(format!(
+            "command.run timeout_seconds must be at most {MAX_COMMAND_TIMEOUT_SECONDS} seconds (got {t})"
+        ))),
+        _ => Ok(()),
     }
+}
+
+pub(super) fn validate_run(db: &Connection, run: &Run) -> Result<()> {
+    validate_run_timeout(run.timeout_seconds)?;
     check_run_paths(&run.arguments, &run.files, &run.outputs)?;
     installation(db, &run.installation)?;
     for reference in run.files.values().chain(&run.stdin) {
@@ -782,12 +793,36 @@ pub async fn install(
         let (_, _, url) = input.engine.release().ok_or_else(|| failure("No release source selected"))?;
         let bytes = workspace::controlled(
             async {
-                Ok(reqwest::get(url)
-                    .await?
-                    .error_for_status()?
-                    .bytes()
-                    .await?
-                    .to_vec())
+                let client = crate::http_fetch::client_builder_for_remote_https(
+                    reqwest::Client::builder(),
+                )
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(90))
+                .timeout(INSTALL_DOWNLOAD_TIMEOUT)
+                .build()?;
+                let mut resp = client.get(url).send().await?.error_for_status()?;
+                if resp
+                    .content_length()
+                    .is_some_and(|len| len > MAX_INSTALL_DOWNLOAD_BYTES as u64)
+                {
+                    return Err(failure(format!(
+                        "Command package download exceeds {} MiB cap",
+                        MAX_INSTALL_DOWNLOAD_BYTES / (1024 * 1024)
+                    )));
+                }
+                let mut out = Vec::new();
+                while let Some(chunk) = resp.chunk().await? {
+                    let next = out.len().saturating_add(chunk.len());
+                    if next > MAX_INSTALL_DOWNLOAD_BYTES {
+                        return Err(failure(format!(
+                            "Command package download exceeded {} MiB cap",
+                            MAX_INSTALL_DOWNLOAD_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    out.try_reserve(chunk.len())?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
             },
             &mut stopped,
         )
@@ -896,15 +931,13 @@ fn stored_redacted_stream(
     live: &crate::secret_hygiene::LiveSecretSet,
 ) -> Result<Value> {
     let bytes = STANDARD.decode(encoded)?;
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        let redacted = crate::secret_hygiene::redact_text(text, live);
-        if redacted.redacted_count > 0 {
-            let mut val = store_output_bytes(db, redacted.text.as_bytes())?;
-            val["secrets_redacted"] = json!(true);
-            val["redacted"] = json!(true);
-            val["redacted_secret_count"] = json!(redacted.redacted_count);
-            return Ok(val);
-        }
+    let (redacted_bytes, redacted_count) = local::redact_bytes_preserving_binary(&bytes, live);
+    if redacted_count > 0 {
+        let mut val = store_output_bytes(db, &redacted_bytes)?;
+        val["secrets_redacted"] = json!(true);
+        val["redacted"] = json!(true);
+        val["redacted_secret_count"] = json!(redacted_count);
+        return Ok(val);
     }
     store_output_bytes(db, &bytes)
 }

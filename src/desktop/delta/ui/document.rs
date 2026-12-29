@@ -69,12 +69,10 @@ pub(super) fn paint_document_inspector_body(
                     state.preview_side = PreviewSide::After;
                     state.pending_section_scroll = Some((key.clone(), ord));
                 }
-                Some(SectionPillAction::SwitchToBefore) => {
-                    if d.preview.before.is_some() {
-                        state.preview_side = PreviewSide::Before;
-                    }
+                Some(SectionPillAction::SwitchToBefore) if d.preview.before.is_some() => {
+                    state.preview_side = PreviewSide::Before;
                 }
-                None => {}
+                _ => {}
             }
             if state.preview_side != prev_side {
                 ui.ctx().request_repaint();

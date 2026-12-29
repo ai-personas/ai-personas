@@ -12,6 +12,27 @@ pub const FRICTION_EVENT_MEDIA: &str = "application/vnd.ai-personas.friction+jso
 pub const PROPOSAL_EVENT_KIND: &str = "homeostasis.proposal";
 pub const PROPOSAL_EVENT_MEDIA: &str = "application/vnd.ai-personas.evolution-proposal+json";
 
+const MAX_FRICTION_EVENTS_PER_WINDOW: i64 = 1_024;
+const MAX_PROPOSAL_EVIDENCE_SEQS: usize = 64;
+const MAX_RECENT_PROPOSALS_QUERY: i64 = 256;
+const MAX_LIST_PROPOSALS_ROWS: i64 = 1_024;
+const MAX_FRICTION_DETAIL_CHARS: usize = 1_024;
+const MAX_WINDOW_SECS: i64 = 30 * 86_400;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let clipped: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn sanitize_persisted_text(text: &str, live: &crate::secret_hygiene::LiveSecretSet) -> String {
+    crate::secret_hygiene::redact_text(text, live).text
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrictionKind {
@@ -150,7 +171,21 @@ impl HomeostasisMonitor {
     }
 
     pub fn record_signal(&self, conn: &Connection, signal: &FrictionSignal) -> Result<i64, String> {
-        let bytes = serde_json::to_vec(signal)
+        let live = crate::secret_hygiene::collect_live_secrets_for_db(conn, &[]);
+        let sanitized = FrictionSignal {
+            work: signal.work.clone(),
+            actor: signal.actor.clone(),
+            target: signal.target.clone(),
+            kind: signal.kind,
+            organ: sanitize_persisted_text(&signal.organ, &live),
+            code: sanitize_persisted_text(&signal.code, &live),
+            detail: clip_chars(
+                &sanitize_persisted_text(&signal.detail, &live),
+                MAX_FRICTION_DETAIL_CHARS,
+            ),
+            occurred_unix: signal.occurred_unix,
+        };
+        let bytes = serde_json::to_vec(&sanitized)
             .map_err(|e| format!("failed to serialize FrictionSignal: {e}"))?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
@@ -166,12 +201,12 @@ impl HomeostasisMonitor {
             "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
              VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
             params![
-                signal.work,
-                signal.actor,
-                signal.target,
+                sanitized.work,
+                sanitized.actor,
+                sanitized.target,
                 FRICTION_EVENT_KIND,
                 digest,
-                signal.occurred_unix,
+                sanitized.occurred_unix,
             ],
         )
         .map_err(|e| format!("failed to insert friction event: {e}"))?;
@@ -185,7 +220,8 @@ impl HomeostasisMonitor {
         actor: &str,
         now_unix: i64,
     ) -> Result<Vec<FrictionBreach>, String> {
-        let window_start = now_unix.saturating_sub(self.thresholds.window_secs);
+        let window_secs = self.thresholds.window_secs.clamp(1, MAX_WINDOW_SECS);
+        let window_start = now_unix.saturating_sub(window_secs);
         let mut stmt = conn
             .prepare(
                 "SELECT e.seq, o.bytes
@@ -195,16 +231,26 @@ impl HomeostasisMonitor {
                    AND e.kind = ?2
                    AND e.created >= ?3
                    AND e.created <= ?4
-                 ORDER BY e.seq ASC",
+                 ORDER BY e.seq DESC
+                 LIMIT ?5",
             )
             .map_err(|e| format!("failed to prepare friction query: {e}"))?;
 
-        let rows = stmt
+        let mut fetched: Vec<(i64, Vec<u8>)> = stmt
             .query_map(
-                params![actor, FRICTION_EVENT_KIND, window_start, now_unix],
+                params![
+                    actor,
+                    FRICTION_EVENT_KIND,
+                    window_start,
+                    now_unix,
+                    MAX_FRICTION_EVENTS_PER_WINDOW
+                ],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
-            .map_err(|e| format!("failed to query friction events: {e}"))?;
+            .map_err(|e| format!("failed to query friction events: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("failed to read friction row: {e}"))?;
+        fetched.reverse();
 
         struct Bucket {
             signal: FrictionSignal,
@@ -212,8 +258,7 @@ impl HomeostasisMonitor {
         }
 
         let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
-        for row in rows {
-            let (seq, bytes) = row.map_err(|e| format!("failed to read friction row: {e}"))?;
+        for (seq, bytes) in fetched {
             let signal: FrictionSignal = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("corrupt FrictionSignal at event seq {seq}: {e}"))?;
             let fp = signal.fingerprint();
@@ -231,19 +276,25 @@ impl HomeostasisMonitor {
 
         let mut breaches = Vec::new();
         for (fingerprint, bucket) in buckets {
-            let threshold = self.thresholds.limit_for(bucket.signal.kind);
-            if bucket.seqs.len() >= threshold {
+            let threshold = self.thresholds.limit_for(bucket.signal.kind).max(1);
+            let count = bucket.seqs.len();
+            if count >= threshold {
+                let evidence_event_seqs = if bucket.seqs.len() > MAX_PROPOSAL_EVIDENCE_SEQS {
+                    bucket.seqs[bucket.seqs.len() - MAX_PROPOSAL_EVIDENCE_SEQS..].to_vec()
+                } else {
+                    bucket.seqs
+                };
                 breaches.push(FrictionBreach {
                     fingerprint,
                     actor: bucket.signal.actor,
                     kind: bucket.signal.kind,
                     organ: bucket.signal.organ,
                     code: bucket.signal.code,
-                    count: bucket.seqs.len(),
+                    count,
                     threshold,
                     window_start_unix: window_start,
                     window_end_unix: now_unix,
-                    evidence_event_seqs: bucket.seqs,
+                    evidence_event_seqs,
                     sample_detail: bucket.signal.detail,
                 });
             }
@@ -354,7 +405,19 @@ pub fn persist_proposal(
     work: &str,
     proposal: &EvolutionProposal,
 ) -> Result<i64, String> {
-    let bytes = serde_json::to_vec(proposal)
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(conn, &[]);
+    let mut sanitized = proposal.clone();
+    sanitized.source_organ = sanitize_persisted_text(&sanitized.source_organ, &live);
+    sanitized.proposed_action = sanitize_persisted_text(&sanitized.proposed_action, &live);
+    sanitized.rationale = clip_chars(
+        &sanitize_persisted_text(&sanitized.rationale, &live),
+        MAX_FRICTION_DETAIL_CHARS * 2,
+    );
+    if sanitized.evidence_event_seqs.len() > MAX_PROPOSAL_EVIDENCE_SEQS {
+        let start = sanitized.evidence_event_seqs.len() - MAX_PROPOSAL_EVIDENCE_SEQS;
+        sanitized.evidence_event_seqs = sanitized.evidence_event_seqs[start..].to_vec();
+    }
+    let bytes = serde_json::to_vec(&sanitized)
         .map_err(|e| format!("failed to serialize EvolutionProposal: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
@@ -371,11 +434,11 @@ pub fn persist_proposal(
          VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
         params![
             work,
-            proposal.actor,
+            sanitized.actor,
             "evolution_forge",
             PROPOSAL_EVENT_KIND,
             digest,
-            proposal.created_unix,
+            sanitized.created_unix,
         ],
     )
     .map_err(|e| format!("failed to insert proposal event: {e}"))?;
@@ -392,11 +455,14 @@ pub fn list_proposals(
         let mut stmt = conn
             .prepare(
                 "SELECT o.bytes FROM events e JOIN objects o ON o.digest = e.digest
-                 WHERE e.kind = ?1 AND e.work = ?2 ORDER BY e.seq ASC",
+                 WHERE e.kind = ?1 AND e.work = ?2 ORDER BY e.seq DESC LIMIT ?3",
             )
             .map_err(|e| format!("prepare list_proposals failed: {e}"))?;
         let rows = stmt
-            .query_map(params![PROPOSAL_EVENT_KIND, work_id], |r| r.get::<_, Vec<u8>>(0))
+            .query_map(
+                params![PROPOSAL_EVENT_KIND, work_id, MAX_LIST_PROPOSALS_ROWS],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
             .map_err(|e| format!("query list_proposals failed: {e}"))?;
         for row in rows {
             let bytes = row.map_err(|e| e.to_string())?;
@@ -409,11 +475,14 @@ pub fn list_proposals(
         let mut stmt = conn
             .prepare(
                 "SELECT o.bytes FROM events e JOIN objects o ON o.digest = e.digest
-                 WHERE e.kind = ?1 ORDER BY e.seq ASC",
+                 WHERE e.kind = ?1 ORDER BY e.seq DESC LIMIT ?2",
             )
             .map_err(|e| format!("prepare list_proposals failed: {e}"))?;
         let rows = stmt
-            .query_map(params![PROPOSAL_EVENT_KIND], |r| r.get::<_, Vec<u8>>(0))
+            .query_map(
+                params![PROPOSAL_EVENT_KIND, MAX_LIST_PROPOSALS_ROWS],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
             .map_err(|e| format!("query list_proposals failed: {e}"))?;
         for row in rows {
             let bytes = row.map_err(|e| e.to_string())?;
@@ -423,6 +492,37 @@ pub fn list_proposals(
             proposals.push(proposal);
         }
     }
+    proposals.reverse();
+    Ok(proposals)
+}
+
+fn list_recent_proposals_since(
+    conn: &Connection,
+    cutoff_unix: i64,
+    limit: i64,
+) -> Result<Vec<EvolutionProposal>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT o.bytes FROM events e JOIN objects o ON o.digest = e.digest
+             WHERE e.kind = ?1 AND e.created >= ?2
+             ORDER BY e.seq DESC
+             LIMIT ?3",
+        )
+        .map_err(|e| format!("prepare list_recent_proposals_since failed: {e}"))?;
+    let rows = stmt
+        .query_map(params![PROPOSAL_EVENT_KIND, cutoff_unix, limit], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .map_err(|e| format!("query list_recent_proposals_since failed: {e}"))?;
+    let mut proposals = Vec::new();
+    for row in rows {
+        let bytes = row.map_err(|e| e.to_string())?;
+        let Ok(proposal) = serde_json::from_slice::<EvolutionProposal>(&bytes) else {
+            continue;
+        };
+        proposals.push(proposal);
+    }
+    proposals.reverse();
     Ok(proposals)
 }
 
@@ -460,15 +560,7 @@ pub fn hydrate_circuit_breaker(
     ))
 }
 
-static LIVE_HOMEOSTASIS_MONITOR: OnceLock<Mutex<HomeostasisMonitor>> = OnceLock::new();
 static HOMEOSTASIS_PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn live_homeostasis_monitor() -> HomeostasisMonitor {
-    let lock = LIVE_HOMEOSTASIS_MONITOR.get_or_init(|| Mutex::new(HomeostasisMonitor::default()));
-    lock.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
 
 fn load_model_for_homeostasis(
     db: &Connection,
@@ -541,7 +633,7 @@ pub fn record_runtime_friction(
     work: Option<&str>,
     summary: &str,
 ) {
-    let monitor = live_homeostasis_monitor();
+    let monitor = HomeostasisMonitor::default();
     let now_unix = crate::neural::now().max(1);
     let actor_id = actor
         .map(str::trim)
@@ -551,24 +643,19 @@ pub fn record_runtime_friction(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("runtime");
-    let organ_id = {
-        let trimmed = pool_or_surface.trim();
-        if trimmed.is_empty() {
-            "unknown"
-        } else {
-            trimmed
-        }
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let organ_clean = sanitize_persisted_text(pool_or_surface.trim(), &live);
+    let organ_id = if organ_clean.is_empty() {
+        "unknown".to_owned()
+    } else {
+        organ_clean
     };
     let raw_summary = summary.trim();
     let detail = if raw_summary.is_empty() {
         kind.as_str().to_owned()
     } else {
-        let clipped: String = raw_summary.chars().take(1024).collect();
-        if raw_summary.chars().count() > 1024 {
-            format!("{clipped}…")
-        } else {
-            clipped
-        }
+        let redacted = sanitize_persisted_text(raw_summary, &live);
+        clip_chars(&redacted, MAX_FRICTION_DETAIL_CHARS)
     };
 
     let signal = FrictionSignal {
@@ -576,7 +663,7 @@ pub fn record_runtime_friction(
         actor: actor_id.to_owned(),
         target: "homeostasis_monitor".to_owned(),
         kind,
-        organ: organ_id.to_owned(),
+        organ: organ_id,
         code: kind.as_str().to_owned(),
         detail,
         occurred_unix: now_unix,
@@ -585,10 +672,18 @@ pub fn record_runtime_friction(
         return;
     }
 
-    let _persist_guard = HOMEOSTASIS_PERSIST_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Only take the in-process serialization mutex in autocommit mode so callers
+    // already holding an active SQLite write transaction never suffer AB-BA lock inversion.
+    let _persist_guard = if db.is_autocommit() {
+        Some(
+            HOMEOSTASIS_PERSIST_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    } else {
+        None
+    };
 
     let Ok(breaches) = monitor.evaluate_friction(db, actor_id, now_unix) else {
         return;
@@ -601,7 +696,10 @@ pub fn record_runtime_friction(
     let Ok(model) = load_model_for_homeostasis(db, actor_id, &contract) else {
         return;
     };
-    let Ok(mut existing_proposals) = list_proposals(db, None) else {
+    let cutoff_24h = now_unix.saturating_sub(86_400);
+    let Ok(mut existing_proposals) =
+        list_recent_proposals_since(db, cutoff_24h, MAX_RECENT_PROPOSALS_QUERY)
+    else {
         return;
     };
     let mut breaker = build_circuit_breaker_from_proposals(&existing_proposals, &[]);
@@ -788,5 +886,37 @@ mod tests {
             all_proposals[1].trigger_kind,
             FrictionKind::DecisionRejectionStreak
         );
+    }
+
+    #[test]
+    fn record_runtime_friction_redacts_secrets_in_persisted_objects() {
+        let db = setup_minimal_friction_db();
+        let leaked_key = "sk-proj-Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWx";
+        for _ in 0..3 {
+            record_runtime_friction(
+                &db,
+                FrictionKind::TransportError,
+                "openai",
+                Some("maya"),
+                Some("w_redact"),
+                &format!("upstream transport error with Authorization: Bearer {leaked_key}"),
+            );
+        }
+
+        let mut stmt = db
+            .prepare("SELECT CAST(bytes AS TEXT) FROM objects")
+            .expect("prepare objects scan");
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query objects")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect objects");
+        assert!(!rows.is_empty());
+        for raw in &rows {
+            assert!(
+                !raw.contains(leaked_key),
+                "persisted homeostasis object leaked raw secret: {raw}"
+            );
+        }
     }
 }

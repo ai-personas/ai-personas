@@ -243,7 +243,7 @@ impl LockedVault {
     pub(super) fn read_onboarding(&self) -> Result<Option<Vec<u8>>, AuthError> {
         let name = self.onboarding_name()?;
         open_optional(&self.directory, &name)?
-            .map(|file| read_complete(file))
+            .map(read_complete)
             .transpose()
     }
 
@@ -1056,11 +1056,10 @@ impl<'a> Staged<'a> {
                 return Err(AuthError::Vault);
             }
             #[cfg(target_os = "linux")]
-            if used_linkat_fallback {
-                if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0
-                {
-                    return Err(AuthError::CommitUncertain);
-                }
+            if used_linkat_fallback
+                && unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0
+            {
+                return Err(AuthError::CommitUncertain);
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1099,5 +1098,35 @@ impl Drop for Staged<'_> {
             #[cfg(not(unix))]
             let _ = fs::remove_file(self.directory.0.join(&self.name));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_lock_contention_returns_busy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cred_path = dir.path().join("account.json");
+        let vault1 = Vault::open(&cred_path).expect("open vault 1");
+        let _guard = vault1.lock().expect("first lock");
+
+        let vault2 = Vault::open(&cred_path).expect("open vault 2");
+        assert_eq!(vault2.lock().err(), Some(AuthError::Busy));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_rejects_symlink_lock_and_credential() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"not-a-vault").expect("write target");
+
+        let lock_link = dir.path().join("acct.json.lock");
+        std::os::unix::fs::symlink(&target, &lock_link).expect("symlink lock");
+        let cred_path = dir.path().join("acct.json");
+        let vault = Vault::open(&cred_path).expect("open vault");
+        assert_eq!(vault.lock().err(), Some(AuthError::Vault));
     }
 }

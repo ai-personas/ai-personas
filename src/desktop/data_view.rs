@@ -1610,11 +1610,10 @@ fn classify_column(
     let mut numeric_hits = 0_usize;
     let mut designator_hits = 0_usize;
     let mut code_hits = 0_usize;
-    for pos in page_start..page_end {
+    for i in (page_start..page_end).map(|pos| if indexed { matches[pos] } else { pos }) {
         if non_empty >= 64 {
             break;
         }
-        let i = if indexed { matches[pos] } else { pos };
         if matches!(
             rich_data.and_then(|rd| rd.get(i)).and_then(|r| r.get(col)),
             Some(RichCell::SqlNull | RichCell::SqlBlob { .. })
@@ -3287,7 +3286,7 @@ impl TableView {
                             );
                             if !filtered && columns > 0 {
                                 ui.add_space(10.0_f32);
-                                let schema_max_w = ui.available_width().min(720.0_f32).max(120.0_f32);
+                                let schema_max_w = ui.available_width().clamp(120.0_f32, 720.0_f32);
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(schema_max_w, 0.0_f32),
                                     egui::Layout::top_down(Align::Min),

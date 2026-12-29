@@ -62,7 +62,7 @@ fn origin(
         params![first.reference.id,first.reference.digest],|r|r.get(0))?;
     let choice = Choice::load(db, requester, work, &call)?;
     let sql=format!("SELECT {FIELDS} FROM events e JOIN objects o ON o.digest=e.digest WHERE e.work=?1 AND e.actor=?2 AND e.target='user'
-        AND e.invocation=?3 AND e.kind='human_request' AND json_extract(CAST(o.bytes AS TEXT),'$.reference')=?4");
+        AND e.invocation=?3 AND e.kind='human_request' AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reference') END=?4");
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params![work, requester, call, reference])?;
     let event = Event::load(
@@ -197,7 +197,7 @@ fn human_report(
         || b["title"] != current["title"]
         || b["state"] != current["state"]
         || report["human"] != *actor
-        || (!contribution && !report["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
+        || (!contribution && report["text"].as_str().is_none_or(|t| t.trim().is_empty()))
         || b["text"] != report["text"]
         || b["attachments"] != report["attachments"]
         || b.get("field_report") != report.get("field_report")
@@ -351,9 +351,9 @@ fn through(db: &Connection, selected: &store::Record) -> Result<Timeline> {
     let issued = origin(db, &first, work, requester)?;
     let source = issued.publication;
     let origin_handle = format!("experience:event-{source}@1");
-    let sql=format!("SELECT {FIELDS},json_extract(CAST(o.bytes AS TEXT),'$.human_request') FROM events e JOIN objects o ON o.digest=e.digest
+    let sql=format!("SELECT {FIELDS},CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.human_request') END FROM events e JOIN objects o ON o.digest=e.digest
         WHERE e.work=?1 AND e.target=?2 AND e.invocation IS NULL AND e.kind IN ('user_message','human_request_progress')
-        AND json_extract(CAST(o.bytes AS TEXT),'$.human_request') IN (SELECT 'human_request:'||id||'@'||revision FROM versions WHERE kind='human_request' AND id=?3 AND revision BETWEEN 2 AND ?4)");
+        AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.human_request') END IN (SELECT 'human_request:'||id||'@'||revision FROM versions WHERE kind='human_request' AND id=?3 AND revision BETWEEN 2 AND ?4)");
     let mut stmt = db.prepare(&sql)?;
     let mut updates = BTreeMap::<String, Vec<Event>>::new();
     for row in stmt.query_map(params![work, requester, id, selected.reference.revision], |r| {
@@ -411,18 +411,21 @@ fn through(db: &Connection, selected: &store::Record) -> Result<Timeline> {
                     }
                 }
             }
-            if valid.len() == 1 {
-                let (event, data) = valid.pop().unwrap();
-                previous_event = event.seq;
-                entries.push(Entry {
-                    event,
-                    request: handle,
-                    kind: data.kind,
-                    action: data.action,
-                    binding: data.binding.into(),
-                });
-            } else {
-                unverified += 1;
+            let mut valid_iter = valid.into_iter();
+            match (valid_iter.next(), valid_iter.next()) {
+                (Some((event, data)), None) => {
+                    previous_event = event.seq;
+                    entries.push(Entry {
+                        event,
+                        request: handle,
+                        kind: data.kind,
+                        action: data.action,
+                        binding: data.binding.into(),
+                    });
+                }
+                _ => {
+                    unverified += 1;
+                }
             }
         }
         previous = edition;
@@ -462,9 +465,9 @@ pub fn correspondence(db: &Connection, reference: &str, offset: usize, page_size
     let mut reply_count = 0;
     let mut unverified_replies = 0;
     if !parents.is_empty() {
-        let sql=format!("SELECT {FIELDS},json_extract(CAST(o.bytes AS TEXT),'$.reply_to') FROM events e JOIN objects o ON o.digest=e.digest
+        let sql=format!("SELECT {FIELDS},CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reply_to') END FROM events e JOIN objects o ON o.digest=e.digest
             WHERE e.work=?1 AND e.actor=?2 AND e.target='user' AND e.invocation IS NOT NULL AND e.kind IN ('reply','message')
-            AND json_extract(CAST(o.bytes AS TEXT),'$.reply_to') IN (SELECT value FROM json_each(?3))");
+            AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reply_to') END IN (SELECT value FROM json_each(?3))");
         let mut stmt = db.prepare(&sql)?;
         let mut rows = stmt.query(params![
             work,

@@ -171,8 +171,8 @@ fn returned_body(
         ) {
             let original = event_body(db, &event)?;
             body["reply_to"] = original["sent"].clone();
-        } else {
-            body.as_object_mut().unwrap().remove("reply_to");
+        } else if let Some(map) = body.as_object_mut() {
+            map.remove("reply_to");
         }
         body["source_reply_to"] = json!(previous);
     }
@@ -333,7 +333,9 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
         && recipient_part.body["declined"] != true
         && recipient_part.body["departure"].is_null()
         && recipient_part.body["closed_by_activity"].is_null();
+    let stopped_control = store::stopped(db, &origin.child, &input.to)?;
     let will_wake = recipient_active
+        && stopped_control.is_none()
         && (!recipient_part.body["pending_resume"].is_null()
             || cont_kind == "ready"
             || (cont_kind == "wait"
@@ -354,18 +356,28 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
         "recipient_continuation": cont_kind,
         "recipient_will_wake": will_wake,
     });
+    if stopped_control.is_some()
+        || (cont_kind == "stop" && recipient_part.body["pending_resume"].is_null())
+    {
+        receipt["recipient_stopped"] = json!(true);
+    }
     if !will_wake {
         receipt["wake_note"] = json!(if !child_open {
-            "The requested child activity is dissolved; this exchange will not wake the recipient."
+            "The requested child activity is dissolved; this exchange will not wake the recipient.".to_owned()
         } else if recipient_part.body["declined"] == true
             || !recipient_part.body["departure"].is_null()
             || !recipient_part.body["closed_by_activity"].is_null()
         {
-            "This recipient declined, departed, or was closed in the requested activity and will not wake automatically."
+            "This recipient declined, departed, or was closed in the requested activity and will not wake automatically.".to_owned()
+        } else if let Some(control) = &stopped_control {
+            let state = control["state"].as_str().unwrap_or("paused");
+            format!(
+                "This recipient is currently {state} by control in the requested activity and will not wake until resumed."
+            )
         } else if cont_kind == "stop" {
-            "This recipient has explicitly stopped in the requested activity; messages do not resume a stop without an explicit resume or a new work.request."
+            "This recipient has explicitly stopped in the requested activity; messages do not resume a stop without an explicit resume or a new work.request.".to_owned()
         } else {
-            "This recipient is waiting on a narrower filter that does not match requester messages/reviews."
+            "This recipient is waiting on a narrower filter that does not match requester messages/reviews.".to_owned()
         });
     }
     if let Some(cue) = crossing_returns_before_send(
@@ -403,7 +415,7 @@ fn crossing_returns_before_send(
         AND e.seq>?4 AND e.seq<?5
         AND e.kind IN ('request_reply','request_delivery','request_joined','request_declined','request_left')
         AND e.invocation IS NOT NULL
-        AND json_extract(CAST(o.bytes AS TEXT),'$.request')=?6
+        AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.request') END=?6
         ORDER BY e.seq",
     )?;
     let arrivals = q

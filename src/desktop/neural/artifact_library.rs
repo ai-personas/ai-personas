@@ -358,6 +358,7 @@ impl BreakdownFilter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn matches(
         &self,
         path: &str,
@@ -443,6 +444,7 @@ enum RowAction {
 struct AssetsGen {
     root: PathBuf,
     assets_version: u64,
+    assets_len: usize,
 }
 
 impl AssetsGen {
@@ -450,11 +452,14 @@ impl AssetsGen {
         Self {
             root: app.root.clone(),
             assets_version: app.snapshot.assets_version,
+            assets_len: app.snapshot.assets.len(),
         }
     }
 
     fn matches(&self, app: &App) -> bool {
-        self.assets_version == app.snapshot.assets_version && self.root == app.root
+        self.assets_version == app.snapshot.assets_version
+            && self.assets_len == app.snapshot.assets.len()
+            && self.root == app.root
     }
 }
 
@@ -1397,8 +1402,8 @@ impl App {
 
             // Pegboard Jigs chip: hide from primary strip when count == 0 and inactive
             // (remains accessible inside the Scope popover).
-            if summary.pegboard_count > 0 || active_pegboard {
-                if paint_calm_filter_chip(
+            if (summary.pegboard_count > 0 || active_pegboard)
+                && paint_calm_filter_chip(
                     ui,
                     "Pegboard Jigs",
                     summary.pegboard_count,
@@ -1413,9 +1418,8 @@ impl App {
                     "Filter shared craft tools, scripts, jigs, and notes tagged on the Community Pegboard"
                 })
                 .clicked()
-                {
-                    *toggled_pegboard = true;
-                }
+            {
+                *toggled_pegboard = true;
             }
 
             // Calm discipline chips: neutral field + 5px colored dot when inactive; tinted fill ONLY when active.
@@ -2781,8 +2785,12 @@ impl App {
                                 }
                                 for rel in m0..m1 {
                                     if let Entry::File(index) = &view.rows[prefix_folders + rel] {
-                                        let asset = &self.snapshot.assets[*index];
-                                        let indexed = &assets_idx.items[*index];
+                                        let (Some(asset), Some(indexed)) = (
+                                            self.snapshot.assets.get(*index),
+                                            assets_idx.items.get(*index),
+                                        ) else {
+                                            continue;
+                                        };
                                         ui.push_id(s(asset, "reference"), |ui| {
                                             if let Some(act) = self.specimen_file_row(
                                                 ui,

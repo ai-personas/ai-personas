@@ -72,8 +72,22 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+const MAX_GANTT_DURATION_DAYS: f32 = 36_500.0_f32;
+const MIN_GANTT_DAY: f32 = -719_000.0_f32;
+const MAX_GANTT_DAY: f32 = 3_650_000.0_f32;
+
+struct RawGanttItem {
+    section_idx: usize,
+    label: String,
+    detail: Option<String>,
+    start: f32,
+    duration: f32,
+    status: TaskStatus,
+    range_text: String,
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    let z = z.clamp(-365_000_000, 365_000_000) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
@@ -120,7 +134,9 @@ fn parse_gantt_duration(token: &str) -> Option<f32> {
         _ => return None,
     };
     let val: f32 = num_s.trim().parse().ok()?;
-    val.is_finite().then_some((val * mult).max(0.0_f32))
+    let scaled = val * mult;
+    (val.is_finite() && scaled.is_finite())
+        .then_some(scaled.clamp(0.0_f32, MAX_GANTT_DURATION_DAYS))
 }
 
 pub(super) fn parse_mermaid_gantt(lines: &[&str], fm_title: Option<String>) -> Result<TimelineModel, String> {
@@ -128,8 +144,7 @@ pub(super) fn parse_mermaid_gantt(lines: &[&str], fm_title: Option<String>) -> R
     let mut sections: Vec<String> = Vec::new();
     let mut cur_section: Option<usize> = None;
     let mut task_times: HashMap<String, (f32, f32)> = HashMap::new();
-    let mut raw_items: Vec<(usize, String, Option<String>, f32, f32, TaskStatus, String)> =
-        Vec::new();
+    let mut raw_items: Vec<RawGanttItem> = Vec::new();
     let mut prev_end = 0.0_f32;
     let mut saw_dates = false;
 
@@ -263,29 +278,39 @@ pub(super) fn parse_mermaid_gantt(lines: &[&str], fm_title: Option<String>) -> R
             }
         }
 
-        let start = start_opt.unwrap_or(prev_end);
-        let duration = if status == TaskStatus::Milestone {
+        let raw_start = start_opt.unwrap_or(prev_end);
+        let start = if raw_start.is_finite() {
+            raw_start.clamp(MIN_GANTT_DAY, MAX_GANTT_DAY)
+        } else {
+            0.0_f32
+        };
+        let raw_duration = if status == TaskStatus::Milestone {
             0.0_f32
         } else if let Some(end_day) = end_opt {
-            (end_day - start).max(0.5_f32)
+            (end_day - start).clamp(0.5_f32, MAX_GANTT_DURATION_DAYS)
         } else {
-            dur_opt.unwrap_or(3.0_f32).max(0.25_f32)
+            dur_opt.unwrap_or(3.0_f32).clamp(0.25_f32, MAX_GANTT_DURATION_DAYS)
         };
-        let end = start + duration;
+        let duration = if raw_duration.is_finite() {
+            raw_duration
+        } else {
+            3.0_f32
+        };
+        let end = (start + duration).clamp(MIN_GANTT_DAY, MAX_GANTT_DAY);
         prev_end = end;
         if let Some(ref tid) = task_id {
             task_times.insert(tid.clone(), (start, end));
         }
         let range_text = raw_tokens.join(" · ");
-        raw_items.push((
+        raw_items.push(RawGanttItem {
             section_idx,
             label,
-            task_id,
+            detail: task_id,
             start,
             duration,
             status,
             range_text,
-        ));
+        });
     }
 
     if raw_items.is_empty() {
@@ -294,24 +319,29 @@ pub(super) fn parse_mermaid_gantt(lines: &[&str], fm_title: Option<String>) -> R
 
     let min_start = raw_items
         .iter()
-        .map(|it| it.3)
+        .map(|it| it.start)
         .fold(f32::INFINITY, f32::min);
     let max_end = raw_items
         .iter()
-        .map(|it| it.3 + it.4.max(0.5_f32))
+        .map(|it| it.start + it.duration.max(0.5_f32))
         .fold(f32::NEG_INFINITY, f32::max);
-    let span = (max_end - min_start).max(1.0_f32);
+    let raw_span = max_end - min_start;
+    let span = if raw_span.is_finite() {
+        raw_span.clamp(1.0_f32, MAX_GANTT_DAY - MIN_GANTT_DAY)
+    } else {
+        1.0_f32
+    };
 
     let items: Vec<TimelineItem> = raw_items
         .into_iter()
-        .map(|(section_idx, label, detail, start, duration, status, range_text)| TimelineItem {
-            section_idx,
-            label,
-            detail,
-            start: start - min_start,
-            duration,
-            status,
-            range_text,
+        .map(|it| TimelineItem {
+            section_idx: it.section_idx,
+            label: it.label,
+            detail: it.detail,
+            start: (it.start - min_start).clamp(0.0_f32, span),
+            duration: it.duration,
+            status: it.status,
+            range_text: it.range_text,
         })
         .collect();
 
@@ -487,7 +517,7 @@ pub(super) fn parse_mermaid_timeline(
 fn parse_mindmap_node_text(raw: &str, is_root: bool) -> (String, NodeShape) {
     let s = raw.trim();
     // Strip optional prefix ID before shape delimiters (`root((Mindmap))`)
-    let shape_pos = s.find(|c| matches!(c, '[' | '(' | '{' | ')'));
+    let shape_pos = s.find(['[', '(', '{', ')']);
     let candidate = if let Some(pos) = shape_pos {
         let rest = &s[pos..];
         if (rest.starts_with("(((") && rest.ends_with(")))"))
@@ -598,11 +628,12 @@ pub(super) fn parse_mermaid_mindmap(lines: &[&str], fm_title: Option<String>) ->
         }
         let id = format!("mm_{seq_id}");
         seq_id += 1;
-        let idx = builder.ensure_node(&id, Some(label), Some(shape), None);
-        if let Some(&(_, parent_idx)) = stack.last() {
-            builder.add_edge(parent_idx, idx, None, EdgeStyle::Solid, false, false);
+        if let Some(idx) = builder.ensure_node(&id, Some(label), Some(shape), None) {
+            if let Some(&(_, parent_idx)) = stack.last() {
+                builder.add_edge(parent_idx, idx, None, EdgeStyle::Solid, false, false);
+            }
+            stack.push((indent, idx));
         }
-        stack.push((indent, idx));
     }
 
     builder.finish()
@@ -635,7 +666,7 @@ pub(super) fn parse_mermaid_gitgraph(
     builder.default_dir = parse_mermaid_direction(header).unwrap_or(LayoutDir::LR);
 
     let main_cluster = builder.add_cluster("main".to_owned());
-    let mut branch_clusters: HashMap<String, usize> = HashMap::new();
+    let mut branch_clusters: HashMap<String, Option<usize>> = HashMap::new();
     branch_clusters.insert("main".to_owned(), main_cluster);
     let mut branch_heads: HashMap<String, Option<usize>> = HashMap::new();
     branch_heads.insert("main".to_owned(), None);
@@ -645,10 +676,10 @@ pub(super) fn parse_mermaid_gitgraph(
 
     let ensure_branch = |name: &str,
                          builder: &mut GraphBuilder,
-                         branch_clusters: &mut HashMap<String, usize>,
+                         branch_clusters: &mut HashMap<String, Option<usize>>,
                          branch_heads: &mut HashMap<String, Option<usize>>,
                          seed_head: Option<usize>|
-     -> usize {
+     -> Option<usize> {
         if let Some(&cid) = branch_clusters.get(name) {
             return cid;
         }
@@ -749,27 +780,28 @@ pub(super) fn parse_mermaid_gitgraph(
                 _ => NodeShape::Circle,
             };
             let node_key = format!("git_{commit_counter}");
-            let idx = builder.ensure_node(&node_key, Some(label), Some(shape), Some(cid));
-            let mut detail = format!("branch: {current_branch}");
-            if let Some(t) = &tag {
-                detail.push_str(&format!("\ntag: {t}"));
+            if let Some(idx) = builder.ensure_node(&node_key, Some(label), Some(shape), cid) {
+                let mut detail = format!("branch: {current_branch}");
+                if let Some(t) = &tag {
+                    detail.push_str(&format!("\ntag: {t}"));
+                }
+                if !ctype.is_empty() {
+                    detail.push_str(&format!("\ntype: {ctype}"));
+                }
+                builder.nodes[idx].detail = Some(detail);
+                if let Some(ref custom_id) = commit_id {
+                    commit_ids.insert(custom_id.clone(), idx);
+                }
+                if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
+                    let style = if current_branch == "main" || current_branch == "master" {
+                        EdgeStyle::Thick
+                    } else {
+                        EdgeStyle::Solid
+                    };
+                    builder.add_edge(prev, idx, None, style, true, false);
+                }
+                branch_heads.insert(current_branch.clone(), Some(idx));
             }
-            if !ctype.is_empty() {
-                detail.push_str(&format!("\ntype: {ctype}"));
-            }
-            builder.nodes[idx].detail = Some(detail);
-            if let Some(ref custom_id) = commit_id {
-                commit_ids.insert(custom_id.clone(), idx);
-            }
-            if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
-                let style = if current_branch == "main" || current_branch == "master" {
-                    EdgeStyle::Thick
-                } else {
-                    EdgeStyle::Solid
-                };
-                builder.add_edge(prev, idx, None, style, true, false);
-            }
-            branch_heads.insert(current_branch.clone(), Some(idx));
             continue;
         }
         if lower.starts_with("merge ") {
@@ -799,30 +831,33 @@ pub(super) fn parse_mermaid_gitgraph(
                 None => base_lbl,
             };
             let node_key = format!("git_{commit_counter}");
-            let idx = builder.ensure_node(&node_key, Some(label), Some(NodeShape::Diamond), Some(cid));
-            builder.nodes[idx].detail = Some(format!("merge {other} → {current_branch}"));
-            if let Some(ref cid_s) = custom_id {
-                commit_ids.insert(cid_s.clone(), idx);
+            if let Some(idx) =
+                builder.ensure_node(&node_key, Some(label), Some(NodeShape::Diamond), cid)
+            {
+                builder.nodes[idx].detail = Some(format!("merge {other} → {current_branch}"));
+                if let Some(ref cid_s) = custom_id {
+                    commit_ids.insert(cid_s.clone(), idx);
+                }
+                if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
+                    let style = if current_branch == "main" || current_branch == "master" {
+                        EdgeStyle::Thick
+                    } else {
+                        EdgeStyle::Solid
+                    };
+                    builder.add_edge(prev, idx, None, style, true, false);
+                }
+                if let Some(other_head) = branch_heads.get(other).copied().flatten() {
+                    builder.add_edge(
+                        other_head,
+                        idx,
+                        Some(other.to_owned()),
+                        EdgeStyle::Dashed,
+                        true,
+                        false,
+                    );
+                }
+                branch_heads.insert(current_branch.clone(), Some(idx));
             }
-            if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
-                let style = if current_branch == "main" || current_branch == "master" {
-                    EdgeStyle::Thick
-                } else {
-                    EdgeStyle::Solid
-                };
-                builder.add_edge(prev, idx, None, style, true, false);
-            }
-            if let Some(other_head) = branch_heads.get(other).copied().flatten() {
-                builder.add_edge(
-                    other_head,
-                    idx,
-                    Some(other.to_owned()),
-                    EdgeStyle::Dashed,
-                    true,
-                    false,
-                );
-            }
-            branch_heads.insert(current_branch.clone(), Some(idx));
             continue;
         }
         if lower.starts_with("cherry-pick ") {
@@ -846,23 +881,51 @@ pub(super) fn parse_mermaid_gitgraph(
                 None => base_lbl,
             };
             let node_key = format!("git_{commit_counter}");
-            let idx = builder.ensure_node(&node_key, Some(label), Some(NodeShape::Stadium), Some(cid));
-            if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
-                builder.add_edge(prev, idx, None, EdgeStyle::Solid, true, false);
+            if let Some(idx) =
+                builder.ensure_node(&node_key, Some(label), Some(NodeShape::Stadium), cid)
+            {
+                if let Some(prev) = branch_heads.get(&current_branch).copied().flatten() {
+                    builder.add_edge(prev, idx, None, EdgeStyle::Solid, true, false);
+                }
+                if let Some(&src_idx) = commit_ids.get(&src_id) {
+                    builder.add_edge(
+                        src_idx,
+                        idx,
+                        Some("cherry-pick".into()),
+                        EdgeStyle::Dashed,
+                        true,
+                        false,
+                    );
+                }
+                branch_heads.insert(current_branch.clone(), Some(idx));
             }
-            if let Some(&src_idx) = commit_ids.get(&src_id) {
-                builder.add_edge(
-                    src_idx,
-                    idx,
-                    Some("cherry-pick".into()),
-                    EdgeStyle::Dashed,
-                    true,
-                    false,
-                );
-            }
-            branch_heads.insert(current_branch.clone(), Some(idx));
         }
     }
 
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gantt_handles_extreme_durations_without_overflow() {
+        assert_eq!(parse_gantt_duration("1e38M"), None);
+        let clamped = parse_gantt_duration("1e20d").expect("finite duration clamps cleanly");
+        assert!(clamped.is_finite() && clamped <= MAX_GANTT_DURATION_DAYS);
+
+        let lines = [
+            "dateFormat YYYY-MM-DD",
+            "section Plan",
+            "Huge : 2025-01-01, 1e38M",
+            "Clamped : 2025-01-01, 1e20d",
+        ];
+        let model = parse_mermaid_gantt(&lines, None).expect("gantt should parse safely");
+        assert!(model.span.is_finite() && model.span >= 1.0);
+        assert_eq!(model.items.len(), 2);
+        for item in &model.items {
+            assert!(item.start.is_finite() && item.duration.is_finite());
+        }
+    }
 }

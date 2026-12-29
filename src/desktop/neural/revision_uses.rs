@@ -144,7 +144,7 @@ fn format_coordinate(
             .get(c / 2)
             .map(|a| a.id.as_str())
             .unwrap_or("?");
-        let chan = if c % 2 == 0 { "val" } else { "known" };
+        let chan = if c.is_multiple_of(2) { "val" } else { "known" };
         format!("{axis}.{chan}")
     };
     let output_row = |r: usize| -> &str {
@@ -403,11 +403,13 @@ fn render_weight_diff_card(ui: &mut Ui, id_salt: impl std::hash::Hash, diff: &We
         });
 }
 
+type RevisionUsesResult = Result<(Value, Option<WeightDiff>), String>;
+
 #[derive(Default)]
 pub(super) struct Panel {
     owner: String,
     query: Option<Query>,
-    pending: Option<Receiver<Result<(Value, Option<WeightDiff>), String>>>,
+    pending: Option<Receiver<RevisionUsesResult>>,
     report: Option<Result<Value, String>>,
     weight_diff: Option<WeightDiff>,
     selected: usize,

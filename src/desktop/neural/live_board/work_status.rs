@@ -85,7 +85,7 @@ struct WorkStatusCache {
     work: String,
     home_generation: u64,
     snapshot_generation: u64,
-    decisions_len: usize,
+    decisions_generation: u64,
     first_decision_inv: String,
     last_decision_inv: String,
     active_len: usize,
@@ -142,7 +142,7 @@ impl App {
         let cache_id = egui::Id::new(WORK_STATUS_CACHE_ID);
         let home_generation = self.home_index.generation;
         let snapshot_generation = self.snapshot_generation;
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let first_decision_inv = self
             .character_decisions
             .first()
@@ -157,7 +157,7 @@ impl App {
                 && cached.work == self.work
                 && cached.home_generation == home_generation
                 && cached.snapshot_generation == snapshot_generation
-                && cached.decisions_len == decisions_len
+                && cached.decisions_generation == decisions_generation
                 && cached.first_decision_inv == first_decision_inv
                 && cached.last_decision_inv == last_decision_inv
                 && cached.active_len == active_len
@@ -175,7 +175,7 @@ impl App {
                 work: self.work.clone(),
                 home_generation,
                 snapshot_generation,
-                decisions_len,
+                decisions_generation,
                 first_decision_inv: first_decision_inv.to_owned(),
                 last_decision_inv: last_decision_inv.to_owned(),
                 active_len,
@@ -370,7 +370,7 @@ impl App {
             work: self.work.clone(),
             home_generation,
             snapshot_generation,
-            decisions_len,
+            decisions_generation,
             first_decision_inv: first_decision_inv.to_owned(),
             last_decision_inv: last_decision_inv.to_owned(),
             active_len,

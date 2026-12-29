@@ -126,6 +126,18 @@ fn unique(bytes: &[u8]) -> Result<Value> {
     crate::files::parse_json_unique(bytes).map_err(|_| Code::InvalidState)
 }
 
+const CLOCK_SKEW_TOLERANCE_SECS: u64 = 60;
+
+fn monotonic_journal_timestamp(now: u64, floor: u64) -> Option<u64> {
+    if now >= floor {
+        Some(now)
+    } else if floor.saturating_sub(now) <= CLOCK_SKEW_TOLERANCE_SECS {
+        Some(floor)
+    } else {
+        None
+    }
+}
+
 struct Now(u64);
 impl AuthClock for Now {
     fn now_unix(&self) -> u64 {
@@ -465,8 +477,11 @@ impl Backend {
     fn now(&self) -> Result<u64> {
         self.clock.unix_seconds().map_err(|_| Code::InvalidState)
     }
+    fn access_at(&self, now: u64) -> Result<Access> {
+        self.source.load(&self.vault, now)
+    }
     fn access(&self) -> Result<Access> {
-        self.source.load(&self.vault, self.now()?)
+        self.access_at(self.now()?)
     }
     fn transport(&self) -> Result<Arc<dyn wire::Transport>> {
         match &self.transport {
@@ -567,7 +582,8 @@ impl Backend {
         };
         let bytes = operation.await?;
         unique(&bytes).map_err(|_| Code::CatalogueUnavailable)?;
-        let fresh = self.access()?;
+        let observed_at = self.now()?;
+        let fresh = self.access_at(observed_at)?;
         check(
             fresh.credential_sha256 == access.credential_sha256,
             Code::CredentialChanged,
@@ -576,7 +592,7 @@ impl Backend {
             account_sha256: access.account_sha256.clone(),
             credential_sha256: access.credential_sha256,
             credential_expires_at_unix: access.expires_at_unix,
-            observed_at_unix: self.now()?,
+            observed_at_unix: observed_at,
             body: String::from_utf8(bytes).map_err(|_| Code::CatalogueUnavailable)?,
         };
         let view = catalogue_view(&catalog)?;
@@ -594,13 +610,20 @@ impl Backend {
             check(old.plan.request == request, Code::KeyConflict)?;
             return plan_view(&old.plan);
         }
-        let access = self.access()?;
+        let raw_now = self.now()?;
+        let now = match (&request.catalogue_sha256, j.catalogue.as_ref()) {
+            (Some(_), Some(cat)) => {
+                monotonic_journal_timestamp(raw_now, cat.observed_at_unix).unwrap_or(raw_now)
+            }
+            _ => raw_now,
+        };
+        let access = self.access_at(now)?;
         bind_account(&j, &access)?;
         let catalogue = match &request.catalogue_sha256 {
             Some(expected) => {
                 let catalogue = j.catalogue.as_ref().ok_or(Code::CatalogueUnavailable)?;
                 check(digest(catalogue)? == *expected, Code::CatalogueStale)?;
-                check_catalogue(catalogue, &access, self.now()?)?;
+                check_catalogue(catalogue, &access, now)?;
                 Some(catalogue.clone())
             }
             None => None,
@@ -611,7 +634,6 @@ impl Backend {
             &request.effort,
         )
         .map_err(|_| Code::InvalidRequest)?;
-        let now = self.now()?;
         let plan = ProbePlan {
             profile: wire::PROBE_PROFILE.into(),
             request,
@@ -653,9 +675,12 @@ impl Backend {
         if old.claimed_at_unix.is_some() {
             return status(old);
         }
-        let access = self.access()?;
+        let raw_now = self.now()?;
+        let claimed_at = monotonic_journal_timestamp(raw_now, old.plan.created_at_unix)
+            .ok_or(Code::CredentialExpired)?;
+        let access = self.access_at(claimed_at)?;
         bind_account(&j, &access)?;
-        check_plan_access(&old.plan, &access, self.now()?)?;
+        check_plan_access(&old.plan, &access, claimed_at)?;
         let plan = old.plan.clone();
         let transport = self.transport()?;
         let body = wire::request(
@@ -668,11 +693,14 @@ impl Backend {
         j.attempts
             .get_mut(id)
             .ok_or(Code::Unavailable)?
-            .claimed_at_unix = Some(self.now()?);
+            .claimed_at_unix = Some(claimed_at);
         self.save(&j)?; // Durable consumed identity BEFORE any possible HTTP dispatch.
         let operation = async {
-            let current = self.access()?;
-            check_plan_access(&plan, &current, self.now()?)?;
+            let dispatch_raw = self.now()?;
+            let dispatch_now = monotonic_journal_timestamp(dispatch_raw, plan.created_at_unix)
+                .ok_or(Code::CredentialExpired)?;
+            let current = self.access_at(dispatch_now)?;
+            check_plan_access(&plan, &current, dispatch_now)?;
             let guard = wire::expiry_guard(current.expires_at_unix, self.clock.clone())
                 .map_err(|_| Code::CredentialExpired)?;
             Ok::<_, Code>(
@@ -688,8 +716,11 @@ impl Backend {
             )
         }
         .await;
+        // Clamp against minor backward NTP skew or transient clock error so the
+        // terminal record never fails validate_journal and strands OutcomeUnrecorded.
+        let finished_at = self.now().unwrap_or(claimed_at).max(claimed_at);
         let mut terminal = Terminal {
-            finished_at_unix: self.now()?,
+            finished_at_unix: finished_at,
             code: None,
             observation: None,
             completed_carrier_sha256: None,
@@ -1023,4 +1054,117 @@ fn validate_journal(j: &Journal) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct AtomicClock(AtomicU64);
+    impl p::Clock for AtomicClock {
+        fn unix_seconds(&self) -> std::result::Result<u64, p::Failure> {
+            Ok(self.0.load(Ordering::Acquire))
+        }
+    }
+
+    struct StaticAccess {
+        account_sha256: String,
+        credential_sha256: String,
+        expires_at_unix: u64,
+    }
+    impl AccessSource for StaticAccess {
+        fn load(&self, _vault: &LockedVault, now: u64) -> Result<Access> {
+            if now >= self.expires_at_unix {
+                return Err(Code::CredentialExpired);
+            }
+            Ok(Access {
+                account_sha256: self.account_sha256.clone(),
+                credential_sha256: self.credential_sha256.clone(),
+                expires_at_unix: self.expires_at_unix,
+                bearer: p::Secret::new("tok-test".to_owned()),
+            })
+        }
+    }
+
+    #[test]
+    fn monotonic_journal_timestamp_clamps_small_backward_skew_only() {
+        assert_eq!(monotonic_journal_timestamp(1_050, 1_000), Some(1_050));
+        assert_eq!(monotonic_journal_timestamp(1_000, 1_000), Some(1_000));
+        assert_eq!(monotonic_journal_timestamp(995, 1_000), Some(1_000));
+        assert_eq!(
+            monotonic_journal_timestamp(1_000 - CLOCK_SKEW_TOLERANCE_SECS, 1_000),
+            Some(1_000)
+        );
+        assert_eq!(
+            monotonic_journal_timestamp(1_000 - CLOCK_SKEW_TOLERANCE_SECS - 1, 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_handles_minor_backward_clock_skew_after_catalogue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::open(&dir.path().join("acct.json"))
+            .and_then(|v| v.lock())
+            .expect("locked vault");
+        let account_sha = hash(b"acct-1");
+        let cred_sha = hash(b"cred-1");
+        let expires = 1_700_005_000_u64;
+        let clock = Arc::new(AtomicClock(AtomicU64::new(1_700_000_100)));
+        let source = Arc::new(StaticAccess {
+            account_sha256: account_sha.clone(),
+            credential_sha256: cred_sha.clone(),
+            expires_at_unix: expires,
+        });
+        let mut backend = Backend {
+            vault,
+            clock: clock.clone(),
+            source,
+            transport: None,
+        };
+
+        let cat = Catalogue {
+            account_sha256: account_sha.clone(),
+            credential_sha256: cred_sha,
+            credential_expires_at_unix: expires,
+            observed_at_unix: 1_700_000_100,
+            body: r#"{"models":[{"slug":"gpt-5","display_name":"GPT-5"}]}"#.to_owned(),
+        };
+        let cat_sha = digest(&cat).expect("cat digest");
+        let mut journal = Journal {
+            version: 1,
+            account_sha256: Some(account_sha),
+            catalogue: Some(cat),
+            attempts: BTreeMap::new(),
+        };
+        backend.save(&journal).expect("save journal");
+
+        // Simulate minor 5s backward NTP step before planning.
+        clock.0.store(1_700_000_095, Ordering::Release);
+        let view = backend
+            .plan(PlanRequest {
+                id: "probe-skew-1".to_owned(),
+                catalogue_sha256: Some(cat_sha),
+                model: "gpt-5".to_owned(),
+                effort: "medium".to_owned(),
+            })
+            .expect("plan should tolerate minor backward clock skew");
+        assert_eq!(view.plan.created_at_unix, 1_700_000_100);
+
+        // Verify a clamped terminal timestamp validates cleanly in journal.
+        journal = backend.read().expect("read updated journal");
+        let attempt = journal.attempts.get_mut("probe-skew-1").expect("attempt");
+        let claimed_at = view.plan.created_at_unix;
+        attempt.claimed_at_unix = Some(claimed_at);
+        let skewed_finish = 1_700_000_080_u64.max(claimed_at);
+        attempt.terminal = Some(Terminal {
+            finished_at_unix: skewed_finish,
+            code: Some(Code::Network),
+            observation: None,
+            completed_carrier_sha256: None,
+            completed_carrier_bytes: None,
+        });
+        assert!(validate_journal(&journal).is_ok());
+    }
 }

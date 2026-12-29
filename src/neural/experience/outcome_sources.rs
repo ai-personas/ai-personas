@@ -23,7 +23,7 @@ pub(super) fn index(db: &Connection, choice: &Experience) -> Result<Option<Value
         .as_i64()
         .ok_or_else(|| failure("Missing decision boundary"))?;
     let address = |n: i64| format!("experience:event-{n}@1");
-    let mut q = db.prepare_cached("SELECT e.seq,json_extract(CAST(o.bytes AS TEXT),'$.tool'),json_extract(CAST(o.bytes AS TEXT),'$.operation') FROM events e JOIN objects o ON e.digest=o.digest WHERE e.actor=?1 AND e.target=?1 AND e.work=?2 AND e.invocation=?3 AND e.kind='tool_result' ORDER BY e.seq")?;
+    let mut q = db.prepare_cached("SELECT e.seq,CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.tool') END,CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.operation') END FROM events e JOIN objects o ON e.digest=o.digest WHERE e.actor=?1 AND e.target=?1 AND e.work=?2 AND e.invocation=?3 AND e.kind='tool_result' ORDER BY e.seq")?;
     let direct = q.query_map(params![choice.actor, choice.work, choice.id], |r| Ok(json!({
         "experience":address(r.get(0)?), "tool":r.get::<_,Option<String>>(1)?, "operation":r.get::<_,Option<String>>(2)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;

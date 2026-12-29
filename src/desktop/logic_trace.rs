@@ -72,7 +72,7 @@ fn format_bits(bits: &str, width: usize, radix: Radix) -> String {
             let mut out = String::with_capacity(n + n / 4 + 2);
             out.push_str("0b");
             for (i, ch) in bits.chars().enumerate() {
-                if i > 0 && (n - i) % 4 == 0 {
+                if i > 0 && (n - i).is_multiple_of(4) {
                     out.push('_');
                 }
                 out.push(ch);

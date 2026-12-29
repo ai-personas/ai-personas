@@ -221,8 +221,13 @@ pub fn sample_live_vitals(
         let ram_total_gb = ram_total_f64 as f32;
         let ram_available_gb = (ram_avail_f64 as f32).clamp(0.0, ram_total_gb);
         let ram_used_gb = (ram_total_gb - ram_available_gb).max(0.0);
-        let (mut gpu_percent, mut vram_used_gb, mut vram_total_gb, mut temp_celsius, mut power_watts) =
-            sample_linux_drm_hwmon();
+        let DrmHwmonSample {
+            mut gpu_percent,
+            mut vram_used_gb,
+            mut vram_total_gb,
+            mut temp_celsius,
+            mut power_watts,
+        } = sample_linux_drm_hwmon();
         if gpu_percent.is_none()
             && vram_used_gb.is_none()
             && hw.is_some_and(|h| h.has_gpu())
@@ -1385,7 +1390,7 @@ impl LocalHardwareProfile {
 
         // Diminishing returns above 50 tok/s so 8B-14B models beat 4B on 12-16 GB GPUs.
         let base_speed = (decode_tok_s.min(50.0) / 8.0).ln_1p() * 21.0;
-        let extra_speed = (decode_tok_s - 50.0).max(0.0).min(150.0) / 50.0;
+        let extra_speed = (decode_tok_s - 50.0).clamp(0.0, 150.0) / 50.0;
         let speed_score = base_speed + extra_speed;
 
         let prefill_score = (prefill_tok_s.min(2000.0) / 40.0).ln_1p() * 10.0;
@@ -3487,7 +3492,21 @@ fn parse_first_u64(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn strip_sensitive_env_vars(cmd: &mut Command) {
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if crate::secret_hygiene::is_secret_env_key(&key)
+            || crate::secret_hygiene::env_value_contains_secret(&key, &v.to_string_lossy())
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env_remove("LLAMA_API_KEY")
+        .env_remove("LLAMA_ARG_API_KEY_FILE");
+}
+
 pub(crate) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    strip_sensitive_env_vars(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -3496,19 +3515,21 @@ pub(crate) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Opti
     let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let _stdout_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stdout_pipe {
             let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_thread = std::thread::spawn(move || {
+    let _stderr_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe {
             let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -3517,21 +3538,35 @@ pub(crate) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Opti
             Ok(None) => {
                 if Instant::now() >= deadline {
                     crate::platform::kill_process_tree(&mut child);
-                    let _ = child.wait();
-                    break None;
+                    let reap_deadline = Instant::now() + Duration::from_millis(250);
+                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < reap_deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Do not join reader threads after killing a stuck process: a grandchild
+                    // holding stdio open would otherwise hang this caller indefinitely.
+                    return None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 crate::platform::kill_process_tree(&mut child);
-                let _ = child.wait();
-                break None;
+                let reap_deadline = Instant::now() + Duration::from_millis(250);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < reap_deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return None;
             }
         }
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    status.map(|status| Output {
+    let status = status?;
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let stdout = stdout_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    Some(Output {
         status,
         stdout,
         stderr,
@@ -3584,7 +3619,7 @@ fn read_hwmon_temp_and_power(hwmon_dir: &Path) -> (Option<f32>, Option<f32>) {
         paths.sort();
         for p in paths {
             if temp.is_none() {
-                if let Some(raw) = fs::read_to_string(p.join("temp1_input")).ok() {
+                if let Ok(raw) = fs::read_to_string(p.join("temp1_input")) {
                     if let Ok(mc) = raw.trim().parse::<f32>() {
                         let c = mc / 1000.0;
                         if (-20.0..=150.0).contains(&c) {
@@ -3612,7 +3647,16 @@ fn read_hwmon_temp_and_power(hwmon_dir: &Path) -> (Option<f32>, Option<f32>) {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_linux_drm_hwmon() -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+struct DrmHwmonSample {
+    gpu_percent: Option<f32>,
+    vram_used_gb: Option<f32>,
+    vram_total_gb: Option<f32>,
+    temp_celsius: Option<f32>,
+    power_watts: Option<f32>,
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_drm_hwmon() -> DrmHwmonSample {
     let mut gpu_percent = None::<f32>;
     let mut vram_used_gb = None::<f32>;
     let mut vram_total_gb = None::<f32>;
@@ -3715,7 +3759,13 @@ fn sample_linux_drm_hwmon() -> (Option<f32>, Option<f32>, Option<f32>, Option<f3
         }
     }
 
-    (gpu_percent, vram_used_gb, vram_total_gb, temp_celsius, power_watts)
+    DrmHwmonSample {
+        gpu_percent,
+        vram_used_gb,
+        vram_total_gb,
+        temp_celsius,
+        power_watts,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3922,5 +3972,44 @@ fn sample_macos_cpu_percent(hw: Option<&LocalHardwareProfile>) -> Option<f32> {
         .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1) as f64;
     Some(((sum / logical).clamp(0.0, 100.0)) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_word_respects_boundaries() {
+        assert!(contains_word("nvidia rtx 4090 gpu", "4090"));
+        assert!(!contains_word("nvidia rtx 40900 gpu", "4090"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_with_timeout_does_not_hang_after_kill() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        // Spawn a background sleep inheriting stdio so killing only the parent
+        // would hang an unbounded thread join.
+        cmd.args(["-c", "(sleep 5) & sleep 5"]);
+        let out = run_cmd_with_timeout(&mut cmd, Duration::from_millis(80));
+        assert!(out.is_none(), "stuck probe should time out and return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "post-kill cleanup must return promptly without thread-join hang"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_with_timeout_succeeds_and_strips_llama_api_key() {
+        let mut cmd = Command::new("sh");
+        cmd.env("LLAMA_API_KEY", "should-be-stripped");
+        cmd.args(["-c", "printf '%s' \"$LLAMA_API_KEY\""]);
+        let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(2))
+            .expect("probe command succeeds");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    }
 }
 

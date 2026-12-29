@@ -613,7 +613,7 @@ pub fn show_console(
         };
         let acct_tag = acct_badge_str.as_deref().map(|s| (s, None));
         let calls_tag = calls_badge_str.as_deref().map(|s| (s, calls_badge_tone));
-        let tabs: Vec<(TrackerTab, &str, Option<(&str, Option<Color32>)>)> =
+        let tabs: Vec<fmt::TaggedTabItem<'_, TrackerTab>> =
             if has_workspace_context && has_audit_tab {
                 vec![
                     (TrackerTab::Overview, "Observatory", None),
@@ -932,7 +932,7 @@ pub(super) fn browser_profile_tooltip(ctx: &FabricTooltipContext<'_>, now: u64) 
             "Rolling usage: {}/{} /hr · {}/{} /day",
             b.hourly_used, b.hourly_cap, b.daily_used, b.daily_cap
         ));
-        let spacing = u64::from(b.min_spacing_secs);
+        let spacing = b.min_spacing_secs;
         if spacing > 0 {
             lines.push(format!(
                 "Min launch spacing: {}",
@@ -1028,7 +1028,7 @@ pub(super) fn surface_safety_tooltip(
     if snap.surface == PoolSurfaceKind::GeminiWebTasks {
         let spacing_secs = ctx
             .browser_budget
-            .map(|b| u64::from(b.min_spacing_secs))
+            .map(|b| b.min_spacing_secs)
             .filter(|&s| s > 0)
             .or_else(|| {
                 let s = snap.envelope.min_launch_spacing_ms / 1000;

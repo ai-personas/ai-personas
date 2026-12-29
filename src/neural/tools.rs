@@ -21,6 +21,43 @@ pub struct Search {
     #[serde(default = "page_size")]
     pub page_size: usize,
 }
+const SEARCH_REGEX_SIZE_LIMIT: usize = 1 << 20;
+const SEARCH_MATCHER_CACHE_LIMIT: usize = 64;
+
+/// Precompiled matcher for `Search` queries so callers avoid recompiling regular
+/// expressions or lowercasing the query on every candidate record.
+#[derive(Clone, Debug)]
+pub enum SearchMatcher {
+    Regex(regex::Regex),
+    Substring(String),
+}
+
+impl SearchMatcher {
+    pub fn compile(search: &Search) -> Result<Self> {
+        if search.regex {
+            let re = regex::RegexBuilder::new(&search.query)
+                .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                .build()?;
+            Ok(Self::Regex(re))
+        } else {
+            Ok(Self::Substring(search.query.to_lowercase()))
+        }
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(text),
+            Self::Substring(needle) => needle.is_empty() || text.to_lowercase().contains(needle),
+        }
+    }
+}
+
+impl Search {
+    pub fn matcher(&self) -> Result<SearchMatcher> {
+        SearchMatcher::compile(self)
+    }
+}
+
 fn page_size() -> usize {
     20
 }
@@ -56,8 +93,17 @@ pub struct ExperienceQuery {
 }
 impl ExperienceQuery {
     pub(super) fn expression(&self) -> Result<Option<regex::Regex>> {
-        if self.page_size == 0 { return Err(failure("page size must be positive")); }
-        Ok(self.regex.then(|| regex::Regex::new(&self.query)).transpose()?)
+        if self.page_size == 0 {
+            return Err(failure("page size must be positive"));
+        }
+        Ok(self
+            .regex
+            .then(|| {
+                regex::RegexBuilder::new(&self.query)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .build()
+            })
+            .transpose()?)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -630,21 +676,24 @@ pub(super) fn summary(name: &str, purpose: &str) -> Value {
     tool
 }
 
-static TOOL_DESCRIPTOR_CACHE: std::sync::OnceLock<std::collections::HashMap<&'static str, Value>> =
-    std::sync::OnceLock::new();
+static TOOL_DESCRIPTOR_CACHE: std::sync::OnceLock<
+    std::collections::HashMap<&'static str, std::result::Result<Value, String>>,
+> = std::sync::OnceLock::new();
 
 pub fn describe_cached_ref(name: &str) -> Result<&'static Value> {
     let map = TOOL_DESCRIPTOR_CACHE.get_or_init(|| {
         let mut m = std::collections::HashMap::with_capacity(NAMES.len());
         for &(n, _) in NAMES {
-            if let Ok(v) = describe_uncached(n) {
-                m.insert(n, v);
-            }
+            let res = describe_uncached(n).map_err(|e| e.to_string());
+            m.insert(n, res);
         }
         m
     });
-    map.get(name)
-        .ok_or_else(|| failure(format!("unknown tool {name}")))
+    match map.get(name) {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(msg)) => Err(failure(msg.clone())),
+        None => Err(failure(format!("unknown tool {name}"))),
+    }
 }
 
 pub fn describe(name: &str) -> Result<Value> {
@@ -898,7 +947,7 @@ pub fn validate(name: &str, value: &Value) -> Result<()> {
                     msg.push_str(WEB_FETCH_EXPECT_HINT);
                 }
             };
-            if let Ok(tool) = describe(name) {
+            if let Ok(tool) = describe_cached_ref(name) {
                 let schema = &tool["inputs"];
                 let issues = crate::schema_diagnostics::issues(schema, schema, value, "input");
                 if !issues.is_empty() {
@@ -935,12 +984,10 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         }
         "tools.search" | "history.search" | "development.search" | "work.outcomes" | "work.deliveries" => {
             let x: Search = serde_json::from_value(value.clone())?;
-            if x.regex {
-                regex::Regex::new(&x.query)?;
-            }
             if x.page_size == 0 {
                 return Err(failure("page size must be positive"));
             }
+            let _ = SearchMatcher::compile(&x)?;
             Ok(())
         }
         "tools.describe" => {
@@ -966,18 +1013,65 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "development.update" => parse::<super::development::Update>(value),
         "development.close" => parse::<super::development::Close>(value),
         "persona.initialize" => parse::<protocol::InitializeModel>(value),
-        "persona.read" | "asset.read" => parse::<Read>(value),
+        "persona.read" | "asset.read" => {
+            let r: Read = serde_json::from_value(value.clone())?;
+            if let (Some(start), Some(end)) = (r.start, r.end) {
+                if start > end {
+                    return Err(failure(format!(
+                        "read byte range start ({start}) must not exceed end ({end})"
+                    )));
+                }
+            }
+            Ok(())
+        }
         "persona.revision_uses" => parse::<super::revision_uses::Query>(value),
         "persona.paths" => parse::<super::character_paths::Query>(value),
         "command.install" => parse::<super::commands::Install>(value),
-        "command.run" => parse::<super::commands::Run>(value),
-        "command.local" => serde_json::from_value::<super::commands::local::Run>(value.clone())?.validate_program(),
+        "command.run" => {
+            let run: super::commands::Run = serde_json::from_value(value.clone())?;
+            super::commands::validate_run_timeout(run.timeout_seconds)?;
+            super::commands::check_run_paths(&run.arguments, &run.files, &run.outputs)
+        }
+        "command.local" => {
+            let run: super::commands::local::Run = serde_json::from_value(value.clone())?;
+            run.validate_program()?;
+            super::commands::local::validate_timeout_seconds(run.timeout_seconds)?;
+            if run.stdin.is_some() && run.stdin_text.is_some() {
+                return Err(failure("Specify either stdin or stdin_text, not both"));
+            }
+            Ok(())
+        }
         "web.fetch" => serde_json::from_value::<super::web::Fetch>(value.clone())?.validate().map(|_| ()),
         "web.search" => serde_json::from_value::<super::web_search::Search>(value.clone())?.validate(),
         "web.browse" => serde_json::from_value::<super::web_browse::Browse>(value.clone())?.validate(),
-        "workspace.open" => parse::<super::workspace::open::Open>(value),
+        "workspace.open" => {
+            let open: super::workspace::open::Open = serde_json::from_value(value.clone())?;
+            for src in &open.paths {
+                if let super::workspace::open::Source::Range { start, end, .. } = src {
+                    if start > end {
+                        return Err(failure(format!(
+                            "workspace.open range start ({start}) must not exceed end ({end})"
+                        )));
+                    }
+                    let span = end.saturating_sub(*start);
+                    if span > super::workspace::open::MAX_TOTAL_OPEN_BYTES {
+                        return Err(failure(format!(
+                            "workspace.open range ({span} B) exceeds the {} B cap",
+                            super::workspace::open::MAX_TOTAL_OPEN_BYTES
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
         "workspace.bundle" => serde_json::from_value::<super::workspace::bundle::Bundle>(value.clone())?.validate(),
-        "command.history" => parse::<super::commands::History>(value),
+        "command.history" => {
+            let history: super::commands::History = serde_json::from_value(value.clone())?;
+            if history.page_size == 0 {
+                return Err(failure("Choose a positive page size"));
+            }
+            Ok(())
+        }
         "persona.patch" => {
             let x: protocol::PatchModel = serde_json::from_value(value.clone())?;
             x.patch.validate_pinned_expected().map_err(failure)?;
@@ -1010,26 +1104,42 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "image.read" => parse::<ImageRead>(value),
         "image.render_svg" => parse::<RenderSvg>(value),
         "document.print_html" => parse::<super::html_print::PrintHtml>(value),
-        "document.render_pdf" => parse::<RenderPdf>(value),
+        "document.render_pdf" => {
+            let pdf: RenderPdf = serde_json::from_value(value.clone())?;
+            if pdf.page == 0 {
+                return Err(failure("document.render_pdf page must be at least 1"));
+            }
+            Ok(())
+        }
         "compute.inspect" => parse::<InspectProgram>(value),
         "compute.run" => parse::<Compute>(value),
         "workspace.list" => {
-            let page:ListDirectory=serde_json::from_value(value.clone())?;
-            if page.page_size==0 || page.directory.trim().is_empty() {return Err(failure("Choose a directory and positive page size"));}
+            let page: ListDirectory = serde_json::from_value(value.clone())?;
+            if page.page_size == 0 || page.directory.trim().is_empty() {
+                return Err(failure("Choose a directory and positive page size"));
+            }
+            super::workspace::validate_relative_subpath(&page.directory)?;
+            if let Some(depth) = page.max_depth {
+                if depth == 0 || depth > super::workspace::MAX_WALK_DEPTH {
+                    return Err(failure(format!(
+                        "workspace.list max_depth must be between 1 and {} (got {depth})",
+                        super::workspace::MAX_WALK_DEPTH
+                    )));
+                }
+            }
             Ok(())
         }
         "workspace.write" => {
             let w: WorkspaceWrite = serde_json::from_value(value.clone())?;
-            if w.path.trim().is_empty() {
-                return Err(failure("workspace.write requires a relative file path"));
-            }
+            super::workspace::normalize_relative_path(&w.path)?;
             Ok(())
         }
         "workspace.edit" => {
             let e: WorkspaceEdit = serde_json::from_value(value.clone())?;
-            if e.path.trim().is_empty() || e.old_text.is_empty() {
-                return Err(failure("workspace.edit requires a relative file path and non-empty old_text"));
+            if e.old_text.is_empty() {
+                return Err(failure("workspace.edit requires non-empty old_text"));
             }
+            super::workspace::normalize_relative_path(&e.path)?;
             Ok(())
         }
         "workspace.find" => {
@@ -1037,8 +1147,20 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
             if f.query.is_empty() {
                 return Err(failure("workspace.find requires a non-empty query"));
             }
+            if f.max_matches == 0 || f.max_matches > super::workspace::MAX_FIND_MATCHES {
+                return Err(failure(format!(
+                    "workspace.find max_matches must be between 1 and {} (got {})",
+                    super::workspace::MAX_FIND_MATCHES,
+                    f.max_matches
+                )));
+            }
+            if let Some(ref prefix) = f.path_prefix {
+                super::workspace::validate_relative_subpath(prefix)?;
+            }
             if f.regex {
-                regex::RegexBuilder::new(&f.query).size_limit(1 << 20).build()?;
+                regex::RegexBuilder::new(&f.query)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .build()?;
             }
             Ok(())
         }
@@ -1070,7 +1192,10 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "result.reviews" => parse::<super::package_review::Lookup>(value),
         "result.after_issue" => parse::<super::package_review::after_issue::Query>(value),
         "result.prior_checks" => parse::<super::activity_sources::PriorChecks>(value),
-        "result.deliver" => parse::<Deliver>(value),
+        "result.deliver" => {
+            let delivery: Deliver = serde_json::from_value(value.clone())?;
+            delivery.validate_dispatches()
+        }
         "human.requests" => parse::<super::human_requests::register::Lookup>(value),
         "human.request" => parse::<super::human_requests::Request>(value),
         "human.issue_packet" => parse::<super::human_requests::packet::Issue>(value),
@@ -1091,11 +1216,32 @@ pub fn is_external(name: &str) -> bool {
 }
 
 pub fn matches(search: &Search, text: &str) -> Result<bool> {
-    Ok(if search.regex {
-        regex::Regex::new(&search.query)?.is_match(text)
-    } else {
-        text.to_lowercase().contains(&search.query.to_lowercase())
-    })
+    static MATCHER_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(bool, String), SearchMatcher>>,
+    > = std::sync::OnceLock::new();
+
+    let cache = MATCHER_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::with_capacity(
+            SEARCH_MATCHER_CACHE_LIMIT,
+        ))
+    });
+    let key = (search.regex, search.query.clone());
+    if let Some(matcher) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(matcher.is_match(text));
+    }
+    let compiled = SearchMatcher::compile(search)?;
+    let matched = compiled.is_match(text);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= SEARCH_MATCHER_CACHE_LIMIT {
+        guard.clear();
+    }
+    guard.insert(key, compiled);
+    Ok(matched)
 }
 
 #[cfg(test)]
@@ -1348,5 +1494,92 @@ mod tests {
             !unrelated_err.contains("web.fetch expect only accepts"),
             "did not expect web.fetch expect hint on unrelated error: {unrelated_err}"
         );
+    }
+
+    #[test]
+    fn search_matcher_precompiles_regex_and_case_insensitive_substrings() {
+        let sub = Search {
+            query: "Hello".to_owned(),
+            regex: false,
+            offset: 0,
+            page_size: 20,
+        };
+        let sub_m = sub.matcher().expect("compile substring");
+        assert!(sub_m.is_match("say HELLO world"));
+        assert!(!sub_m.is_match("goodbye"));
+        assert!(matches(&sub, "say HELLO world").unwrap());
+
+        let re = Search {
+            query: r"item-\d+".to_owned(),
+            regex: true,
+            offset: 0,
+            page_size: 20,
+        };
+        let re_m = SearchMatcher::compile(&re).expect("compile regex");
+        assert!(re_m.is_match("found item-42 here"));
+        assert!(!re_m.is_match("found item-abc here"));
+        assert!(matches(&re, "found item-42 here").unwrap());
+
+        let bad_re = Search {
+            query: "[unclosed".to_owned(),
+            regex: true,
+            offset: 0,
+            page_size: 20,
+        };
+        assert!(SearchMatcher::compile(&bad_re).is_err());
+    }
+
+    #[test]
+    fn validate_input_enforces_range_and_path_bounds() {
+        // document.render_pdf page >= 1
+        assert!(validate("document.render_pdf", &json!({"reference": "object:aa", "page": 0})).is_err());
+        assert!(validate("document.render_pdf", &json!({"reference": "object:aa", "page": 1})).is_ok());
+
+        // command.history page_size >= 1
+        assert!(validate("command.history", &json!({"page_size": 0})).is_err());
+        assert!(validate("command.history", &json!({"page_size": 10})).is_ok());
+
+        // workspace.list path traversal & max_depth bounds
+        assert!(validate("workspace.list", &json!({"directory": "../etc"})).is_err());
+        assert!(validate("workspace.list", &json!({"directory": "/etc"})).is_err());
+        assert!(validate("workspace.list", &json!({"directory": ".", "recursive": true, "max_depth": 0})).is_err());
+        assert!(validate("workspace.list", &json!({"directory": ".", "recursive": true, "max_depth": 65})).is_err());
+        assert!(validate("workspace.list", &json!({"directory": ".", "recursive": true, "max_depth": 4})).is_ok());
+
+        // workspace.write & workspace.edit relative path bounds
+        assert!(validate("workspace.write", &json!({"path": "../escape.txt", "text": "x"})).is_err());
+        assert!(validate("workspace.write", &json!({"path": "/tmp/abs.txt", "text": "x"})).is_err());
+        assert!(validate("workspace.write", &json!({"path": "dir/ok.txt", "text": "x"})).is_ok());
+        assert!(validate("workspace.edit", &json!({"path": "../escape.txt", "old_text": "a", "new_text": "b"})).is_err());
+        assert!(validate("workspace.edit", &json!({"path": "ok.txt", "old_text": "", "new_text": "b"})).is_err());
+        assert!(validate("workspace.edit", &json!({"path": "ok.txt", "old_text": "a", "new_text": "b"})).is_ok());
+
+        // workspace.find max_matches & path_prefix bounds
+        assert!(validate("workspace.find", &json!({"query": "x", "max_matches": 0})).is_err());
+        assert!(validate("workspace.find", &json!({"query": "x", "max_matches": 101})).is_err());
+        assert!(validate("workspace.find", &json!({"query": "x", "path_prefix": "../outside"})).is_err());
+        assert!(validate("workspace.find", &json!({"query": "x", "path_prefix": "src", "max_matches": 50})).is_ok());
+
+        // command.local & command.run timeout caps & stdin conflict
+        assert!(validate("command.local", &json!({"program": "echo", "timeout_seconds": 0})).is_err());
+        assert!(validate("command.local", &json!({"program": "echo", "timeout_seconds": 3601})).is_err());
+        assert!(validate("command.local", &json!({"program": "echo", "stdin": "object:aa", "stdin_text": "hi"})).is_err());
+        assert!(validate("command.local", &json!({"program": "echo", "timeout_seconds": 60})).is_ok());
+        assert!(validate("command.run", &json!({"installation": "installation:x@1", "timeout_seconds": 0})).is_err());
+        assert!(validate("command.run", &json!({"installation": "installation:x@1", "timeout_seconds": 3601})).is_err());
+
+        // asset.read & workspace.open range ordering & caps
+        assert!(validate("asset.read", &json!({"reference": "object:aa", "start": 10, "end": 5})).is_err());
+        assert!(validate("asset.read", &json!({"reference": "object:aa", "start": 0, "end": 10})).is_ok());
+        assert!(validate("workspace.open", &json!({"paths": [{"path": "a.txt", "start": 10, "end": 5}]})).is_err());
+        assert!(validate("workspace.open", &json!({"paths": [{"path": "a.txt", "start": 0, "end": 300000}]})).is_err());
+
+        // Every tool in NAMES must produce a valid cached descriptor.
+        for &(name, _) in NAMES {
+            assert!(
+                describe_cached_ref(name).is_ok(),
+                "tool {name} missing from describe_cached_ref"
+            );
+        }
     }
 }

@@ -1730,7 +1730,7 @@ pub fn benchmark_http_client() -> Result<&'static reqwest::Client, String> {
 }
 
 /// Configuration for a live loopback OpenAI-compatible streaming `tok/s` benchmark probe.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BenchmarkProbeConfig {
     pub endpoint_base: String,
     pub model_id: String,
@@ -1741,6 +1741,20 @@ pub struct BenchmarkProbeConfig {
     /// prior to the timed measurement pass (`0` skips warmup).
     pub warmup_tokens: u32,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for BenchmarkProbeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BenchmarkProbeConfig")
+            .field("endpoint_base", &self.endpoint_base)
+            .field("model_id", &self.model_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("prompt", &self.prompt)
+            .field("max_tokens", &self.max_tokens)
+            .field("warmup_tokens", &self.warmup_tokens)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl BenchmarkProbeConfig {
@@ -2409,27 +2423,31 @@ fn resolve_loopback_benchmark_url(endpoint_base: &str) -> Result<String, String>
     }
 }
 
-async fn execute_streaming_probe_pass(
-    client: &reqwest::Client,
-    completions_url: &str,
-    api_key: Option<&str>,
-    model_id: &str,
-    prompt: &str,
+struct StreamingProbePass<'a> {
+    completions_url: &'a str,
+    api_key: Option<&'a str>,
+    model_id: &'a str,
+    prompt: &'a str,
     max_tokens: u32,
     include_stream_options: bool,
+}
+
+async fn execute_streaming_probe_pass(
+    client: &reqwest::Client,
+    pass: &StreamingProbePass<'_>,
     accumulator: &mut SseTpsAccumulator,
 ) -> Result<Result<BenchmarkProbeMetrics, String>, u16> {
     let mut body_buf = Vec::with_capacity(384);
     let payload = BenchmarkChatRequest {
-        model: model_id,
+        model: pass.model_id,
         messages: [BenchmarkChatMessage {
             role: "user",
-            content: prompt,
+            content: pass.prompt,
         }],
-        max_tokens: max_tokens.max(1),
+        max_tokens: pass.max_tokens.max(1),
         temperature: 0.0,
         stream: true,
-        stream_options: include_stream_options.then_some(BenchmarkStreamOptions {
+        stream_options: pass.include_stream_options.then_some(BenchmarkStreamOptions {
             include_usage: true,
         }),
     };
@@ -2441,12 +2459,12 @@ async fn execute_streaming_probe_pass(
     accumulator.reset(started_at);
 
     let mut req = client
-        .post(completions_url)
+        .post(pass.completions_url)
         .header(CONTENT_TYPE, "application/json")
         .header(ACCEPT, "text/event-stream")
         .body(body_buf);
 
-    if let Some(token) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(token) = pass.api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(token);
     }
 
@@ -2511,62 +2529,46 @@ pub async fn probe_endpoint_tps(
         let mut use_stream_options = true;
 
         if config.warmup_tokens > 0 {
-            match execute_streaming_probe_pass(
-                client,
-                &completions_url,
-                config.api_key.as_deref(),
+            let warmup_pass = StreamingProbePass {
+                completions_url: &completions_url,
+                api_key: config.api_key.as_deref(),
                 model_id,
                 prompt,
-                config.warmup_tokens,
-                use_stream_options,
-                &mut accumulator,
-            )
-            .await
-            {
+                max_tokens: config.warmup_tokens,
+                include_stream_options: use_stream_options,
+            };
+            match execute_streaming_probe_pass(client, &warmup_pass, &mut accumulator).await {
                 Ok(Ok(_)) => {}
                 Err(400 | 422) => {
                     use_stream_options = false;
-                    let _ = execute_streaming_probe_pass(
-                        client,
-                        &completions_url,
-                        config.api_key.as_deref(),
-                        model_id,
-                        prompt,
-                        config.warmup_tokens,
-                        false,
-                        &mut accumulator,
-                    )
-                    .await;
+                    let fallback_warmup = StreamingProbePass {
+                        include_stream_options: false,
+                        ..warmup_pass
+                    };
+                    let _ = execute_streaming_probe_pass(client, &fallback_warmup, &mut accumulator)
+                        .await;
                 }
                 Ok(Err(_)) | Err(_) => {}
             }
         }
 
-        match execute_streaming_probe_pass(
-            client,
-            &completions_url,
-            config.api_key.as_deref(),
+        let measure_pass = StreamingProbePass {
+            completions_url: &completions_url,
+            api_key: config.api_key.as_deref(),
             model_id,
             prompt,
-            config.max_tokens.max(4),
-            use_stream_options,
-            &mut accumulator,
-        )
-        .await
-        {
+            max_tokens: config.max_tokens.max(4),
+            include_stream_options: use_stream_options,
+        };
+        match execute_streaming_probe_pass(client, &measure_pass, &mut accumulator).await {
             Ok(result) => result,
             Err(400 | 422) if use_stream_options => {
-                match execute_streaming_probe_pass(
-                    client,
-                    &completions_url,
-                    config.api_key.as_deref(),
-                    model_id,
-                    prompt,
-                    config.max_tokens.max(4),
-                    false,
-                    &mut accumulator,
-                )
-                .await
+                let fallback_measure = StreamingProbePass {
+                    include_stream_options: false,
+                    ..measure_pass
+                };
+                match execute_streaming_probe_pass(client, &fallback_measure, &mut accumulator)
+                    .await
                 {
                     Ok(result) => result,
                     Err(code) => Err(format!("Benchmark probe returned HTTP {code}.")),
@@ -3020,4 +3022,26 @@ pub fn infer_tps_from_community_benchmarks(
         quant,
         gpu_offload_pct,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_probe_config_debug_redacts_api_key() {
+        let mut cfg = BenchmarkProbeConfig::new("http://127.0.0.1:18080/v1", "qwen3-8b");
+        cfg.api_key = Some("sk-super-secret-local-token-999".to_owned());
+        let formatted = format!("{cfg:?}");
+        assert!(
+            !formatted.contains("sk-super-secret-local-token-999"),
+            "Debug output must not contain secret api_key: {formatted}"
+        );
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(formatted.contains("qwen3-8b"));
+
+        cfg.api_key = None;
+        let formatted_none = format!("{cfg:?}");
+        assert!(formatted_none.contains("api_key: None"));
+    }
 }

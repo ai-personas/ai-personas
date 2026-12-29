@@ -29,6 +29,8 @@ const MAX_EPUB_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKBOOK_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WORKBOOK_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_WORKBOOK_ZIP_ENTRIES: usize = 65_536;
+const WORKBOOK_ZIP_RATIO_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const WORKBOOK_ZIP_MAX_RATIO: u64 = 200;
 const MAX_NON_XLSX_SHEET_ROWS: usize = 50_000;
 const MAX_NON_XLSX_SHEET_COLS: usize = 256;
 const MAX_NON_XLSX_CELLS: usize = 2_000_000;
@@ -217,8 +219,11 @@ enum FormulaFilter {
 struct OfficeSearchCache {
     page: usize,
     query_lower: String,
+    formula_query_raw: String,
     expressions: bool,
     formula_filter: FormulaFilter,
+    formula_cell_count: usize,
+    filtered_formula_indices: Vec<usize>,
     total_matches: usize,
     /// For document pages: `(block_idx, block_matches, cum_matches_before)`
     matching_blocks: Vec<(usize, usize, usize)>,
@@ -407,7 +412,7 @@ fn guard_zip_workbook(bytes: &[u8]) -> Result<(), String> {
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     if archive.len() > MAX_WORKBOOK_ZIP_ENTRIES {
-        return Err("Spreadsheet archive contains too many entries for preview.".into());
+        return Err("Office archive contains too many entries for preview.".into());
     }
     let mut total_uncompressed: u64 = 0;
     for i in 0..archive.len() {
@@ -415,15 +420,25 @@ fn guard_zip_workbook(bytes: &[u8]) -> Result<(), String> {
         let size = entry.size();
         if size > MAX_WORKBOOK_ZIP_ENTRY_BYTES {
             return Err(format!(
-                "Spreadsheet archive member `{}` exceeds the {} MiB safety limit.",
+                "Office archive member `{}` exceeds the {} MiB safety limit.",
                 entry.name(),
                 MAX_WORKBOOK_ZIP_ENTRY_BYTES / (1024 * 1024)
+            ));
+        }
+        let compressed_size = entry.compressed_size();
+        if compressed_size > 0
+            && size > WORKBOOK_ZIP_RATIO_THRESHOLD_BYTES
+            && size > compressed_size.saturating_mul(WORKBOOK_ZIP_MAX_RATIO)
+        {
+            return Err(format!(
+                "Office archive member `{}` exceeds the safe compression ratio limit.",
+                entry.name()
             ));
         }
         total_uncompressed = total_uncompressed.saturating_add(size);
         if total_uncompressed > MAX_WORKBOOK_ZIP_TOTAL_BYTES {
             return Err(format!(
-                "Spreadsheet archive uncompressed size exceeds the {} MiB safety limit.",
+                "Office archive uncompressed size exceeds the {} MiB safety limit.",
                 MAX_WORKBOOK_ZIP_TOTAL_BYTES / (1024 * 1024)
             ));
         }
@@ -596,6 +611,7 @@ impl Book {
     }
 
     pub fn document(bytes: &[u8], ext: &str) -> Result<Self, String> {
+        guard_zip_workbook(bytes)?;
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let ext_lower = ext.to_ascii_lowercase();
         if ext_lower == "epub" {
@@ -631,11 +647,7 @@ impl Book {
                         .find(|n| n.has_tag_name("Relationship") && n.attribute("Id") == rid)
                         .and_then(|n| n.attribute("Target"))
                         .ok_or("Slide relationship is missing.")?;
-                    let name = if let Some(path) = target.strip_prefix('/') {
-                        path.to_owned()
-                    } else {
-                        format!("ppt/{target}")
-                    };
+                    let name = resolve_zip_path("ppt/", target);
                     slides.push((format!("Slide {}", slides.len() + 1), name));
                 }
                 slides
@@ -1863,13 +1875,12 @@ impl Book {
                 {
                     view.page += 1;
                 }
-                if total > 1 {
-                    if compact_seg_button(ui, "Outline", outline_open, p)
+                if total > 1
+                    && compact_seg_button(ui, "Outline", outline_open, p)
                         .on_hover_text("Toggle slide outline switcher")
                         .clicked()
-                    {
-                        view.show_outline = Some(!outline_open);
-                    }
+                {
+                    view.show_outline = Some(!outline_open);
                 }
                 if !view.hosted_chrome {
                     ui.add(
@@ -1894,14 +1905,12 @@ impl Book {
                         }
                         if matching_slide_count > 0
                             && !view.search_cache.matching_slides.contains(&view.page)
-                        {
-                            if ui
+                            && ui
                                 .small_button("Jump")
                                 .on_hover_text("Jump to first matching slide")
                                 .clicked()
-                            {
-                                view.page = view.search_cache.matching_slides[0];
-                            }
+                        {
+                            view.page = view.search_cache.matching_slides[0];
                         }
                         if ui.small_button("×").on_hover_text("Clear search").clicked() {
                             view.doc_search.clear();
@@ -2201,13 +2210,30 @@ fn sync_active_table_filter(view: &mut View, table: &mut data_view::TableView) {
             || view
                 .synced_table_filter
                 .as_ref()
-                .map_or(true, |(pg, q)| *pg != view.page || q != &view.doc_search);
+                .is_none_or(|(pg, q)| *pg != view.page || q != &view.doc_search);
         if needs_sync {
             table.set_filter(view.doc_search.clone());
             view.synced_table_filter = Some((view.page, view.doc_search.clone()));
             view.pending_table_filter_sync = false;
         }
     }
+}
+
+fn contains_ci_fast(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 // ---------------------------------------------------------------------------
@@ -2349,51 +2375,67 @@ fn formula_explorer_ui(
         ui.add_space(4.0_f32);
     }
 
-    let q_lower = view.formula_query.trim().to_lowercase();
-    let exact_addr = formulas::position(view.formula_query.trim());
-    let mut filtered: Vec<usize> = cells
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
+    let q_trimmed = view.formula_query.trim();
+    let cache_hit = view.search_cache.valid
+        && view.search_cache.expressions
+        && view.search_cache.page == sheet_idx
+        && view.search_cache.formula_filter == view.formula_filter
+        && view.search_cache.formula_cell_count == cells.len()
+        && view.search_cache.formula_query_raw == q_trimmed;
+    if !cache_hit {
+        let q_lower = q_trimmed.to_lowercase();
+        let exact_addr = formulas::position(q_trimmed);
+        view.search_cache.filtered_formula_indices.clear();
+        for (i, c) in cells.iter().enumerate() {
             let kind_ok = match view.formula_filter {
                 FormulaFilter::All => true,
                 FormulaFilter::Errors => c.is_error,
                 FormulaFilter::Special => c.kind_label != "Normal",
             };
             if !kind_ok {
-                return false;
+                continue;
             }
-            if q_lower.is_empty() {
-                return true;
-            }
-            c.address.to_lowercase().contains(&q_lower)
-                || c.expression.to_lowercase().contains(&q_lower)
+            let matched = q_lower.is_empty()
+                || contains_ci_fast(&c.address, &q_lower)
+                || contains_ci_fast(&c.expression, &q_lower)
                 || c.cached
                     .as_deref()
-                    .is_some_and(|v| v.to_lowercase().contains(&q_lower))
-                || c.metadata.to_lowercase().contains(&q_lower)
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    // Prioritize an exact cell-address match at the top of the filtered list.
-    if let Some(pos) = exact_addr {
-        if let Some(match_pos) = filtered.iter().position(|&idx| cells[idx].pos == pos) {
-            if match_pos > 0 {
-                let exact_idx = filtered.remove(match_pos);
-                filtered.insert(0, exact_idx);
+                    .is_some_and(|v| contains_ci_fast(v, &q_lower))
+                || contains_ci_fast(&c.metadata, &q_lower);
+            if matched {
+                view.search_cache.filtered_formula_indices.push(i);
             }
         }
+        // Prioritize an exact cell-address match at the top of the filtered list.
+        if let Some(pos) = exact_addr {
+            if let Some(match_pos) = view
+                .search_cache
+                .filtered_formula_indices
+                .iter()
+                .position(|&idx| cells[idx].pos == pos)
+            {
+                if match_pos > 0 {
+                    let exact_idx = view.search_cache.filtered_formula_indices.remove(match_pos);
+                    view.search_cache
+                        .filtered_formula_indices
+                        .insert(0, exact_idx);
+                }
+            }
+        }
+        view.search_cache.page = sheet_idx;
+        view.search_cache.formula_query_raw.clear();
+        view.search_cache.formula_query_raw.push_str(q_trimmed);
+        view.search_cache.query_lower = q_lower;
+        view.search_cache.expressions = true;
+        view.search_cache.formula_filter = view.formula_filter;
+        view.search_cache.formula_cell_count = cells.len();
+        view.search_cache.total_matches = view.search_cache.filtered_formula_indices.len();
+        view.search_cache.valid = true;
     }
 
-    view.last_match_total = filtered.len();
-    view.search_cache.page = sheet_idx;
-    view.search_cache.query_lower = q_lower.clone();
-    view.search_cache.expressions = true;
-    view.search_cache.formula_filter = view.formula_filter;
-    view.search_cache.total_matches = filtered.len();
-    view.search_cache.valid = true;
-    if filtered.is_empty() {
+    let filtered_len = view.search_cache.filtered_formula_indices.len();
+    view.last_match_total = filtered_len;
+    if filtered_len == 0 {
         view.active_match = 0;
         view.scroll_to_active_match = false;
         render_status_plate(
@@ -2407,28 +2449,35 @@ fn formula_explorer_ui(
     }
 
     // Resolve persisted selection for this sheet (or step via Find next/prev).
-    let current_cell_idx = *view.sheet_formula_idx.entry(sheet_idx).or_insert(filtered[0]);
+    let first_filtered = view.search_cache.filtered_formula_indices[0];
+    let current_cell_idx = *view
+        .sheet_formula_idx
+        .entry(sheet_idx)
+        .or_insert(first_filtered);
     let mut selected_in_filtered = if view.scroll_to_active_match {
         view.scroll_to_active_match = false;
-        view.active_match %= filtered.len();
+        view.active_match %= filtered_len;
         view.active_match
     } else {
-        filtered
+        view.search_cache
+            .filtered_formula_indices
             .iter()
             .position(|&idx| idx == current_cell_idx)
             .unwrap_or(0)
     };
 
     // Keyboard Up / Down navigation when not editing text.
-    if !ui.ctx().wants_keyboard_input() && filtered.len() > 1 {
+    if !ui.ctx().wants_keyboard_input() && filtered_len > 1 {
         let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
         let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         if up && selected_in_filtered > 0 {
             selected_in_filtered = selected_in_filtered.saturating_sub(1);
-        } else if down && selected_in_filtered + 1 < filtered.len() {
+        } else if down && selected_in_filtered + 1 < filtered_len {
             selected_in_filtered += 1;
         }
     }
+    let filtered: &[usize] = &view.search_cache.filtered_formula_indices;
+    let q_lower: &str = &view.search_cache.query_lower;
     let mut active_idx = filtered[selected_in_filtered];
 
     let total_w = ui.available_width().max(220.0_f32);
@@ -3584,7 +3633,7 @@ fn render_office_table(
             ui.vertical(|ui| {
                 ui.set_width(plate_inner_w);
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                let mut draw_rows = |ui: &mut Ui| {
+                let draw_rows = |ui: &mut Ui| {
                     ui.vertical(|ui| {
                         ui.set_width(total_w);
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -3704,7 +3753,7 @@ fn render_office_table(
                     egui::ScrollArea::horizontal()
                         .id_salt(("office-doc-table", table_id, columns, row_count))
                         .auto_shrink([false, true])
-                        .show(ui, &mut draw_rows);
+                        .show(ui, draw_rows);
                 } else {
                     draw_rows(ui);
                 }
@@ -3718,7 +3767,7 @@ fn render_office_table(
 // ---------------------------------------------------------------------------
 
 fn card_shadow(dark: bool) -> egui::Shadow {
-    if dark {
+    if dark || design::is_software_gl() {
         egui::Shadow::NONE
     } else {
         egui::Shadow {
@@ -4238,7 +4287,7 @@ fn render_status_plate(
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width().min(DOC_PLATE_MAX_W).max(1.0_f32));
+            ui.set_width(ui.available_width().clamp(1.0_f32, DOC_PLATE_MAX_W));
             ui.horizontal_wrapped(|ui| {
                 tinted_pill(ui, badge, color, p);
                 ui.label(design::semibold(headline, 15.5_f32).color(p.text));
@@ -4278,6 +4327,63 @@ fn paint_heading_underline(ui: &mut Ui, p: theme::Palette) {
     );
 }
 
+fn find_highlight_ranges(text: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    if text.is_ascii() && needle_lower.is_ascii() {
+        let lower = text.to_ascii_lowercase();
+        let mut search = 0_usize;
+        while let Some(rel) = lower[search..].find(needle_lower) {
+            let start = search + rel;
+            let end = start + needle_lower.len();
+            ranges.push((start, end));
+            search = end;
+            if search >= lower.len() {
+                break;
+            }
+        }
+        return ranges;
+    }
+    // Unicode-safe offset mapping: map every byte in the lowercased string back
+    // to the exact UTF-8 char-boundary span `(orig_start, orig_end)` in `text`.
+    let mut lower = String::with_capacity(text.len());
+    let mut orig_start: Vec<usize> = Vec::with_capacity(text.len());
+    let mut orig_end: Vec<usize> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_end = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            let prev_len = lower.len();
+            lower.push(lc);
+            let added = lower.len() - prev_len;
+            for _ in 0..added {
+                orig_start.push(byte_idx);
+                orig_end.push(ch_end);
+            }
+        }
+    }
+    let mut search = 0_usize;
+    let mut last_orig_end = 0_usize;
+    while search < lower.len() {
+        let Some(rel) = lower[search..].find(needle_lower) else {
+            break;
+        };
+        let m_start = search + rel;
+        let m_end = m_start + needle_lower.len();
+        if m_end > m_start && m_end <= orig_end.len() {
+            let s = orig_start[m_start];
+            let e = orig_end[m_end - 1];
+            if s >= last_orig_end && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e) {
+                ranges.push((s, e));
+                last_orig_end = e;
+            }
+        }
+        search = m_end;
+    }
+    ranges
+}
+
 fn append_highlighted(
     job: &mut egui::text::LayoutJob,
     text: &str,
@@ -4286,7 +4392,8 @@ fn append_highlighted(
     p: theme::Palette,
     dark: bool,
 ) {
-    if needle_lower.is_empty() || text.is_empty() {
+    let ranges = find_highlight_ranges(text, needle_lower);
+    if ranges.is_empty() {
         job.append(text, 0.0_f32, base_fmt.clone());
         return;
     }
@@ -4296,31 +4403,13 @@ fn append_highlighted(
     hl_fmt.color = p.ink_on(p.text, hl_bg);
     hl_fmt.expand_bg = 1.5_f32;
 
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        if lower.contains(needle_lower) {
-            job.append(text, 0.0_f32, hl_fmt);
-        } else {
-            job.append(text, 0.0_f32, base_fmt.clone());
-        }
-        return;
-    }
     let mut cursor = 0_usize;
-    let mut lower_cursor = 0_usize;
-    while let Some(rel) = lower[lower_cursor..].find(needle_lower) {
-        let start = lower_cursor + rel;
-        let end = start + needle_lower.len();
-        if text.is_char_boundary(start) && text.is_char_boundary(end) {
-            if start > cursor {
-                job.append(&text[cursor..start], 0.0_f32, base_fmt.clone());
-            }
-            job.append(&text[start..end], 0.0_f32, hl_fmt.clone());
-            cursor = end;
+    for (start, end) in ranges {
+        if start > cursor {
+            job.append(&text[cursor..start], 0.0_f32, base_fmt.clone());
         }
-        lower_cursor = end;
-        if lower_cursor >= lower.len() {
-            break;
-        }
+        job.append(&text[start..end], 0.0_f32, hl_fmt.clone());
+        cursor = end;
     }
     if cursor < text.len() {
         job.append(&text[cursor..], 0.0_f32, base_fmt.clone());
@@ -4790,14 +4879,23 @@ fn pptx_blocks(root: roxmltree::Node<'_, '_>) -> Vec<DocBlock> {
 }
 
 fn resolve_zip_path(base_dir: &str, target: &str) -> String {
-    if let Some(abs) = target.strip_prefix('/') {
-        return abs.to_owned();
-    }
-    let mut parts: Vec<&str> = base_dir
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    for seg in target.split('/') {
+    let target_norm = target.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    let rel = if let Some(abs) = target_norm.strip_prefix('/') {
+        abs
+    } else {
+        for seg in base_dir.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        target_norm.as_str()
+    };
+    for seg in rel.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -6243,19 +6341,17 @@ impl EpubHtmlWalker {
             name
         };
         match key {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                    let lvl = match key {
-                        "h1" => 1,
-                        "h2" => 2,
-                        "h3" => 3,
-                        _ => 4,
-                    };
-                    self.heading_level = Some(lvl);
-                    self.heading_buf.clear();
-                    self.pending_space = false;
-                }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if self.pre_depth == 0 => {
+                self.flush_inline();
+                let lvl = match key {
+                    "h1" => 1,
+                    "h2" => 2,
+                    "h3" => 3,
+                    _ => 4,
+                };
+                self.heading_level = Some(lvl);
+                self.heading_buf.clear();
+                self.pending_space = false;
             }
             "pre" => {
                 if self.pre_depth == 0 {
@@ -6263,17 +6359,13 @@ impl EpubHtmlWalker {
                 }
                 self.pre_depth += 1;
             }
-            "ul" | "ol" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                    self.list_depth += 1;
-                }
+            "ul" | "ol" if self.pre_depth == 0 => {
+                self.flush_inline();
+                self.list_depth += 1;
             }
-            "li" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                    self.in_li_depth += 1;
-                }
+            "li" if self.pre_depth == 0 => {
+                self.flush_inline();
+                self.in_li_depth += 1;
             }
             "dt" => {
                 if self.pre_depth == 0 {
@@ -6282,10 +6374,10 @@ impl EpubHtmlWalker {
                 self.bold_depth += 1;
             }
             "p" | "div" | "section" | "article" | "aside" | "main" | "header" | "footer"
-            | "blockquote" | "figure" | "figcaption" | "dl" | "dd" | "address" | "hr" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                }
+            | "blockquote" | "figure" | "figcaption" | "dl" | "dd" | "address" | "hr"
+                if self.pre_depth == 0 =>
+            {
+                self.flush_inline();
             }
             "br" => {
                 if self.pre_depth > 0 {
@@ -6318,10 +6410,8 @@ impl EpubHtmlWalker {
             name
         };
         match key {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                if self.pre_depth == 0 {
-                    self.flush_heading();
-                }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if self.pre_depth == 0 => {
+                self.flush_heading();
             }
             "pre" => {
                 self.pre_depth = self.pre_depth.saturating_sub(1);
@@ -6329,17 +6419,13 @@ impl EpubHtmlWalker {
                     self.flush_pre();
                 }
             }
-            "ul" | "ol" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                    self.list_depth = self.list_depth.saturating_sub(1);
-                }
+            "ul" | "ol" if self.pre_depth == 0 => {
+                self.flush_inline();
+                self.list_depth = self.list_depth.saturating_sub(1);
             }
-            "li" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                    self.in_li_depth = self.in_li_depth.saturating_sub(1);
-                }
+            "li" if self.pre_depth == 0 => {
+                self.flush_inline();
+                self.in_li_depth = self.in_li_depth.saturating_sub(1);
             }
             "dt" => {
                 self.bold_depth = self.bold_depth.saturating_sub(1);
@@ -6348,10 +6434,10 @@ impl EpubHtmlWalker {
                 }
             }
             "p" | "div" | "section" | "article" | "aside" | "main" | "header" | "footer"
-            | "blockquote" | "figure" | "figcaption" | "dl" | "dd" | "address" => {
-                if self.pre_depth == 0 {
-                    self.flush_inline();
-                }
+            | "blockquote" | "figure" | "figcaption" | "dl" | "dd" | "address"
+                if self.pre_depth == 0 =>
+            {
+                self.flush_inline();
             }
             "b" | "strong" => self.bold_depth = self.bold_depth.saturating_sub(1),
             "i" | "em" | "cite" | "dfn" | "var" => {
@@ -6426,5 +6512,59 @@ fn parse_epub_chapter_html(html: &str, is_nav_doc: bool, max_text_bytes: usize) 
         blocks: walker.blocks,
         text_bytes: walker.text_bytes,
         truncated: walker.truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_zip_path_normalizes_relative_traversal_backslashes_and_absolute() {
+        assert_eq!(
+            resolve_zip_path("ppt/", "slides/slide1.xml"),
+            "ppt/slides/slide1.xml"
+        );
+        assert_eq!(
+            resolve_zip_path("ppt/", "slides\\slide2.xml"),
+            "ppt/slides/slide2.xml"
+        );
+        assert_eq!(
+            resolve_zip_path("ppt/slides", "../notesSlides/notesSlide1.xml"),
+            "ppt/notesSlides/notesSlide1.xml"
+        );
+        assert_eq!(
+            resolve_zip_path("ppt/slides", "..\\notesSlides\\notesSlide2.xml"),
+            "ppt/notesSlides/notesSlide2.xml"
+        );
+        assert_eq!(
+            resolve_zip_path("ppt/", "/ppt/slides/../slides/slide3.xml"),
+            "ppt/slides/slide3.xml"
+        );
+        // Never emits leading `..` or `/` even on aggressive traversal attempts.
+        assert_eq!(resolve_zip_path("ppt/", "../../../etc/passwd"), "etc/passwd");
+        assert_eq!(resolve_zip_path("ppt/", "/../../../etc/passwd"), "etc/passwd");
+    }
+
+    #[test]
+    fn find_highlight_ranges_handles_multibyte_and_length_changing_unicode() {
+        // Turkish capital dotted I (`İ` = 2 bytes) lowercases to `i\u{0307}` (3 bytes).
+        let text = "İstanbul notes: alpha and ALPHA!";
+        let ranges = find_highlight_ranges(text, "alpha");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "alpha");
+        assert_eq!(&text[ranges[1].0..ranges[1].1], "ALPHA");
+
+        // Matching the expanding Unicode character itself stays on valid char boundaries.
+        let dotted = "AİB";
+        let r = find_highlight_ranges(dotted, "i\u{0307}");
+        assert_eq!(r.len(), 1);
+        assert_eq!(&dotted[r[0].0..r[0].1], "İ");
+
+        // CJK + emoji surrounding ASCII match never panics or misaligns.
+        let mixed = "🚀設計図 Target 完了";
+        let rm = find_highlight_ranges(mixed, "target");
+        assert_eq!(rm.len(), 1);
+        assert_eq!(&mixed[rm[0].0..rm[0].1], "Target");
     }
 }

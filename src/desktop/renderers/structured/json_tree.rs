@@ -98,6 +98,7 @@ impl FileRenderer for JsonTreeRenderer {
             ));
         }
         let mut view = JsonTreeView {
+            root: value,
             nodes,
             visible: Vec::new(),
             matched: Vec::new(),
@@ -293,7 +294,7 @@ struct JsonNode {
     pointer: String,
     kind: JsonKind,
     preview: String,
-    copy_value: String,
+    copy_value: Option<String>,
     child_count: usize,
     subtree_end: usize,
     expanded: bool,
@@ -353,39 +354,31 @@ fn flatten_json_tree(root: &serde_json::Value) -> (Vec<JsonNode>, u16, bool) {
                     serde_json::Value::Object(map) => (
                         JsonKind::Object,
                         format!("{{ {} }}", counted(map.len(), "key", "keys")),
-                        if map.len() <= 32 {
-                            serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
-                        } else {
-                            val.to_string()
-                        },
+                        None,
                         map.len(),
                     ),
                     serde_json::Value::Array(items) => (
                         JsonKind::Array,
                         format!("[ {} ]", counted(items.len(), "item", "items")),
-                        if items.len() <= 32 {
-                            serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
-                        } else {
-                            val.to_string()
-                        },
+                        None,
                         items.len(),
                     ),
                     serde_json::Value::String(s) => (
                         JsonKind::String,
                         format!("\"{}\"", single_line_excerpt(s, 140)),
-                        s.clone(),
+                        Some(s.clone()),
                         0,
                     ),
                     serde_json::Value::Number(n) => {
                         let s = n.to_string();
-                        (JsonKind::Number, s.clone(), s, 0)
+                        (JsonKind::Number, s.clone(), Some(s), 0)
                     }
                     serde_json::Value::Bool(b) => {
                         let s = if *b { "true" } else { "false" }.to_owned();
-                        (JsonKind::Bool, s.clone(), s, 0)
+                        (JsonKind::Bool, s.clone(), Some(s), 0)
                     }
                     serde_json::Value::Null => {
-                        (JsonKind::Null, "null".to_owned(), "null".to_owned(), 0)
+                        (JsonKind::Null, "null".to_owned(), Some("null".to_owned()), 0)
                     }
                 };
                 let haystack = if kind.is_container() {
@@ -446,6 +439,7 @@ fn flatten_json_tree(root: &serde_json::Value) -> (Vec<JsonNode>, u16, bool) {
 }
 
 struct JsonTreeView {
+    root: serde_json::Value,
     nodes: Vec<JsonNode>,
     visible: Vec<usize>,
     matched: Vec<bool>,
@@ -463,7 +457,32 @@ struct JsonTreeView {
     row_galley_cache: JsonRowGalleyCache,
 }
 
+fn serialize_json_node_value(root: &serde_json::Value, node: &JsonNode) -> String {
+    if let Some(ref scalar) = node.copy_value {
+        return scalar.clone();
+    }
+    let Some(val) = root.pointer(&node.pointer) else {
+        return node.preview.clone();
+    };
+    let is_small = match val {
+        serde_json::Value::Object(m) => m.len() <= 32,
+        serde_json::Value::Array(a) => a.len() <= 32,
+        _ => true,
+    };
+    if is_small {
+        serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+    } else {
+        val.to_string()
+    }
+}
+
 impl JsonTreeView {
+    fn copy_value_for(&self, idx: usize) -> String {
+        self.nodes
+            .get(idx)
+            .map(|node| serialize_json_node_value(&self.root, node))
+            .unwrap_or_default()
+    }
     fn set_depth(&mut self, max_open_depth: u16) {
         for node in &mut self.nodes {
             if node.child_count > 0 {
@@ -598,9 +617,9 @@ impl RenderedView for JsonTreeView {
             }
             ViewCommand::Copy => {
                 if let Some(idx) = self.selected.filter(|&i| i < self.nodes.len()) {
-                    ctx.copy_text(self.nodes[idx].copy_value.clone());
-                } else if let Some(root) = self.nodes.first() {
-                    ctx.copy_text(root.copy_value.clone());
+                    ctx.copy_text(self.copy_value_for(idx));
+                } else if !self.nodes.is_empty() {
+                    ctx.copy_text(self.copy_value_for(0));
                 }
             }
             ViewCommand::ResetZoom | ViewCommand::ToggleWrap => {}
@@ -687,6 +706,7 @@ impl RenderedView for JsonTreeView {
             .get(self.selected.unwrap_or(0))
             .map(|n| if n.pointer.is_empty() { "/" } else { n.pointer.as_str() });
         let mut copy_req: Option<(String, String)> = None;
+        let mut copy_val_idx: Option<usize> = None;
         let mut action_cmd: Option<u8> = None;
 
         hairline_bar_28(
@@ -1122,10 +1142,7 @@ impl RenderedView for JsonTreeView {
                                         );
                                     }
                                     if val_resp.clicked() {
-                                        copy_req = Some((
-                                            node.copy_value.clone(),
-                                            format!("Copied value for {}", node.key),
-                                        ));
+                                        copy_val_idx = Some(node_idx);
                                     } else if ptr_resp.clicked() {
                                         copy_req = Some((
                                             ptr_display.to_owned(),
@@ -1144,9 +1161,13 @@ impl RenderedView for JsonTreeView {
                                                 node.preview
                                             )
                                         } else {
+                                            let val_preview = node
+                                                .copy_value
+                                                .as_deref()
+                                                .unwrap_or(&node.preview);
                                             format!(
                                                 "{ptr_display}\n{}\nClick to select · Double-click to copy value",
-                                                single_line_excerpt(&node.copy_value, 400)
+                                                single_line_excerpt(val_preview, 400)
                                             )
                                         }
                                     },
@@ -1155,20 +1176,14 @@ impl RenderedView for JsonTreeView {
                                     if node.child_count > 0 && !filtering {
                                         toggle_idx = Some(node_idx);
                                     } else {
-                                        copy_req = Some((
-                                            node.copy_value.clone(),
-                                            format!("Copied value for {}", node.key),
-                                        ));
+                                        copy_val_idx = Some(node_idx);
                                     }
                                 } else if resp.clicked() {
                                     selected = Some(node_idx);
                                 }
                                 resp.context_menu(|ui| {
                                     if ui.button("Copy value").clicked() {
-                                        copy_req = Some((
-                                            node.copy_value.clone(),
-                                            format!("Copied value for {}", node.key),
-                                        ));
+                                        copy_val_idx = Some(node_idx);
                                         ui.close();
                                     }
                                     if ui.button("Copy JSON Pointer").clicked() {
@@ -1216,8 +1231,41 @@ impl RenderedView for JsonTreeView {
                 self.dirty = true;
             }
         }
-        if let Some((text, toast)) = copy_req {
+        if let Some(idx) = copy_val_idx {
+            if let Some(node) = self.nodes.get(idx) {
+                let text = serialize_json_node_value(&self.root, node);
+                let toast = format!("Copied value for {}", node.key);
+                copy_with_toast(ui.ctx(), actions, text, toast);
+            }
+        } else if let Some((text, toast)) = copy_req {
             copy_with_toast(ui.ctx(), actions, text, toast);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_json_tree_does_not_eagerly_serialize_containers() {
+        let mut val = serde_json::json!({"leaf": "hello"});
+        for _ in 0..80 {
+            val = serde_json::json!({"nested": val});
+        }
+        let (nodes, max_depth, capped) = flatten_json_tree(&val);
+        assert!(!capped);
+        assert!(max_depth >= 80);
+        for node in &nodes {
+            if node.kind.is_container() {
+                assert!(
+                    node.copy_value.is_none(),
+                    "container nodes must serialize lazily on Copy"
+                );
+            }
+        }
+        let copied = serialize_json_node_value(&val, &nodes[0]);
+        assert!(copied.contains("\"leaf\""));
+        assert!(copied.contains("\"hello\""));
     }
 }

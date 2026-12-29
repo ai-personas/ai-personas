@@ -94,8 +94,8 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
     let mut back_edge = vec![false; model.edges.len()];
     let mut color = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
     let mut roots: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
-    for i in 0..n {
-        if in_deg[i] > 0 {
+    for (i, &deg) in in_deg.iter().enumerate() {
+        if deg > 0 {
             roots.push(i);
         }
     }
@@ -134,7 +134,7 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
     if dag_edges.is_empty() && n > 4 {
         // Balanced grid fallback for edgeless node sets.
         let cols = (n as f32).sqrt().ceil().max(1.0_f32) as usize;
-        let rows = (n + cols - 1) / cols;
+        let rows = n.div_ceil(cols);
         ranks = vec![Vec::new(); rows];
         for i in 0..n {
             ranks[i / cols].push(i);
@@ -183,8 +183,8 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
                 }
             }
             // Forward pass
-            for r in 1..ranks.len() {
-                let mut scored: Vec<(usize, f32, usize)> = ranks[r]
+            for (r, rank_nodes) in ranks.iter_mut().enumerate().skip(1) {
+                let mut scored: Vec<(usize, f32, usize)> = rank_nodes
                     .iter()
                     .enumerate()
                     .map(|(cur_p, &u)| {
@@ -205,8 +205,8 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
                     })
                     .collect();
                 scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-                ranks[r] = scored.into_iter().map(|(u, _, _)| u).collect();
-                for (p, &u) in ranks[r].iter().enumerate() {
+                *rank_nodes = scored.into_iter().map(|(u, _, _)| u).collect();
+                for (p, &u) in rank_nodes.iter().enumerate() {
                     pos_in_rank[u] = p;
                 }
             }
@@ -441,8 +441,7 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
         for _pass in 0..2 {
             for i in 0..cluster_order.len() {
                 let ca = cluster_order[i].0;
-                for j in (i + 1)..cluster_order.len() {
-                    let cb = cluster_order[j].0;
+                for &(cb, _) in &cluster_order[(i + 1)..] {
                     let (Some(ra), Some(rb)) =
                         (cluster_rect_of(ca, &rects), cluster_rect_of(cb, &rects))
                     else {
@@ -603,7 +602,7 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
                     r_to.center().y <= r_from.center().y + 2.0_f32
                 };
                 if forward && rank_diff > 1 {
-                    let side = if bypass_count % 2 == 0 {
+                    let side = if bypass_count.is_multiple_of(2) {
                         1.0_f32
                     } else {
                         -1.0_f32
@@ -717,7 +716,7 @@ pub(super) fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphL
                     r_to.center().x <= r_from.center().x + 2.0_f32
                 };
                 if forward && rank_diff > 1 {
-                    let side = if bypass_count % 2 == 0 {
+                    let side = if bypass_count.is_multiple_of(2) {
                         1.0_f32
                     } else {
                         -1.0_f32
@@ -935,7 +934,7 @@ pub(super) fn compute_sequence_layout(seq: &SequenceModel) -> SeqLayout {
         Rect::from_center_size(egui::pos2(center_x, ny), egui::vec2(span_w, nh))
     };
 
-    for mi in 0..seq.messages.len() {
+    for (mi, (row_slot, msg)) in row_y.iter_mut().zip(seq.messages.iter()).enumerate() {
         // Place any notes attached immediately before message `mi`
         for (ni, note) in seq.notes.iter().enumerate() {
             if note.row == mi {
@@ -952,8 +951,7 @@ pub(super) fn compute_sequence_layout(seq: &SequenceModel) -> SeqLayout {
         if bands_starting > 0 {
             cursor_y += 22.0_f32 * bands_starting as f32;
         }
-        row_y[mi] = cursor_y;
-        let msg = &seq.messages[mi];
+        *row_slot = cursor_y;
         let is_self = msg.from == msg.to;
         let bands_ending = seq
             .bands

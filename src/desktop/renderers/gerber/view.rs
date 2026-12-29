@@ -251,7 +251,10 @@ impl CamViewport {
         let visible_world = BBox {
             min: [p0[0].min(p1[0]), p0[1].min(p1[1])],
             max: [p0[0].max(p1[0]), p0[1].max(p1[1])],
-            valid: true,
+            valid: p0[0].is_finite()
+                && p0[1].is_finite()
+                && p1[0].is_finite()
+                && p1[1].is_finite(),
         };
 
         Self {
@@ -263,7 +266,7 @@ impl CamViewport {
     }
 
     #[inline]
-    fn to_screen(&self, pt: [f64; 2]) -> Pos2 {
+    fn to_screen(self, pt: [f64; 2]) -> Pos2 {
         let dx = pt[0] - self.world_center[0];
         let dy = pt[1] - self.world_center[1];
         Pos2::new(
@@ -273,7 +276,7 @@ impl CamViewport {
     }
 
     #[inline]
-    fn to_world(&self, pos: Pos2) -> [f64; 2] {
+    fn to_world(self, pos: Pos2) -> [f64; 2] {
         let sx = (pos.x - self.screen_center.x) as f64 / self.scale;
         let sy = (pos.y - self.screen_center.y) as f64 / self.scale;
         [self.world_center[0] + sx, self.world_center[1] - sy]
@@ -1151,6 +1154,42 @@ fn paint_drill_slot(
     }
 }
 
+fn metric_grid_index_range(vis: BBox, step: f64) -> Option<((i64, i64), (i64, i64))> {
+    if !vis.valid
+        || !step.is_finite()
+        || step <= 0.0
+        || !vis.min[0].is_finite()
+        || !vis.min[1].is_finite()
+        || !vis.max[0].is_finite()
+        || !vis.max[1].is_finite()
+    {
+        return None;
+    }
+    let fx0 = (vis.min[0] / step).floor();
+    let fx1 = (vis.max[0] / step).ceil();
+    let fy0 = (vis.min[1] / step).floor();
+    let fy1 = (vis.max[1] / step).ceil();
+    if !fx0.is_finite()
+        || !fx1.is_finite()
+        || !fy0.is_finite()
+        || !fy1.is_finite()
+        || fx0 < (i64::MIN as f64)
+        || fx1 > (i64::MAX as f64)
+        || fy0 < (i64::MIN as f64)
+        || fy1 > (i64::MAX as f64)
+    {
+        return None;
+    }
+    let x0 = fx0 as i64;
+    let x1 = fx1 as i64;
+    let y0 = fy0 as i64;
+    let y1 = fy1 as i64;
+    if x1 < x0 || y1 < y0 || x0.abs_diff(x1) > 260 || y0.abs_diff(y1) > 260 {
+        return None;
+    }
+    Some(((x0, x1), (y0, y1)))
+}
+
 fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport, gt: GerberTheme) {
     const STEPS: [f64; 11] = [0.1, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0];
     let step = STEPS
@@ -1158,20 +1197,9 @@ fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport, gt: 
         .copied()
         .find(|&s| s * xf.scale >= 16.0)
         .unwrap_or(100.0);
-    if !step.is_finite() || step <= 0.0 {
+    let Some(((x0, x1), (y0, y1))) = metric_grid_index_range(xf.visible_world, step) else {
         return;
-    }
-    let vis = xf.visible_world;
-    if !vis.valid {
-        return;
-    }
-    let x0 = (vis.min[0] / step).floor() as i64;
-    let x1 = (vis.max[0] / step).ceil() as i64;
-    let y0 = (vis.min[1] / step).floor() as i64;
-    let y1 = (vis.max[1] / step).ceil() as i64;
-    if (x1 - x0).abs() > 260 || (y1 - y0).abs() > 260 {
-        return;
-    }
+    };
     for ix in x0..=x1 {
         let wx = (ix as f64) * step;
         let sx = xf.to_screen([wx, 0.0]).x;
@@ -1361,5 +1389,29 @@ fn plural_count(n: usize, singular: &str, plural: &str) -> String {
         format!("1 {singular}")
     } else {
         format!("{n} {plural}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gerber_metric_grid_index_range_rejects_extreme_bounds() {
+        let extreme = BBox {
+            min: [-1e20, -1e20],
+            max: [1e20, 1e20],
+            valid: true,
+        };
+        assert_eq!(metric_grid_index_range(extreme, 1.0), None);
+        let normal = BBox {
+            min: [0.0, 0.0],
+            max: [50.0, 25.0],
+            valid: true,
+        };
+        assert_eq!(
+            metric_grid_index_range(normal, 5.0),
+            Some(((0, 10), (0, 5)))
+        );
     }
 }

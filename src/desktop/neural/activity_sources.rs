@@ -11,8 +11,8 @@ pub(super) struct Window {
     persona: Option<String>,
     source: Option<String>,
     offset: usize,
-    changed: (i64, usize),
-    workspace_changed: (i64, usize),
+    changed: (i64, usize, i64),
+    workspace_changed: (i64, u64),
     reader: Option<mpsc::Receiver<Result<Value, String>>>,
     report: Option<Result<Value, String>>,
 }
@@ -23,14 +23,14 @@ impl App {
             work: work.to_owned(),
             persona: persona.map(str::to_owned),
             changed: self.source_stamp(work),
-            workspace_changed: (self.cursor, self.character_decisions.len()),
+            workspace_changed: (self.cursor, self.decisions_generation),
             ..Default::default()
         };
         window.read(ctx, &self.root);
         self.activity_sources = window;
     }
 
-    fn source_stamp(&self, work: &str) -> (i64, usize) {
+    fn source_stamp(&self, work: &str) -> (i64, usize, i64) {
         let last = self
             .events
             .iter()
@@ -38,12 +38,14 @@ impl App {
             .find(|e| e["work"] == work)
             .and_then(|e| e["event"].as_i64())
             .unwrap_or(0);
-        let choices = self
+        let (choices, latest_order) = self
             .character_decisions
             .iter()
             .filter(|d| d["work"] == work)
-            .count();
-        (last, choices)
+            .fold((0usize, 0i64), |(count, max_order), d| {
+                (count + 1, max_order.max(d["order"].as_i64().unwrap_or(0)))
+            });
+        (last, choices, latest_order)
     }
 
     pub(super) fn sources_window(&mut self, ctx: &egui::Context) {
@@ -327,7 +329,7 @@ impl Window {
             self.work.clear();
             return;
         }
-        let checkpoint = (app.cursor, app.character_decisions.len());
+        let checkpoint = (app.cursor, app.decisions_generation);
         let stamp = if checkpoint != self.workspace_changed {
             app.source_stamp(&self.work)
         } else {

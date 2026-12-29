@@ -539,11 +539,10 @@ pub(super) fn room_composer_ex(
                             )
                             .on_hover_text(tip)
                             .clicked()
+                                && state.msg_target != *m
                             {
-                                if state.msg_target != *m {
-                                    state.msg_target = m.clone();
-                                    retargeted = true;
-                                }
+                                state.msg_target = m.clone();
+                                retargeted = true;
                             }
                         }
                     },
@@ -585,11 +584,10 @@ pub(super) fn room_composer_ex(
                 )
                 .on_hover_text(all_tip)
                 .clicked()
+                    && state.msg_target != "*"
                 {
-                    if state.msg_target != "*" {
-                        state.msg_target = "*".to_owned();
-                        retargeted = true;
-                    }
+                    state.msg_target = "*".to_owned();
+                    retargeted = true;
                 }
 
                 let selected_text = if state.msg_target == "*" {
@@ -656,16 +654,16 @@ pub(super) fn room_composer_ex(
                         }
                     });
 
-                if show_inline_invite && has_invitable {
-                    if composer_invite_pill(ui, !view.busy, p, dark)
+                if show_inline_invite
+                    && has_invitable
+                    && composer_invite_pill(ui, !view.busy, p, dark)
                         .on_hover_text("Invite another colleague from the studio into this room")
                         .clicked()
-                    {
-                        actions.push(Action::InviteToWork {
-                            work: Some(work_node.id.clone()),
-                            persona: None,
-                        });
-                    }
+                {
+                    actions.push(Action::InviteToWork {
+                        work: Some(work_node.id.clone()),
+                        persona: None,
+                    });
                 }
             });
         } else {
@@ -691,11 +689,10 @@ pub(super) fn room_composer_ex(
                     )
                     .on_hover_text(all_tip)
                     .clicked()
+                        && state.msg_target != "*"
                     {
-                        if state.msg_target != "*" {
-                            state.msg_target = "*".to_owned();
-                            retargeted = true;
-                        }
+                        state.msg_target = "*".to_owned();
+                        retargeted = true;
                     }
                 }
                 for m in &work_node.members {
@@ -719,23 +716,22 @@ pub(super) fn room_composer_ex(
                     )
                     .on_hover_text(chip_tip)
                     .clicked()
+                        && state.msg_target != *m
                     {
-                        if state.msg_target != *m {
-                            state.msg_target = m.clone();
-                            retargeted = true;
-                        }
+                        state.msg_target = m.clone();
+                        retargeted = true;
                     }
                 }
-                if show_inline_invite && has_invitable {
-                    if composer_invite_pill(ui, !view.busy, p, dark)
+                if show_inline_invite
+                    && has_invitable
+                    && composer_invite_pill(ui, !view.busy, p, dark)
                         .on_hover_text("Invite another colleague from the studio into this room")
                         .clicked()
-                    {
-                        actions.push(Action::InviteToWork {
-                            work: Some(work_node.id.clone()),
-                            persona: None,
-                        });
-                    }
+                {
+                    actions.push(Action::InviteToWork {
+                        work: Some(work_node.id.clone()),
+                        persona: None,
+                    });
                 }
             });
         }
@@ -1354,9 +1350,10 @@ pub(super) fn paint_team_agreements_section(
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
     let multi_work = works.len() > 1;
+    type WorkAgreementItem<'a> = (&'a WorkNode, &'a AgreementSummary);
     let (active_items, withdrawn_items): (
-        Vec<(&WorkNode, &AgreementSummary)>,
-        Vec<(&WorkNode, &AgreementSummary)>,
+        Vec<WorkAgreementItem<'_>>,
+        Vec<WorkAgreementItem<'_>>,
     ) = items.into_iter().partition(|(_, ag)| !ag.is_withdrawn());
 
     let active_total = active_items.len();

@@ -558,15 +558,12 @@ impl CodeView {
                 }
                 self.syntax_cache.insert(line_idx, spans);
             }
-            while self.syntax_cache.len() > MAX_SYNTAX_CACHE_LINES {
-                if let Some(evict) = self.syntax_cache_order.pop_front() {
-                    if !(needed_lines.start..needed_lines.end).contains(&evict) {
-                        self.syntax_cache.remove(&evict);
-                    }
-                } else {
-                    break;
-                }
-            }
+            evict_syntax_cache(
+                &mut self.syntax_cache,
+                &mut self.syntax_cache_order,
+                &needed_lines,
+                MAX_SYNTAX_CACHE_LINES,
+            );
         }
     }
 
@@ -1840,6 +1837,27 @@ fn append_segment_with_matches(
     }
 }
 
+fn evict_syntax_cache<V>(
+    cache: &mut std::collections::HashMap<usize, V>,
+    order: &mut std::collections::VecDeque<usize>,
+    needed_lines: &Range<usize>,
+    cap: usize,
+) {
+    let mut scanned = 0_usize;
+    let max_scan = order.len();
+    while cache.len() > cap && scanned < max_scan {
+        scanned += 1;
+        let Some(evict) = order.pop_front() else {
+            break;
+        };
+        if needed_lines.contains(&evict) {
+            order.push_back(evict);
+        } else {
+            cache.remove(&evict);
+        }
+    }
+}
+
 fn mini_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
     let fg = p.ink_on(color, p.plinth);
     egui::Frame::new()
@@ -1854,4 +1872,40 @@ fn mini_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
                     .selectable(false),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+
+    #[test]
+    fn evict_syntax_cache_requeues_needed_lines_and_respects_cap() {
+        let mut cache: HashMap<usize, u8> = HashMap::new();
+        let mut order: VecDeque<usize> = VecDeque::new();
+        let cap = 4;
+
+        // Scroll across 10 windows of 4 lines each; needed lines are pinned during
+        // their window but must remain in `order` so they evict after scrolling past.
+        for window_start in (0..40).step_by(2) {
+            let needed = window_start..(window_start + 4);
+            for line in needed.clone() {
+                if !cache.contains_key(&line) {
+                    order.push_back(line);
+                }
+                cache.insert(line, 1);
+            }
+            evict_syntax_cache(&mut cache, &mut order, &needed, cap);
+            assert!(
+                cache.len() <= cap,
+                "cache leaked past cap: len={} cap={cap}",
+                cache.len()
+            );
+            for line in needed {
+                assert!(cache.contains_key(&line));
+            }
+        }
+        assert_eq!(cache.len(), cap);
+        assert_eq!(order.len(), cap);
+    }
 }

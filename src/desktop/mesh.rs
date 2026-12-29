@@ -110,11 +110,13 @@ fn parse_3mf_transform(value: &str) -> Result<Mat4, String> {
     ))
 }
 
+type ThreeMfTriangle<'a> = ([usize; 3], Option<(&'a str, usize)>);
+
 struct ThreeMfObject<'a> {
     default_pid: Option<&'a str>,
     default_pindex: Option<usize>,
     vertices: Vec<Vec3>,
-    triangles: Vec<([usize; 3], Option<(&'a str, usize)>)>,
+    triangles: Vec<ThreeMfTriangle<'a>>,
     components: Vec<(&'a str, Mat4)>,
 }
 
@@ -663,7 +665,7 @@ fn format_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

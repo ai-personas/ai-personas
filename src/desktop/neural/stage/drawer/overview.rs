@@ -2542,7 +2542,7 @@ mod tests {
         let p9 = PersonaNow::test_fixture("p9", NowState::Stopped);
         let p10 = PersonaNow::test_fixture("p10", NowState::Idle);
 
-        model.personas = vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10];
+        model.personas = vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10].into();
 
         let flow = FlowLedger::default();
         let flow_details = FlowDetailCache::default();

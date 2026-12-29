@@ -47,9 +47,18 @@ struct PeerPillCacheKey {
     galley_epoch: u64,
 }
 
+struct PeerClashCache {
+    root: PathBuf,
+    records_generation: u64,
+    flow_generation: u64,
+    /// Normalized `(min_id -> (max_id -> has_clash))` so cache hits allocate zero Strings.
+    pairs: HashMap<String, HashMap<String, bool>>,
+}
+
 thread_local! {
     static PEER_PILL_CACHE: RefCell<HashMap<PeerPillCacheKey, DualDotPill>> =
         RefCell::new(HashMap::new());
+    static PEER_CLASH_CACHE: RefCell<Option<PeerClashCache>> = const { RefCell::new(None) };
 }
 
 struct LivePeerIntent<'a> {
@@ -520,7 +529,7 @@ enum ActivePeerRelay<'a> {
 }
 
 impl<'a> ActivePeerRelay<'a> {
-    fn from_id(&self) -> &'a str {
+    fn sender_id(&self) -> &'a str {
         match *self {
             Self::LiveIntent { from, .. } => from,
             Self::Hottest { handoff, .. } => handoff.from.as_str(),
@@ -630,21 +639,25 @@ fn shape_dual_dot_pill(
         ),
     ];
 
-    let mut shaped: Option<DualDotPill> = None;
-    for (idx, (l_txt, r_txt, font_sz, pad_x, dot_gap, mid_gap)) in candidates.iter().enumerate() {
-        let lg = WidgetText::from(design::mono_bold(l_txt, *font_sz)).into_galley(
+    let live_ring_extra = if is_live { 2.0_f32 } else { 0.0_f32 };
+    let shape_one = |l_txt: &str,
+                     r_txt: &str,
+                     font_sz: f32,
+                     pad_x: f32,
+                     dot_gap: f32,
+                     mid_gap: f32| {
+        let lg = WidgetText::from(design::mono_bold(l_txt, font_sz)).into_galley(
             ui,
             Some(TextWrapMode::Extend),
             f32::INFINITY,
             TextStyle::Small,
         );
-        let rg = WidgetText::from(design::mono_bold(r_txt, *font_sz)).into_galley(
+        let rg = WidgetText::from(design::mono_bold(r_txt, font_sz)).into_galley(
             ui,
             Some(TextWrapMode::Extend),
             f32::INFINITY,
             TextStyle::Small,
         );
-        let live_ring_extra = if is_live { 2.0_f32 } else { 0.0_f32 };
         let total_w = pad_x * 2.0_f32
             + PEER_DOT_DIAM
             + dot_gap
@@ -655,20 +668,34 @@ fn shape_dual_dot_pill(
             + dot_gap
             + rg.size().x;
         let pill_h = (lg.size().y.max(rg.size().y) + 4.0_f32).clamp(15.5_f32, 18.0_f32);
-        if total_w <= max_w || idx == candidates.len() - 1 {
-            shaped = Some(DualDotPill {
-                left_galley: lg,
-                right_galley: rg,
-                pill_w: total_w.min(max_w).ceil(),
-                pill_h,
-                pad_x: *pad_x,
-                dot_gap: *dot_gap,
-                mid_gap: *mid_gap,
-            });
+        let pill = DualDotPill {
+            left_galley: lg,
+            right_galley: rg,
+            pill_w: total_w.min(max_w).ceil(),
+            pill_h,
+            pad_x,
+            dot_gap,
+            mid_gap,
+        };
+        (total_w, pill)
+    };
+
+    let mut shaped: Option<DualDotPill> = None;
+    for (l_txt, r_txt, font_sz, pad_x, dot_gap, mid_gap) in &candidates {
+        let (total_w, pill) = shape_one(l_txt, r_txt, *font_sz, *pad_x, *dot_gap, *mid_gap);
+        let fits = total_w <= max_w;
+        shaped = Some(pill);
+        if fits {
             break;
         }
     }
-    let result = shaped.expect("non-empty candidate list");
+    let result = match shaped {
+        Some(pill) => pill,
+        None => {
+            let (l_txt, r_txt, font_sz, pad_x, dot_gap, mid_gap) = &candidates[2];
+            shape_one(l_txt, r_txt, *font_sz, *pad_x, *dot_gap, *mid_gap).1
+        }
+    };
     PEER_PILL_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cache.len() >= PEER_PILL_CACHE_LIMIT {
@@ -981,7 +1008,124 @@ fn paint_bezier_comet(
     }
 }
 
-/// Real-data-only constructive clash detector between two peers.
+/// Zero-allocation boolean constructive-clash check between two peers.
+fn has_peer_clash(view: &View, id_a: &str, id_b: &str) -> bool {
+    for work in view.model.works.iter().filter(|w| w.is_open()) {
+        for ag in work
+            .agreements
+            .iter()
+            .filter(|a| a.is_active() && a.dissented > 0)
+        {
+            let pos_a = ag
+                .member_positions
+                .iter()
+                .find(|(p, _)| p == id_a)
+                .map(|(_, s)| s.as_str());
+            let pos_b = ag
+                .member_positions
+                .iter()
+                .find(|(p, _)| p == id_b)
+                .map(|(_, s)| s.as_str());
+            if matches!(
+                (pos_a, pos_b),
+                (Some("dissent"), Some("endorse")) | (Some("endorse"), Some("dissent"))
+            ) {
+                return true;
+            }
+        }
+    }
+    let (ab, ba) = view.flow.pair_summary(id_a, id_b);
+    if ab.is_some_and(|e| e.problem_count > 0) || ba.is_some_and(|e| e.problem_count > 0) {
+        return true;
+    }
+    for d in view.model.deliveries.iter() {
+        let concern = (d.owner == id_a
+            && d.peer_review_items
+                .iter()
+                .any(|(r, v, _, _)| r == id_b && v.eq_ignore_ascii_case("concern")))
+            || (d.owner == id_b
+                && d.peer_review_items
+                    .iter()
+                    .any(|(r, v, _, _)| r == id_a && v.eq_ignore_ascii_case("concern")));
+        if concern {
+            return true;
+        }
+    }
+    if let (Some(pa), Some(pb)) = (view.model.persona(id_a), view.model.persona(id_b)) {
+        let n = pa.radar_live.len().min(pb.radar_live.len());
+        if n >= 6 {
+            let mut sum_l1 = 0.0_f32;
+            let mut opposing = 0usize;
+            for (&(_, va), &(_, vb)) in pa.radar_live.iter().zip(pb.radar_live.iter()) {
+                if va.is_finite() && vb.is_finite() {
+                    sum_l1 += (va - vb).abs();
+                    if va * vb < -0.15_f32 {
+                        opposing += 1;
+                    }
+                }
+            }
+            let mean_l1 = sum_l1 / n as f32;
+            if mean_l1 >= 0.65_f32 && opposing >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Generation-cached constructive-clash predicate (`O(1)` zero-alloc hit per frame).
+fn has_peer_clash_cached(view: &View, id_a: &str, id_b: &str) -> bool {
+    let (lo, hi) = if id_a <= id_b {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
+    let records_gen = view.model.records_generation;
+    let flow_gen = view.flow.generation;
+    if let Some(hit) = PEER_CLASH_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let cache = borrow.as_ref()?;
+        if cache.root != view.root
+            || cache.records_generation != records_gen
+            || cache.flow_generation != flow_gen
+        {
+            return None;
+        }
+        cache.pairs.get(lo).and_then(|inner| inner.get(hi)).copied()
+    }) {
+        return hit;
+    }
+    let val = has_peer_clash(view, lo, hi);
+    PEER_CLASH_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let reset = slot.as_ref().is_none_or(|c| {
+            c.root != view.root
+                || c.records_generation != records_gen
+                || c.flow_generation != flow_gen
+        });
+        if reset {
+            *slot = Some(PeerClashCache {
+                root: view.root.to_path_buf(),
+                records_generation: records_gen,
+                flow_generation: flow_gen,
+                pairs: HashMap::new(),
+            });
+        }
+        if let Some(cache) = slot.as_mut() {
+            if cache.pairs.len() >= 128 {
+                cache.pairs.clear();
+            }
+            cache
+                .pairs
+                .entry(lo.to_owned())
+                .or_default()
+                .insert(hi.to_owned(), val);
+        }
+    });
+    val
+}
+
+/// Real-data-only constructive clash tooltip builder (invoked lazily ONLY when hovered).
 fn detect_peer_clash(view: &View, id_a: &str, id_b: &str) -> Option<String> {
     // 1. Direct dissent vs endorse on any active shared agreement
     for work in view.model.works.iter().filter(|w| w.is_open()) {
@@ -1494,7 +1638,7 @@ pub(super) fn paint_peer_arcs(
         luminous: bool,
         is_invited: bool,
         is_tea: bool,
-        clash: Option<String>,
+        has_clash: bool,
     }
 
     struct ActivePillSpec<'a> {
@@ -1509,12 +1653,22 @@ pub(super) fn paint_peer_arcs(
         stroke_w: f32,
         bloom_dampen: f32,
         is_tea: bool,
-        clash: Option<String>,
+        has_clash: bool,
+    }
+
+    struct ActiveComet {
+        ctrl: [Pos2; 4],
+        col_start: Color32,
+        col_end: Color32,
+        forward: bool,
+        intensity: f32,
+        speed: f64,
+        phase: f64,
     }
 
     let mut pill_specs: Vec<RestingPillSpec> = Vec::new();
     let mut active_pill_specs: Vec<ActivePillSpec<'_>> = Vec::new();
-    let mut active_comets: Vec<([Pos2; 4], Color32, Color32, bool, f32, f64, f64)> = Vec::new();
+    let mut active_comets: Vec<ActiveComet> = Vec::new();
 
     for idx in draw_order {
         let arc = &arcs[idx];
@@ -1572,12 +1726,12 @@ pub(super) fn paint_peer_arcs(
             1.15_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.0_f32)
         };
 
-        let clash = detect_peer_clash(view, arc.id_a, arc.id_b);
+        let has_clash = has_peer_clash_cached(view, arc.id_a, arc.id_b);
 
         if let Some(relay) = active_relays.get(&idx) {
             let forward = relay.forward();
             let is_tea = arc_is_social_tea(view, arc.id_a, arc.id_b, arc.last_seq, relay.work_hint());
-            let from_base = view.color(relay.from_id());
+            let from_base = view.color(relay.sender_id());
             let to_base = view.color(relay.to_id());
             let accent_lift = if is_tea { p.ink(p.amber) } else { p.ink(TEAL) };
             let from_col = p
@@ -1649,19 +1803,19 @@ pub(super) fn paint_peer_arcs(
 
             if !dimmed {
                 let speed = if relay.is_live_intent() { 0.52_f64 } else { 0.38_f64 };
-                active_comets.push((
+                active_comets.push(ActiveComet {
                     ctrl,
-                    from_col,
-                    to_col,
+                    col_start: from_col,
+                    col_end: to_col,
                     forward,
-                    if relay.is_live_intent() {
+                    intensity: if relay.is_live_intent() {
                         1.0_f32
                     } else {
                         0.92_f32 * bloom_dampen
                     },
                     speed,
-                    phase_for(relay.from_id()),
-                ));
+                    phase: phase_for(relay.sender_id()),
+                });
             }
             active_pill_specs.push(ActivePillSpec {
                 idx,
@@ -1675,7 +1829,7 @@ pub(super) fn paint_peer_arcs(
                 stroke_w,
                 bloom_dampen,
                 is_tea,
-                clash,
+                has_clash,
             });
             continue;
         }
@@ -1773,7 +1927,7 @@ pub(super) fn paint_peer_arcs(
             luminous: is_luminous && !dimmed,
             is_invited,
             is_tea,
-            clash,
+            has_clash,
         });
     }
 
@@ -1793,17 +1947,17 @@ pub(super) fn paint_peer_arcs(
 
     // Simultaneous live directional tapered comets along ALL active peer relays (ZERO rem_euclid teleport!)
     if animating {
-        for (ctrl, col_start, col_end, forward, intensity, speed, phase) in active_comets {
-            let cycle_t = ((time * speed + phase) % 1.24_f64) as f32;
+        for comet in active_comets {
+            let cycle_t = ((time * comet.speed + comet.phase) % 1.24_f64) as f32;
             paint_bezier_comet(
                 painter,
-                ctrl,
-                col_start,
-                col_end,
+                comet.ctrl,
+                comet.col_start,
+                comet.col_end,
                 cycle_t,
-                forward,
+                comet.forward,
                 0.20_f32,
-                intensity,
+                comet.intensity,
                 soft_gl,
                 dark,
             );
@@ -1877,7 +2031,7 @@ pub(super) fn paint_peer_arcs(
                     );
                     painter.circle_filled(hit_rect.center(), 3.2_f32, spec.from_col);
                     if tooltips_allowed(ui, view) {
-                        let from_name = model.label(spec.relay.from_id());
+                        let from_name = model.label(spec.relay.sender_id());
                         let to_name = model.label(spec.relay.to_id());
                         let mut tip = match spec.relay {
                             ActivePeerRelay::Hottest { handoff, .. } => {
@@ -1900,8 +2054,10 @@ pub(super) fn paint_peer_arcs(
                                 None => format!("{from_name} → {to_name} (live)"),
                             },
                         };
-                        if let Some(ref c) = spec.clash {
-                            tip.push_str(&format!("\n≠ {c}"));
+                        if spec.has_clash {
+                            if let Some(c) = detect_peer_clash(view, arc.id_a, arc.id_b) {
+                                tip.push_str(&format!("\n≠ {c}"));
+                            }
                         }
                         resp.on_hover_text(tip)
                     } else {
@@ -1983,8 +2139,10 @@ pub(super) fn paint_peer_arcs(
                         ),
                         None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
                     };
-                    if let Some(ref c) = spec.clash {
-                        tip.push_str(&format!("\n≠ {c}"));
+                    if spec.has_clash {
+                        if let Some(c) = detect_peer_clash(view, arc.id_a, arc.id_b) {
+                            tip.push_str(&format!("\n≠ {c}"));
+                        }
                     }
                     resp.on_hover_text(tip)
                 } else {
@@ -2030,7 +2188,7 @@ pub(super) fn paint_peer_arcs(
     let mut active_pills_to_paint: Vec<ActivePillPaint> = Vec::with_capacity(active_pill_specs.len());
     for spec in &active_pill_specs {
         let arc = &arcs[spec.idx];
-        let from_init = peer_initial(model, spec.relay.from_id());
+        let from_init = peer_initial(model, spec.relay.sender_id());
         let to_init = peer_initial(model, spec.relay.to_id());
         let is_live = spec.relay.is_live_intent();
         let count_lbl = if is_live {
@@ -2133,8 +2291,10 @@ pub(super) fn paint_peer_arcs(
                             }
                         }
                     };
-                    if let Some(ref c) = spec.clash {
-                        tip.push_str(&format!("\n≠ {c}"));
+                    if spec.has_clash {
+                        if let Some(c) = detect_peer_clash(view, arc.id_a, arc.id_b) {
+                            tip.push_str(&format!("\n≠ {c}"));
+                        }
                     }
                     resp.on_hover_text(tip)
                 } else {
@@ -2156,10 +2316,12 @@ pub(super) fn paint_peer_arcs(
                     }
                 }
             }
-            let clash_pt = spec.clash.as_ref().and_then(|_| {
+            let clash_pt = if spec.has_clash {
                 let c = pos2(pill_rect.right() + 6.0_f32, pill_rect.center().y);
                 (c.x + 6.0_f32 <= pill_right_limit).then_some(c)
-            });
+            } else {
+                None
+            };
             active_pills_to_paint.push(ActivePillPaint {
                 rect: pill_rect,
                 pill,
@@ -2167,7 +2329,7 @@ pub(super) fn paint_peer_arcs(
                 to_base: spec.to_base,
                 bright: hovered || spec.endpoint_lit || is_live,
                 is_live,
-                phase: phase_for(spec.relay.from_id()),
+                phase: phase_for(spec.relay.sender_id()),
                 bloom_dampen: spec.bloom_dampen,
                 is_tea: spec.is_tea,
                 clash_pt,
@@ -2281,8 +2443,10 @@ pub(super) fn paint_peer_arcs(
                     ),
                     None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
                 };
-                if let Some(ref c) = spec.clash {
-                    tip.push_str(&format!("\n≠ {c}"));
+                if spec.has_clash {
+                    if let Some(c) = detect_peer_clash(view, arc.id_a, arc.id_b) {
+                        tip.push_str(&format!("\n≠ {c}"));
+                    }
                 }
                 resp.on_hover_text(tip)
             } else {
@@ -2296,10 +2460,12 @@ pub(super) fn paint_peer_arcs(
         }
         // Only paint permanent pills for top-2 luminous/focus-lit arcs OR hovered ghosted arcs!
         if spec.luminous || hovered {
-            let clash_pt = spec.clash.as_ref().and_then(|_| {
+            let clash_pt = if spec.has_clash {
                 let c = pos2(pill_rect.right() + 6.0_f32, pill_rect.center().y);
                 (c.x + 6.0_f32 <= pill_right_limit).then_some(c)
-            });
+            } else {
+                None
+            };
             pills_to_paint.push(RestingPillPaint {
                 rect: pill_rect,
                 pill,
@@ -3651,6 +3817,9 @@ pub(super) fn paint_anchor_ports(
 }
 
 fn paint_bezier_solid(painter: &egui::Painter, ctrl: [Pos2; 4], stroke: Stroke) {
+    if !bezier_is_finite(ctrl) {
+        return;
+    }
     painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
         ctrl,
         false,
@@ -3665,4 +3834,65 @@ pub(super) fn phase_for(id: &str) -> f64 {
         h = h.wrapping_mul(31).wrapping_add(u64::from(b));
     }
     (h % 1000) as f64 / 1000.0_f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bezier_is_finite_rejects_nan_and_infinity() {
+        let valid = [
+            pos2(0.0, 0.0),
+            pos2(10.0, 20.0),
+            pos2(30.0, 40.0),
+            pos2(50.0, 60.0),
+        ];
+        assert!(bezier_is_finite(valid));
+
+        let with_nan = [
+            pos2(0.0, 0.0),
+            pos2(f32::NAN, 20.0),
+            pos2(30.0, 40.0),
+            pos2(50.0, 60.0),
+        ];
+        assert!(!bezier_is_finite(with_nan));
+
+        let with_inf = [
+            pos2(0.0, 0.0),
+            pos2(10.0, 20.0),
+            pos2(30.0, f32::INFINITY),
+            pos2(50.0, 60.0),
+        ];
+        assert!(!bezier_is_finite(with_inf));
+
+        let with_neg_inf = [
+            pos2(f32::NEG_INFINITY, 0.0),
+            pos2(10.0, 20.0),
+            pos2(30.0, 40.0),
+            pos2(50.0, 60.0),
+        ];
+        assert!(!bezier_is_finite(with_neg_inf));
+    }
+
+    #[test]
+    fn place_peer_pill_rect_guards_non_finite_bezier() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let nan_ctrl = [
+            pos2(100.0, 20.0),
+            pos2(f32::NAN, 20.0),
+            pos2(40.0, 120.0),
+            pos2(100.0, 120.0),
+        ];
+        assert!(place_peer_pill_rect(nan_ctrl, 48.0, 16.0, 8.0, 100.0, clip, &[]).is_none());
+
+        let valid_ctrl = [
+            pos2(100.0, 40.0),
+            pos2(40.0, 40.0),
+            pos2(40.0, 140.0),
+            pos2(100.0, 140.0),
+        ];
+        let placed = place_peer_pill_rect(valid_ctrl, 48.0, 16.0, 8.0, 100.0, clip, &[]);
+        assert!(placed.is_some());
+    }
 }

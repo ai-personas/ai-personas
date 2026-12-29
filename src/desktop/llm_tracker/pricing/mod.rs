@@ -295,20 +295,6 @@ pub fn google_colab_plan_details(plan_slug: &str) -> (String, Option<f64>, Optio
     }
 }
 
-
-/// Published monthly Google Developer Program / AI Studio API credits (USD) by Google AI tier (Dec 2026).
-#[allow(dead_code)]
-pub fn google_ai_gdp_monthly_credits_usd(plan_slug: &str) -> Option<f64> {
-    match plan_slug.trim().to_ascii_lowercase().as_str() {
-        "ai_pro" | "google_ai_pro" | "gemini_pro" | "google_one_ai_pro" => Some(10.0),
-        "ai_ultra_5x" | "google_ai_ultra_5x" => Some(40.0),
-        "ai_ultra" | "ai_ultra_20x" | "google_ai_ultra" | "gemini_ultra" | "google_one_ai_ultra" => {
-            Some(100.0)
-        }
-        _ => None,
-    }
-}
-
 /// Persisted store of live-retrieved account plan snapshots across billing months (zero secrets).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AccountPlanStore {

@@ -257,16 +257,22 @@ struct CachedDissolvedProvenance {
     reconsider_at: Option<i64>,
 }
 
+type HeadRecordKey = (String, String, i64, String);
+type IdRevDigest = (String, i64, String);
+type DeliveryMandatesKey = (Vec<IdRevDigest>, Vec<(String, i64)>);
+type DeliveryPackageReviewsKey = (Vec<IdRevDigest>, Vec<IdRevDigest>);
+type HumanRequestsKey = (Vec<IdRevDigest>, i64, i64, i64);
+
 #[derive(Default)]
 struct CachedStatusParts {
-    head_records: HashMap<(String, String, i64, String), store::Record>,
-    delivery_mandates_key: Option<(Vec<(String, i64, String)>, Vec<(String, i64)>)>,
+    head_records: HashMap<HeadRecordKey, store::Record>,
+    delivery_mandates_key: Option<DeliveryMandatesKey>,
     delivery_mandates: Value,
     delivery_reviews_key: Option<(i64, i64)>,
     delivery_reviews: Value,
-    delivery_package_reviews_key: Option<(Vec<(String, i64, String)>, Vec<(String, i64, String)>)>,
+    delivery_package_reviews_key: Option<DeliveryPackageReviewsKey>,
     delivery_package_reviews: Value,
-    human_requests_key: Option<(Vec<(String, i64, String)>, i64, i64)>,
+    human_requests_key: Option<HumanRequestsKey>,
     human_requests: Value,
     unavailable_human_requests: Option<Value>,
 }

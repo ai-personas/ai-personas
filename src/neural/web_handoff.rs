@@ -334,10 +334,23 @@ pub enum BrowserLaunchOutcome {
     HeadlessManualUrl { url: String, reason: String },
 }
 
+fn has_forbidden_handoff_url_char(raw: &str) -> bool {
+    raw.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '|' | '^' | '`' | '"' | '<' | '>' | '\\')
+    })
+}
+
 fn validate_handoff_url(url: &str) -> Result<Url, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("handoff URL must not be empty".to_owned());
+    }
+    if has_forbidden_handoff_url_char(trimmed) {
+        return Err(format!(
+            "handoff URL contains forbidden control, whitespace, or shell metacharacters: '{trimmed}'"
+        ));
     }
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid handoff URL '{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -346,10 +359,44 @@ fn validate_handoff_url(url: &str) -> Result<Url, String> {
             parsed.scheme()
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("handoff URL must not contain embedded userinfo credentials".to_owned());
+    }
     if parsed.host_str().is_none() {
         return Err(format!("handoff URL '{trimmed}' is missing a host"));
     }
+    crate::http_fetch::validate_url_host(&parsed).map_err(|reason| {
+        format!("handoff URL host is not permitted ({reason}): '{}'", parsed.host_str().unwrap_or(""))
+    })?;
     Ok(parsed)
+}
+
+fn percent_encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn percent_encode_cdp_new_tab_url(url: &str) -> Result<String, String> {
+    let parsed = validate_handoff_url(url)?;
+    Ok(percent_encode_uri_component(parsed.as_str()))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_url_launch_args(url: &str) -> (&'static str, [String; 2]) {
+    (
+        "rundll32",
+        ["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
+    )
 }
 
 fn has_active_display(display: Option<&str>, wayland_display: Option<&str>) -> bool {
@@ -514,15 +561,23 @@ fn chromium_policy_blocks_ipv4_loopback() -> bool {
 }
 
 fn validate_loopback_companion_url(raw: &str) -> Option<String> {
-    let mut parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_forbidden_handoff_url_char(trimmed) {
+        return None;
+    }
+    let mut parsed = Url::parse(trimmed).ok()?;
     if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
     let host = parsed.host_str()?;
     if host != "127.0.0.1" && host != "[::1]" && host != "::1" {
         return None;
     }
-    if !parsed.path().starts_with("/workcell") {
+    let path = parsed.path();
+    if path != "/workcell" && !path.starts_with("/workcell/") {
         return None;
     }
     if host == "127.0.0.1" && chromium_policy_blocks_ipv4_loopback() {
@@ -970,11 +1025,12 @@ except Exception:
 
 deadline = time.time() + 15.0
 ws_url = None
+no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 while time.time() < deadline:
     try:
-        with urllib.request.urlopen(f"{cdp_http_url}/json/version", timeout=0.6) as resp:
+        with no_proxy_opener.open(f"{cdp_http_url}/json/version", timeout=0.6) as resp:
             if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
                 ws_url = data.get("webSocketDebuggerUrl")
                 if ws_url:
                     break
@@ -987,10 +1043,16 @@ while time.time() < deadline:
 if not ws_url:
     sys.exit(0)
 
+MAX_WS_FRAME_BYTES = 2 * 1024 * 1024
+
 class RawCdpWs:
     def __init__(self, url):
         u = urllib.parse.urlparse(url)
-        host = u.hostname or "127.0.0.1"
+        if u.scheme != "ws":
+            raise RuntimeError("non-ws CDP URL rejected")
+        host = (u.hostname or "").strip().lower()
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise RuntimeError("non-loopback CDP WebSocket host rejected")
         port = u.port or default_cdp_port
         req_path = u.path or "/"
         if u.query:
@@ -998,9 +1060,10 @@ class RawCdpWs:
         self.sock = socket.create_connection((host, port), timeout=3.0)
         self.sock.settimeout(3.0)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_hdr = f"[::1]:{port}" if host == "::1" else f"{host}:{port}"
         req = (
             f"GET {req_path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
+            f"Host: {host_hdr}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -1009,6 +1072,8 @@ class RawCdpWs:
         self.sock.sendall(req)
         buf = b""
         while b"\r\n\r\n" not in buf:
+            if len(buf) >= 16384:
+                raise RuntimeError("WS handshake header too large")
             chunk = self.sock.recv(4096)
             if not chunk:
                 raise RuntimeError("EOF during WS handshake")
@@ -1044,6 +1109,7 @@ class RawCdpWs:
 
     def _recv_message(self):
         chunks = []
+        total = 0
         while True:
             b0, b1 = self._read_exact(2)
             fin = (b0 & 0x80) != 0
@@ -1054,6 +1120,8 @@ class RawCdpWs:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > MAX_WS_FRAME_BYTES or total + length > MAX_WS_FRAME_BYTES:
+                raise RuntimeError("WS frame exceeded size cap")
             mask_key = self._read_exact(4) if masked else None
             payload = self._read_exact(length) if length else b""
             if mask_key is not None:
@@ -1066,6 +1134,7 @@ class RawCdpWs:
             if opcode == 0xA:
                 continue
             chunks.append(payload)
+            total += len(payload)
             if fin:
                 return b"".join(chunks).decode("utf-8", errors="replace")
 
@@ -1204,7 +1273,17 @@ if not ok:
         pass
 "#;
     let mut cmd = Command::new(&python_bin);
-    cmd.arg("-c").arg(HELPER_PY).arg(ext_dir).arg(cdp_http_url);
+    cmd.arg("-E").arg("-c").arg(HELPER_PY).arg(ext_dir).arg(cdp_http_url);
+    for proxy_key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(proxy_key);
+    }
     if let Some(ws_url) = ws_fallback_url.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg(ws_url);
     }
@@ -1589,10 +1668,10 @@ fn cdp_ws_create_target_background(
 }
 
 fn ensure_cdp_gemini_tab_open_at(cdp_port: u16, url: &str, gateway_port: u16) -> bool {
-    let trimmed_url = url.trim();
-    if trimmed_url.is_empty() {
+    let Ok(parsed_url) = validate_handoff_url(url) else {
         return false;
-    }
+    };
+    let validated_url = parsed_url.as_str();
     let timeout = std::time::Duration::from_millis(400);
     if let Some((200, body)) = cdp_loopback_http_request(cdp_port, "GET", "/json/list", timeout) {
         if let Ok(targets) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
@@ -1610,13 +1689,15 @@ fn ensure_cdp_gemini_tab_open_at(cdp_port: u16, url: &str, gateway_port: u16) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if cdp_ws_create_target_background(ws_url, trimmed_url, timeout) {
+                if cdp_ws_create_target_background(ws_url, validated_url, timeout) {
                     return true;
                 }
             }
         }
     }
-    let safe_query = trimmed_url.replace(['\r', '\n'], "").replace(' ', "%20");
+    let Ok(safe_query) = percent_encode_cdp_new_tab_url(validated_url) else {
+        return false;
+    };
     matches!(
         cdp_loopback_http_request(cdp_port, "PUT", &format!("/json/new?{safe_query}"), timeout),
         Some((200..=299, _))
@@ -1717,6 +1798,7 @@ pub fn launch_acp_ready_chrome(
     let in_container = is_running_in_container();
     let mut args = vec![
         format!("--user-data-dir={}", profile_dir.display()),
+        "--remote-debugging-address=127.0.0.1".to_owned(),
         format!("--remote-debugging-port={cdp_port}"),
         "--enable-unsafe-extension-debugging".to_owned(),
         "--no-first-run".to_owned(),
@@ -1747,6 +1829,7 @@ pub fn launch_acp_ready_chrome(
 
     let mut cmd = Command::new(&bin);
     configure_no_window(&mut cmd);
+    crate::platform::configure_process_group(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1790,6 +1873,10 @@ pub fn launch_acp_ready_chrome(
     }
 
     if !cdp_ready {
+        if exited_status.is_none() {
+            crate::platform::kill_process_tree(&mut child);
+            let _ = child.wait();
+        }
         let stderr_text = stderr_file
             .as_ref()
             .map(|f| read_bounded_stderr(f.path(), 8192))
@@ -1836,6 +1923,10 @@ pub fn launch_acp_ready_chrome(
             "{bin_name} did not bind Chrome DevTools CDP at {cdp_http_url}/json/version within 2.5s using profile '{}'{exit_note}{redirect_note}.{excerpt}",
             profile_dir.display(),
         ));
+    }
+
+    if exited_status.is_none() {
+        reap_child_in_background(child);
     }
 
     if let Some(ext_dir) = resolve_browser_acp_extension_dir(workspace_root) {
@@ -1926,14 +2017,24 @@ pub fn open_chrome_extensions_page() -> Result<BrowserLaunchOutcome, String> {
     }
 }
 
+fn reap_child_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("browser-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 fn spawn_detached(cmd: &mut Command) -> Result<(), String> {
     configure_no_window(cmd);
-    cmd.stdin(Stdio::null())
+    let child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to spawn browser launcher: {e}"))
+        .map_err(|e| format!("failed to spawn browser launcher: {e}"))?;
+    reap_child_in_background(child);
+    Ok(())
 }
 
 pub fn warm_or_launch_system_browser(url: &str) -> Result<BrowserLaunchOutcome, String> {
@@ -1969,18 +2070,39 @@ pub fn warm_or_launch_system_browser_with_companion(
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", &validated]);
-        spawn_detached(&mut cmd)?;
-        if let Some(ref comp) = companion_validated {
-            let mut comp_cmd = Command::new("cmd");
-            comp_cmd.args(["/C", "start", "", comp]);
-            let _ = spawn_detached(&mut comp_cmd);
+        let (prog, args) = windows_url_launch_args(&validated);
+        let mut cmd = Command::new(prog);
+        cmd.args(&args);
+        if spawn_detached(&mut cmd).is_ok() {
+            if let Some(ref comp) = companion_validated {
+                let (c_prog, c_args) = windows_url_launch_args(comp);
+                let mut comp_cmd = Command::new(c_prog);
+                comp_cmd.args(&c_args);
+                let _ = spawn_detached(&mut comp_cmd);
+            }
+            return Ok(BrowserLaunchOutcome::SystemBrowserLaunched {
+                url: validated,
+                launcher: "rundll32 url.dll,FileProtocolHandler".to_owned(),
+            });
         }
-        return Ok(BrowserLaunchOutcome::SystemBrowserLaunched {
-            url: validated,
-            launcher: "cmd /C start".to_owned(),
-        });
+        if let Some(bin) = find_chromium_browser_binary() {
+            let launcher = bin
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("chrome")
+                .to_owned();
+            let mut direct = Command::new(&bin);
+            direct
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .args(&all_urls);
+            spawn_detached(&mut direct)?;
+            return Ok(BrowserLaunchOutcome::SystemBrowserLaunched {
+                url: validated,
+                launcher,
+            });
+        }
+        return Err("failed to spawn Windows browser launcher via rundll32 or Chromium".to_owned());
     }
 
     #[cfg(target_os = "linux")]
@@ -2148,6 +2270,7 @@ pub struct StagedWebTaskReceipt {
     pub browser: Option<BrowserLaunchOutcome>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stage_web_surface_task(
     store: &mut Store,
     work: &str,
@@ -2351,5 +2474,106 @@ mod tests {
         assert_eq!(resolve_cdp_port_from(Some("http://[::1]:9555")), 9555);
         assert_eq!(resolve_cdp_port_from(Some("http://127.0.0.1")), 9222);
         assert_eq!(resolve_cdp_port_from(Some("http://example.com:9666")), 9222);
+    }
+
+    #[test]
+    fn validate_handoff_url_rejects_userinfo_private_ips_and_metacharacters() {
+        // Valid public URLs including standard &/% query and ACP hash parameters are accepted.
+        let acp_url = SurfaceTarget::GeminiTasks.build_acp_launch_url(
+            Some("task-123"),
+            Some("task"),
+            Some(18090),
+            Some("gemini-2.5-pro"),
+        );
+        let parsed = validate_handoff_url(&acp_url).expect("ACP launch URL must be accepted");
+        assert_eq!(parsed.scheme(), "https");
+        assert!(validate_handoff_url("https://example.com/path?a=1&b=hello%20world#frag&x=2").is_ok());
+
+        // Userinfo credentials must be rejected.
+        for bad in [
+            "https://user:pass@example.com/app",
+            "https://token@example.com/app",
+            "http://admin:@example.com/",
+        ] {
+            let err = validate_handoff_url(bad).expect_err(&format!("expected userinfo reject: {bad}"));
+            assert!(err.contains("userinfo"), "unexpected error for {bad}: {err}");
+        }
+
+        // Loopback, private, and cloud metadata addresses must be rejected.
+        for bad in [
+            "http://127.0.0.1:9222/json/version",
+            "http://localhost:18090/mcp",
+            "http://sub.localhost/test",
+            "http://[::1]:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                validate_handoff_url(bad).is_err(),
+                "expected private/loopback host rejection for {bad}"
+            );
+        }
+
+        // Control characters, whitespace, and dangerous shell metacharacters must be rejected.
+        for bad in [
+            "https://example.com/a|calc",
+            "https://example.com/a^b",
+            "https://example.com/`id`",
+            "https://example.com/\"quoted\"",
+            "https://example.com/<tag>",
+            "https://example.com/foo\\bar",
+            "https://example.com/a\r\nb",
+            "https://example.com/a\tb",
+            "https://example.com/a\0b",
+            "https://example.com/has space",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_handoff_url(bad).is_err(),
+                "expected rejection for unsafe URL {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_url_launch_args_avoids_cmd_and_preserves_ampersands() {
+        let url = "https://gemini.google.com/app#ap_task=t1&ap_mode=task&ap_surface=gemini_web_tasks&x=%25TEMP%25";
+        let (prog, args) = windows_url_launch_args(url);
+        assert_eq!(prog, "rundll32");
+        assert_ne!(prog, "cmd");
+        assert_eq!(args[0], "url.dll,FileProtocolHandler");
+        assert_eq!(args[1], url);
+    }
+
+    #[test]
+    fn validate_loopback_companion_url_enforces_path_boundary_and_no_userinfo() {
+        assert!(validate_loopback_companion_url("http://127.0.0.1:18090/workcell").is_some());
+        assert!(validate_loopback_companion_url("http://127.0.0.1:18090/workcell/panel?x=1").is_some());
+        assert!(validate_loopback_companion_url("http://[::1]:18090/workcell").is_some());
+        assert!(validate_loopback_companion_url("http://127.0.0.1:18090/workcell_evil").is_none());
+        assert!(validate_loopback_companion_url("http://user:pass@127.0.0.1:18090/workcell").is_none());
+        assert!(validate_loopback_companion_url("http://example.com/workcell").is_none());
+        assert!(validate_loopback_companion_url("https://127.0.0.1:18090/workcell").is_none());
+        assert!(validate_loopback_companion_url("http://127.0.0.1:18090/workcell\r\nX-Test: 1").is_none());
+    }
+
+    #[test]
+    fn percent_encode_cdp_new_tab_url_encodes_fragment_and_delimiters() {
+        let encoded = percent_encode_cdp_new_tab_url(
+            "https://gemini.google.com/app#ap_mode=task&ap_port=18090",
+        )
+        .expect("valid URL encodes");
+        assert_eq!(
+            encoded,
+            "https%3A%2F%2Fgemini.google.com%2Fapp%23ap_mode%3Dtask%26ap_port%3D18090"
+        );
+        assert!(!encoded.contains('#'));
+        assert!(!encoded.contains('&'));
+        assert!(!encoded.contains(' '));
+        assert!(percent_encode_cdp_new_tab_url("http://127.0.0.1:9222/").is_err());
+        assert!(percent_encode_cdp_new_tab_url("https://u:p@example.com/").is_err());
     }
 }

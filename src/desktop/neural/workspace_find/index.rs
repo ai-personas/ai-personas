@@ -291,6 +291,46 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub fn clear_and_shrink(&mut self) {
+        self.generation = None;
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.activity_titles.clear();
+        self.activity_titles.shrink_to_fit();
+        self.persona_ids.clear();
+        self.persona_ids.shrink_to_fit();
+        self.events_seen = 0;
+        self.events_first_seq = None;
+        self.latest_asset_retire_seq = 0;
+        self.catalog_stamp = None;
+        self.earlier.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_for_test(&mut self, count: usize) {
+        self.generation = Some(7);
+        self.entries.clear();
+        self.entries.reserve(count);
+        for i in 0..count {
+            self.entries.push(Entry::new(
+                Kind::File,
+                &format!("asset:doc-{i}@1"),
+                "work-1",
+                &format!("Document {i}.md"),
+                "Retained file".into(),
+                "alice",
+                "MD".into(),
+                vec!["alice".into()],
+                "alice",
+                "cue",
+            ));
+        }
+        self.activity_titles
+            .insert("work-1".into(), "activity one".into());
+        self.persona_ids.insert("alice".into());
+        self.events_seen = count;
+    }
+
     pub fn is_persona(&self, id: &str) -> bool {
         !id.is_empty() && self.persona_ids.contains(id)
     }

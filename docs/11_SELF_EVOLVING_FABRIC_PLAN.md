@@ -1,7 +1,7 @@
 # AI Personas Runtime — Self-Evolving Multi-Surface Intelligence Fabric Plan
 
 > [!IMPORTANT]
-> Synthesized from **10 parallel deep-codebase audits** across `/home/dev/ai-personas-runtime` (HEAD `4c99fff`) and live forensic traces (`find-ai-jobs-15`, `find-ai-jobs-16`, `find-ai-jobs-17`, `fabric.sqlite`, and `colab-cli/bridge.log`).
+> Synthesized from **10 parallel deep-codebase audits** across the [ai-personas](https://github.com/ai-personas/ai-personas) runtime (`v0.4.0`) and live forensic traces (`fabric.sqlite`, `colab-cli/bridge.log`), updated to reflect shipped `v0.4.0` Phase A, native Gemini BYOK, and Browser ACP + CLI ACP routing milestones.
 
 ---
 
@@ -33,9 +33,9 @@ flowchart TB
         DW4["Cloud DirectWire (Codex OAuth, Gemini API, Anthropic, OpenAI, OpenRouter, Custom)"]
     end
 
-    subgraph Workcells["Delegated Specialist Workcells (Parallel Multi-Surface Fan-Out)"]
-        WC1["Gemini Browser Tasks & Chat (Companion Bridge)"]
-        WC2["ACP Specialists (Antigravity, Claude, Codex, OpenCode, Custom)"]
+    subgraph Workcells["Delegated Specialist Workcells (Browser ACP + CLI ACP Fan-Out & Failover)"]
+        WC1["Browser ACP (extensions/gemini-acp-bridge + scripts/browser_acp_bridge.py)\nHard-Locked ToS Ceilings | Passive DOM Plan Detect | 6h->12h->24h Breaker"]
+        WC2["CLI ACP Specialists (Antigravity, Gemini CLI, Claude, Codex, OpenCode)"]
         WC3["Scoped Sandbox & CAS Auto-Ingestion -> asset:<id>@1"]
     end
 
@@ -54,7 +54,9 @@ flowchart TB
 
 ---
 
-## 2. Executive Synthesis of All 10 Parallel Audits
+## 2. Executive Synthesis of Baseline Audits (Pre-`v0.4.0` Phase A)
+
+The table below captures the original baseline findings that drove Phase A hardening (shipped in `v0.4.0`, including `ap-https-rpc-v3`, native Gemini BYOK wire in `DirectProvider`, Browser ACP + CLI ACP routing with hard-locked ToS ceilings and `6h -> 12h -> 24h` circuit breaker, P0 security fixes F-01/F-02/F-04/F-06/F-08/F-10/F-11/F-15, `isolated_fabric_db` canary isolation, and `record_runtime_friction` wiring):
 
 | # | Audit Domain | Core Findings & Evidence | Severity |
 |---|---|---|---|
@@ -73,9 +75,9 @@ flowchart TB
 
 ## 3. Phased Execution Blueprint
 
-### Phase A — Immediate Foundation: Unblock Multi-Surface Parallelism, End-to-End Deliveries, Security P0s, Stage Streaming & Colab `ap-https-rpc-v3` (Implementing Now!)
+### Phase A — Foundation: Multi-Surface Parallelism, Browser + CLI ACP Routing, Security P0s, Stage Streaming & Colab `ap-https-rpc-v3` (Shipped in `v0.4.0`)
 
-Everything in Phase A directly unblocks reliable multi-persona execution across **Colab T4 + Gemini Browser + ACP** (plus **Gemini API / Remote GPU**), seals critical security exposures, and ensures real deliverables land cleanly on the Studio Delivery Desk:
+Phase A unblocked reliable multi-persona execution across **Colab T4 + Browser ACP + CLI ACP** (plus **native Gemini BYOK / Anthropic / OpenAI / Remote GPU**), sealed critical security exposures, and delivered end-to-end workcell results to the Studio Delivery Desk:
 
 1. **Eliminate Persona Self-Sleep, Wake Spam & Delivery Loops (`operations.rs`, `peer_wait.rs`, `store.rs`, `read_scope.rs`, `tools.rs`, `runner.rs`):**
    - Reject `Continuation::Wait` after `peer.respond(accept:true)` (unless same turn queues async external/workcell work or sends user reply); exempt `peer.respond(accept:true)` from `sufficient_with_empty_remaining` Ready rejection.
@@ -109,6 +111,8 @@ Everything in Phase A directly unblocks reliable multi-persona execution across 
    - Upgrade `ap-https-rpc-v2` -> **`ap-https-rpc-v3`**: incremental sequence chunk files (`stream/<req_id>_000001.json` deleted on read -> **~500x** reduction in Tornado payload!), bounded retry with backoff on transient timeouts/5xx, plain-text `404 page not found` VM-termination detection, remote cancel marker (`cancel/<req_id>`), active-request exclusion from 600s sweeper, no keepalives on failing polls, proper `bridge.log` mid-stream error & transport logging.
    - Fix **silent GPU -> CPU downgrade** in BOTH `remote_server.rs` and `local_llm/runtime.rs` (always try `[latest GPU, pinned GPU, latest CPU, pinned CPU]`); fix `.no_proxy()` client & premature server kill in `local_llm/runtime.rs`; tune T4 non-High-RAM `--cache-ram 1024` & `--ctx-checkpoints 4`; match `effective_colab_permits` to `slots` (4) on T4; fix heterogeneous multi-GPU VRAM sum in `hardware.rs:640`.
    - Unblock `grant_matches()` for `GeminiApiKey` & `RemoteEndpoint`; fix `RemoteEndpoint` HTTP client loopback vs HTTPS selection + `ChatCompletions::mode()` + `supports_output_continuation()` + `capability_probe.rs` `/props` origin + `providers::catalogue(ApiProvider::Gemini)`.
+   - **Browser ACP + CLI ACP Co-Execution & Failover (`extensions/gemini-acp-bridge/`, `scripts/browser_acp_bridge.py`, `workcell.rs`, `web_handoff.rs`):** Shipped all 4 Gemini Browser ACP surfaces (`gemini_web_tasks`, `gemini_web_chat`, `gemini_web_agent`, `gemini_web_notebook`) with bundled MV3 extension + CDP fallback, hard-locked ToS pacing ceilings (`max_concurrent=1`, `>=45s` spacing, `<=15/hr`, `<=75/day`), read-only passive DOM plan/model detection (`Standard`/`Pro`/`Advanced`/`Ultra`), escalating `6h -> 12h -> 24h` unusual-traffic circuit breaker persisted across restarts, and automatic failover to installed CLI ACP harnesses (`agy`, `gemini`, `claude`, `codex`, `opencode`).
+   - **Native Gemini BYOK Wire (`src/provider/gemini.rs`, `src/provider.rs`, `src/desktop/`):** Wired `src/provider/gemini.rs` into `DirectProvider`, Studio configuration UI, and offline loopback tests alongside persistent Anthropic/Gemini/Remote configs.
 
 6. **Level-2 Self-Evolution Safety P0s (`evolution.rs`, `bootstrap.rs`, `homeostasis.rs`):**
    - Sanitize `EvolutionWorktree::create` `id` against path traversal/flag injection, use `0700` `tempfile::Builder` dirs, percent-encode `forge_verify_shadow_db` SQLite URI, add `isolated_fabric_db` to `AtomicBootstrapConfig` so `canary-verify` never mutates live `fabric.sqlite`, add constitutional immutable-path guard + scrubbed `command_environment()` for Forge compile/test gate, and wire `HomeostasisMonitor::record_signal` on runtime quota/transport friction.
@@ -126,7 +130,7 @@ Everything in Phase A directly unblocks reliable multi-persona execution across 
    - Populate real `marginal_usd` from `llm_tracker::pricing` (accounting for zero-marginal Local/OAuth/Colab-included/Gemini-GDP-credit headroom vs pay-per-token APIs) and add an `intelligence_fit` score to `compute_pool_utility` so routine turns take fast low-cost slots while frontier synthesis/planning/delivery takes high-intelligence pools.
    - Replace single-wire pause-on-quota-exhaustion in `runner::decision()` with a bounded multi-organ `FabricFailoverBroker` loop across healthy eligible pools (emitting an auditable `provider_failover` event) and support `surface: "auto"` quota-aware load-balancing in `workcell.dispatch`.
    - Unify `llm_tracker` with `fabric.sqlite` (bidirectional sync for OpenRouter `/api/v1/key`, Colab CU, Antigravity `agy usage`, Codex plans, and `delegated_tasks` economics).
-   - Wire `src/provider/gemini.rs` completely into `DirectProvider` + `messages::Stream::Gemini`, and implement dedicated `CodexAppServerSession` (`thread/start` + `turn/start`) in `src/protocol/acp.rs`.
+   - Implement dedicated `CodexAppServerSession` (`thread/start` + `turn/start`) in `src/protocol/acp.rs` (building on the native Gemini BYOK wire already shipped in `v0.4.0`).
 
 ---
 
@@ -158,7 +162,7 @@ Everything in Phase A directly unblocks reliable multi-persona execution across 
 
 ## 4. Constitutional Invariants Verification Checklist
 
-- [x] **Zero DOM scraping & zero consumer OAuth cookie extraction** preserved across all phases.
+- [x] **Zero consumer OAuth cookie/token extraction & zero headless bulk scraping** — interactive Browser ACP co-execution runs exclusively in the user's signed-in browser tab over loopback (`extensions/gemini-acp-bridge/` + `scripts/browser_acp_bridge.py`) beneath hard-locked ToS ceilings (`max_concurrent=1`, `>=45s` spacing, `<=15/hr`, `<=75/day`), read-only passive DOM plan/model detection, and an escalating `6h -> 12h -> 24h` unusual-traffic circuit breaker with automatic failover to CLI ACP harnesses.
 - [x] **Per-task CSPRNG lease isolation** reinforced by closing `fs/read_text_file` (F-01), scoped permissions (F-02), `.agents/` hygiene (F-10), and operator-consented OAuth pairing (F-03).
 - [x] **Confidential workspace privacy** enforced server-side with most-restrictive `PrivacyTier` computation (F-04).
 - [x] **Blind-twin assessment quarantine** enforced fail-closed with frozen `configuration_sha256` (F-15).

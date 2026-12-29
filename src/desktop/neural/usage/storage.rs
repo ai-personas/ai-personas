@@ -126,7 +126,8 @@ pub(super) fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
         ("provider_receipts", "Provider receipts", theme::GREEN),
         ("event_records", "Event records", theme::BLUE),
     ];
-    let mut role_entries: Vec<(&str, &str, Color32, Option<u64>, Option<u64>)> = roles_meta
+    type StorageRoleEntry<'a> = (&'a str, &'a str, Color32, Option<u64>, Option<u64>);
+    let mut role_entries: Vec<StorageRoleEntry<'_>> = roles_meta
         .iter()
         .map(|&(key, label, tone)| {
             let role = &report["overlapping_payload_roles"][key];

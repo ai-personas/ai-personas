@@ -9,6 +9,7 @@ use super::super::{
     Action, Actions, Focus, View,
 };
 use super::{
+    cmp_ascii_ci,
     delta_stage::{delta_is_visual, revision_compact_stat, revision_format_badge, revision_headline},
     lit_opacity, stage_hover_text, tooltips_allowed, LitSet, StageDeltaView, COL_INSET_X,
     CORAL_ISSUE,
@@ -42,6 +43,64 @@ const FOOTER_BAR_H: f32 = 22.0_f32;
 const DIRECTIONAL_FOOTER_H: f32 = 19.0_f32;
 const DIRECTIONAL_FOOTER_TIGHT_H: f32 = 17.5_f32;
 
+type RectTip = (Rect, String);
+type StaticRectTip = (Rect, &'static str);
+
+struct PersonaWorkRevCache {
+    generation: u64,
+    rev_len: usize,
+    counts: HashMap<String, HashMap<String, (usize, usize)>>,
+}
+
+thread_local! {
+    static PERSONA_WORK_REV_CACHE: RefCell<Option<PersonaWorkRevCache>> =
+        const { RefCell::new(None) };
+}
+
+fn persona_work_rev_summary<'a>(
+    ledger: &'a FileRevisionLedger,
+    persona_id: &str,
+    work_id: &str,
+) -> (usize, Option<&'a FileRevision>) {
+    let rev_len = ledger.revisions.len();
+    let cached: Option<(usize, usize)> = PERSONA_WORK_REV_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_rebuild = slot
+            .as_ref()
+            .is_none_or(|c| c.generation != ledger.generation || c.rev_len != rev_len);
+        if needs_rebuild {
+            let mut counts: HashMap<String, HashMap<String, (usize, usize)>> = HashMap::new();
+            for (pid, idxs) in &ledger.by_persona {
+                let per_work = counts.entry(pid.clone()).or_default();
+                for &idx in idxs {
+                    if let Some(rev) = ledger.revisions.get(idx) {
+                        per_work
+                            .entry(rev.work_id.clone())
+                            .and_modify(|(cnt, latest)| {
+                                *cnt += 1;
+                                *latest = idx;
+                            })
+                            .or_insert((1, idx));
+                    }
+                }
+            }
+            *slot = Some(PersonaWorkRevCache {
+                generation: ledger.generation,
+                rev_len,
+                counts,
+            });
+        }
+        slot.as_ref()
+            .and_then(|c| c.counts.get(persona_id))
+            .and_then(|per_work| per_work.get(work_id))
+            .copied()
+    });
+    match cached {
+        Some((cnt, latest_idx)) => (cnt, ledger.revisions.get(latest_idx)),
+        None => (0, None),
+    }
+}
+
 fn active_social_work<'a>(view: &View<'a>, person: &PersonaNow) -> Option<&'a WorkNode> {
     if let Some(wid) = view.scope_work {
         return view.model.work(wid).filter(|w| w.is_social());
@@ -71,15 +130,11 @@ fn consider_persona_room_entry<'a>(
         return;
     }
     match entry.kind.as_str() {
-        "message" | "reply" => {
-            if best_dialogue.is_none_or(|prev| entry.seq > prev.seq) {
-                *best_dialogue = Some(entry);
-            }
+        "message" | "reply" if best_dialogue.is_none_or(|prev| entry.seq > prev.seq) => {
+            *best_dialogue = Some(entry);
         }
-        "invitation_response" => {
-            if best_invite.is_none_or(|prev| entry.seq > prev.seq) {
-                *best_invite = Some(entry);
-            }
+        "invitation_response" if best_invite.is_none_or(|prev| entry.seq > prev.seq) => {
+            *best_invite = Some(entry);
         }
         _ => {}
     }
@@ -328,14 +383,16 @@ pub(super) fn paint_personas_column<'a>(
                 .then_with(|| (b.epoch > 0).cmp(&(a.epoch > 0)))
                 .then_with(|| b_revs.cmp(&a_revs))
                 .then_with(|| b.turn.cmp(&a.turn))
-                .then_with(|| a.label.cmp(&b.label));
+                .then_with(|| cmp_ascii_ci(&a.label, &b.label))
+                .then_with(|| a.id.cmp(&b.id));
         }
         persona_wing_tier(a)
             .cmp(&persona_wing_tier(b))
             .then_with(|| (b.epoch > 0).cmp(&(a.epoch > 0)))
             .then_with(|| b.turn.cmp(&a.turn))
             .then_with(|| b.last_created.unwrap_or(0).cmp(&a.last_created.unwrap_or(0)))
-            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| cmp_ascii_ci(&a.label, &b.label))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     let card_w = (col_rect.width() - COL_INSET_X * 2.0_f32).max(80.0_f32);
@@ -997,8 +1054,7 @@ fn humanize_studio_prose(raw: &str, root: &std::path::Path) -> String {
             _ => mapped.to_owned(),
         };
     }
-    let replaced = s
-        .replace("persona.initialize", "Forging 18→12 compass E1")
+    s.replace("persona.initialize", "Forging 18→12 compass E1")
         .replace("peer.respond", "Weighing invitation")
         .replace("result.deliver", "Delivering package")
         .replace("peer_review", "Peer review")
@@ -1006,8 +1062,7 @@ fn humanize_studio_prose(raw: &str, root: &std::path::Path) -> String {
         .replace("model.patch", "Refining compass")
         .replace("workspace.write", "Writing file")
         .replace("workspace.edit", "Editing file")
-        .replace("command.run", "Running check");
-    replaced
+        .replace("command.run", "Running check")
 }
 
 fn is_birth_sanctum_persona(person: &PersonaNow, is_live: bool) -> bool {
@@ -1498,21 +1553,7 @@ fn paint_persona_card(
                 ledger.persona_revision_count(&person.id),
                 ledger.latest_for_persona(&person.id),
             ),
-            Some(wid) => {
-                let mut count = 0usize;
-                let mut latest = None;
-                if let Some(idxs) = ledger.by_persona.get(&person.id) {
-                    for &idx in idxs {
-                        if let Some(rev) = ledger.revisions.get(idx) {
-                            if rev.work_id == wid {
-                                count += 1;
-                                latest = Some(rev);
-                            }
-                        }
-                    }
-                }
-                (count, latest)
-            }
+            Some(wid) => persona_work_rev_summary(ledger, &person.id, wid),
         }
     };
 
@@ -1787,11 +1828,11 @@ fn paint_persona_card(
             && person.state == NowState::Idle)
                 .then(|| {
                     view.scope_work
-                        .filter(|wid| view.model.work(*wid).is_some_and(|w| w.is_open()))
+                        .filter(|wid| view.model.work(wid).is_some_and(|w| w.is_open()))
                         .or_else(|| {
                             focus
                                 .work(view.model)
-                                .filter(|wid| view.model.work(*wid).is_some_and(|w| w.is_open()))
+                                .filter(|wid| view.model.work(wid).is_some_and(|w| w.is_open()))
                         })
                         .or_else(|| {
                             view.model
@@ -3454,7 +3495,7 @@ fn paint_live_telemetry_bar(
     content_w: f32,
     p: theme::Palette,
     dark: bool,
-) -> (Option<(Rect, String)>, Option<(Rect, String)>) {
+) -> (Option<RectTip>, Option<RectTip>) {
     let gap = 6.0_f32;
 
     // Priority 1: Operational pill badge (Birth / 2nd Heartbeat / Tool) OR borderless contextual
@@ -3909,13 +3950,12 @@ fn paint_optical_loupe_popover(
                             widgets::radar_zero_dashes(radius, n.max(1)),
                         );
 
-                        for i in 0..n {
+                        for (i, (code, _)) in pts_src.iter().take(n).enumerate() {
                             let dir = radar::radar_dir(i, n);
                             cp.line_segment(
                                 [center, center + dir * radius],
                                 Stroke::new(0.55_f32, spoke_col),
                             );
-                            let code = &pts_src[i].0;
                             cp.text(
                                 center + dir * (radius + 11.5_f32),
                                 Align2::CENTER_CENTER,
@@ -3928,12 +3968,11 @@ fn paint_optical_loupe_popover(
                         // Baseline ghost polygon
                         if is_ctx && person.radar_base.len() >= n && n >= 3 {
                             let mut bpts = [Pos2::ZERO; 12];
-                            for i in 0..n {
-                                let r = radar::radar_val_radius(
-                                    radius,
-                                    f64::from(person.radar_base[i].1),
-                                );
-                                bpts[i] = center + radar::radar_dir(i, n) * r;
+                            for (i, (slot, (_, val))) in
+                                bpts.iter_mut().zip(person.radar_base.iter()).take(n).enumerate()
+                            {
+                                let r = radar::radar_val_radius(radius, f64::from(*val));
+                                *slot = center + radar::radar_dir(i, n) * r;
                             }
                             let bstroke = Stroke::new(1.0_f32, p.muted.gamma_multiply(0.55_f32));
                             for i in 0..n {
@@ -3944,10 +3983,11 @@ fn paint_optical_loupe_popover(
                         // Live polygon mesh + outline
                         if n >= 3 {
                             let mut lpts = [Pos2::ZERO; 12];
-                            for i in 0..n {
-                                let r =
-                                    radar::radar_val_radius(radius, f64::from(pts_src[i].1));
-                                lpts[i] = center + radar::radar_dir(i, n) * r;
+                            for (i, (slot, (_, val))) in
+                                lpts.iter_mut().zip(pts_src.iter()).take(n).enumerate()
+                            {
+                                let r = radar::radar_val_radius(radius, f64::from(*val));
+                                *slot = center + radar::radar_dir(i, n) * r;
                             }
                             let poly_fill =
                                 (if is_ctx { ink } else { p.muted }).gamma_multiply(0.22_f32);
@@ -4979,7 +5019,7 @@ fn paint_persona_header(
     state_tone: Color32,
     p: theme::Palette,
     dark: bool,
-) -> (Option<Rect>, Option<Rect>, bool, Option<(Rect, &'static str)>) {
+) -> (Option<Rect>, Option<Rect>, bool, Option<StaticRectTip>) {
     const MIN_NAME_W: f32 = 66.0_f32;
     let compact_hdr = content_w < 192.0_f32;
     let row_h = if compact_hdr { 19.0_f32 } else { 20.5_f32 };

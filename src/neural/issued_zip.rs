@@ -19,10 +19,11 @@ use std::{
 };
 use zip::ZipArchive;
 
+const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MEMBER_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INSPECT_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
-const RATIO_GUARD_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+const RATIO_GUARD_THRESHOLD_BYTES: u64 = 1024 * 1024;
 const MAX_COMPRESSION_RATIO: u64 = 200;
 
 fn check_compression_ratio(
@@ -41,10 +42,31 @@ fn check_compression_ratio(
     Ok(())
 }
 
+fn check_aggregate_compression_ratio(
+    compressed_bytes: u64,
+    decompressed_bytes: u64,
+) -> Result<()> {
+    if decompressed_bytes > RATIO_GUARD_THRESHOLD_BYTES {
+        let compressed = compressed_bytes.max(1);
+        if decompressed_bytes / compressed > MAX_COMPRESSION_RATIO {
+            return Err(failure(format!(
+                "ZIP archive exceeds safe aggregate compression ratio limit ({decompressed_bytes} bytes from {compressed_bytes} compressed bytes)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// zip 4 indexes by decoded name and can silently collapse two directory records.
 /// A recipient using a different reader need not see the same member in that case.
 pub fn directory(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
     let zip = ZipArchive::new(Cursor::new(bytes))?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(failure(format!(
+            "ZIP archive exceeds the {MAX_ZIP_ENTRIES} entry limit ({} entries)",
+            zip.len()
+        )));
+    }
     let tail = bytes.get(usize::try_from(zip.central_directory_start())?..)
         .ok_or_else(|| failure("Invalid ZIP directory offset"))?;
     unique_entries(tail, zip.len())?;
@@ -55,6 +77,12 @@ pub fn directory(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
 /// immutable snapshot. Apply the same directory check as the edition reader.
 pub fn file_directory(mut file: &File) -> Result<ZipArchive<&File>> {
     let zip = ZipArchive::new(file)?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(failure(format!(
+            "ZIP archive exceeds the {MAX_ZIP_ENTRIES} entry limit ({} entries)",
+            zip.len()
+        )));
+    }
     let resume = file.stream_position()?;
     file.seek(SeekFrom::Start(zip.central_directory_start()))?;
     unique_entries(BufReader::new(file), zip.len())?;
@@ -63,12 +91,23 @@ pub fn file_directory(mut file: &File) -> Result<ZipArchive<&File>> {
 }
 
 fn unique_entries(mut tail: impl Read, expected: usize) -> Result<()> {
-    let mut count = 0;
+    if expected > MAX_ZIP_ENTRIES {
+        return Err(failure(format!(
+            "ZIP archive exceeds the {MAX_ZIP_ENTRIES} entry limit ({expected} entries)"
+        )));
+    }
+    let mut count = 0usize;
     let mut header = [0; 46];
     loop {
         tail.read_exact(&mut header[..4])?;
         if &header[..4] != b"PK\x01\x02" {
             break;
+        }
+        count += 1;
+        if count > MAX_ZIP_ENTRIES {
+            return Err(failure(format!(
+                "ZIP archive exceeds the {MAX_ZIP_ENTRIES} entry limit"
+            )));
         }
         tail.read_exact(&mut header[4..])?;
         let field = |i: usize| u64::from(u16::from_le_bytes([header[i], header[i + 1]]));
@@ -76,7 +115,6 @@ fn unique_entries(mut tail: impl Read, expected: usize) -> Result<()> {
         if io::copy(&mut (&mut tail).take(n), &mut io::sink())? != n {
             return Err(failure("Incomplete ZIP directory entry"));
         }
-        count += 1;
     }
     if count != expected {
         return Err(failure(
@@ -107,8 +145,10 @@ pub struct Entry {
 }
 fn fingerprint(bytes: &[u8]) -> Result<paths::Files> {
     let mut zip = directory(bytes)?;
+    let archive_len = bytes.len() as u64;
     let mut members = BTreeMap::new();
     let mut total_decompressed = 0u64;
+    let mut total_compressed = 0u64;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i)?;
         let kind = file.unix_mode().unwrap_or(0) & 0o170000;
@@ -120,23 +160,27 @@ fn fingerprint(bytes: &[u8]) -> Result<paths::Files> {
         }
         let name = file.name().to_owned();
         let size = file.size();
-        let compressed_size = file.compressed_size();
+        let compressed_size = file.compressed_size().min(archive_len);
         if size > MAX_MEMBER_DECOMPRESSED_BYTES {
             return Err(failure(format!(
                 "ZIP member {name} exceeds the {} MiB per-member decompressed limit",
                 MAX_MEMBER_DECOMPRESSED_BYTES / (1024 * 1024)
             )));
         }
-        if total_decompressed
+        let projected_total = total_decompressed
             .checked_add(size)
-            .is_none_or(|projected| projected > MAX_TOTAL_DECOMPRESSED_BYTES)
-        {
-            return Err(failure(format!(
-                "ZIP archive exceeds the {} MiB total decompressed limit",
-                MAX_TOTAL_DECOMPRESSED_BYTES / (1024 * 1024)
-            )));
-        }
+            .filter(|&projected| projected <= MAX_TOTAL_DECOMPRESSED_BYTES)
+            .ok_or_else(|| {
+                failure(format!(
+                    "ZIP archive exceeds the {} MiB total decompressed limit",
+                    MAX_TOTAL_DECOMPRESSED_BYTES / (1024 * 1024)
+                ))
+            })?;
+        total_compressed = total_compressed
+            .saturating_add(compressed_size)
+            .min(archive_len);
         check_compression_ratio(&name, compressed_size, size)?;
+        check_aggregate_compression_ratio(total_compressed, projected_total)?;
         let mut hash = Sha256::new();
         let mut count = 0u64;
         let mut buf = [0u8; 32 * 1024];
@@ -167,6 +211,7 @@ fn fingerprint(bytes: &[u8]) -> Result<paths::Files> {
                     ))
                 })?;
             check_compression_ratio(&name, compressed_size, count)?;
+            check_aggregate_compression_ratio(total_compressed, total_decompressed)?;
             hash.update(&buf[..n]);
         }
         if count != size {
@@ -232,4 +277,84 @@ pub fn compare(
         selected,
         contents,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    fn build_zip(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data, method) in entries {
+            let opts = SimpleFileOptions::default().compression_method(*method);
+            writer.start_file(*name, opts).expect("start_file");
+            writer.write_all(data).expect("write_all");
+        }
+        writer.finish().expect("finish").into_inner()
+    }
+
+    #[test]
+    fn directory_rejects_zip_exceeding_entry_count_cap() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..=MAX_ZIP_ENTRIES {
+            writer
+                .start_file(format!("f_{i:05}.txt"), opts)
+                .expect("start_file");
+        }
+        let bytes = writer.finish().expect("finish").into_inner();
+        let err = directory(&bytes).expect_err("entry-count flood must be rejected");
+        assert!(
+            err.to_string().contains("entry limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_rejects_sub_10mib_single_member_ratio_bomb() {
+        // 2 MiB of zeros compresses to ~2 KiB (> 900:1), closing the old 10 MiB bypass.
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        let bytes = build_zip(&[("bomb.bin", &zeros, CompressionMethod::Deflated)]);
+        let err = fingerprint(&bytes)
+            .err()
+            .expect("2 MiB high-ratio bomb must be rejected");
+        assert!(
+            err.to_string().contains("compression ratio"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_rejects_multi_member_split_ratio_bomb() {
+        // Each member is 512 KiB (< 1 MiB per-member threshold), but 4 members total 2 MiB
+        // from ~2 KiB compressed (> 800:1 aggregate ratio).
+        let chunk = vec![0u8; 512 * 1024];
+        let bytes = build_zip(&[
+            ("a.bin", &chunk, CompressionMethod::Deflated),
+            ("b.bin", &chunk, CompressionMethod::Deflated),
+            ("c.bin", &chunk, CompressionMethod::Deflated),
+            ("d.bin", &chunk, CompressionMethod::Deflated),
+        ]);
+        let err = fingerprint(&bytes)
+            .err()
+            .expect("split multi-member ratio bomb must be rejected");
+        assert!(
+            err.to_string().contains("aggregate compression ratio"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_accepts_legitimate_zip_archive() {
+        let bytes = build_zip(&[
+            ("docs/readme.md", b"# Hello\nNormal content.\n", CompressionMethod::Deflated),
+            ("data/values.csv", b"a,b\n1,2\n3,4\n", CompressionMethod::Deflated),
+        ]);
+        let files = fingerprint(&bytes).expect("legitimate zip must succeed");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files["docs/readme.md"].fingerprint.bytes, 24);
+        assert_eq!(files["data/values.csv"].fingerprint.bytes, 12);
+    }
 }

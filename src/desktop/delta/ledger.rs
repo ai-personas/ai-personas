@@ -793,8 +793,8 @@ struct RawWorkspaceCandidate {
 }
 
 enum PendingEntry {
-    Asset(PendingAssetRow),
-    Workspace(PendingWorkspaceRow),
+    Asset(Box<PendingAssetRow>),
+    Workspace(Box<PendingWorkspaceRow>),
 }
 
 impl PendingEntry {
@@ -1166,7 +1166,7 @@ impl LedgerTracker {
 
         let mut entries = Vec::with_capacity(phase1_assets.len() + phase1_workspace.len());
         for a in phase1_assets {
-            entries.push(PendingEntry::Asset(a));
+            entries.push(PendingEntry::Asset(Box::new(a)));
         }
         for w in phase1_workspace {
             let dedup = w.invocation_id.as_deref().is_some_and(|inv_id| {
@@ -1177,7 +1177,7 @@ impl LedgerTracker {
                 ))
             });
             if !dedup {
-                entries.push(PendingEntry::Workspace(w));
+                entries.push(PendingEntry::Workspace(Box::new(w)));
             }
         }
         entries.sort_by_key(PendingEntry::sort_key);
@@ -1197,27 +1197,34 @@ impl LedgerTracker {
                 };
                 needed_paths.insert(p);
             }
-            let mut prefix_last: HashMap<
-                String,
-                (String, String, Option<u64>, String, String, Option<String>, bool),
-            > = HashMap::new();
+            struct PrefixLastRow {
+                path: String,
+                blob_digest: String,
+                bytes: Option<u64>,
+                media: String,
+                reference: String,
+                asset_id: Option<String>,
+                resolved: bool,
+            }
+            let mut prefix_last: HashMap<String, PrefixLastRow> = HashMap::new();
             for entry in entries {
                 match entry {
                     PendingEntry::Asset(a) => {
+                        let a = *a;
                         let pk = normalize_path_key(&a.path);
                         if needed_paths.contains(&pk) {
                             let handle = format!("asset:{}@{}", a.asset_id, a.revision);
                             prefix_last.insert(
                                 pk,
-                                (
-                                    a.path,
-                                    a.blob_digest,
-                                    a.blob_bytes,
-                                    a.blob_media,
-                                    handle,
-                                    Some(a.asset_id),
-                                    a.blob_resolved,
-                                ),
+                                PrefixLastRow {
+                                    path: a.path,
+                                    blob_digest: a.blob_digest,
+                                    bytes: a.blob_bytes,
+                                    media: a.blob_media,
+                                    reference: handle,
+                                    asset_id: Some(a.asset_id),
+                                    resolved: a.blob_resolved,
+                                },
                             );
                         }
                     }
@@ -1227,38 +1234,37 @@ impl LedgerTracker {
                             let reference = format!("object:{}", w.blob_digest);
                             prefix_last.insert(
                                 pk,
-                                (
-                                    w.path,
-                                    w.blob_digest,
-                                    w.bytes,
-                                    w.media,
+                                PrefixLastRow {
+                                    path: w.path,
+                                    blob_digest: w.blob_digest,
+                                    bytes: w.bytes,
+                                    media: w.media,
                                     reference,
-                                    None,
-                                    true,
-                                ),
+                                    asset_id: None,
+                                    resolved: true,
+                                },
                             );
                         }
                     }
                 }
             }
-            for (pk, (path, blob_digest, bytes, media, reference, asset_id, resolved)) in prefix_last
-            {
-                let (bytes, media) = if resolved {
-                    (bytes, media)
+            for (pk, row) in prefix_last {
+                let (bytes, media) = if row.resolved {
+                    (row.bytes, row.media)
                 } else {
-                    self.blob_stat_cache.get_or_fetch(conn, &blob_digest)?
+                    self.blob_stat_cache.get_or_fetch(conn, &row.blob_digest)?
                 };
                 self.last_by_path.insert(
                     pk,
                     LastPathState {
                         snapshot: FileSnapshotRef {
-                            path,
-                            blob_digest,
+                            path: row.path,
+                            blob_digest: row.blob_digest,
                             bytes,
                             media,
-                            reference,
+                            reference: row.reference,
                         },
-                        asset_id,
+                        asset_id: row.asset_id,
                     },
                 );
             }
@@ -1271,10 +1277,10 @@ impl LedgerTracker {
         for entry in kept_entries {
             match entry {
                 PendingEntry::Asset(a) => {
-                    self.ingest_asset(conn, a)?;
+                    self.ingest_asset(conn, *a)?;
                 }
                 PendingEntry::Workspace(w) => {
-                    let _ = self.ingest_workspace(conn, w)?;
+                    let _ = self.ingest_workspace(conn, *w)?;
                 }
             }
         }
@@ -2122,10 +2128,10 @@ impl LedgerTracker {
 
         let mut entries = Vec::with_capacity(assets.len() + workspace.len());
         for a in assets {
-            entries.push(PendingEntry::Asset(a));
+            entries.push(PendingEntry::Asset(Box::new(a)));
         }
         for w in workspace {
-            entries.push(PendingEntry::Workspace(w));
+            entries.push(PendingEntry::Workspace(Box::new(w)));
         }
         entries.sort_by_key(PendingEntry::sort_key);
 
@@ -2133,11 +2139,11 @@ impl LedgerTracker {
         for entry in entries {
             match entry {
                 PendingEntry::Asset(a) => {
-                    self.ingest_asset(conn, a)?;
+                    self.ingest_asset(conn, *a)?;
                     ingested = true;
                 }
                 PendingEntry::Workspace(w) => {
-                    if self.ingest_workspace(conn, w)? {
+                    if self.ingest_workspace(conn, *w)? {
                         ingested = true;
                     }
                 }

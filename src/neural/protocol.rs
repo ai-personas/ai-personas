@@ -2152,7 +2152,7 @@ pub enum MaintenanceSlot {
         reason: Option<String>,
     },
     Detailed {
-        character: PersonalMaintenance,
+        character: Box<PersonalMaintenance>,
         /// Retained only for backward-compatible deserialization of historical SQLite decisions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(skip)]
@@ -2166,7 +2166,7 @@ impl MaintenanceSlot {
             Self::NoChange { reason } => PersonalMaintenance::NoChange {
                 reason: reason.clone(),
             },
-            Self::Detailed { character, .. } => character.clone(),
+            Self::Detailed { character, .. } => (**character).clone(),
         }
     }
 
@@ -2180,19 +2180,18 @@ impl MaintenanceSlot {
 
     pub fn considered_experience(&self) -> &[String] {
         match self {
-            Self::Detailed {
-                character:
-                    PersonalMaintenance::Defer {
-                        considered_experience,
-                        ..
-                    }
-                    | PersonalMaintenance::Change {
-                        considered_experience,
-                        ..
-                    },
-                ..
-            } => considered_experience.as_slice(),
-            _ => &[],
+            Self::Detailed { character, .. } => match character.as_ref() {
+                PersonalMaintenance::Defer {
+                    considered_experience,
+                    ..
+                }
+                | PersonalMaintenance::Change {
+                    considered_experience,
+                    ..
+                } => considered_experience.as_slice(),
+                PersonalMaintenance::NoChange { .. } => &[],
+            },
+            Self::NoChange { .. } => &[],
         }
     }
 }

@@ -1717,7 +1717,7 @@ impl Collector {
         let bound = match item.kind {
             // Allow unphased (`None`) message items on standard OpenAI/OpenRouter Responses
             // streams while still excluding `Phase::Commentary`; `PublicReply` strictly
-            // verifies `{"version":4,"invocation":"<expected>",...,"reply":"..."}`.
+            // verifies `{"version":4|5,"invocation":"<expected>",...,"reply":"..."}`.
             Kind::Message => {
                 !self.decision_carrier
                     && matches!(item.phase, Some(Phase::FinalAnswer) | None)
@@ -2183,6 +2183,21 @@ fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Resu
     }
     Ok(())
 }
+/// Convert a non-negative finite USD cost to microUSD, rejecting NaN, Inf,
+/// negative values, multiplication overflow, and implausible single-turn totals.
+const MAX_REASONABLE_TURN_COST_USD: f64 = 1_000_000.0;
+
+fn usd_to_microusd(usd: f64) -> Option<u64> {
+    if !usd.is_finite() || !(0.0..=MAX_REASONABLE_TURN_COST_USD).contains(&usd) {
+        return None;
+    }
+    let scaled = (usd * 1_000_000.0).round();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > (u64::MAX as f64) {
+        return None;
+    }
+    Some(scaled as u64)
+}
+
 fn usage(value: Option<&Value>, relax_openrouter: bool) -> Result<Usage> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(Usage::default());
@@ -2232,9 +2247,7 @@ fn usage(value: Option<&Value>, relax_openrouter: bool) -> Result<Usage> {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    let actual_cost_microusd = total_cost_usd
-        .filter(|c| c.is_finite() && *c >= 0.0)
-        .map(|c| (c * 1_000_000.0).round() as u64);
+    let actual_cost_microusd = total_cost_usd.and_then(usd_to_microusd);
     let mut result = Usage {
         input_tokens: counter(value.get("input_tokens"))?,
         cached_input_tokens: counter(details.and_then(|v| v.get("cached_tokens")))?,
@@ -2304,5 +2317,68 @@ fn safe_event_type(name: &str) -> &'static str {
         "response.web_search_call.searching" => "response.web_search_call.searching",
         "response.web_search_call.completed" => "response.web_search_call.completed",
         _ => "unrecognized",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn usage_cost_guards_against_nan_inf_and_overflow() {
+        assert_eq!(usd_to_microusd(0.0), Some(0));
+        assert_eq!(usd_to_microusd(0.012345), Some(12_345));
+        assert_eq!(usd_to_microusd(12.5), Some(12_500_000));
+        assert_eq!(usd_to_microusd(f64::NAN), None);
+        assert_eq!(usd_to_microusd(f64::INFINITY), None);
+        assert_eq!(usd_to_microusd(f64::NEG_INFINITY), None);
+        assert_eq!(usd_to_microusd(-0.01), None);
+        assert_eq!(usd_to_microusd(1e305), None);
+        assert_eq!(usd_to_microusd(1e15), None);
+
+        // Huge cost JSON string or BYOK sum overflow must become None, never u64::MAX.
+        let huge = usage(
+            Some(&json!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+                "cost": "1e305"
+            })),
+            true,
+        )
+        .ok()
+        .expect("huge cost usage parses");
+        assert_eq!(huge.actual_cost_microusd, None);
+
+        let byok_overflow = usage(
+            Some(&json!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+                "is_byok": true,
+                "cost": "1e308",
+                "cost_details": {"upstream_inference_cost": "1e308"}
+            })),
+            true,
+        )
+        .ok()
+        .expect("byok overflow usage parses");
+        assert_eq!(byok_overflow.actual_cost_microusd, None);
+
+        let normal = usage(
+            Some(&json!({
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150,
+                "is_byok": true,
+                "cost": 0.001,
+                "cost_details": {"upstream_inference_cost": 0.0025}
+            })),
+            true,
+        )
+        .ok()
+        .expect("normal cost usage parses");
+        assert_eq!(normal.actual_cost_microusd, Some(3_500));
     }
 }

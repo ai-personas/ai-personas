@@ -460,7 +460,7 @@ fn show_quota_strip(
                     let denom = colab
                         .included_monthly_cu
                         .filter(|&v| v > 0.0)
-                        .unwrap_or_else(|| if bal > 100.0 { 500.0 } else { 100.0 })
+                        .unwrap_or(if bal > 100.0 { 500.0 } else { 100.0 })
                         .max(bal)
                         .max(1.0);
                     let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
@@ -577,7 +577,7 @@ fn paint_compact_colab_status_strip(
                     let denom = colab
                         .included_monthly_cu
                         .filter(|&v| v > 0.0)
-                        .unwrap_or_else(|| if bal > 100.0 { 500.0 } else { 100.0 })
+                        .unwrap_or(if bal > 100.0 { 500.0 } else { 100.0 })
                         .max(bal)
                         .max(1.0);
                     let rem_ratio = (bal / denom).clamp(0.0, 1.0) as f32;
@@ -1316,6 +1316,7 @@ fn show_radial_instrument_cluster(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_token_observatory_instrument(
     ui: &mut Ui,
     ctrl: &mut TrackerController,

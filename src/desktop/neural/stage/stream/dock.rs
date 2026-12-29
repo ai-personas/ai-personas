@@ -76,6 +76,7 @@ pub(crate) fn show_live_dock(
                     ui,
                     true,
                     view,
+                    &scoped,
                     state,
                     timeline_state,
                     ledger,
@@ -107,6 +108,7 @@ pub(crate) fn show_live_dock(
                     show_ticker_bar(
                         ui,
                         view,
+                        &scoped,
                         state,
                         timeline_state,
                         ledger,
@@ -145,6 +147,7 @@ pub(crate) fn show_live_dock(
                         &mut body_ui,
                         false,
                         view,
+                        &scoped,
                         state,
                         timeline_state,
                         ledger,
@@ -236,15 +239,6 @@ fn scoped_persona_revision_count(
 }
 
 const LATEST_CHANGES_COLLAPSED_ID: &str = "stage-dock-latest-changes-collapsed";
-const LATEST_CHANGES_NOOP_CACHE_ID: &str = "stage-dock-latest-changes-noop-cache";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LatestChangesNoopCache {
-    ledger_gen: u64,
-    revisions_len: usize,
-    scope_work: Option<String>,
-    all_changes_noop: bool,
-}
 
 #[inline]
 fn resolve_latest_change_card<'a>(
@@ -412,16 +406,11 @@ fn paint_live_overflow_header_pill(
         .clicked()
 }
 
-/// Preserve canonical Stage persona order so cards NEVER jump slots mid-stream
-/// when live drafts or phases transition.
-fn ordered_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
-    scoped_personas(view)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn show_ticker_bar(
     ui: &mut Ui,
     view: &View,
+    ordered: &[&PersonaNow],
     state: &mut StreamMonitorState,
     timeline_state: &mut super::super::timeline::State,
     ledger: &FileRevisionLedger,
@@ -433,7 +422,6 @@ fn show_ticker_bar(
     bg: Color32,
 ) -> DockOutput {
     let mut output = DockOutput::default();
-    let ordered = ordered_personas(view);
     let live_n = ordered.iter().filter(|pr| pr.state.is_live()).count();
     let any_live = live_n > 0;
     let time = if state.is_animating(view.model, ui.input(|i| i.time)) {
@@ -467,7 +455,7 @@ fn show_ticker_bar(
                 .then_with(|| a_bps.total_cmp(&b_bps))
                 .then_with(|| a.stream_bytes.cmp(&b.stream_bytes))
         });
-    let total_bps = scoped_total_bps(&ordered, state);
+    let total_bps = scoped_total_bps(ordered, state);
     let total_stream_bytes: u64 = ordered
         .iter()
         .filter(|pr| pr.state.is_live())
@@ -1018,6 +1006,7 @@ fn show_live_dock_body(
     ui: &mut Ui,
     in_central_panel: bool,
     view: &View,
+    ordered: &[&PersonaNow],
     state: &mut StreamMonitorState,
     timeline_state: &mut super::super::timeline::State,
     ledger: &FileRevisionLedger,
@@ -1031,10 +1020,9 @@ fn show_live_dock_body(
 ) -> DockOutput {
     let mut output = DockOutput::default();
     let model = view.model;
-    let ordered = ordered_personas(view);
     let live_n = ordered.iter().filter(|pr| pr.state.is_live()).count();
     let any_live = live_n > 0;
-    let total_bps = scoped_total_bps(&ordered, state);
+    let total_bps = scoped_total_bps(ordered, state);
     let now_unix = frame_unix_secs(ui.ctx());
     let time = if state.is_animating(model, ui.input(|i| i.time)) {
         ui.input(|i| i.time)
@@ -1147,8 +1135,9 @@ fn show_live_dock_body(
                             toggle_flow_order = true;
                         }
                     }
-                    if scoped_flow_n > 0 && hdr_bar_w >= 760.0_f32 {
-                        if theater_pill_btn(
+                    if scoped_flow_n > 0
+                        && hdr_bar_w >= 760.0_f32
+                        && theater_pill_btn(
                             ui,
                             "Follow live",
                             state.flow_follow_live,
@@ -1158,9 +1147,8 @@ fn show_live_dock_body(
                         )
                         .on_hover_text("Auto-follow the newest command or handoff")
                         .clicked()
-                        {
-                            toggle_flow_follow = true;
-                        }
+                    {
+                        toggle_flow_follow = true;
                     }
                 } else if state.mode == DockMode::DeltaSequence && scoped_rev_count > 1 {
                     let order_lbl = if state.delta_newest_first {
@@ -1234,13 +1222,7 @@ fn show_live_dock_body(
                         };
                         let (raw_log_ev_n, raw_log_err_n) =
                             super::super::timeline::raw_log_header_stats(view, timeline_state);
-                        let log_lbl = if ultra_tabs {
-                            if raw_log_ev_n > 0 {
-                                format!("Log ({raw_log_ev_n})")
-                            } else {
-                                "Log".to_owned()
-                            }
-                        } else if compact_tabs {
+                        let log_lbl = if ultra_tabs || compact_tabs {
                             if raw_log_ev_n > 0 {
                                 format!("Log ({raw_log_ev_n})")
                             } else {
@@ -1478,7 +1460,7 @@ fn show_live_dock_body(
                 in_central_panel,
                 view,
                 state,
-                &ordered,
+                ordered,
                 scoped_rev_count,
                 ledger,
                 delta_service,
@@ -1862,6 +1844,34 @@ pub(super) fn paint_edge_stepper_rail(
     resp.clicked()
 }
 
+fn compute_hwheel_step(prev_acc: f32, dx: f32, can_left: bool, can_right: bool) -> (isize, f32) {
+    const STEP_PX: f32 = 36.0_f32;
+    const MAX_STEP: f32 = 1024.0_f32;
+    let clean_prev = if prev_acc.is_finite() {
+        prev_acc
+    } else {
+        0.0_f32
+    };
+    if !dx.is_finite() || dx.abs() < 0.1_f32 {
+        return (0, clean_prev);
+    }
+    let raw_acc = clean_prev - dx;
+    if !raw_acc.is_finite() {
+        return (0, 0.0_f32);
+    }
+    let raw_steps = (raw_acc / STEP_PX).trunc();
+    let step = if !raw_steps.is_finite() {
+        0
+    } else {
+        raw_steps.clamp(-MAX_STEP, MAX_STEP) as isize
+    };
+    let mut acc = raw_acc % STEP_PX;
+    if !acc.is_finite() || (!can_right && acc > 0.0_f32) || (!can_left && acc < 0.0_f32) {
+        acc = 0.0_f32;
+    }
+    (step, acc)
+}
+
 pub(super) fn consume_hwheel_card_step(
     ui: &Ui,
     strip_rect: Rect,
@@ -1873,34 +1883,24 @@ pub(super) fn consume_hwheel_card_step(
         return 0;
     }
     let dx = ui.input(|i| {
-        if i.smooth_scroll_delta.x.abs() >= 0.1_f32 {
+        if i.smooth_scroll_delta.x.is_finite() && i.smooth_scroll_delta.x.abs() >= 0.1_f32 {
             i.smooth_scroll_delta.x
-        } else if i.modifiers.shift && i.smooth_scroll_delta.y.abs() >= 0.1_f32 {
+        } else if i.modifiers.shift
+            && i.smooth_scroll_delta.y.is_finite()
+            && i.smooth_scroll_delta.y.abs() >= 0.1_f32
+        {
             i.smooth_scroll_delta.y
         } else {
             0.0_f32
         }
     });
-    if dx.abs() < 0.1_f32 {
+    if !dx.is_finite() || dx.abs() < 0.1_f32 {
         return 0;
     }
     let prev_acc = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(acc_id).unwrap_or(0.0_f32));
-    let mut acc = prev_acc - dx;
-    const STEP_PX: f32 = 36.0_f32;
-    let mut step: isize = 0;
-    while acc >= STEP_PX {
-        step += 1;
-        acc -= STEP_PX;
-    }
-    while acc <= -STEP_PX {
-        step -= 1;
-        acc += STEP_PX;
-    }
-    if (!can_right && acc > 0.0_f32) || (!can_left && acc < 0.0_f32) {
-        acc = 0.0_f32;
-    }
+    let (step, acc) = compute_hwheel_step(prev_acc, dx, can_left, can_right);
     ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc));
     step
 }
@@ -2591,6 +2591,45 @@ fn paint_latest_change_card(
     }
 }
 
+fn refresh_latest_changes_cache(
+    cache: &mut Option<LatestChangesCache>,
+    scope_work: Option<&str>,
+    ledger: &FileRevisionLedger,
+) -> bool {
+    if let Some(existing) = cache.as_ref() {
+        if existing.ledger_gen == ledger.generation
+            && existing.revisions_len == ledger.revisions.len()
+            && existing.scope_work.as_deref() == scope_work
+        {
+            return existing.all_changes_noop;
+        }
+    }
+    let raw_latest_revs: Vec<&FileRevision> = match scope_work {
+        Some(wid) => ledger.latest_for_work(wid, usize::MAX),
+        None => ledger.latest_revisions(usize::MAX),
+    };
+    let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, usize::MAX);
+    let all_changes_noop =
+        !cards.is_empty() && cards.iter().all(|c| is_noop_metadata_change(c.rev));
+    let entries = cards
+        .iter()
+        .map(|card| CachedLatestChangeEntry {
+            rev_id: card.rev.id,
+            paired_rev_id: card.paired_rev_id,
+            source_tag: card.source_tag,
+        })
+        .collect();
+    *cache = Some(LatestChangesCache {
+        ledger_gen: ledger.generation,
+        revisions_len: ledger.revisions.len(),
+        scope_work: scope_work.map(str::to_owned),
+        entries,
+        merged_pairs,
+        all_changes_noop,
+    });
+    all_changes_noop
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_mode_live_and_changes(
     ui: &mut Ui,
@@ -2620,84 +2659,8 @@ fn show_mode_live_and_changes(
     let _ = scoped_rev_count;
     let shared_pause = compute_shared_pause(&visible);
     let shared_pause_reason = shared_pause.map(|(r, _)| r);
-    let noop_cache_id = egui::Id::new(LATEST_CHANGES_NOOP_CACHE_ID);
-    let cache_hit = state.latest_changes_cache.as_ref().is_some_and(|c| {
-        c.ledger_gen == ledger.generation
-            && c.revisions_len == ledger.revisions.len()
-            && c.scope_work.as_deref() == view.scope_work
-    });
-    let all_changes_noop = if !cache_hit {
-        let raw_latest_revs: Vec<&FileRevision> = match view.scope_work {
-            Some(wid) => ledger.latest_for_work(wid, usize::MAX),
-            None => ledger.latest_revisions(usize::MAX),
-        };
-        let (cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, usize::MAX);
-        let all_noop = !cards.is_empty() && cards.iter().all(|c| is_noop_metadata_change(c.rev));
-        let entries = cards
-            .iter()
-            .map(|card| CachedLatestChangeEntry {
-                rev_id: card.rev.id,
-                paired_rev_id: card.paired_rev_id,
-                source_tag: card.source_tag,
-            })
-            .collect();
-        state.latest_changes_cache = Some(LatestChangesCache {
-            ledger_gen: ledger.generation,
-            revisions_len: ledger.revisions.len(),
-            scope_work: view.scope_work.map(str::to_owned),
-            entries,
-            merged_pairs,
-        });
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                noop_cache_id,
-                LatestChangesNoopCache {
-                    ledger_gen: ledger.generation,
-                    revisions_len: ledger.revisions.len(),
-                    scope_work: view.scope_work.map(str::to_owned),
-                    all_changes_noop: all_noop,
-                },
-            );
-        });
-        all_noop
-    } else {
-        let cached_noop = ui.ctx().data(|d| {
-            d.get_temp::<LatestChangesNoopCache>(noop_cache_id)
-                .filter(|c| {
-                    c.ledger_gen == ledger.generation
-                        && c.revisions_len == ledger.revisions.len()
-                        && c.scope_work.as_deref() == view.scope_work
-                })
-                .map(|c| c.all_changes_noop)
-        });
-        if let Some(v) = cached_noop {
-            v
-        } else {
-            let entries = &state
-                .latest_changes_cache
-                .as_ref()
-                .expect("latest_changes_cache verified above")
-                .entries;
-            let all_noop = !entries.is_empty()
-                && entries.iter().all(|e| {
-                    ledger
-                        .revision_by_id(e.rev_id)
-                        .is_none_or(is_noop_metadata_change)
-                });
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(
-                    noop_cache_id,
-                    LatestChangesNoopCache {
-                        ledger_gen: ledger.generation,
-                        revisions_len: ledger.revisions.len(),
-                        scope_work: view.scope_work.map(str::to_owned),
-                        all_changes_noop: all_noop,
-                    },
-                );
-            });
-            all_noop
-        }
-    };
+    let all_changes_noop =
+        refresh_latest_changes_cache(&mut state.latest_changes_cache, view.scope_work, ledger);
     let (latest_entries, _merged_pairs): (&[CachedLatestChangeEntry], usize) = state
         .latest_changes_cache
         .as_ref()
@@ -4347,4 +4310,143 @@ fn paint_overflow_nudge_pill(
         ink,
     );
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::delta::FileSnapshotRef;
+    use std::sync::Arc;
+
+    fn sample_revision(
+        id: u64,
+        path: &str,
+        kind: ChangeKind,
+        prev_bytes: Option<u64>,
+        curr_bytes: Option<u64>,
+    ) -> FileRevision {
+        FileRevision {
+            id,
+            created: 1_700_000_000 + id as i64,
+            sort_order: id as i64,
+            persona_id: "ada".to_owned(),
+            content_author: "ada".to_owned(),
+            work_id: "work:1".to_owned(),
+            source: RevisionSource::Workspace {
+                tool: "file.write".to_owned(),
+                path_rev: 1,
+                replacements: None,
+            },
+            change_kind: kind,
+            previous: prev_bytes.map(|b| FileSnapshotRef {
+                path: path.to_owned(),
+                blob_digest: format!("prev-{id}"),
+                bytes: Some(b),
+                media: "text/plain".to_owned(),
+                reference: format!("object:prev-{id}"),
+            }),
+            current: FileSnapshotRef {
+                path: path.to_owned(),
+                blob_digest: format!("curr-{id}"),
+                bytes: curr_bytes,
+                media: "text/plain".to_owned(),
+                reference: format!("object:curr-{id}"),
+            },
+            description: String::new(),
+            delivery_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn latest_changes_cache_tracks_noop_and_invalidates_without_expect() {
+        let mut cache: Option<LatestChangesCache> = None;
+
+        // 1. Empty ledger -> not all-noop, empty entries.
+        let empty = FileRevisionLedger::default();
+        assert!(!refresh_latest_changes_cache(&mut cache, None, &empty));
+        assert!(cache.as_ref().is_some_and(|c| c.entries.is_empty() && !c.all_changes_noop));
+
+        // 2. Metadata-only / 0-byte noop revisions -> `all_changes_noop == true`.
+        let noop_ledger = FileRevisionLedger {
+            generation: 2,
+            revisions: Arc::new(vec![
+                sample_revision(1, "notes.md", ChangeKind::MetadataOnly, Some(100), Some(100)),
+                sample_revision(2, "spec.md", ChangeKind::Modified, Some(256), Some(256)),
+            ]),
+            ..Default::default()
+        };
+        assert!(refresh_latest_changes_cache(&mut cache, None, &noop_ledger));
+        assert!(cache
+            .as_ref()
+            .is_some_and(|c| c.entries.len() == 2 && c.all_changes_noop));
+
+        // Cache hit on identical generation/length/scope reuses folded `all_changes_noop`.
+        assert!(refresh_latest_changes_cache(&mut cache, None, &noop_ledger));
+
+        // 3. Adding a real content change invalidates cache and flips `all_changes_noop == false`.
+        let real_ledger = FileRevisionLedger {
+            generation: 3,
+            revisions: Arc::new(vec![
+                sample_revision(1, "notes.md", ChangeKind::MetadataOnly, Some(100), Some(100)),
+                sample_revision(3, "report.md", ChangeKind::Modified, Some(100), Some(420)),
+            ]),
+            ..Default::default()
+        };
+        assert!(!refresh_latest_changes_cache(&mut cache, None, &real_ledger));
+        assert!(cache
+            .as_ref()
+            .is_some_and(|c| c.entries.len() == 2 && !c.all_changes_noop && c.entries[0].rev_id == 3));
+    }
+
+    #[test]
+    fn compute_hwheel_step_guards_non_finite_and_uses_o1_math() {
+        assert_eq!(compute_hwheel_step(0.0, f32::NAN, true, true), (0, 0.0));
+        assert_eq!(compute_hwheel_step(10.0, f32::INFINITY, true, true), (0, 10.0));
+        assert_eq!(compute_hwheel_step(f32::NAN, -72.0, true, true), (2, 0.0));
+
+        // Huge finite delta must complete in O(1) and clamp cleanly.
+        let (big_step, big_acc) = compute_hwheel_step(0.0, -1.0e30_f32, true, true);
+        assert_eq!(big_step, 1024);
+        assert!(big_acc.is_finite());
+
+        // Exact stepping and remainder accumulation.
+        let (s1, a1) = compute_hwheel_step(0.0, -75.0, true, true);
+        assert_eq!(s1, 2);
+        assert!((a1 - 3.0).abs() < 1e-4);
+
+        let (s2, a2) = compute_hwheel_step(0.0, 75.0, true, true);
+        assert_eq!(s2, -2);
+        assert!((a2 + 3.0).abs() < 1e-4);
+
+        // Residual clamps to 0 at blocked edge.
+        let (s3, a3) = compute_hwheel_step(0.0, -20.0, true, false);
+        assert_eq!(s3, 0);
+        assert_eq!(a3, 0.0);
+    }
+
+    #[test]
+    fn solve_whole_card_window_maintains_count_invariant() {
+        for total in [0usize, 1, 3, 8] {
+            for desired in [0usize, 2, 7] {
+                for anchor_to_end in [false, true] {
+                    let win = solve_whole_card_window(WholeCardWindowSpec {
+                        total,
+                        avail_w: 640.0,
+                        desired_start: desired,
+                        anchor_to_end,
+                        min_card_w: 200.0,
+                        max_card_w: 320.0,
+                        gap: 8.0,
+                        edge_pad_x: 2.0,
+                        left_rail_w: 50.0,
+                        right_rail_w: 50.0,
+                    });
+                    assert_eq!(
+                        win.visible_count + win.hidden_left + win.hidden_right,
+                        total
+                    );
+                }
+            }
+        }
+    }
 }

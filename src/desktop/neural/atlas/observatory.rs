@@ -371,7 +371,8 @@ pub(super) fn paint_constellation_observatory(
     }
 
     // Precompute chosen coordinates strictly over finite axes (zero synthetic 0.0 substitution).
-    let series_pts: Vec<(Color32, Vec<Option<f64>>, Vec<Option<egui::Pos2>>)> = constellation
+    type ObservatorySeriesPts = (Color32, Vec<Option<f64>>, Vec<Option<egui::Pos2>>);
+    let series_pts: Vec<ObservatorySeriesPts> = constellation
         .iter()
         .map(|s| {
             let ink = p.ink(s.hue);

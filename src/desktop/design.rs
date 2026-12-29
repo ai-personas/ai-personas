@@ -118,25 +118,19 @@ pub fn is_display_safe(text: &str) -> bool {
                     return false;
                 }
             }
-            '.' => {
-                if bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) {
-                    return false;
-                }
+            '.' if bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) => {
+                return false;
             }
-            '#' => {
-                if trimmed[i + 1..]
-                    .bytes()
-                    .take_while(u8::is_ascii_hexdigit)
-                    .count()
-                    >= 4
-                {
-                    return false;
-                }
+            '#' if trimmed[i + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_hexdigit)
+                .count()
+                >= 4 =>
+            {
+                return false;
             }
-            ':' => {
-                if bytes.get(i + 1) == Some(&b':') {
-                    return false;
-                }
+            ':' if bytes.get(i + 1) == Some(&b':') => {
+                return false;
             }
             '-' => {
                 if bytes.get(i + 1) == Some(&b'>') {
@@ -923,7 +917,7 @@ fn paint_character_compass_ring(
     contextual: bool,
 ) {
     let span = r_out - r_in;
-    if !(span >= 1.2_f32) {
+    if !span.is_finite() || span < 1.2_f32 {
         return;
     }
     let p = ctx.p;
@@ -1161,7 +1155,7 @@ fn paint_outward_peer_glow_fan(
     target_angle: f32,
     pulse: f32,
 ) {
-    if !(r_out > r_in + 0.5_f32) {
+    if !r_out.is_finite() || !r_in.is_finite() || r_out <= r_in + 0.5_f32 {
         return;
     }
     let beam_col = if ctx.dark {
@@ -3105,6 +3099,13 @@ pub fn search_field(
                 let clear_resp = clear_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Clear search");
+                clear_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Clear search",
+                    )
+                });
                 if clear_resp.hovered() || clear_resp.has_focus() {
                     ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
                 }
@@ -3512,10 +3513,10 @@ pub fn paint_cached_dot_grid(
         let thick = 0.45_f32;
         for r in 0..rows {
             let y = origin.y + (r as f32) * eff_pitch;
-            let is_cross_row = draw_crosshairs && ((first_row + r) % 4 == 0);
+            let is_cross_row = draw_crosshairs && (first_row + r).is_multiple_of(4);
             for c in 0..cols {
                 let x = origin.x + (c as f32) * eff_pitch;
-                if is_cross_row && ((first_col + c) % 4 == 0) {
+                if is_cross_row && (first_col + c).is_multiple_of(4) {
                     built.add_colored_rect(
                         Rect::from_min_max(egui::pos2(x - arm, y - thick), egui::pos2(x + arm, y + thick)),
                         cross_col,
@@ -3853,6 +3854,13 @@ pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool)
                                     let resp = resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Copy to clipboard");
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            if just_copied { "Copied" } else { "Copy code" },
+                                        )
+                                    });
                                     if resp.hovered() || resp.has_focus() {
                                         ui.painter().rect_filled(rect, 4.0_f32, p.hover);
                                     }
@@ -4220,6 +4228,17 @@ pub fn bipolar_fader(
             Some(v) => format!("{label}: {v:+.2} · Drag to adjust, double-click to clear"),
             None => format!("{label}: unset · Click or drag to set"),
         };
+        resp.widget_info(|| {
+            if let Some(v) = live_val {
+                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(v), label)
+            } else {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Slider,
+                    ui.is_enabled(),
+                    format!("{label} (unset)"),
+                )
+            }
+        });
         resp.on_hover_text(tip);
     });
 

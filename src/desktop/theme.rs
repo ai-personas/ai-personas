@@ -87,7 +87,7 @@ const PERSONA_JEWEL_C: f32 = 0.145_f32;
 const JEWEL_ARC_START_DEG: f32 = 146.0_f32;
 const JEWEL_ARC_SPAN_DEG: f32 = 302.0_f32; // skips muddy olive/chartreuse [88°..146°] (58° gap)
 const OLIVE_GAP_DEG: f32 = 58.0_f32;
-const GOLDEN_ANGLE_DEG: f32 = 137.507_764_f32;
+const GOLDEN_ANGLE_DEG: f32 = 137.507_77_f32;
 
 thread_local! {
     static INK_CACHE: RefCell<[HashMap<u64, Color32>; 2]> =
@@ -157,8 +157,8 @@ fn lms_cbrt_to_linear_srgb(l_: f32, m_: f32, s_: f32) -> (f32, f32, f32) {
     let s3 = s_ * s_ * s_;
     (
         4.076_741_7_f32 * l3 - 3.307_711_6_f32 * m3 + 0.230_969_94_f32 * s3,
-        -1.268_438_0_f32 * l3 + 2.609_757_4_f32 * m3 - 0.341_319_40_f32 * s3,
-        -0.004_196_086_f32 * l3 - 0.703_418_60_f32 * m3 + 1.707_614_7_f32 * s3,
+        -1.268_438_f32 * l3 + 2.609_757_4_f32 * m3 - 0.341_319_4_f32 * s3,
+        -0.004_196_086_f32 * l3 - 0.703_418_6_f32 * m3 + 1.707_614_7_f32 * s3,
     )
 }
 
@@ -1268,13 +1268,11 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         let disable_feathering = ctx.pixels_per_point() >= 1.5
             || crate::desktop::design::framebuffer_pixels() >= 4_000_000;
         ctx.tessellation_options_mut(|opts| {
-            opts.bezier_tolerance = 0.75;
+            opts.bezier_tolerance = 0.6_f32;
             opts.round_text_to_pixels = true;
             opts.round_rects_to_pixels = true;
             opts.round_line_segments_to_pixels = true;
-            if disable_feathering {
-                opts.feathering = false;
-            }
+            opts.feathering = !disable_feathering;
         });
     }
     ctx.set_zoom_factor(if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { 1.0 });
@@ -1896,44 +1894,37 @@ struct ElideCacheKey {
     italics: bool,
 }
 
+struct ElideCacheLookup<'a> {
+    epoch: u64,
+    text: &'a str,
+    width_bucket_px: u32,
+    font_size_bucket: u32,
+    font_family: &'a egui::FontFamily,
+    letter_spacing_q: i32,
+    italics: bool,
+}
+
 impl ElideCacheKey {
     #[inline]
-    fn matches(
-        &self,
-        epoch: u64,
-        text: &str,
-        width_bucket_px: u32,
-        font_size_bucket: u32,
-        font_family: &egui::FontFamily,
-        letter_spacing_q: i32,
-        italics: bool,
-    ) -> bool {
-        self.epoch == epoch
-            && self.width_bucket_px == width_bucket_px
-            && self.font_size_bucket == font_size_bucket
-            && self.letter_spacing_q == letter_spacing_q
-            && self.italics == italics
-            && self.text == text
-            && &self.font_family == font_family
+    fn matches(&self, q: &ElideCacheLookup<'_>) -> bool {
+        self.epoch == q.epoch
+            && self.width_bucket_px == q.width_bucket_px
+            && self.font_size_bucket == q.font_size_bucket
+            && self.letter_spacing_q == q.letter_spacing_q
+            && self.italics == q.italics
+            && self.text == q.text
+            && &self.font_family == q.font_family
     }
 }
 
-fn elide_cache_hash(
-    epoch: u64,
-    text: &str,
-    width_bucket_px: u32,
-    font_size_bucket: u32,
-    font_family: &egui::FontFamily,
-    letter_spacing_q: i32,
-    italics: bool,
-) -> u64 {
+fn elide_cache_hash(q: &ElideCacheLookup<'_>) -> u64 {
     let mut h = super::fmt::FNV1A_64_OFFSET_BASIS;
-    h = super::fmt::fnv1a_64_mix(h, &epoch.to_le_bytes());
-    h = super::fmt::fnv1a_64_mix(h, &width_bucket_px.to_le_bytes());
-    h = super::fmt::fnv1a_64_mix(h, &font_size_bucket.to_le_bytes());
-    h = super::fmt::fnv1a_64_mix(h, &letter_spacing_q.to_le_bytes());
-    h = super::fmt::fnv1a_64_mix(h, &[u8::from(italics)]);
-    match font_family {
+    h = super::fmt::fnv1a_64_mix(h, &q.epoch.to_le_bytes());
+    h = super::fmt::fnv1a_64_mix(h, &q.width_bucket_px.to_le_bytes());
+    h = super::fmt::fnv1a_64_mix(h, &q.font_size_bucket.to_le_bytes());
+    h = super::fmt::fnv1a_64_mix(h, &q.letter_spacing_q.to_le_bytes());
+    h = super::fmt::fnv1a_64_mix(h, &[u8::from(q.italics)]);
+    match q.font_family {
         egui::FontFamily::Proportional => h = super::fmt::fnv1a_64_mix(h, &[0]),
         egui::FontFamily::Monospace => h = super::fmt::fnv1a_64_mix(h, &[1]),
         egui::FontFamily::Name(name) => {
@@ -1942,7 +1933,7 @@ fn elide_cache_hash(
         }
     }
     h = super::fmt::fnv1a_64_mix(h, &[0xff]);
-    super::fmt::fnv1a_64_mix(h, text.as_bytes())
+    super::fmt::fnv1a_64_mix(h, q.text.as_bytes())
 }
 
 thread_local! {
@@ -2031,15 +2022,16 @@ fn fit_filename_inner<'a>(
         let epoch = galley_epoch(ui.ctx());
         let font_size_bucket = (fmt.font_id.size * 10.0_f32).round().max(0.0_f32) as u32;
         let letter_spacing_q = (fmt.extra_letter_spacing * 100.0_f32).round() as i32;
-        let hash = elide_cache_hash(
+        let lookup = ElideCacheLookup {
             epoch,
             text,
             width_bucket_px,
             font_size_bucket,
-            &fmt.font_id.family,
+            font_family: &fmt.font_id.family,
             letter_spacing_q,
-            fmt.italics,
-        );
+            italics: fmt.italics,
+        };
+        let hash = elide_cache_hash(&lookup);
         Some((
             hash,
             epoch,
@@ -2055,19 +2047,20 @@ fn fit_filename_inner<'a>(
     if let Some((hash, epoch, font_size_bucket, ref font_family, letter_spacing_q, italics)) =
         cache_params
     {
+        let lookup = ElideCacheLookup {
+            epoch,
+            text,
+            width_bucket_px,
+            font_size_bucket,
+            font_family,
+            letter_spacing_q,
+            italics,
+        };
         let hit = ELIDE_CACHE.with(|cache| {
-            cache.borrow().get(&hash).and_then(|(k, v)| {
-                k.matches(
-                    epoch,
-                    text,
-                    width_bucket_px,
-                    font_size_bucket,
-                    font_family,
-                    letter_spacing_q,
-                    italics,
-                )
-                .then(|| v.clone())
-            })
+            cache
+                .borrow()
+                .get(&hash)
+                .and_then(|(k, v)| k.matches(&lookup).then(|| v.clone()))
         });
         if let Some(cached) = hit {
             let cow = match cached {

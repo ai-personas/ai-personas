@@ -20,8 +20,8 @@ impl Actions {
         };
         let mut q=db.prepare("WITH editions(handle,n) AS (SELECT 'human_request:'||id||'@'||revision,revision FROM versions WHERE kind='human_request' AND id=?1 AND revision<=?2)
             SELECT v.id,v.digest FROM versions v JOIN objects o ON o.digest=v.digest WHERE v.kind='operator_request' AND v.revision=1 AND
-            (json_extract(CAST(o.bytes AS TEXT),'$.command.human_respond.request') IN (SELECT handle FROM editions WHERE n<?2) OR
-             json_extract(CAST(o.bytes AS TEXT),'$.result.reference') IN (SELECT handle FROM editions WHERE n>1))")?;
+            (CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.command.human_respond.request') END IN (SELECT handle FROM editions WHERE n<?2) OR
+             CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.result.reference') END IN (SELECT handle FROM editions WHERE n>1))")?;
         let mut r = q.query(params![id, through])?;
         while let Some(row) = r.next()? {
             let action: Value = store::object(db, &row.get::<_, String>(1)?)?;

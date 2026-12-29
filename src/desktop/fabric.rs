@@ -37,13 +37,81 @@ use ai_personas::protocol::acp::{
 use eframe::egui::{self, Color32, RichText};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MCP_GATEWAY_PORT: u16 = 18090;
 const MAX_GATEWAY_RECOVERY_RETRIES: u8 = 3;
+const TASK_OBJECT_META_CACHE_CAP: usize = 512;
+
+static FABRIC_PREF_TX: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+static FABRIC_PREF_INIT: Mutex<()> = Mutex::new(());
+
+/// Execute a `fabric.sqlite` preference write on a single dedicated FIFO worker
+/// thread so rapid checkbox/dropdown toggles always persist in exact UI order.
+fn enqueue_fabric_pref_write(job: impl FnOnce() + Send + 'static) {
+    let tx = if let Some(tx) = FABRIC_PREF_TX.get() {
+        Some(tx)
+    } else {
+        let _guard = FABRIC_PREF_INIT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = FABRIC_PREF_TX.get() {
+            Some(tx)
+        } else {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            if std::thread::Builder::new()
+                .name("studio-fabric-prefs".into())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        task();
+                    }
+                })
+                .is_ok()
+            {
+                let _ = FABRIC_PREF_TX.set(tx);
+                FABRIC_PREF_TX.get()
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(tx) = tx {
+        let _ = tx.send(Box::new(job));
+    } else {
+        let _ = std::thread::spawn(job);
+    }
+}
+
+/// RAII guard that always clears a lane's probing atomic flag on completion OR
+/// thread panic, and optionally wakes the UI context.
+struct ProbeFlagGuard {
+    flag: Arc<AtomicBool>,
+    wake: Option<egui::Context>,
+}
+
+impl ProbeFlagGuard {
+    fn new(flag: Arc<AtomicBool>, wake: Option<egui::Context>) -> Self {
+        Self { flag, wake }
+    }
+
+    fn suppress_wake(&mut self) {
+        self.wake = None;
+    }
+}
+
+impl Drop for ProbeFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+        if let Some(ctx) = &self.wake {
+            design::request_data_repaint(ctx);
+        }
+    }
+}
 
 /// Canonical preference slugs for built-in ACP delegated workcell surfaces.
 /// NOTE: Codex ACP is strictly `"codex_acp"` (never `"codex"` or `"chatgpt_codex_responses"`)
@@ -196,24 +264,26 @@ pub struct EntitlementProbeSummary {
     pub probed_unix: u64,
 }
 
+pub struct FabricRefreshedPayload {
+    pub pools: Vec<EnrolledPool>,
+    pub quota_windows: Vec<QuotaWindow>,
+    pub surface_safety: BTreeMap<String, SurfaceSafetySnapshot>,
+    pub entitlements: EntitlementProbeSummary,
+    pub acp_probes: BTreeMap<String, AcpSessionModels>,
+    pub surface_enabled: BTreeMap<String, bool>,
+    pub surface_models: BTreeMap<String, String>,
+    pub routing_strategy: RoutingStrategy,
+    pub browser_budget_preset: BrowserBudgetPreset,
+    pub detected_browser_plan: Option<BrowserPlanTier>,
+    pub delegated_tasks: Vec<DelegatedTaskRow>,
+    pub delegated_consultations: Vec<DelegatedConsultationRow>,
+    pub evolution_proposals: Vec<EvolutionProposal>,
+    pub mcp_gateway: Option<(u16, String)>,
+    pub pref_gen: u64,
+}
+
 pub enum FabricProbeEvent {
-    Refreshed {
-        pools: Vec<EnrolledPool>,
-        quota_windows: Vec<QuotaWindow>,
-        surface_safety: BTreeMap<String, SurfaceSafetySnapshot>,
-        entitlements: EntitlementProbeSummary,
-        acp_probes: BTreeMap<String, AcpSessionModels>,
-        surface_enabled: BTreeMap<String, bool>,
-        surface_models: BTreeMap<String, String>,
-        routing_strategy: RoutingStrategy,
-        browser_budget_preset: BrowserBudgetPreset,
-        detected_browser_plan: Option<BrowserPlanTier>,
-        delegated_tasks: Vec<DelegatedTaskRow>,
-        delegated_consultations: Vec<DelegatedConsultationRow>,
-        evolution_proposals: Vec<EvolutionProposal>,
-        mcp_gateway: Option<(u16, String)>,
-        pref_gen: u64,
-    },
+    Refreshed(Box<FabricRefreshedPayload>),
     PortfolioSettingsUpdated {
         routing_strategy: RoutingStrategy,
         browser_budget_preset: BrowserBudgetPreset,
@@ -239,7 +309,7 @@ pub enum FabricProbeEvent {
         mcp_gateway: Option<(bool, Option<(u16, String)>)>,
     },
     BridgeStatusUpdated {
-        snapshot: BrowserBridgeSnapshot,
+        snapshot: Box<BrowserBridgeSnapshot>,
         mcp_gateway_live: Option<bool>,
         mcp_gateway: Option<(u16, String)>,
     },
@@ -275,6 +345,11 @@ pub struct StudioFabricState {
     pub probing_acp: bool,
     pub workcell_probing: bool,
     bridge_probing: bool,
+    probing_flag: Arc<AtomicBool>,
+    probing_acp_flag: Arc<AtomicBool>,
+    workcell_probing_flag: Arc<AtomicBool>,
+    bridge_probing_flag: Arc<AtomicBool>,
+    repaint_ctx: Option<egui::Context>,
     bridge_last_polled: Option<Instant>,
     bridge_last_generation: u64,
     gateway_last_checked: Option<Instant>,
@@ -282,6 +357,7 @@ pub struct StudioFabricState {
     browser_launch_until: Option<Instant>,
     workcell_refresh_queued: bool,
     local_pref_generation: u64,
+    gemini_enabled_override: Option<bool>,
     acp_enabled_overrides: BTreeMap<String, bool>,
     acp_model_overrides: BTreeMap<String, Option<String>>,
     tx: Sender<FabricProbeEvent>,
@@ -322,6 +398,11 @@ impl Default for StudioFabricState {
             probing_acp: false,
             workcell_probing: false,
             bridge_probing: false,
+            probing_flag: Arc::new(AtomicBool::new(false)),
+            probing_acp_flag: Arc::new(AtomicBool::new(false)),
+            workcell_probing_flag: Arc::new(AtomicBool::new(false)),
+            bridge_probing_flag: Arc::new(AtomicBool::new(false)),
+            repaint_ctx: None,
             bridge_last_polled: None,
             bridge_last_generation: 0,
             gateway_last_checked: None,
@@ -329,6 +410,7 @@ impl Default for StudioFabricState {
             browser_launch_until: None,
             workcell_refresh_queued: false,
             local_pref_generation: 0,
+            gemini_enabled_override: None,
             acp_enabled_overrides: BTreeMap::new(),
             acp_model_overrides: BTreeMap::new(),
             tx,
@@ -338,6 +420,11 @@ impl Default for StudioFabricState {
 }
 
 impl StudioFabricState {
+    pub fn bind_repaint_ctx(&mut self, ctx: &egui::Context) {
+        if self.repaint_ctx.is_none() {
+            self.repaint_ctx = Some(ctx.clone());
+        }
+    }
     pub fn set_workspace_root(&mut self, root: PathBuf) {
         if self.workspace_root.as_ref() != Some(&root) {
             self.gateway_recovery_failures = 0;
@@ -382,6 +469,7 @@ impl StudioFabricState {
     pub fn launch_warm_browser_async(&mut self, surface: SurfaceTarget) {
         self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
+        let wake = self.repaint_ctx.clone();
         let port = self.mcp_gateway_port;
         std::thread::spawn(move || {
             let url = if surface.is_gemini() {
@@ -397,12 +485,16 @@ impl StudioFabricState {
                     let _ = tx.send(FabricProbeEvent::ProbeError(err));
                 }
             }
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
+            }
         });
     }
 
     pub fn launch_acp_chrome_async(&mut self) {
         self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
+        let wake = self.repaint_ctx.clone();
         let workspace_root = self.workspace_root.clone();
         let port = self.mcp_gateway_port;
         std::thread::spawn(move || {
@@ -414,26 +506,34 @@ impl StudioFabricState {
                     let _ = tx.send(FabricProbeEvent::ProbeError(err));
                 }
             }
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
+            }
         });
     }
 
     pub fn open_chrome_extensions_async(&mut self) {
         self.browser_launch_until = Some(Instant::now() + Duration::from_secs(8));
         let tx = self.tx.clone();
-        std::thread::spawn(move || match open_chrome_extensions_page() {
-            Ok(outcome) => {
-                let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
+        let wake = self.repaint_ctx.clone();
+        std::thread::spawn(move || {
+            match open_chrome_extensions_page() {
+                Ok(outcome) => {
+                    let _ = tx.send(FabricProbeEvent::WarmBrowserOutcome(outcome));
+                }
+                Err(err) => {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
             }
         });
     }
 
     pub fn clear_browser_circuit_breaker_and_refresh(&mut self) {
-        if let Some(ws_root) = self.workspace_root.as_deref() {
-            clear_browser_circuit_breaker(ws_root);
-        }
+        // Optimistically clear UI state immediately; perform the SQLite & bridge JSON
+        // mutations exclusively on the background worker thread.
         self.bridge.extension.circuit_breaker_until_unix = 0;
         self.bridge.extension.circuit_breaker_reason = None;
         if let Some(snap) = self.surface_safety.get_mut("gemini_web_tasks") {
@@ -443,7 +543,7 @@ impl StudioFabricState {
         }
         self.gateway_recovery_failures = 0;
         self.bridge_last_polled = None;
-        self.spawn_clear_surface_breaker_and_refresh("gemini_web_tasks".to_owned());
+        self.spawn_clear_surface_breaker_and_refresh("gemini_web_tasks".to_owned(), true);
     }
 
     pub fn clear_surface_circuit_breaker_and_refresh(&mut self, slug: &str) {
@@ -457,16 +557,33 @@ impl StudioFabricState {
             snap.health = PoolHealthState::Healthy;
             snap.reset_at_unix = None;
         }
-        self.spawn_clear_surface_breaker_and_refresh(canon);
+        self.spawn_clear_surface_breaker_and_refresh(canon, false);
     }
 
-    fn spawn_clear_surface_breaker_and_refresh(&mut self, canon_slug: String) {
+    fn spawn_clear_surface_breaker_and_refresh(
+        &mut self,
+        canon_slug: String,
+        clear_browser_bridge: bool,
+    ) {
         let tx = self.tx.clone();
+        let wake = self.repaint_ctx.clone();
         let workspace_root = self.workspace_root.clone();
         std::thread::spawn(move || {
+            let cleared_via_bridge = if clear_browser_bridge {
+                if let Some(ws_root) = workspace_root.as_deref() {
+                    clear_browser_circuit_breaker(ws_root);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let (quota_windows, surface_safety) = match FabricRegistry::open_default() {
                 Ok(reg) => {
-                    let _ = reg.clear_surface_circuit_breaker(&canon_slug);
+                    if !cleared_via_bridge {
+                        let _ = reg.clear_surface_circuit_breaker(&canon_slug);
+                    }
                     (
                         reg.list_quota_windows().ok(),
                         Some(load_surface_safety_map(&reg)),
@@ -486,10 +603,14 @@ impl StudioFabricState {
                 surface_safety,
                 mcp_gateway: None,
             });
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
+            }
         });
     }
 
     pub fn poll_bridge_reactive(&mut self, ctx: &egui::Context) {
+        self.bind_repaint_ctx(ctx);
         if self.poll() {
             design::request_data_repaint(ctx);
         }
@@ -505,17 +626,25 @@ impl StudioFabricState {
             }
         }
         let now_unix = ai_personas::neural::now();
-        let in_cooldown = self.bridge.extension.circuit_breaker_until_unix > now_unix;
+        let cooldown_remaining = self
+            .bridge
+            .extension
+            .circuit_breaker_until_unix
+            .saturating_sub(now_unix);
+        let short_cooldown = cooldown_remaining > 0 && cooldown_remaining <= 120;
+        let long_cooldown = cooldown_remaining > 120;
         let needs_gateway_recovery = self.workspace_root.is_some()
             && !self.mcp_gateway_live
             && self.gateway_recovery_failures < MAX_GATEWAY_RECOVERY_RETRIES;
         let has_active_work = self.active_delegated_task_count() > 0
             || !self.bridge.extension.active_sessions.is_empty()
-            || in_cooldown
+            || short_cooldown
             || needs_gateway_recovery;
         let poll_interval =
             if has_active_work || browser_launch_settling || browser_launch_final_probe {
                 Duration::from_secs(2)
+            } else if long_cooldown {
+                Duration::from_secs(30)
             } else {
                 Duration::from_secs(6)
             };
@@ -524,7 +653,12 @@ impl StudioFabricState {
         let timer_due = self
             .bridge_last_polled
             .is_none_or(|last| last.elapsed() >= poll_interval);
-        if (gen_bumped || timer_due) && !self.bridge_probing {
+        if (gen_bumped || timer_due)
+            && self
+                .bridge_probing_flag
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             self.bridge_probing = true;
             self.bridge_last_polled = Some(now);
             self.bridge_last_generation = current_gen;
@@ -540,7 +674,10 @@ impl StudioFabricState {
             let prev_gw_live = self.mcp_gateway_live;
             let prev_gw_port = self.mcp_gateway_port;
             let prev_gw_token = self.mcp_lease_token.clone();
-            let ctx_wake = ctx.clone();
+            let mut guard = ProbeFlagGuard::new(
+                Arc::clone(&self.bridge_probing_flag),
+                Some(ctx.clone()),
+            );
             std::thread::spawn(move || {
                 let (mcp_gateway_live, mcp_gateway) = if should_check_gateway {
                     if let Some(ref root) = workspace_root {
@@ -564,13 +701,14 @@ impl StudioFabricState {
                     (None, _) => false,
                 };
                 let _ = tx.send(FabricProbeEvent::BridgeStatusUpdated {
-                    snapshot,
+                    snapshot: Box::new(snapshot),
                     mcp_gateway_live,
                     mcp_gateway,
                 });
-                if snapshot_changed || gw_changed {
-                    design::request_data_repaint(&ctx_wake);
+                if !snapshot_changed && !gw_changed {
+                    guard.suppress_wake();
                 }
+                drop(guard);
             });
         }
         if has_active_work {
@@ -581,7 +719,11 @@ impl StudioFabricState {
     }
 
     pub fn refresh_async(&mut self) {
-        if self.probing {
+        if self
+            .probing_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
         self.probing = true;
@@ -592,7 +734,12 @@ impl StudioFabricState {
         let token = self.mcp_lease_token.clone();
         let workspace_root = self.workspace_root.clone();
         let pref_gen = self.local_pref_generation;
+        let guard = ProbeFlagGuard::new(
+            Arc::clone(&self.probing_flag),
+            self.repaint_ctx.clone(),
+        );
         std::thread::spawn(move || {
+            let _guard = guard;
             let mut active_port = port;
             let mut active_token = token;
             let mut mcp_gateway = None;
@@ -656,23 +803,25 @@ impl StudioFabricState {
                             }
                         }
                     }
-                    let _ = tx.send(FabricProbeEvent::Refreshed {
-                        pools,
-                        quota_windows,
-                        surface_safety,
-                        entitlements,
-                        acp_probes,
-                        surface_enabled,
-                        surface_models,
-                        routing_strategy,
-                        browser_budget_preset,
-                        detected_browser_plan,
-                        delegated_tasks,
-                        delegated_consultations,
-                        evolution_proposals,
-                        mcp_gateway,
-                        pref_gen,
-                    });
+                    let _ = tx.send(FabricProbeEvent::Refreshed(Box::new(
+                        FabricRefreshedPayload {
+                            pools,
+                            quota_windows,
+                            surface_safety,
+                            entitlements,
+                            acp_probes,
+                            surface_enabled,
+                            surface_models,
+                            routing_strategy,
+                            browser_budget_preset,
+                            detected_browser_plan,
+                            delegated_tasks,
+                            delegated_consultations,
+                            evolution_proposals,
+                            mcp_gateway,
+                            pref_gen,
+                        },
+                    )));
                 }
                 Err(err) => {
                     let _ = tx.send(FabricProbeEvent::ProbeError(err));
@@ -685,13 +834,22 @@ impl StudioFabricState {
     /// (`antigravity`, `gemini_cli`, `opencode`, `codex`, plus `claude-agent-acp` if present)
     /// on a background thread with zero LLM tokens.
     pub fn probe_acp_models_async(&mut self) {
-        if self.probing_acp {
+        if self
+            .probing_acp_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
         self.probing_acp = true;
         let tx = self.tx.clone();
         let pref_gen = self.local_pref_generation;
+        let guard = ProbeFlagGuard::new(
+            Arc::clone(&self.probing_acp_flag),
+            self.repaint_ctx.clone(),
+        );
         std::thread::spawn(move || {
+            let _guard = guard;
             let agents = scan_installed_acp_agents();
             let stdio_agents: Vec<AcpAgentDescriptor> = agents
                 .into_iter()
@@ -749,7 +907,11 @@ impl StudioFabricState {
         let Some(root) = self.workspace_root.clone() else {
             return;
         };
-        if self.workcell_probing {
+        if self
+            .workcell_probing_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             self.workcell_refresh_queued = true;
             return;
         }
@@ -766,7 +928,12 @@ impl StudioFabricState {
         }
         let cur_port = self.mcp_gateway_port;
         let tx = self.tx.clone();
+        let guard = ProbeFlagGuard::new(
+            Arc::clone(&self.workcell_probing_flag),
+            self.repaint_ctx.clone(),
+        );
         std::thread::spawn(move || {
+            let _guard = guard;
             let (delegated_tasks, delegated_consultations, evolution_proposals) =
                 read_workspace_runtime_snapshot(&root);
             let (quota_windows, surface_safety) = match FabricRegistry::open_default() {
@@ -799,9 +966,19 @@ impl StudioFabricState {
         if google_signed_in && !has_gemini_pool {
             self.google_lanes.gemini_tasks_connected_app = true;
         }
+        if let Some(enabled) = self.gemini_enabled_override {
+            self.google_lanes.gemini_tasks_connected_app = enabled;
+        }
     }
 
     fn overlay_local_acp_overrides_onto_pools(&mut self) {
+        if let Some(gemini_on) = self.gemini_enabled_override {
+            for pool in &mut self.pools {
+                if is_gemini_web_surface(&pool.surface) {
+                    pool.enabled = gemini_on;
+                }
+            }
+        }
         for (slug, &enabled) in &self.acp_enabled_overrides {
             for pool in &mut self.pools {
                 if pool_matches_acp_pref(&pool.surface, slug) {
@@ -822,6 +999,29 @@ impl StudioFabricState {
         }
     }
 
+    fn apply_gemini_browser_enabled(&mut self, gemini_on: bool) {
+        self.local_pref_generation = self.local_pref_generation.wrapping_add(1);
+        self.gemini_enabled_override = Some(gemini_on);
+        self.google_lanes.gemini_tasks_connected_app = gemini_on;
+        for pool in &mut self.pools {
+            if is_gemini_web_surface(&pool.surface) {
+                pool.enabled = gemini_on;
+            }
+        }
+        enqueue_fabric_pref_write(move || {
+            if let Ok(reg) = FabricRegistry::open_default() {
+                for slug in [
+                    "gemini_web_tasks",
+                    "gemini_web_chat",
+                    "gemini_web_notebook",
+                    "gemini_web_agent",
+                ] {
+                    let _ = reg.set_surface_enabled(slug, gemini_on);
+                }
+            }
+        });
+    }
+
     fn apply_acp_surface_enabled(&mut self, pref_slug: &str, enabled: bool) {
         let safe_slug = acp_pref_slug(pref_slug);
         self.local_pref_generation = self.local_pref_generation.wrapping_add(1);
@@ -833,7 +1033,7 @@ impl StudioFabricState {
             }
         }
         self.recompute_google_lanes();
-        std::thread::spawn(move || {
+        enqueue_fabric_pref_write(move || {
             if let Ok(reg) = FabricRegistry::open_default() {
                 let _ = reg.set_surface_enabled(&safe_slug, enabled);
             }
@@ -856,7 +1056,7 @@ impl StudioFabricState {
                 pool.default_model = clean.clone().or_else(|| fallback_default.clone());
             }
         }
-        std::thread::spawn(move || {
+        enqueue_fabric_pref_write(move || {
             if let Ok(reg) = FabricRegistry::open_default() {
                 let _ = reg.set_surface_default_model(&safe_slug, clean.as_deref());
             }
@@ -875,27 +1075,33 @@ impl StudioFabricState {
         }
         let fallback_preset = self.browser_budget_preset;
         let tx = self.tx.clone();
-        std::thread::spawn(move || match FabricRegistry::open_default() {
-            Ok(reg) => {
-                if let Err(err) = reg.set_routing_strategy(strategy) {
-                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
-                    return;
+        let wake = self.repaint_ctx.clone();
+        enqueue_fabric_pref_write(move || {
+            match FabricRegistry::open_default() {
+                Ok(reg) => {
+                    if let Err(err) = reg.set_routing_strategy(strategy) {
+                        let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                    } else {
+                        let routing_strategy = reg.get_routing_strategy().unwrap_or(strategy);
+                        let browser_budget_preset =
+                            reg.get_browser_budget_preset().unwrap_or(fallback_preset);
+                        let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
+                        let surface_safety = Some(load_surface_safety_map(&reg));
+                        let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
+                            routing_strategy,
+                            browser_budget_preset,
+                            detected_browser_plan,
+                            surface_safety,
+                            pref_gen,
+                        });
+                    }
                 }
-                let routing_strategy = reg.get_routing_strategy().unwrap_or(strategy);
-                let browser_budget_preset =
-                    reg.get_browser_budget_preset().unwrap_or(fallback_preset);
-                let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
-                let surface_safety = Some(load_surface_safety_map(&reg));
-                let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
-                    routing_strategy,
-                    browser_budget_preset,
-                    detected_browser_plan,
-                    surface_safety,
-                    pref_gen,
-                });
+                Err(err) => {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
             }
         });
     }
@@ -906,26 +1112,34 @@ impl StudioFabricState {
         self.browser_budget_preset = preset;
         let fallback_strategy = self.routing_strategy;
         let tx = self.tx.clone();
-        std::thread::spawn(move || match FabricRegistry::open_default() {
-            Ok(reg) => {
-                if let Err(err) = reg.set_browser_budget_preset(preset) {
-                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
-                    return;
+        let wake = self.repaint_ctx.clone();
+        enqueue_fabric_pref_write(move || {
+            match FabricRegistry::open_default() {
+                Ok(reg) => {
+                    if let Err(err) = reg.set_browser_budget_preset(preset) {
+                        let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                    } else {
+                        let routing_strategy =
+                            reg.get_routing_strategy().unwrap_or(fallback_strategy);
+                        let browser_budget_preset =
+                            reg.get_browser_budget_preset().unwrap_or(preset);
+                        let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
+                        let surface_safety = Some(load_surface_safety_map(&reg));
+                        let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
+                            routing_strategy,
+                            browser_budget_preset,
+                            detected_browser_plan,
+                            surface_safety,
+                            pref_gen,
+                        });
+                    }
                 }
-                let routing_strategy = reg.get_routing_strategy().unwrap_or(fallback_strategy);
-                let browser_budget_preset = reg.get_browser_budget_preset().unwrap_or(preset);
-                let detected_browser_plan = reg.get_detected_browser_plan().ok().flatten();
-                let surface_safety = Some(load_surface_safety_map(&reg));
-                let _ = tx.send(FabricProbeEvent::PortfolioSettingsUpdated {
-                    routing_strategy,
-                    browser_budget_preset,
-                    detected_browser_plan,
-                    surface_safety,
-                    pref_gen,
-                });
+                Err(err) => {
+                    let _ = tx.send(FabricProbeEvent::ProbeError(err));
+                }
             }
-            Err(err) => {
-                let _ = tx.send(FabricProbeEvent::ProbeError(err));
+            if let Some(ctx) = &wake {
+                design::request_data_repaint(ctx);
             }
         });
     }
@@ -990,23 +1204,24 @@ impl StudioFabricState {
         let mut rerun_workcell = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                FabricProbeEvent::Refreshed {
-                    pools,
-                    quota_windows,
-                    surface_safety,
-                    entitlements,
-                    acp_probes,
-                    surface_enabled,
-                    surface_models,
-                    routing_strategy,
-                    browser_budget_preset,
-                    detected_browser_plan,
-                    delegated_tasks,
-                    delegated_consultations,
-                    evolution_proposals,
-                    mcp_gateway,
-                    pref_gen,
-                } => {
+                FabricProbeEvent::Refreshed(payload) => {
+                    let FabricRefreshedPayload {
+                        pools,
+                        quota_windows,
+                        surface_safety,
+                        entitlements,
+                        acp_probes,
+                        surface_enabled,
+                        surface_models,
+                        routing_strategy,
+                        browser_budget_preset,
+                        detected_browser_plan,
+                        delegated_tasks,
+                        delegated_consultations,
+                        evolution_proposals,
+                        mcp_gateway,
+                        pref_gen,
+                    } = *payload;
                     changed = true;
                     self.probing = false;
                     if let Some((gw_port, gw_token)) = mcp_gateway {
@@ -1036,6 +1251,7 @@ impl StudioFabricState {
                     self.detected_browser_plan = detected_browser_plan;
                     self.last_error = None;
                     if pref_gen == self.local_pref_generation {
+                        self.gemini_enabled_override = None;
                         self.acp_enabled_overrides = surface_enabled;
                         self.acp_model_overrides = surface_models
                             .into_iter()
@@ -1140,6 +1356,7 @@ impl StudioFabricState {
                     mcp_gateway,
                 } => {
                     self.bridge_probing = false;
+                    let snapshot = *snapshot;
                     if !bridge_snapshots_equal(&self.bridge, &snapshot) {
                         changed = true;
                     }
@@ -1157,12 +1374,30 @@ impl StudioFabricState {
                 }
                 FabricProbeEvent::ProbeError(err) => {
                     changed = true;
-                    self.probing = false;
-                    self.probing_acp = false;
-                    self.bridge_probing = false;
                     self.last_error = Some(err);
                 }
             }
+        }
+        // Reconcile per-lane probing flags with their RAII atomic flags so worker
+        // errors or panics clear ONLY their own lane and never hang a flag true.
+        if self.probing && !self.probing_flag.load(Ordering::Acquire) {
+            self.probing = false;
+            changed = true;
+        }
+        if self.probing_acp && !self.probing_acp_flag.load(Ordering::Acquire) {
+            self.probing_acp = false;
+            changed = true;
+        }
+        if self.workcell_probing && !self.workcell_probing_flag.load(Ordering::Acquire) {
+            self.workcell_probing = false;
+            changed = true;
+            if self.workcell_refresh_queued {
+                rerun_workcell = true;
+            }
+        }
+        if self.bridge_probing && !self.bridge_probing_flag.load(Ordering::Acquire) {
+            self.bridge_probing = false;
+            changed = true;
         }
         if rerun_workcell {
             self.refresh_workcell_async();
@@ -1691,120 +1926,164 @@ fn non_empty_str(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn load_object_json(db: &Connection, digest: &str) -> Option<serde_json::Value> {
-    let bytes: Vec<u8> = db
-        .query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            params![digest],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()??;
-    serde_json::from_slice(&bytes).ok()
+#[derive(Clone, Default)]
+struct CachedTaskObjectMeta {
+    effective_model: Option<String>,
+    effective_model_name: Option<String>,
+    brief_model: Option<String>,
+    execution_surface: Option<String>,
+    execution_transport: Option<String>,
+    failover_reason: Option<String>,
 }
 
-fn resolve_task_model_from_sqlite(
+static TASK_OBJECT_META_CACHE: OnceLock<Mutex<HashMap<String, CachedTaskObjectMeta>>> =
+    OnceLock::new();
+
+fn load_cached_task_object_meta(db: &Connection, digest: &str) -> CachedTaskObjectMeta {
+    let cache = TASK_OBJECT_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(digest) {
+            return hit.clone();
+        }
+    }
+    let meta = db
+        .prepare_cached("SELECT bytes FROM objects WHERE digest=?1")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_row(params![digest], |r| r.get::<_, Vec<u8>>(0))
+                .optional()
+                .ok()
+                .flatten()
+        })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .map(|obj| CachedTaskObjectMeta {
+            effective_model: non_empty_str(obj.get("effective_model").and_then(|v| v.as_str())),
+            effective_model_name: non_empty_str(
+                obj.get("effective_model_name").and_then(|v| v.as_str()),
+            ),
+            brief_model: non_empty_str(obj.get("model").and_then(|v| v.as_str())),
+            execution_surface: non_empty_str(obj.get("execution_surface").and_then(|v| v.as_str())),
+            execution_transport: non_empty_str(
+                obj.get("execution_transport").and_then(|v| v.as_str()),
+            ),
+            failover_reason: non_empty_str(obj.get("failover_reason").and_then(|v| v.as_str())),
+        })
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= TASK_OBJECT_META_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(digest.to_owned(), meta.clone());
+    }
+    meta
+}
+
+#[derive(Default)]
+struct ResolvedTaskSqliteFields {
+    model: Option<String>,
+    model_name: Option<String>,
+    execution_surface: Option<String>,
+    execution_transport: Option<String>,
+    failover_reason: Option<String>,
+}
+
+fn resolve_task_fields_from_sqlite(
     db: &Connection,
     has_model_cols: bool,
-    task_id: &str,
-) -> (Option<String>, Option<String>) {
-    type RawModelRow = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let sql = if has_model_cols {
-        "SELECT effective_model, effective_model_name, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
-    } else {
-        "SELECT NULL, NULL, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
-    };
-    let row: Option<RawModelRow> = db
-        .query_row(sql, params![task_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()
-        .ok()
-        .flatten();
-    let Some((col_model, col_name, result_digest, brief_digest)) = row else {
-        return (None, None);
-    };
-    let mut model = non_empty_str(col_model.as_deref());
-    let mut model_name = non_empty_str(col_name.as_deref());
-    if model.is_none() || model_name.is_none() {
-        if let Some(res_obj) = result_digest
-            .as_deref()
-            .and_then(|d| load_object_json(db, d))
-        {
-            if model.is_none() {
-                model = non_empty_str(res_obj.get("effective_model").and_then(|v| v.as_str()));
-            }
-            if model_name.is_none() {
-                model_name =
-                    non_empty_str(res_obj.get("effective_model_name").and_then(|v| v.as_str()));
-            }
-        }
-    }
-    if model.is_none() {
-        if let Some(brief_obj) = brief_digest
-            .as_deref()
-            .and_then(|d| load_object_json(db, d))
-        {
-            model = non_empty_str(brief_obj.get("model").and_then(|v| v.as_str()));
-        }
-    }
-    (model, model_name)
-}
-
-fn resolve_task_execution_from_sqlite(
-    db: &Connection,
     has_exec_cols: bool,
     task_id: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    type RawExecRow = (
+) -> ResolvedTaskSqliteFields {
+    type RawTaskRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     );
-    let sql = if has_exec_cols {
-        "SELECT execution_surface, execution_transport, failover_reason, result_digest FROM delegated_tasks WHERE task_id=?1"
-    } else {
-        "SELECT NULL, NULL, NULL, result_digest FROM delegated_tasks WHERE task_id=?1"
+    let sql = match (has_model_cols, has_exec_cols) {
+        (true, true) => {
+            "SELECT effective_model, effective_model_name, execution_surface, execution_transport, failover_reason, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
+        }
+        (true, false) => {
+            "SELECT effective_model, effective_model_name, NULL, NULL, NULL, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
+        }
+        (false, true) => {
+            "SELECT NULL, NULL, execution_surface, execution_transport, failover_reason, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
+        }
+        (false, false) => {
+            "SELECT NULL, NULL, NULL, NULL, NULL, result_digest, brief_digest FROM delegated_tasks WHERE task_id=?1"
+        }
     };
-    let row: Option<RawExecRow> = db
-        .query_row(sql, params![task_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()
+    let row: Option<RawTaskRow> = db
+        .prepare_cached(sql)
         .ok()
-        .flatten();
-    let Some((col_surface, col_transport, col_reason, result_digest)) = row else {
-        return (None, None, None);
+        .and_then(|mut stmt| {
+            stmt.query_row(params![task_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .optional()
+            .ok()
+            .flatten()
+        });
+    let Some((
+        col_model,
+        col_name,
+        col_surface,
+        col_transport,
+        col_reason,
+        result_digest,
+        brief_digest,
+    )) = row
+    else {
+        return ResolvedTaskSqliteFields::default();
     };
-    let mut exec_surface = non_empty_str(col_surface.as_deref());
-    let mut exec_transport = non_empty_str(col_transport.as_deref());
-    let mut failover_reason = non_empty_str(col_reason.as_deref());
-    if exec_surface.is_none() || exec_transport.is_none() || failover_reason.is_none() {
-        if let Some(res_obj) = result_digest
-            .as_deref()
-            .and_then(|d| load_object_json(db, d))
-        {
-            if exec_surface.is_none() {
-                exec_surface =
-                    non_empty_str(res_obj.get("execution_surface").and_then(|v| v.as_str()));
+    let mut out = ResolvedTaskSqliteFields {
+        model: non_empty_str(col_model.as_deref()),
+        model_name: non_empty_str(col_name.as_deref()),
+        execution_surface: non_empty_str(col_surface.as_deref()),
+        execution_transport: non_empty_str(col_transport.as_deref()),
+        failover_reason: non_empty_str(col_reason.as_deref()),
+    };
+    if out.model.is_none()
+        || out.model_name.is_none()
+        || out.execution_surface.is_none()
+        || out.execution_transport.is_none()
+    {
+        if let Some(digest) = result_digest.as_deref().filter(|d| !d.is_empty()) {
+            let meta = load_cached_task_object_meta(db, digest);
+            if out.model.is_none() {
+                out.model = meta.effective_model;
             }
-            if exec_transport.is_none() {
-                exec_transport =
-                    non_empty_str(res_obj.get("execution_transport").and_then(|v| v.as_str()));
+            if out.model_name.is_none() {
+                out.model_name = meta.effective_model_name;
             }
-            if failover_reason.is_none() {
-                failover_reason =
-                    non_empty_str(res_obj.get("failover_reason").and_then(|v| v.as_str()));
+            if out.execution_surface.is_none() {
+                out.execution_surface = meta.execution_surface;
+            }
+            if out.execution_transport.is_none() {
+                out.execution_transport = meta.execution_transport;
+            }
+            if out.failover_reason.is_none() {
+                out.failover_reason = meta.failover_reason;
             }
         }
     }
-    (exec_surface, exec_transport, failover_reason)
+    if out.model.is_none() {
+        if let Some(digest) = brief_digest.as_deref().filter(|d| !d.is_empty()) {
+            out.model = load_cached_task_object_meta(db, digest).brief_model;
+        }
+    }
+    out
 }
 
 fn verify_or_recover_mcp_gateway(
@@ -1898,9 +2177,21 @@ pub fn read_workspace_runtime_snapshot(
     Vec<DelegatedConsultationRow>,
     Vec<EvolutionProposal>,
 ) {
-    let Ok(db) = crate::desktop::neural::data::open(workspace_root) else {
+    let Ok(db) = crate::desktop::sqlite_ro::open_readonly_db(&workspace_root.join("neural.sqlite"))
+    else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
+    let Ok(_read_tx) = crate::desktop::sqlite_ro::ReadTxGuard::begin(&db) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let format_ok = db
+        .prepare_cached("SELECT value FROM metadata WHERE key='format'")
+        .ok()
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, String>(0)).ok())
+        .is_some_and(|fmt| fmt == "neural-runtime-v3");
+    if !format_ok {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let evolution_proposals = list_proposals(&db, None).unwrap_or_default();
     let Ok(payload) = list_tasks_and_consultations(&db, None) else {
         return (Vec::new(), Vec::new(), evolution_proposals);
@@ -1919,33 +2210,36 @@ pub fn read_workspace_runtime_snapshot(
                 .or_else(|| non_empty_str(v["model"].as_str()))
                 .or_else(|| non_empty_str(v["requested_model"].as_str()));
             let mut effective_model_name = non_empty_str(v["effective_model_name"].as_str());
-            if effective_model.is_none() || effective_model_name.is_none() {
-                let (sql_model, sql_name) =
-                    resolve_task_model_from_sqlite(&db, has_model_cols, &task_id);
-                if effective_model.is_none() {
-                    effective_model = sql_model;
-                }
-                if effective_model_name.is_none() {
-                    effective_model_name = sql_name;
-                }
-            }
             let mut execution_surface = non_empty_str(v["execution_surface"].as_str());
             let mut execution_transport = non_empty_str(v["execution_transport"].as_str());
             let mut failover_reason = non_empty_str(v["failover_reason"].as_str());
-            if execution_surface.is_none()
+            // Only query SQLite fallback when model or execution metadata is actually missing
+            // (never merely because a normal non-failover task has `failover_reason == None`).
+            if effective_model.is_none()
+                || effective_model_name.is_none()
+                || execution_surface.is_none()
                 || execution_transport.is_none()
-                || failover_reason.is_none()
             {
-                let (sql_es, sql_et, sql_fr) =
-                    resolve_task_execution_from_sqlite(&db, has_exec_cols, &task_id);
+                let resolved = resolve_task_fields_from_sqlite(
+                    &db,
+                    has_model_cols,
+                    has_exec_cols,
+                    &task_id,
+                );
+                if effective_model.is_none() {
+                    effective_model = resolved.model;
+                }
+                if effective_model_name.is_none() {
+                    effective_model_name = resolved.model_name;
+                }
                 if execution_surface.is_none() {
-                    execution_surface = sql_es;
+                    execution_surface = resolved.execution_surface;
                 }
                 if execution_transport.is_none() {
-                    execution_transport = sql_et;
+                    execution_transport = resolved.execution_transport;
                 }
                 if failover_reason.is_none() {
-                    failover_reason = sql_fr;
+                    failover_reason = resolved.failover_reason;
                 }
             }
             if matches!(
@@ -2755,6 +3049,7 @@ pub fn render_acp_agents_section(
     state: &mut FabricUiState,
     compact: bool,
 ) {
+    state.bind_repaint_ctx(ui.ctx());
     if state.poll() {
         ui.ctx().request_repaint();
     }
@@ -2771,8 +3066,8 @@ pub fn render_acp_agents_section(
         .iter()
         .filter(|a| {
             a.installed
-                && !(a.id == "codex"
-                    && !matches!(
+                && (a.id != "codex"
+                    || matches!(
                         a.transport,
                         AcpTransport::StdioAcp | AcpTransport::CodexAppServer
                     ))
@@ -3176,6 +3471,21 @@ fn chrome_acp_outdated_extension_hint(
     })
 }
 
+fn cooldown_repaint_interval(effective_cooldown_until: i64, now_unix: i64) -> Option<Duration> {
+    if effective_cooldown_until <= now_unix {
+        return None;
+    }
+    let remaining = effective_cooldown_until - now_unix;
+    if remaining >= 3600 {
+        // Above 1 hour `format_cooldown_remaining` shows `"{}h {}m"` (no seconds);
+        // wake only at the next minute boundary.
+        let secs_to_next_minute = (remaining % 60).max(1) as u64;
+        Some(Duration::from_secs(secs_to_next_minute))
+    } else {
+        Some(Duration::from_secs(1))
+    }
+}
+
 /// Reusable Chrome ACP Bridge telemetry & 1-click launch strip shared by the Fabric panel,
 /// workspace onboarding card, and Settings -> Connection dialog.
 pub fn render_chrome_acp_bridge_strip(
@@ -3219,8 +3529,8 @@ pub fn render_chrome_acp_bridge_strip(
         || gemini_safety
             .as_ref()
             .is_some_and(|s| safety_has_active_breaker_or_cooldown(s, now_unix_u64));
-    if in_cooldown {
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    if let Some(interval) = cooldown_repaint_interval(effective_cooldown_until, now_unix) {
+        ui.ctx().request_repaint_after(interval);
     }
 
     let ext_live = state.bridge.extension.connected;
@@ -3607,7 +3917,6 @@ pub fn render_chrome_acp_bridge_strip(
                 ) {
                     state.set_browser_budget_preset_async(preset);
                     ui.ctx().request_repaint();
-                    ui.ctx().request_repaint_after(Duration::from_millis(150));
                 }
 
                 design::pill_tag(ui, "1 tab · >=45s · 6h breaker", p.muted, true, false)
@@ -3680,6 +3989,7 @@ pub fn render_chrome_acp_bridge_strip(
 
 pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut StudioFabricState) {
     let p = theme::palette(ui);
+    state.bind_repaint_ctx(ui.ctx());
     if state.poll() {
         ui.ctx().request_repaint();
     }
@@ -3795,7 +4105,6 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                     ) {
                         state.set_routing_strategy_async(strategy);
                         ui.ctx().request_repaint();
-                        ui.ctx().request_repaint_after(Duration::from_millis(150));
                     }
 
                     if state.routing_strategy == RoutingStrategy::StrictZeroRetention
@@ -3826,12 +4135,10 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 if state.routing_strategy != RoutingStrategy::StrictZeroRetention {
                     state.set_routing_strategy_async(RoutingStrategy::StrictZeroRetention);
                     ui.ctx().request_repaint();
-                    ui.ctx().request_repaint_after(Duration::from_millis(150));
                 }
             } else if state.routing_strategy == RoutingStrategy::StrictZeroRetention {
                 state.set_routing_strategy_async(RoutingStrategy::MaxSubscriptionValue);
                 ui.ctx().request_repaint();
-                ui.ctx().request_repaint_after(Duration::from_millis(150));
             }
         }
 
@@ -3856,24 +4163,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                 )
                 .changed()
             {
-                state.google_lanes.gemini_tasks_connected_app = gemini_on;
-                for pool in &mut state.pools {
-                    if is_gemini_web_surface(&pool.surface) {
-                        pool.enabled = gemini_on;
-                    }
-                }
-                std::thread::spawn(move || {
-                    if let Ok(reg) = FabricRegistry::open_default() {
-                        for slug in [
-                            "gemini_web_tasks",
-                            "gemini_web_chat",
-                            "gemini_web_notebook",
-                            "gemini_web_agent",
-                        ] {
-                            let _ = reg.set_surface_enabled(slug, gemini_on);
-                        }
-                    }
-                });
+                state.apply_gemini_browser_enabled(gemini_on);
             }
             if ui
                 .checkbox(
@@ -3897,7 +4187,7 @@ pub fn render_fabric_summary_panel(ui: &mut eframe::egui::Ui, state: &mut Studio
                         pool.enabled = acp_on;
                     }
                 }
-                std::thread::spawn(move || {
+                enqueue_fabric_pref_write(move || {
                     if let Ok(reg) = FabricRegistry::open_default() {
                         // CRITICAL: Use BUILTIN_ACP_PREF_SLUGS ("codex_acp", never "codex" or
                         // "chatgpt_codex_responses") so ChatGPT/Codex DirectWire is never touched.
@@ -4513,5 +4803,117 @@ mod tests {
             .expect("live active cooldown should show cooldown");
         assert_eq!(info.tone, QuotaTone::Warn);
         assert!(info.label.starts_with("Cooldown "));
+    }
+
+    #[test]
+    fn cooldown_repaint_interval_stays_idle_for_manual_reset_and_aligns_hours() {
+        // Manual-reset latched (effective_cooldown_until == 0) or expired => 0.0 Hz idle.
+        assert_eq!(cooldown_repaint_interval(0, 1_800_000_000), None);
+        assert_eq!(cooldown_repaint_interval(1_800_000_000, 1_800_000_000), None);
+        // Under 1 hour (seconds shown): 1 Hz.
+        assert_eq!(
+            cooldown_repaint_interval(1_800_000_500, 1_800_000_000),
+            Some(Duration::from_secs(1))
+        );
+        // Over 1 hour (`Xh Ym` shown, no seconds): wake at next minute boundary.
+        assert_eq!(
+            cooldown_repaint_interval(1_800_007_245, 1_800_000_000),
+            Some(Duration::from_secs(45))
+        );
+    }
+
+    #[test]
+    fn probe_error_does_not_clear_unrelated_active_probe_flags() {
+        let mut state = StudioFabricState {
+            probing: true,
+            probing_acp: true,
+            workcell_probing: true,
+            ..StudioFabricState::default()
+        };
+        state.probing_flag.store(true, Ordering::Release);
+        state.probing_acp_flag.store(true, Ordering::Release);
+        state.workcell_probing_flag.store(true, Ordering::Release);
+        let _ = state
+            .tx
+            .send(FabricProbeEvent::ProbeError("unrelated error".into()));
+        assert!(state.poll());
+        assert_eq!(state.last_error.as_deref(), Some("unrelated error"));
+        assert!(state.probing);
+        assert!(state.probing_acp);
+        assert!(state.workcell_probing);
+
+        // Once a worker's RAII guard drops (even on panic), poll reconciles ONLY that lane.
+        state.workcell_probing_flag.store(false, Ordering::Release);
+        assert!(state.poll());
+        assert!(!state.workcell_probing);
+        assert!(state.probing);
+        assert!(state.probing_acp);
+    }
+
+    #[test]
+    fn gemini_checkbox_override_survives_stale_refreshed_snapshot() {
+        let mut state = StudioFabricState {
+            local_pref_generation: 2,
+            gemini_enabled_override: Some(false),
+            ..StudioFabricState::default()
+        };
+        state.google_lanes.gemini_tasks_connected_app = false;
+
+        let gemini_pool = EnrolledPool {
+            pool_id: QuotaPoolId::new("google", "gemini_web_tasks", "test"),
+            vendor: "google".to_owned(),
+            surface: "gemini_web_tasks".to_owned(),
+            role: ConstitutionalRole::DelegatedWorkcell,
+            label: "Gemini Tasks".to_owned(),
+            account_hint: String::new(),
+            endpoint: None,
+            default_model: None,
+            plan_slug: None,
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 0,
+        };
+
+        let _ = state.tx.send(FabricProbeEvent::Refreshed(Box::new(
+            FabricRefreshedPayload {
+                pools: vec![gemini_pool],
+                quota_windows: Vec::new(),
+                surface_safety: BTreeMap::new(),
+                entitlements: EntitlementProbeSummary {
+                    colab: ColabProbeStatus::default(),
+                    google_oauth_email: None,
+                    google_oauth_signed_in: true,
+                    local_llm: LocalLlmProbeStatus::default(),
+                    acp_agents: Vec::new(),
+                    agy_remaining_fraction: None,
+                    detected_credit_keys: Vec::new(),
+                    tunnel: TunnelAvailability {
+                        configured_public_url: None,
+                        cloudflared_path: None,
+                        tailscale_path: None,
+                    },
+                    mcp_gateway_url: String::new(),
+                    workcell_companion_url: String::new(),
+                    mcp_pairing_snippet: String::new(),
+                    discovery_report: DiscoveredSubscriptionsReport::default(),
+                    probed_unix: 0,
+                },
+                acp_probes: BTreeMap::new(),
+                surface_enabled: BTreeMap::new(),
+                surface_models: BTreeMap::new(),
+                routing_strategy: RoutingStrategy::default(),
+                browser_budget_preset: BrowserBudgetPreset::default(),
+                detected_browser_plan: None,
+                delegated_tasks: Vec::new(),
+                delegated_consultations: Vec::new(),
+                evolution_proposals: Vec::new(),
+                mcp_gateway: None,
+                pref_gen: 1, // stale compared to local_pref_generation == 2
+            },
+        )));
+        assert!(state.poll());
+        assert!(!state.google_lanes.gemini_tasks_connected_app);
+        assert!(!state.pools[0].enabled);
     }
 }

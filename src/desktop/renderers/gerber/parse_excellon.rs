@@ -51,7 +51,10 @@ pub(super) fn parse_excellon(
             // Re-scale any tools defined earlier in the header before the unit line.
             for (diam, scaled_flag) in tools_map.values_mut() {
                 if !*scaled_flag {
-                    *diam *= scale;
+                    let scaled = *diam * scale;
+                    if scaled.is_finite() {
+                        *diam = scaled;
+                    }
                     *scaled_flag = true;
                 }
             }
@@ -176,8 +179,8 @@ pub(super) fn parse_excellon(
                         && l.bytes().all(|b| b == b'0')
                         && r.bytes().all(|b| b == b'0')
                     {
-                        int_digits = (l.len() as u8).min(9);
-                        dec_digits = (r.len() as u8).min(9);
+                        int_digits = l.len().min(9) as u8;
+                        dec_digits = r.len().min(9) as u8;
                         format_explicit = true;
                     }
                 }
@@ -211,7 +214,12 @@ pub(super) fn parse_excellon(
                     let after_id = &rest[pos..];
                     if let Some(diam_raw) = extract_excellon_tool_diam(after_id) {
                         let diam_mm = if units_explicit {
-                            diam_raw * units.to_mm_scale()
+                            let scaled = diam_raw * units.to_mm_scale();
+                            if scaled.is_finite() {
+                                scaled
+                            } else {
+                                0.8
+                            }
                         } else {
                             diam_raw
                         };
@@ -346,10 +354,8 @@ fn parse_excellon_comment(
     }
     if lower.contains("nonplated") || lower.contains("non-plated") || lower.contains("npth") {
         *plated_hint = Some(false);
-    } else if lower.contains("plated") {
-        if plated_hint.is_none() {
-            *plated_hint = Some(true);
-        }
+    } else if lower.contains("plated") && plated_hint.is_none() {
+        *plated_hint = Some(true);
     }
     if lower.contains("suppress trailing") {
         *zero_omission = ZeroOmission::Trailing;
@@ -445,8 +451,37 @@ fn resolve_excellon_pt(
     incremental: bool,
 ) -> [f64; 2] {
     if incremental {
-        [cur_x + px.unwrap_or(0.0), cur_y + py.unwrap_or(0.0)]
+        let nx = cur_x + px.unwrap_or(0.0);
+        let ny = cur_y + py.unwrap_or(0.0);
+        [
+            if nx.is_finite() { nx } else { cur_x },
+            if ny.is_finite() { ny } else { cur_y },
+        ]
     } else {
-        [px.unwrap_or(cur_x), py.unwrap_or(cur_y)]
+        [
+            px.filter(|v| v.is_finite()).unwrap_or(cur_x),
+            py.filter(|v| v.is_finite()).unwrap_or(cur_y),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excellon_format_digit_count_clamps_before_u8_cast() {
+        let zeros = "0".repeat(256);
+        let src = format!("M48\nMETRIC,{zeros}.{zeros}\nT01C0.8\n%\nT01\nX000001000Y000002000\nM30\n");
+        let doc = parse_excellon(&src, "test.drl", "drl", false).expect("should parse");
+        assert_eq!(doc.hit_count, 1);
+        assert!(doc.drill_hits[0].pos[0].is_finite());
+        assert!(doc.drill_hits[0].pos[1].is_finite());
+    }
+
+    #[test]
+    fn resolve_excellon_pt_guards_incremental_overflow() {
+        let pt = resolve_excellon_pt(1e308, -1e308, Some(1e308), Some(-1e308), true);
+        assert!(pt[0].is_finite() && pt[1].is_finite());
     }
 }

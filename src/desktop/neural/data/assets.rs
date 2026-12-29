@@ -15,8 +15,25 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
+
+/// Process-global monotonic asset-version counter so reopening a workspace
+/// in-process never resets `assets_version` to `1` and collides with static
+/// `egui::Context::data` caches keyed by `(root, assets_version)`.
+static NEXT_ASSETS_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_assets_version() -> u64 {
+    NEXT_ASSETS_VERSION.fetch_add(1, Ordering::Relaxed)
+}
+
+type ExactAssetRow = (store::Record, i64, Option<i64>, Option<String>, bool);
+type CharactersAndRecovery = (BTreeMap<String, Arc<Character>>, BTreeMap<String, Value>, bool);
+type EvaluationsAndProvenance = (BTreeMap<String, Evaluation>, BTreeMap<(String, String), Value>);
+const MAX_ALL_UNKNOWN_DECISIONS: i64 = 320;
 
 fn clip_arguments(input: &Value) -> Option<Vec<String>> {
     let list = input
@@ -531,7 +548,7 @@ pub(super) fn load_event_seeds(db: &Connection) -> neural::Result<EventSeeds> {
 fn read_exact_asset_joined(
     db: &Connection,
     handle: &str,
-) -> neural::Result<(store::Record, i64, Option<i64>, Option<String>, bool)> {
+) -> neural::Result<ExactAssetRow> {
     let (kind, rest) = handle
         .split_once(':')
         .ok_or_else(|| neural::failure("reference requires kind:id@revision"))?;
@@ -850,7 +867,7 @@ pub(super) fn load_assets_delivery_only(
         blob_meta,
         feedback_sig,
     };
-    cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+    cache.assets_version = next_assets_version();
     cache.cached_assets = SharedVec::from_vec(assets);
     cache.assets_signature = Some(sig);
     Ok((
@@ -1112,7 +1129,7 @@ pub(super) fn load_assets_full(
         if cache.assets_signature.as_ref() == Some(&new_sig) {
             return Ok((cache.cached_assets.clone(), cache.assets_version, false));
         }
-        cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+        cache.assets_version = next_assets_version();
         cache.cached_assets = SharedVec::from_vec(assets);
         cache.assets_signature = Some(new_sig);
         return Ok((cache.cached_assets.clone(), cache.assets_version, true));
@@ -1294,7 +1311,7 @@ pub(super) fn load_assets_full(
     if cache.assets_signature.as_ref() == Some(&new_sig) {
         return Ok((cache.cached_assets.clone(), cache.assets_version, false));
     }
-    cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+    cache.assets_version = next_assets_version();
     cache.cached_assets = SharedVec::from_vec(assets);
     cache.assets_signature = Some(new_sig);
     Ok((cache.cached_assets.clone(), cache.assets_version, true))
@@ -1315,7 +1332,7 @@ pub(super) fn load_characters_and_recovery(
     status: &Value,
     cache: &mut SnapshotCache,
     fast_only: bool,
-) -> neural::Result<(BTreeMap<String, Arc<Character>>, BTreeMap<String, Value>, bool)> {
+) -> neural::Result<CharactersAndRecovery> {
     let mut characters = BTreeMap::new();
     let mut active_character_keys = BTreeSet::new();
     let mut inference_recovery = BTreeMap::new();
@@ -1485,7 +1502,7 @@ pub(super) fn load_evaluations(
     status: &Value,
     cache: &mut SnapshotCache,
     open_works_only: bool,
-) -> neural::Result<(BTreeMap<String, Evaluation>, BTreeMap<(String, String), Value>)> {
+) -> neural::Result<EvaluationsAndProvenance> {
     let open_works = open_works_only.then(|| open_work_ids(status));
     let dissolved_works: HashMap<&str, (i64, &str)> = if open_works_only {
         HashMap::new()
@@ -2011,9 +2028,10 @@ pub(super) fn load_decisions_all_unknown(
          LEFT JOIN heads cu ON cu.kind='character_use' AND cu.id=i.id
          LEFT JOIN objects cuo ON cuo.digest=cu.digest
          WHERE i.state='accepted'
-         ORDER BY i.updated,i.rowid",
+         ORDER BY i.updated DESC,i.rowid DESC
+         LIMIT ?1",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([MAX_ALL_UNKNOWN_DECISIONS])?;
     while let Some(r) = rows.next()? {
         let invocation: String = r.get(0)?;
         let accepted: i64 = r.get(5)?;
@@ -2025,6 +2043,7 @@ pub(super) fn load_decisions_all_unknown(
         }
         decisions.push(project_decision_row(db, r, false)?);
     }
+    decisions.reverse();
     Ok((decisions, max_updated, max_rowid))
 }
 
@@ -2234,4 +2253,32 @@ fn matched_replay_projection(db: &Connection, value: &Value) -> Option<u64> {
     read_verified_json(db, digest)
         .ok()
         .and_then(|shared| shared["replay_projection"].as_u64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assets_version_is_globally_monotonic_across_cache_reopens() {
+        let mut first_cache = SnapshotCache {
+            assets_version: next_assets_version(),
+            ..Default::default()
+        };
+        let v1 = first_cache.assets_version;
+        first_cache.assets_version = next_assets_version();
+        let v2 = first_cache.assets_version;
+
+        // Reopening a workspace allocates a fresh SnapshotCache::default(); the next
+        // version must still exceed every earlier value to prevent stale egui cache hits.
+        let reopened_cache = SnapshotCache {
+            assets_version: next_assets_version(),
+            ..Default::default()
+        };
+        let v3 = reopened_cache.assets_version;
+
+        assert!(v1 > 0);
+        assert!(v1 < v2);
+        assert!(v2 < v3);
+    }
 }

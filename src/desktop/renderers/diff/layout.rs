@@ -231,7 +231,7 @@ pub(super) fn format_usize(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -448,7 +448,7 @@ fn line_wrap_segments(line: &str, wrap_cols: Option<usize>) -> Vec<Range<usize>>
     let clipped = clip_display_line(line);
     match wrap_cols {
         Some(cols) if cols > 0 => split_wrapped_line(clipped, cols),
-        _ => vec![0..clipped.len()],
+        _ => std::iter::once(0..clipped.len()).collect(),
     }
 }
 
@@ -639,26 +639,29 @@ pub(super) fn build_hunk_display_rows(
         }
     }
 
-    if let Some(last_row) = emitted.last_mut() {
-        match last_row {
-            DisplayRow::DiffLine {
-                is_last_in_hunk, ..
-            }
-            | DisplayRow::SplitPair {
-                is_last_in_hunk, ..
-            }
-            | DisplayRow::CollapsedContext {
-                is_last_in_hunk, ..
-            } => *is_last_in_hunk = true,
-            _ => {}
+    if let Some(
+        DisplayRow::DiffLine {
+            is_last_in_hunk, ..
         }
+        | DisplayRow::SplitPair {
+            is_last_in_hunk, ..
+        }
+        | DisplayRow::CollapsedContext {
+            is_last_in_hunk, ..
+        },
+    ) = emitted.last_mut()
+    {
+        *is_last_in_hunk = true;
     }
     emitted
 }
 
+const MAX_EAGER_WORD_DIFF_PAIRS: usize = 2_000;
+
 pub(super) fn compute_all_inline_changes(parsed: &ParsedDiff) -> HashMap<(usize, usize, usize), Vec<Range<usize>>> {
     let mut map = HashMap::new();
-    for (file_idx, file) in parsed.files.iter().enumerate() {
+    let mut evaluated_pairs = 0_usize;
+    'files: for (file_idx, file) in parsed.files.iter().enumerate() {
         for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
             let n = hunk.lines.len();
             let mut i = 0_usize;
@@ -676,6 +679,10 @@ pub(super) fn compute_all_inline_changes(parsed: &ParsedDiff) -> HashMap<(usize,
                     let add_end = i;
                     let pairs = (rem_end - rem_start).min(add_end - add_start);
                     for k in 0..pairs {
+                        if evaluated_pairs >= MAX_EAGER_WORD_DIFF_PAIRS {
+                            break 'files;
+                        }
+                        evaluated_pairs += 1;
                         let r_idx = rem_start + k;
                         let a_idx = add_start + k;
                         let old_s = clip_display_line(&hunk.lines[r_idx].text);
@@ -704,11 +711,12 @@ fn tokenize_diff_words(s: &str) -> Vec<Range<usize>> {
     let mut i = 0_usize;
     while i < len {
         let start = i;
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         if ch.is_ascii_alphanumeric() || ch == '_' {
             i += ch.len_utf8();
-            while i < len {
-                let c = s[i..].chars().next().unwrap();
+            while let Some(c) = s[i..].chars().next() {
                 if c.is_ascii_alphanumeric() || c == '_' {
                     i += c.len_utf8();
                 } else {
@@ -722,8 +730,7 @@ fn tokenize_diff_words(s: &str) -> Vec<Range<usize>> {
             }
         } else if !ch.is_ascii() && ch.is_alphanumeric() {
             i += ch.len_utf8();
-            while i < len {
-                let c = s[i..].chars().next().unwrap();
+            while let Some(c) = s[i..].chars().next() {
                 if !c.is_ascii() && c.is_alphanumeric() {
                     i += c.len_utf8();
                 } else {

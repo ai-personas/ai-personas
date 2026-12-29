@@ -42,11 +42,26 @@ impl Diagnostic {
 
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 4 * 1024;
 const MIN_RESETS_AT_UNIX: u64 = 1_000_000_000; // 2001-09-09T01:46:40Z
 const MAX_RESETS_AT_UNIX: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
 const MAX_RESETS_IN_SECONDS: u64 = 365 * 86_400; // 1 year
 const MAX_RETRY_AFTER_MS: u64 = MAX_RESETS_IN_SECONDS * 1000;
 const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
+
+fn truncate_utf8_message(message: &mut String, max_bytes: usize) {
+    if message.len() <= max_bytes {
+        return;
+    }
+    const SUFFIX: &str = "... [truncated]";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut cut = budget.min(message.len());
+    while cut > 0 && !message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    message.truncate(cut);
+    message.push_str(SUFFIX);
+}
 
 fn extract_bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
     let raw = val?;
@@ -61,6 +76,17 @@ fn extract_bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
 
 fn extract_unix_timestamp(val: Option<&Value>) -> Option<u64> {
     let raw = val?;
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if let Some(ts) = super::parse_rfc3339_unix(trimmed)
+            .or_else(|| super::parse_imf_fixdate_unix(trimmed))
+            .and_then(|ts| u64::try_from(ts).ok())
+        {
+            return (MIN_RESETS_AT_UNIX..=MAX_RESETS_AT_UNIX)
+                .contains(&ts)
+                .then_some(ts);
+        }
+    }
     let n = raw.as_u64().or_else(|| {
         raw.as_str()
             .map(str::trim)
@@ -289,18 +315,18 @@ pub(super) struct Capture {
     observed: usize,
     truncated: bool,
     hash: Sha256,
-    secrets: [Secret; 2],
+    secrets: Vec<Secret>,
     private_input: bool,
 }
 
 impl Capture {
-    pub fn new(secrets: [Secret; 2], private_input: bool) -> Self {
+    pub fn new(secrets: impl Into<Vec<Secret>>, private_input: bool) -> Self {
         Self {
             bytes: Vec::new(),
             observed: 0,
             truncated: false,
             hash: Sha256::new(),
-            secrets,
+            secrets: secrets.into(),
             private_input,
         }
     }
@@ -399,18 +425,24 @@ impl Capture {
             .and_then(|m| m.get("headers"))
             .filter(|h| h.is_object());
 
+        let extract_header_reset_ts = |headers: &Value| -> Option<u64> {
+            [
+                "x-ratelimit-reset",
+                "anthropic-ratelimit-requests-reset",
+                "anthropic-ratelimit-tokens-reset",
+                "anthropic-ratelimit-input-tokens-reset",
+                "anthropic-ratelimit-output-tokens-reset",
+            ]
+            .into_iter()
+            .find_map(|name| extract_unix_timestamp(lookup_header_ci(headers, name)))
+        };
+
         result.resets_at_unix = extract_resets_at_from_obj(error)
             .or_else(|| extract_resets_at_from_obj(root))
             .or_else(|| metadata_obj.and_then(extract_resets_at_from_obj))
             .or_else(|| raw_error.and_then(extract_resets_at_from_obj))
-            .or_else(|| {
-                metadata_headers
-                    .and_then(|h| extract_unix_timestamp(lookup_header_ci(h, "x-ratelimit-reset")))
-            })
-            .or_else(|| {
-                raw_metadata_headers
-                    .and_then(|h| extract_unix_timestamp(lookup_header_ci(h, "x-ratelimit-reset")))
-            });
+            .or_else(|| metadata_headers.and_then(extract_header_reset_ts))
+            .or_else(|| raw_metadata_headers.and_then(extract_header_reset_ts));
 
         let extract_relative_reset_secs = |headers: &Value| -> Option<u64> {
             let val = lookup_header_ci(headers, "x-ratelimit-reset")?;
@@ -486,7 +518,10 @@ impl Capture {
                 if result.resets_at_unix.is_none() {
                     if let Some(ts) = ra_val
                         .as_str()
-                        .and_then(super::parse_imf_fixdate_unix)
+                        .and_then(|s| {
+                            super::parse_imf_fixdate_unix(s)
+                                .or_else(|| super::parse_rfc3339_unix(s))
+                        })
                         .and_then(|ts| u64::try_from(ts).ok())
                         .filter(|&ts| (MIN_RESETS_AT_UNIX..=MAX_RESETS_AT_UNIX).contains(&ts))
                     {
@@ -540,6 +575,7 @@ impl Capture {
                     message = scrubbed.text;
                     result.message_redacted = true;
                 }
+                truncate_utf8_message(&mut message, MAX_DIAGNOSTIC_MESSAGE_BYTES);
             }
             result.message = Some(message);
         }
@@ -777,16 +813,22 @@ impl Capture {
         // The traditional ChatGPT route may use a JSON detail string instead
         // of the public API's error object. Recognize only complete fixed forms.
         for message in all_messages {
-            for parameter in PARAMETERS {
-                for prefix in ["Unsupported parameter: ", "Unknown parameter: ", "Unrecognized request argument supplied: "] {
-                    if [format!("{prefix}{parameter}"), format!("{prefix}'{parameter}'"),
-                        format!("{prefix}{parameter}."), format!("{prefix}'{parameter}'.")]
-                        .iter().any(|form| form == message)
-                    {
-                        result.unsupported_parameter = Some(parameter);
-                    }
+            if let Some(rest) = message
+                .strip_prefix("Unsupported parameter: ")
+                .or_else(|| message.strip_prefix("Unknown parameter: "))
+                .or_else(|| message.strip_prefix("Unrecognized request argument supplied: "))
+            {
+                let without_dot = rest.strip_suffix('.').unwrap_or(rest);
+                let candidate = without_dot
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .unwrap_or(without_dot);
+                if let Some(&parameter) = PARAMETERS.iter().find(|&&p| p == candidate) {
+                    result.unsupported_parameter = Some(parameter);
                 }
-                if message == format!("{parameter} is not supported on this model") {
+            } else if let Some(candidate) = message.strip_suffix(" is not supported on this model")
+            {
+                if let Some(&parameter) = PARAMETERS.iter().find(|&&p| p == candidate) {
                     result.unsupported_parameter = Some(parameter);
                 }
             }
@@ -796,13 +838,7 @@ impl Capture {
 }
 
 pub(super) fn is_context_length_exceeded_message(message: &str) -> bool {
-    if error_classify::is_context_length_overflow_message(message) {
-        return true;
-    }
-    let lower = message.to_ascii_lowercase();
-    lower.contains("maximum model length")
-        || lower.contains("max_model_len")
-        || (lower.contains("max_tokens must be at least 1") && lower.contains("got "))
+    error_classify::is_context_length_overflow_message(message)
 }
 
 pub(super) fn is_colab_quota_exhausted_message(message: &str) -> bool {
@@ -1405,5 +1441,91 @@ mod tests {
         );
         assert_eq!(relative_reset.resets_at_unix, None);
         assert_eq!(relative_reset.resets_in_seconds, Some(15));
+    }
+
+    #[test]
+    fn rfc3339_reset_parsing_diagnostic_message_cap_and_custom_secret_redaction() {
+        // RFC-3339 reset timestamps in headers and error objects parse cleanly.
+        let rfc_diag = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Rate limited.",
+                    "metadata": {
+                        "headers": {
+                            "anthropic-ratelimit-requests-reset": "2026-12-28T23:05:00Z"
+                        }
+                    }
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(
+            rfc_diag.resets_at_unix,
+            Some(super::super::parse_rfc3339_unix("2026-12-28T23:05:00Z").unwrap() as u64)
+        );
+
+        let offset_diag = capture_diag(
+            &json!({
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": "Rate limited.",
+                    "resets_at": "2026-12-28T18:05:00-05:00"
+                }
+            }),
+            Some(429),
+        );
+        assert_eq!(offset_diag.resets_at_unix, rfc_diag.resets_at_unix);
+
+        // Oversized multi-byte UTF-8 message containing a custom gateway secret straddling the 4 KiB
+        // truncation boundary must redact the secret BEFORE truncating cleanly at <= 4096 bytes.
+        let custom_secret = "gw_custom_secret_9876543210";
+        let long_msg = format!(
+            "{} {} {}",
+            "世".repeat(1355),
+            custom_secret,
+            "tail ".repeat(200)
+        );
+        assert!(long_msg.len() > MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        let mut capture = Capture::new(
+            vec![
+                Secret::new("bearer-token".into()),
+                Secret::new(custom_secret.into()),
+            ],
+            false,
+        );
+        let body = serde_json::to_vec(&json!({
+            "error": {
+                "type": "authentication_error",
+                "message": long_msg
+            }
+        }))
+        .unwrap();
+        assert!(capture.push(&body));
+        let diag = capture.diagnostic_with_status(true, false, Some(401));
+        assert!(diag.message_redacted);
+        let rendered = diag.message.as_deref().expect("message present");
+        assert!(rendered.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+        assert!(rendered.ends_with("... [truncated]"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains(custom_secret));
+        assert!(!rendered.contains("gw_custom_secret"));
+
+        // Zero-alloc PARAMETERS matching recognizes all fixed forms and rejects partial quotes.
+        for form in [
+            "Unsupported parameter: temperature",
+            "Unsupported parameter: 'temperature'",
+            "Unknown parameter: top_p.",
+            "Unrecognized request argument supplied: 'cache_control'.",
+            "reasoning is not supported on this model",
+        ] {
+            let d = capture_diag(&json!({"detail": form}), Some(400));
+            assert!(d.unsupported_parameter.is_some(), "form={form}");
+        }
+        let unmatched_quote = capture_diag(
+            &json!({"detail": "Unsupported parameter: 'temperature"}),
+            Some(400),
+        );
+        assert_eq!(unmatched_quote.unsupported_parameter, None);
     }
 }

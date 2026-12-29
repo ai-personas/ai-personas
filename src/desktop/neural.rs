@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
@@ -86,6 +86,22 @@ static NEXT_SNAPSHOT_GENERATION: std::sync::atomic::AtomicU64 =
 
 fn next_snapshot_generation() -> u64 {
     NEXT_SNAPSHOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Process-global monotonic decision-list generation counter so derived caches
+/// invalidate in O(1) even after `character_decisions` hits its 256..=320 eviction cap
+/// or when a workspace is reopened in-process.
+static NEXT_DECISIONS_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_decisions_generation() -> u64 {
+    NEXT_DECISIONS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Safely subtract an offset from a monotonic `Instant` without panicking on
+/// low-uptime containers/VMs where `Instant::now() < offset`.
+fn checked_sub_instant(now: Instant, offset: Duration) -> Instant {
+    now.checked_sub(offset).unwrap_or(now)
 }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -293,7 +309,7 @@ struct RequestedActivitiesSigilCache {
 const PERSONA_SIGIL_CACHE_MAX_WORKS: usize = 16;
 #[derive(Default)]
 struct PersonaSigilCache {
-    key: (u64, usize, usize, u64),
+    key: (u64, u64, usize, usize, u64),
     global: BTreeMap<String, design::PersonaSigilSpec>,
     by_work: BTreeMap<String, BTreeMap<String, design::PersonaSigilSpec>>,
 }
@@ -386,7 +402,7 @@ fn fnv1a_tail_chars(text: &str, max_chars: usize) -> u64 {
         .nth(max_chars.saturating_sub(1))
         .map_or(0, |(idx, _)| idx);
     let mut h = FNV_OFFSET;
-    for &b in text[start_byte..].as_bytes() {
+    for &b in &text.as_bytes()[start_byte..] {
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
     }
@@ -469,7 +485,7 @@ pub(crate) fn stream_sigs(
         .collect()
 }
 enum Update {
-    Status(Result<data::Refresh, String>),
+    Status(Result<Box<data::Refresh>, String>),
     Done { result: Result<Value, String>, start_workspace: bool },
     BenchDone(Result<Value, String>),
     RoleDone(String, Result<Value, String>),
@@ -494,8 +510,10 @@ pub struct App {
     pub(super) flow_ledger: Arc<crate::desktop::flow::FlowLedger>,
     pub(super) flow_details: crate::desktop::flow::FlowDetailCache,
     drop_tx: mpsc::Sender<Box<dyn std::any::Any + Send>>,
-    layout_save_tx: mpsc::Sender<(PathBuf, Vec<u8>)>,
+    layout_save_tx: Option<mpsc::Sender<(PathBuf, Vec<u8>)>>,
+    layout_save_thread: Option<std::thread::JoinHandle<()>>,
     snapshot_generation: u64,
+    decisions_generation: u64,
     requested_activities_sigils: Option<RequestedActivitiesSigilCache>,
     persona_sigil_cache: std::cell::RefCell<PersonaSigilCache>,
     exiting_to_workspace_or_library: bool,
@@ -680,7 +698,7 @@ impl App {
                 }
             });
         let (layout_save_tx, layout_save_rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
-        let _ = std::thread::Builder::new()
+        let layout_save_thread = std::thread::Builder::new()
             .name("layout-saver".into())
             .spawn(move || {
                 let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -698,7 +716,9 @@ impl App {
                         write_layout_atomic(&save_root, &bytes);
                     }
                 }
-            });
+            })
+            .ok();
+        let layout_save_tx = layout_save_thread.is_some().then_some(layout_save_tx);
         Self {
             show_library: false,
             switch_workspace: None,
@@ -715,7 +735,9 @@ impl App {
             flow_details,
             drop_tx,
             layout_save_tx,
+            layout_save_thread,
             snapshot_generation: next_snapshot_generation(),
+            decisions_generation: next_decisions_generation(),
             requested_activities_sigils: None,
             persona_sigil_cache: Default::default(),
             exiting_to_workspace_or_library: false,
@@ -871,7 +893,9 @@ impl App {
                 let mut home_index_builder = home_index::Builder::default();
                 let mut last_status = Value::Null;
                 let mut after: i64 = 0;
+                const MAX_KNOWN_DECISIONS: usize = 512;
                 let mut known_decisions: BTreeSet<String> = BTreeSet::new();
+                let mut known_decisions_order: VecDeque<String> = VecDeque::new();
                 let mut active: Vec<Value> = Vec::new();
                 let mut active_effects: Vec<Value> = Vec::new();
                 let mut delivered_once = false;
@@ -900,8 +924,15 @@ impl App {
                                 }
                                 for decision in &snap.character_decisions {
                                     let inv = s(decision, "invocation");
-                                    if !inv.is_empty() {
-                                        known_decisions.insert(inv.to_owned());
+                                    if !inv.is_empty() && known_decisions.insert(inv.to_owned()) {
+                                        known_decisions_order.push_back(inv.to_owned());
+                                        while known_decisions.len() > MAX_KNOWN_DECISIONS {
+                                            if let Some(oldest) = known_decisions_order.pop_front() {
+                                                known_decisions.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1061,7 +1092,7 @@ impl App {
                                     || snap_hydration_complete
                                     || events_just_completed;
 
-                                if tx.send(Update::Status(Ok(fresh))).is_err() {
+                                if tx.send(Update::Status(Ok(Box::new(fresh)))).is_err() {
                                     break;
                                 }
                                 if should_repaint {
@@ -1238,6 +1269,12 @@ impl App {
         self.last_poll_sent = self.last_poll;
         if let Some(tx) = &self.poll_tx {
             let _ = tx.send(PollSignal::WakeNow);
+        }
+    }
+    fn mark_poll_stale(&mut self) {
+        self.last_poll = checked_sub_instant(Instant::now(), Duration::from_secs(3));
+        if self.last_poll == self.last_poll_sent {
+            self.nudge_monitor();
         }
     }
     fn nudge_monitor_if_requested(&mut self) {
@@ -2205,8 +2242,10 @@ impl App {
                 if !incoming_sorted {
                     incoming.sort_by_key(decision_sort_key);
                 }
+                let mut decisions_mutated = false;
                 if self.character_decisions.is_empty() {
                     self.character_decisions = incoming;
+                    decisions_mutated = true;
                 } else {
                     let existing_first = decision_sort_key(&self.character_decisions[0]);
                     let existing_last = decision_sort_key(
@@ -2220,6 +2259,7 @@ impl App {
                     );
                     if incoming_first >= existing_last {
                         self.character_decisions.append(&mut incoming);
+                        decisions_mutated = true;
                     } else if incoming_last <= existing_first {
                         if self.character_decisions.len() >= MAX_APP_DECISIONS_KEEP {
                             self.defer_drop(incoming);
@@ -2233,6 +2273,7 @@ impl App {
                             if prev.capacity() > 0 {
                                 self.defer_drop(prev);
                             }
+                            decisions_mutated = true;
                         }
                     } else {
                         let mut merged = Vec::with_capacity(
@@ -2262,6 +2303,7 @@ impl App {
                             }
                         }
                         self.character_decisions = merged;
+                        decisions_mutated = true;
                     }
                 }
                 if self.character_decisions.len() > MAX_APP_DECISIONS_EVICT_THRESHOLD {
@@ -2272,6 +2314,10 @@ impl App {
                         self.character_decisions
                             .shrink_to(MAX_APP_DECISIONS_EVICT_THRESHOLD);
                     }
+                    decisions_mutated = true;
+                }
+                if decisions_mutated {
+                    self.decisions_generation = next_decisions_generation();
                 }
             }
         }
@@ -2595,7 +2641,8 @@ impl App {
                 Update::Status(result) => {
                     self.polling = false;
                     match result {
-                        Ok(mut fresh) => {
+                        Ok(fresh) => {
+                            let mut fresh = *fresh;
                             pending.error = None;
                             pending.runner = Some(fresh.runner);
                             if let Some(model) = fresh.stage.take() {
@@ -2741,7 +2788,7 @@ impl App {
                         },
                         Update::LiveMessage(result) => {
                             if self.live_composer.receive(result) {
-                                self.last_poll = Instant::now() - Duration::from_secs(3);
+                                self.mark_poll_stale();
                                 let global_paused = self.records("controls").iter().any(|c| {
                                     c["state"] != "running"
                                         && matches!(s(c, "scope"), "global" | "admission")
@@ -2762,7 +2809,7 @@ impl App {
                         } => {
                             self.colab_sync_in_flight = false;
                             if changed {
-                                self.last_poll = Instant::now() - Duration::from_secs(3);
+                                self.mark_poll_stale();
                                 self.nudge_monitor();
                             }
                             if let Some(msg) = ready_notice {
@@ -2776,7 +2823,7 @@ impl App {
                         Update::BenchDone(result) => {
                             self.busy = false;
                             self.command_bench.receive(result);
-                            self.last_poll = Instant::now() - Duration::from_secs(3);
+                            self.mark_poll_stale();
                         }
                         Update::RoleDone(key, result) => self.role_returned(&key, result),
                         Update::Done {
@@ -2883,7 +2930,7 @@ impl App {
                                 }
                                 Err(error) => self.error = Some(error),
                             }
-                            self.last_poll = Instant::now() - Duration::from_secs(3);
+                            self.mark_poll_stale();
                         }
                     }
                 }
@@ -3143,7 +3190,7 @@ impl App {
             }
             Err(e) => self.error = Some(e),
         }
-        self.last_poll = Instant::now() - Duration::from_secs(3);
+        self.mark_poll_stale();
     }
     fn records(&self, key: &str) -> &[Value] {
         self.snapshot.status[key]
@@ -3192,6 +3239,7 @@ impl App {
         }
         let cache_key = (
             self.home_index.generation,
+            self.snapshot_generation,
             self.snapshot.active.len(),
             self.snapshot.active_effects.len(),
             runner_workers_sig(&self.runner_observation),
@@ -3356,7 +3404,19 @@ impl App {
     }
     fn save_layout(&self) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.layout) {
-            let _ = self.layout_save_tx.send((self.root.clone(), bytes));
+            if let Some(tx) = &self.layout_save_tx {
+                if tx.send((self.root.clone(), bytes.clone())).is_ok() {
+                    return;
+                }
+            }
+            write_layout_atomic(&self.root, &bytes);
+        }
+    }
+    fn flush_layout_saver(&mut self) {
+        self.save_layout();
+        drop(self.layout_save_tx.take());
+        if let Some(handle) = self.layout_save_thread.take() {
+            let _ = handle.join();
         }
     }
     fn reap_workers(&mut self) {
@@ -3699,12 +3759,12 @@ impl eframe::App for App {
         self.layout.focus = self.focus.clone();
         self.print_preview = None;
         self.reap_workers();
-        self.save_layout();
+        self.flush_layout_saver();
         self.viewer.destroy();
         self.files.destroy();
         self.delivery_desk.release();
         if !self.exiting_to_workspace_or_library {
-            let _ = ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
+            ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
             let _ = ai_personas::colab_cli::runtime::stop_if_owned_by_pid(std::process::id());
         }
     }
@@ -3733,7 +3793,7 @@ fn number(value: u64) -> String {
     let s = value.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',')
         }
         out.push(c);
@@ -3795,4 +3855,30 @@ fn card(ui: &Ui) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, theme::palette(ui).border))
         .corner_radius(6)
         .inner_margin(12)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_sub_instant_handles_normal_and_underflow_without_panicking() {
+        let now = Instant::now();
+        assert_eq!(checked_sub_instant(now, Duration::ZERO), now);
+        // `Duration::MAX` overflows Instant subtraction on every platform (including Linux
+        // signed `tv_sec`) and must fall back cleanly to `now` without panicking.
+        let fallback = checked_sub_instant(now, Duration::MAX);
+        assert_eq!(fallback, now);
+        assert!(checked_sub_instant(now, Duration::from_secs(3)) <= now);
+    }
+
+    #[test]
+    fn decisions_generation_is_strictly_monotonic() {
+        let g1 = next_decisions_generation();
+        let g2 = next_decisions_generation();
+        let g3 = next_decisions_generation();
+        assert!(g1 > 0);
+        assert!(g1 < g2);
+        assert!(g2 < g3);
+    }
 }

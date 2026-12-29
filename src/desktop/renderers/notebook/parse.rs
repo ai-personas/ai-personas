@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::io::Cursor;
 
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 1600;
 
@@ -26,14 +27,74 @@ pub(super) enum StreamKind {
     Stderr,
 }
 
+pub(super) enum NotebookImageCandidate {
+    Svg(String),
+    Raster {
+        b64: String,
+        format: image::ImageFormat,
+        label: &'static str,
+    },
+}
+
 pub(super) struct NotebookImage {
     pub(super) format_label: &'static str,
     pub(super) orig_w: u32,
     pub(super) orig_h: u32,
     pub(super) needs_paper_backing: bool,
-    pub(super) pixels: Option<egui::ColorImage>,
-    pub(super) texture: Option<egui::TextureHandle>,
+    candidates: Vec<NotebookImageCandidate>,
     pub(super) error: Option<String>,
+}
+
+impl NotebookImage {
+    /// Lazily decode the first valid image candidate into RGBA pixels for GPU upload.
+    pub(super) fn decode_pixels(&mut self) -> Option<egui::ColorImage> {
+        if self.error.is_some() || self.candidates.is_empty() {
+            return None;
+        }
+        let mut first_err: Option<(String, &'static str)> = None;
+        for cand in &self.candidates {
+            match cand {
+                NotebookImageCandidate::Svg(raw) => match decode_svg_image_pixels(raw) {
+                    Ok((w, h, pixels)) => {
+                        self.format_label = "SVG";
+                        self.orig_w = w;
+                        self.orig_h = h;
+                        self.needs_paper_backing = true;
+                        self.error = None;
+                        return Some(pixels);
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some((err, "SVG"));
+                        }
+                    }
+                },
+                NotebookImageCandidate::Raster { b64, format, label } => {
+                    match decode_raster_image_pixels(b64, *format) {
+                        Ok((w, h, has_transparency, pixels)) => {
+                            self.format_label = label;
+                            self.orig_w = w;
+                            self.orig_h = h;
+                            self.needs_paper_backing = has_transparency;
+                            self.error = None;
+                            return Some(pixels);
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some((err, label));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((err, label)) = first_err {
+            self.format_label = label;
+            self.error = Some(err);
+        }
+        self.candidates.clear();
+        None
+    }
 }
 
 pub(super) struct NotebookAttachment {
@@ -88,6 +149,18 @@ pub(super) struct AnsiSpan {
     style: AnsiStyle,
 }
 
+pub(super) struct DisplayOutput {
+    pub(super) execution_count: Option<i64>,
+    pub(super) images: Vec<NotebookImage>,
+    pub(super) markdown: Option<String>,
+    pub(super) latex: Option<String>,
+    pub(super) latex_unicode: Option<String>,
+    pub(super) html: Option<HtmlOutput>,
+    pub(super) json: Option<String>,
+    pub(super) plain: Option<String>,
+    pub(super) styled_plain: Vec<Vec<AnsiSpan>>,
+}
+
 pub(super) enum CellOutput {
     Stream {
         kind: StreamKind,
@@ -101,17 +174,7 @@ pub(super) enum CellOutput {
         plain_traceback: String,
         styled_traceback: Vec<Vec<AnsiSpan>>,
     },
-    Display {
-        execution_count: Option<i64>,
-        images: Vec<NotebookImage>,
-        markdown: Option<String>,
-        latex: Option<String>,
-        latex_unicode: Option<String>,
-        html: Option<HtmlOutput>,
-        json: Option<String>,
-        plain: Option<String>,
-        styled_plain: Vec<Vec<AnsiSpan>>,
-    },
+    Display(Box<DisplayOutput>),
 }
 
 impl CellOutput {
@@ -132,31 +195,23 @@ impl CellOutput {
                     || evalue.to_lowercase().contains(q_lower)
                     || traceback.iter().any(|l| l.to_lowercase().contains(q_lower))
             }
-            Self::Display {
-                markdown,
-                latex,
-                latex_unicode,
-                html,
-                json,
-                plain,
-                ..
-            } => {
-                markdown
+            Self::Display(d) => {
+                d.markdown
                     .as_deref()
                     .is_some_and(|m| m.to_lowercase().contains(q_lower))
-                    || latex
+                    || d.latex
                         .as_deref()
                         .is_some_and(|l| l.to_lowercase().contains(q_lower))
-                    || latex_unicode
+                    || d.latex_unicode
                         .as_deref()
                         .is_some_and(|l| l.to_lowercase().contains(q_lower))
-                    || html
+                    || d.html
                         .as_ref()
                         .is_some_and(|h| h.fragment.count_matches(q_lower) > 0)
-                    || json
+                    || d.json
                         .as_deref()
                         .is_some_and(|j| j.to_lowercase().contains(q_lower))
-                    || plain
+                    || d.plain
                         .as_deref()
                         .is_some_and(|t| t.to_lowercase().contains(q_lower))
             }
@@ -599,11 +654,9 @@ fn find_attachment_refs(
                     let run = rest.bytes().take_while(|&b| b == ch).count();
                     if run >= 3 {
                         match fence {
-                            None => {
-                                if ch == b'~' || !rest[run..].contains('`') {
-                                    fence = Some((ch, run));
-                                    continue;
-                                }
+                            None if ch == b'~' || !rest[run..].contains('`') => {
+                                fence = Some((ch, run));
+                                continue;
                             }
                             Some((fch, frun))
                                 if fch == ch && run >= frun && rest[run..].trim().is_empty() =>
@@ -1606,7 +1659,7 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
                     || json.is_some()
                     || plain.is_some()
                 {
-                    parsed.push(CellOutput::Display {
+                    parsed.push(CellOutput::Display(Box::new(DisplayOutput {
                         execution_count,
                         images,
                         markdown,
@@ -1616,7 +1669,7 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
                         json,
                         plain,
                         styled_plain,
-                    });
+                    })));
                 }
             }
             _ => {}
@@ -1644,47 +1697,46 @@ fn parse_cell_attachments(attachments_val: Option<&Value>) -> Vec<NotebookAttach
     out
 }
 
-/// Select the single best decodable image from a Jupyter MIME bundle in
-/// quality/fidelity order: SVG -> PNG -> WebP -> JPEG -> GIF.
+/// Collect decodable image candidates from a Jupyter MIME bundle in
+/// quality/fidelity order (SVG -> PNG -> WebP -> JPEG -> GIF) without
+/// eagerly decoding pixels at notebook open time.
 fn decode_best_image(data: &serde_json::Map<String, Value>) -> Option<NotebookImage> {
-    let mut first_err: Option<NotebookImage> = None;
-    let mut try_candidate = |img: NotebookImage| -> Option<NotebookImage> {
-        if img.pixels.is_some() {
-            Some(img)
-        } else {
-            if first_err.is_none() {
-                first_err = Some(img);
-            }
-            None
-        }
-    };
+    let mut candidates: Vec<NotebookImageCandidate> = Vec::new();
+    let mut first_label: &'static str = "Image";
 
     if let Some(svg_val) = data.get("image/svg+xml").or_else(|| data.get("svg")) {
         let raw = join_nb_strings(svg_val);
         if !raw.trim().is_empty() {
-            if let Some(ok) = try_candidate(decode_svg_image(&raw)) {
-                return Some(ok);
+            if candidates.is_empty() {
+                first_label = "SVG";
             }
+            candidates.push(NotebookImageCandidate::Svg(raw));
         }
     }
     if let Some(png_val) = data.get("image/png").or_else(|| data.get("png")) {
         let b64 = join_nb_strings(png_val);
         if !b64.trim().is_empty() {
-            if let Some(ok) =
-                try_candidate(decode_raster_image(&b64, image::ImageFormat::Png, "PNG"))
-            {
-                return Some(ok);
+            if candidates.is_empty() {
+                first_label = "PNG";
             }
+            candidates.push(NotebookImageCandidate::Raster {
+                b64,
+                format: image::ImageFormat::Png,
+                label: "PNG",
+            });
         }
     }
     if let Some(webp_val) = data.get("image/webp").or_else(|| data.get("webp")) {
         let b64 = join_nb_strings(webp_val);
         if !b64.trim().is_empty() {
-            if let Some(ok) =
-                try_candidate(decode_raster_image(&b64, image::ImageFormat::WebP, "WebP"))
-            {
-                return Some(ok);
+            if candidates.is_empty() {
+                first_label = "WebP";
             }
+            candidates.push(NotebookImageCandidate::Raster {
+                b64,
+                format: image::ImageFormat::WebP,
+                label: "WebP",
+            });
         }
     }
     if let Some(jpg_val) = data
@@ -1694,148 +1746,134 @@ fn decode_best_image(data: &serde_json::Map<String, Value>) -> Option<NotebookIm
     {
         let b64 = join_nb_strings(jpg_val);
         if !b64.trim().is_empty() {
-            if let Some(ok) =
-                try_candidate(decode_raster_image(&b64, image::ImageFormat::Jpeg, "JPEG"))
-            {
-                return Some(ok);
+            if candidates.is_empty() {
+                first_label = "JPEG";
             }
+            candidates.push(NotebookImageCandidate::Raster {
+                b64,
+                format: image::ImageFormat::Jpeg,
+                label: "JPEG",
+            });
         }
     }
     if let Some(gif_val) = data.get("image/gif").or_else(|| data.get("gif")) {
         let b64 = join_nb_strings(gif_val);
         if !b64.trim().is_empty() {
-            if let Some(ok) =
-                try_candidate(decode_raster_image(&b64, image::ImageFormat::Gif, "GIF"))
-            {
-                return Some(ok);
+            if candidates.is_empty() {
+                first_label = "GIF";
             }
+            candidates.push(NotebookImageCandidate::Raster {
+                b64,
+                format: image::ImageFormat::Gif,
+                label: "GIF",
+            });
         }
     }
-    first_err
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    Some(NotebookImage {
+        format_label: first_label,
+        orig_w: 0,
+        orig_h: 0,
+        needs_paper_backing: first_label == "SVG",
+        candidates,
+        error: None,
+    })
 }
 
-fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, String> {
+fn decode_base64_payload(raw: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
     let payload = if let Some((_, after)) = trimmed.split_once(";base64,") {
         after
     } else {
         trimmed
     };
-    let cleaned: Vec<u8> = payload
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.len() > MAX_IMAGE_BYTES * 2 {
-        return Err("Embedded image exceeds the 16 MiB preview budget.".into());
+    let max_b64_len = max_decoded_bytes
+        .div_ceil(3)
+        .saturating_mul(4);
+    let mut cleaned = Vec::with_capacity(payload.len().min(max_b64_len));
+    for b in payload.bytes() {
+        if !b.is_ascii_whitespace() {
+            if cleaned.len() >= max_b64_len {
+                return Err(format!(
+                    "Embedded image exceeds the {} MiB preview budget.",
+                    max_decoded_bytes / (1024 * 1024)
+                ));
+            }
+            cleaned.push(b);
+        }
     }
     let decoded = STANDARD
         .decode(&cleaned)
         .map_err(|e| format!("Invalid base64 image payload: {e}"))?;
-    if decoded.len() > MAX_IMAGE_BYTES {
-        return Err("Decoded image exceeds the 16 MiB preview budget.".into());
+    if decoded.len() > max_decoded_bytes {
+        return Err(format!(
+            "Decoded image exceeds the {} MiB preview budget.",
+            max_decoded_bytes / (1024 * 1024)
+        ));
     }
     Ok(decoded)
 }
 
-fn decode_raster_image(
+fn decode_raster_image_pixels(
     b64: &str,
     format: image::ImageFormat,
-    label: &'static str,
-) -> NotebookImage {
-    let result = (|| -> Result<(u32, u32, bool, egui::ColorImage), String> {
-        let bytes = decode_base64_payload(b64)?;
-        let make_reader = || {
-            let mut r = image::ImageReader::new(Cursor::new(&bytes));
-            r.set_format(format);
-            let mut r = r.with_guessed_format().map_err(|e| e.to_string())?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(16_384);
-            limits.max_image_height = Some(16_384);
-            limits.max_alloc = Some(256 * 1024 * 1024);
-            r.limits(limits);
-            Ok::<_, String>(r)
-        };
-        let (w, h) = make_reader()?
-            .into_dimensions()
-            .map_err(|e| e.to_string())?;
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-            return Err(format!("{w} × {h} px exceeds the inline image pixel budget."));
-        }
-        let decoded = make_reader()?.decode().map_err(|e| e.to_string())?;
-        let display = if w.max(h) > MAX_IMAGE_SIDE {
-            decoded.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
-        } else {
-            decoded
-        }
-        .into_rgba8();
-        let has_transparency = display.as_raw().chunks_exact(4).any(|px| px[3] < 255);
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [display.width() as usize, display.height() as usize],
-            display.as_raw(),
-        );
-        Ok((w, h, has_transparency, img))
-    })();
-    match result {
-        Ok((orig_w, orig_h, needs_paper_backing, pixels)) => NotebookImage {
-            format_label: label,
-            orig_w,
-            orig_h,
-            needs_paper_backing,
-            pixels: Some(pixels),
-            texture: None,
-            error: None,
-        },
-        Err(err) => NotebookImage {
-            format_label: label,
-            orig_w: 0,
-            orig_h: 0,
-            needs_paper_backing: false,
-            pixels: None,
-            texture: None,
-            error: Some(err),
-        },
+) -> Result<(u32, u32, bool, egui::ColorImage), String> {
+    let bytes = decode_base64_payload(b64, MAX_IMAGE_BYTES)?;
+    let make_reader = || {
+        let mut r = image::ImageReader::new(Cursor::new(&bytes));
+        r.set_format(format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        r.limits(limits);
+        r
+    };
+    let (w, h) = make_reader()
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return Err(format!("{w} × {h} px exceeds the inline image pixel budget."));
     }
+    let decoded = make_reader().decode().map_err(|e| e.to_string())?;
+    let display = if w.max(h) > MAX_IMAGE_SIDE {
+        decoded.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    let has_transparency = display.as_raw().chunks_exact(4).any(|px| px[3] < 255);
+    let img = egui::ColorImage::from_rgba_unmultiplied(
+        [display.width() as usize, display.height() as usize],
+        display.as_raw(),
+    );
+    Ok((w, h, has_transparency, img))
 }
 
-fn decode_svg_image(raw: &str) -> NotebookImage {
-    let result = (|| -> Result<(u32, u32, egui::ColorImage), String> {
-        let trimmed = raw.trim();
-        let owned_bytes: Vec<u8>;
-        let svg_bytes: &[u8] = if trimmed.starts_with('<') {
-            trimmed.as_bytes()
-        } else {
-            owned_bytes = decode_base64_payload(trimmed)?;
-            &owned_bytes
-        };
-        let preview = ai_personas::vector_preview::render(svg_bytes, 2.0_f32, None)?;
-        let pixmap = preview.pixels;
-        let (w, h) = (pixmap.width(), pixmap.height());
-        let img = egui::ColorImage::from_rgba_premultiplied(
-            [w as usize, h as usize],
-            pixmap.data(),
-        );
-        Ok((w, h, img))
-    })();
-    match result {
-        Ok((orig_w, orig_h, pixels)) => NotebookImage {
-            format_label: "SVG",
-            orig_w,
-            orig_h,
-            needs_paper_backing: true,
-            pixels: Some(pixels),
-            texture: None,
-            error: None,
-        },
-        Err(err) => NotebookImage {
-            format_label: "SVG",
-            orig_w: 0,
-            orig_h: 0,
-            needs_paper_backing: false,
-            pixels: None,
-            texture: None,
-            error: Some(err),
-        },
-    }
+fn decode_svg_image_pixels(raw: &str) -> Result<(u32, u32, egui::ColorImage), String> {
+    let trimmed = raw.trim();
+    let owned_bytes: Vec<u8>;
+    let svg_bytes: &[u8] = if trimmed.starts_with('<') {
+        if trimmed.len() > MAX_SVG_BYTES {
+            return Err("Embedded SVG exceeds the 8 MiB preview budget.".into());
+        }
+        trimmed.as_bytes()
+    } else {
+        owned_bytes = decode_base64_payload(trimmed, MAX_SVG_BYTES)?;
+        &owned_bytes
+    };
+    let preview = ai_personas::vector_preview::render(svg_bytes, 2.0_f32, None)?;
+    let pixmap = preview.pixels;
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let img = egui::ColorImage::from_rgba_premultiplied(
+        [w as usize, h as usize],
+        pixmap.data(),
+    );
+    Ok((w, h, img))
 }
 
 fn advance_utf8_char(input: &str, i: usize) -> usize {
@@ -2363,4 +2401,29 @@ pub(super) fn build_ansi_layout_job(
         }
     }
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_raster_rejects_mismatched_format_without_guessing() {
+        // Minimal GIF89a 1x1 image encoded as base64, declared as PNG:
+        // must fail because explicit format allowlist cannot be bypassed by sniffing.
+        let gif_1x1_b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let res = decode_raster_image_pixels(gif_1x1_b64, image::ImageFormat::Png);
+        assert!(res.is_err(), "GIF bytes declared as PNG must be rejected");
+        let ok = decode_raster_image_pixels(gif_1x1_b64, image::ImageFormat::Gif);
+        assert!(ok.is_ok(), "GIF bytes declared as GIF must decode");
+    }
+
+    #[test]
+    fn decode_svg_and_base64_enforce_caps_before_decoding() {
+        let huge_svg = format!("<svg>{}</svg>", "a".repeat(MAX_SVG_BYTES + 16));
+        assert!(decode_svg_image_pixels(&huge_svg).is_err());
+
+        let huge_b64 = "A".repeat(MAX_IMAGE_BYTES * 2);
+        assert!(decode_base64_payload(&huge_b64, MAX_IMAGE_BYTES).is_err());
+    }
 }

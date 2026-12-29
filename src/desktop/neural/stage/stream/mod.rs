@@ -625,6 +625,7 @@ struct LatestChangesCache {
     scope_work: Option<String>,
     entries: Vec<CachedLatestChangeEntry>,
     merged_pairs: usize,
+    all_changes_noop: bool,
 }
 
 #[derive(Clone)]
@@ -867,7 +868,10 @@ impl StreamMonitorState {
     /// ticks calmly at 1 Hz instead of burning 30 Hz, and static idle stays at 0.0 Hz.
     pub(crate) fn is_animating(&self, model: &StageModel, ui_time: f64) -> bool {
         let dock_hides_live_views = self.size == DockSize::Expanded
-            && matches!(self.mode, DockMode::DeltaSequence | DockMode::FlowAndOutputs);
+            && matches!(
+                self.mode,
+                DockMode::DeltaSequence | DockMode::FlowAndOutputs | DockMode::RawLog
+            );
         if dock_hides_live_views {
             return false;
         }
@@ -1518,9 +1522,7 @@ pub(super) fn resolve_work_status_chip(
 fn actor_display_name(view: &View, actor: &str, is_operator: bool) -> String {
     if let Some(rest) = actor.strip_prefix("workcell:") {
         let clean = rest.trim();
-        if clean.is_empty() {
-            "Workcell".to_owned()
-        } else if clean.starts_with("wc_") {
+        if clean.is_empty() || clean.starts_with("wc_") {
             "Workcell".to_owned()
         } else {
             ai_personas::protocol::acp::workcell_surface_label(clean, false)
@@ -1811,23 +1813,38 @@ fn sanitize_preview_body(body: &str) -> String {
     clean_inline_fragments(body)
 }
 
-/// Sanitize raw single-line error/log/command previews by removing Python Rich traceback
-/// box-drawing frames (`╭───`, `│ 307 │`, `└───`), ASCII pipe line gutters (`| 307 |`),
-/// and multi-line noise while preserving clean prefixes like `Runner failure · `.
+/// Sanitize raw single-line error/log/command previews by removing ANSI escape
+/// codes, Python Rich traceback box-drawing frames (`╭───`, `│ 307 │`, `└───`),
+/// ASCII pipe line gutters (`| 307 |`), and multi-line noise while preserving
+/// clean prefixes like `Runner failure · `.
 pub(crate) fn sanitize_single_line_preview(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let needs_clean = trimmed.contains(['\n', '\r', '|'])
-        || trimmed.contains("---")
-        || trimmed.contains("___")
-        || trimmed.contains("===")
-        || trimmed.chars().any(is_box_drawing_char);
-    if !needs_clean {
-        return trimmed.to_owned();
+    let stripped_owned;
+    let effective = if trimmed.as_bytes().contains(&0x1b)
+        || trimmed
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+    {
+        stripped_owned = strip_ansi_and_control_chars(trimmed);
+        stripped_owned.trim()
+    } else {
+        trimmed
+    };
+    if effective.is_empty() {
+        return String::new();
     }
-    if let Some((prefix, rest)) = trimmed.split_once(" · ") {
+    let needs_clean = effective.contains(['\n', '\r', '|'])
+        || effective.contains("---")
+        || effective.contains("___")
+        || effective.contains("===")
+        || effective.chars().any(is_box_drawing_char);
+    if !needs_clean {
+        return effective.to_owned();
+    }
+    if let Some((prefix, rest)) = effective.split_once(" · ") {
         let prefix_clean = !prefix.contains(['\n', '\r', '|'])
             && !prefix.chars().any(is_box_drawing_char)
             && !prefix.trim().is_empty();
@@ -1839,7 +1856,7 @@ pub(crate) fn sanitize_single_line_preview(raw: &str) -> String {
             return format!("{} · {body}", prefix.trim());
         }
     }
-    sanitize_preview_body(trimmed)
+    sanitize_preview_body(effective)
 }
 
 fn strip_ansi_and_control_chars(raw: &str) -> String {
@@ -1848,15 +1865,66 @@ fn strip_ansi_and_control_chars(raw: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                i += 1;
+        if b == 0x1b {
+            match bytes.get(i + 1).copied() {
+                // CSI sequence: ESC [ <params/intermediates> <final 0x40..=0x7E>
+                Some(b'[') => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // OSC sequence: ESC ] ... (BEL 0x07 or ST ESC \)
+                Some(b']') => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // DCS / SOS / PM / APC string sequences terminated by ST (ESC \)
+                Some(b'P' | b'X' | b'^' | b'_') => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // 3-byte charset designation sequences: ESC ( X, ESC ) X, ESC * X, ESC + X
+                Some(b'(' | b')' | b'*' | b'+') => {
+                    if bytes.get(i + 2).is_some_and(|&c| (0x20..=0x7E).contains(&c)) {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                // Standard 2-byte ESC sequences (e.g. ESC 7, ESC 8, ESC =, ESC >, ESC c, ESC M)
+                Some(next) if (0x20..=0x7E).contains(&next) => {
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
             }
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
         }
         if b == b'\r' {
             if bytes.get(i + 1) == Some(&b'\n') {
@@ -1899,13 +1967,13 @@ pub(in crate::desktop::neural::stage) fn sanitize_multiline_live_preview(raw: &s
         return String::new();
     }
     let (hint, voice_clean) = prose::sanitize_live_voice_prose(&normalized);
-    let source = if voice_clean.trim().is_empty() {
-        match hint {
+    let source: &str = if voice_clean.trim().is_empty() {
+        match hint.as_deref() {
             Some(h) => h,
             None => return String::new(),
         }
     } else {
-        voice_clean
+        voice_clean.as_ref()
     };
 
     let mut lines_out: Vec<String> = Vec::new();
@@ -2092,9 +2160,11 @@ mod tests {
         monitor.record_sample(&model, 14.0);
         assert!(monitor.is_animating(&model, 14.5));
 
-        // Expanding DeltaSequence / FlowAndOutputs hides live views and halts animation.
+        // Expanding DeltaSequence / FlowAndOutputs / RawLog hides live views and halts animation.
         monitor.set_size(DockSize::Expanded);
         monitor.mode = DockMode::DeltaSequence;
+        assert!(!monitor.is_animating(&model, 14.5));
+        monitor.mode = DockMode::RawLog;
         assert!(!monitor.is_animating(&model, 14.5));
         monitor.set_size(DockSize::Ticker);
         monitor.mode = DockMode::LiveAndChanges;
@@ -2106,5 +2176,31 @@ mod tests {
         monitor.record_sample(&model, 14.6);
         assert!(monitor.is_animating(&model, 15.0));
         assert!(!monitor.is_animating(&model, 16.7));
+    }
+
+    #[test]
+    fn strip_ansi_handles_osc_csi_and_two_byte_escapes_in_single_and_multiline() {
+        // OSC-8 hyperlink (BEL terminator), OSC window title (ST terminator),
+        // 2-byte ESC sequences, 3-byte charset sequence, and CSI colors.
+        let osc_bel = "\x1b]8;;https://example.com\x07Docs\x1b]8;;\x07";
+        let osc_st = "\x1b]0;Window Title\x1b\\Ready";
+        let two_byte = "\x1b7\x1b8\x1b=\x1b(B\x1b[31mBuild failed\x1b[0m\x1b>";
+
+        assert_eq!(sanitize_multiline_live_preview(osc_bel), "Docs");
+        assert_eq!(sanitize_multiline_live_preview(osc_st), "Ready");
+        assert_eq!(sanitize_multiline_live_preview(two_byte), "Build failed");
+
+        // Single-line preview also strips CSI, OSC, and 2-byte escapes cleanly.
+        assert_eq!(
+            sanitize_single_line_preview("Runner failure · \x1b[31m\x1b]8;;file:///a\x07Boom\x1b]8;;\x07\x1b[0m"),
+            "Runner failure · Boom"
+        );
+        assert_eq!(
+            sanitize_single_line_preview("\x1b]0;Title\x1b\\\x1b=Exit code 1\x1b>"),
+            "Exit code 1"
+        );
+
+        // Multi-byte UTF-8 immediately after ESC ( stays strictly on char boundary.
+        assert_eq!(sanitize_single_line_preview("\x1b(🦀ok"), "🦀ok");
     }
 }

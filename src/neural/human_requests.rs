@@ -63,6 +63,20 @@ pub(super) fn withdraw(db: &Connection, snapshot: &Snapshot, input: Withdraw) ->
             "Only the requester can withdraw their open, unclaimed request with a reason",
         ));
     }
+    let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    operations::scan_text_hygiene(
+        "human.withdraw.reason",
+        &input.reason,
+        &live_secrets,
+        &mut scan,
+    );
+    if !scan.is_clean() {
+        return Err(failure(scan.format_block_error(
+            "human.withdraw",
+            "Remove or redact credentials, API keys, private keys, live provider tokens, and URL userinfo (user:pass@) from the withdrawal reason before withdrawing a human request.",
+        )));
+    }
     body["state"] = json!("withdrawn");
     body["updated"] = json!(now());
     body["withdrawal"] =
@@ -405,7 +419,7 @@ pub(super) fn respond(
         "SELECT e.seq FROM versions v JOIN events e ON v.invocation=e.invocation
          JOIN objects o ON o.digest=e.digest WHERE v.kind='human_request' AND v.id=?1 AND v.revision=1
          AND e.work=?2 AND e.actor=?3 AND e.target='user' AND e.kind='human_request'
-         AND json_extract(CAST(o.bytes AS TEXT),'$.reference')='human_request:'||v.id||'@1'",
+         AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reference') END='human_request:'||v.id||'@1'",
         rusqlite::params![record.reference.id,work,requester],|row|row.get(0))?;
     let updated = store::write(
         db,

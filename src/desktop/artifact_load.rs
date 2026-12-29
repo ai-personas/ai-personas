@@ -13,6 +13,14 @@ use std::time::SystemTime;
 
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ARCHIVE_LIST_ENTRIES: usize = 100_000;
+const MAX_ARCHIVE_LIST_JSON_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_FILES: usize = 50_000;
+const MAX_SCAN_DIRS: usize = 25_000;
+const ZSTD_RATIO_GUARD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const ZSTD_MAX_COMPRESSION_RATIO: u64 = 200;
+const MAX_RASTER_DIM: u32 = 32_768;
+const MAX_RASTER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const ARTIFACT_CACHE_MAX_ENTRIES: usize = 16;
 const ARTIFACT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -284,21 +292,19 @@ impl OpenedInput {
                     canonical_path,
                     modified,
                     size,
-                }) => {
-                    if *size == self.len && file_stat_unchanged(&self.file, *modified, *size) {
-                        let key = ArtifactCacheKey::FileStat {
-                            canonical_path: canonical_path.clone(),
-                            modified: *modified,
-                            size: *size,
-                        };
-                        with_artifact_cache(|cache| cache.insert(key, Arc::clone(&shared)));
-                    }
+                }) if *size == self.len && file_stat_unchanged(&self.file, *modified, *size) => {
+                    let key = ArtifactCacheKey::FileStat {
+                        canonical_path: canonical_path.clone(),
+                        modified: *modified,
+                        size: *size,
+                    };
+                    with_artifact_cache(|cache| cache.insert(key, Arc::clone(&shared)));
                 }
                 Some(ArtifactCacheKey::ObjectDigest(digest)) => {
                     let key = ArtifactCacheKey::ObjectDigest(digest.clone());
                     with_artifact_cache(|cache| cache.insert(key, Arc::clone(&shared)));
                 }
-                None => {}
+                _ => {}
             }
             self.cached = Some(Arc::clone(&shared));
         }
@@ -629,8 +635,17 @@ impl ArchiveFormat {
                 entries
             }
             Self::Tar | Self::System => {
-                serde_json::from_reader(native_preview::archive(file, *self, None, cancel)?)
-                    .map_err(|e| format!("Could not read the archive directory: {e}"))?
+                let mut reader = native_preview::archive(file, *self, None, cancel)?;
+                let raw = read_capped_with_hint(&mut reader, MAX_ARCHIVE_LIST_JSON_BYTES, None)?;
+                let entries: Vec<ArchiveEntry> = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("Could not read the archive directory: {e}"))?;
+                if entries.len() > MAX_ARCHIVE_LIST_ENTRIES {
+                    return Err(format!(
+                        "Archive has {} entries, exceeding the {MAX_ARCHIVE_LIST_ENTRIES} preview entry limit.",
+                        entries.len()
+                    ));
+                }
+                entries
             }
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.index.cmp(&b.index)));
@@ -638,12 +653,29 @@ impl ArchiveFormat {
     }
 }
 
-pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
+pub(super) fn scan_cancellable(
+    root: &Path,
+    show_hidden: bool,
+    cancel: &native_preview::Cancellation,
+) -> Result<Catalog, String> {
+    if cancel.is_cancelled() {
+        return Err("Folder scan cancelled.".into());
+    }
     let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
-    let mut folders = vec![root.clone()];
-    let mut issues = 0;
-    while let Some(dir) = folders.pop() {
+    let mut folders = vec![(root.clone(), 0usize)];
+    let mut dirs_visited = 0usize;
+    let mut issues = 0usize;
+    let mut truncated = false;
+    while let Some((dir, depth)) = folders.pop() {
+        if cancel.is_cancelled() {
+            return Err("Folder scan cancelled.".into());
+        }
+        if dirs_visited >= MAX_SCAN_DIRS || files.len() >= MAX_SCAN_FILES {
+            truncated = true;
+            break;
+        }
+        dirs_visited += 1;
         let entries = match std::fs::read_dir(&dir) {
             Ok(d) => d,
             Err(_) => {
@@ -652,6 +684,9 @@ pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
             }
         };
         for entry in entries {
+            if cancel.is_cancelled() {
+                return Err("Folder scan cancelled.".into());
+            }
             let Ok(entry) = entry else {
                 issues += 1;
                 continue;
@@ -670,8 +705,16 @@ pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
             };
             let path = entry.path();
             if kind.is_dir() {
-                folders.push(path);
+                if depth < MAX_SCAN_DEPTH && dirs_visited.saturating_add(folders.len()) < MAX_SCAN_DIRS {
+                    folders.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
             } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                if files.len() >= MAX_SCAN_FILES {
+                    truncated = true;
+                    break;
+                }
                 let Ok(meta) = std::fs::metadata(&path) else {
                     issues += 1;
                     continue;
@@ -686,12 +729,21 @@ pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let note = if issues > 0 {
+    let note = if truncated {
+        format!(
+            "Folder scan capped at {MAX_SCAN_FILES} files / {MAX_SCAN_DEPTH} levels for responsiveness."
+        )
+    } else if issues > 0 {
         format!("{issues} folders or files could not be read.")
     } else {
         "Files in this runtime’s working folder; shared across its tasks.".into()
     };
     Ok(Catalog { files, note })
+}
+
+#[allow(dead_code)]
+pub(super) fn scan(root: &Path, show_hidden: bool) -> Result<Catalog, String> {
+    scan_cancellable(root, show_hidden, &native_preview::Cancellation::default())
 }
 
 fn build_meta(
@@ -781,7 +833,7 @@ fn build_meta(
     let provenance = match source {
         Source::File(_) => "Local file".to_owned(),
         Source::Snapshot { sha256, .. } => {
-            format!("Verified snapshot · {}", &sha256[..sha256.len().min(8)])
+            format!("Verified snapshot · {}", short_snapshot_digest(sha256))
         }
         Source::Member { format, .. } => match format {
             ArchiveFormat::Zip => "ZIP member".to_owned(),
@@ -823,6 +875,30 @@ fn build_render_input(
     }
 }
 
+fn short_snapshot_digest(sha256: &str) -> String {
+    sha256.chars().take(8).collect()
+}
+
+fn check_zstd_ratio(compressed_bytes: u64, decompressed_bytes: u64) -> Result<(), String> {
+    if decompressed_bytes > MAX_DECODE_BYTES {
+        return Err(format!(
+            "Decompressed Zstandard payload exceeds the {} preview limit.",
+            size_label(MAX_DECODE_BYTES)
+        ));
+    }
+    if compressed_bytes > 0
+        && decompressed_bytes > ZSTD_RATIO_GUARD_THRESHOLD_BYTES
+        && decompressed_bytes > compressed_bytes.saturating_mul(ZSTD_MAX_COMPRESSION_RATIO)
+    {
+        return Err(format!(
+            "Zstandard stream exceeds the safe compression ratio limit ({} from {} compressed).",
+            size_label(decompressed_bytes),
+            size_label(compressed_bytes)
+        ));
+    }
+    Ok(())
+}
+
 fn zst_inner_name(name: &str, prefix: &[u8]) -> String {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".tzst") && name.len() > 5 {
@@ -849,6 +925,7 @@ fn decompress_zstd(
     if cancel.is_cancelled() {
         return Err("Preview cancelled.".into());
     }
+    let compressed_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     file.rewind().map_err(|e| e.to_string())?;
     let mut decoder = zstd::stream::Decoder::new(&mut *file)
         .map_err(|e| format!("Could not initialize Zstandard decoder: {e}"))?;
@@ -865,12 +942,7 @@ fn decompress_zstd(
             break;
         }
         first.extend_from_slice(&buf[..n]);
-        if first.len() as u64 > MAX_DECODE_BYTES {
-            return Err(format!(
-                "Decompressed Zstandard payload exceeds the {} preview limit.",
-                size_label(MAX_DECODE_BYTES)
-            ));
-        }
+        check_zstd_ratio(compressed_len, first.len() as u64)?;
     }
     let inner_name = zst_inner_name(name, &first);
     let safe_name = Path::new(&inner_name)
@@ -903,12 +975,7 @@ fn decompress_zstd(
             break;
         }
         written = written.saturating_add(n as u64);
-        if written > MAX_DECODE_BYTES {
-            return Err(format!(
-                "Decompressed Zstandard payload exceeds the {} preview limit.",
-                size_label(MAX_DECODE_BYTES)
-            ));
-        }
+        check_zstd_ratio(compressed_len, written)?;
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         hash.update(&buf[..n]);
     }
@@ -1189,12 +1256,14 @@ fn append_reason(reason: String, err: String) -> String {
     }
 }
 
+type RichOfferRender = (Box<dyn renderers::RenderedView>, Option<String>);
+
 fn try_render_rich_offers(
     registry: &RendererRegistry,
     input: &RenderInput,
     rich_offers: &[(String, String)],
     cancel: &native_preview::Cancellation,
-) -> Result<Option<(Box<dyn renderers::RenderedView>, Option<String>)>, String> {
+) -> Result<Option<RichOfferRender>, String> {
     let mut errors: Vec<String> = Vec::new();
     for (id, label) in rich_offers {
         if cancel.is_cancelled() {
@@ -1339,10 +1408,11 @@ fn decode_with_depth(
         };
         return match stitch::Plan::read(&bytes, &name, cancel) {
             Ok(plan) => Ok(Decoded {
-                body: Body::Stitches(plan),
+                body: Body::Stitches(Box::new(plan)),
                 note: String::new(),
                 meta: Some(meta),
             }),
+            Err(_) if cancel.is_cancelled() => Err("Preview cancelled.".into()),
             Err(reason) => raw_input(opened.file, reason, Some(meta)),
         };
     }
@@ -1355,6 +1425,7 @@ fn decode_with_depth(
                     meta: Some(meta),
                 })
             }
+            Err(_) if cancel.is_cancelled() => return Err("Preview cancelled.".into()),
             Err(error) => return raw_input(opened.file, error, Some(meta)),
         }
     }
@@ -1393,12 +1464,16 @@ fn decode_with_depth(
     }
     if ext == "wav" {
         opened.file.rewind().map_err(|e| e.to_string())?;
-        if let Ok(wave) = sound::Wave::read(std::io::BufReader::new(&mut opened.file), cancel) {
-            return Ok(Decoded {
-                body: Body::Wave(wave),
-                note: String::new(),
-                meta: Some(meta),
-            });
+        match sound::Wave::read(std::io::BufReader::new(&mut opened.file), cancel) {
+            Ok(wave) => {
+                return Ok(Decoded {
+                    body: Body::Wave(Box::new(wave)),
+                    note: String::new(),
+                    meta: Some(meta),
+                });
+            }
+            Err(_) if cancel.is_cancelled() => return Err("Preview cancelled.".into()),
+            Err(_) => {}
         }
     }
     let is_compressed_audio = is_compressed_audio_format(ext, meta.probe.format_id.as_str());
@@ -1703,7 +1778,8 @@ fn decode_with_depth(
                 meta: Some(meta),
             })
         }
-        Err(error) => reason = error,
+        Err(_) if cancel.is_cancelled() => return Err("Preview cancelled.".into()),
+        Err(error) => reason = append_reason(reason, error),
         Ok(None) => {}
     }
     if cancel.is_cancelled() {
@@ -1768,16 +1844,21 @@ fn structured(
 ) -> Result<Option<Body>, String> {
     let body = match ext {
         "svg" => svg(source, bytes, 2.0)?,
-        "mid" | "midi" => Body::Score(sound::Score::read(bytes)?),
+        "mid" | "midi" => Body::Score(Box::new(sound::Score::read(bytes)?)),
         "docx" | "pptx" | "odt" | "odp" => Body::Book(office::Book::document(bytes, ext)?),
         "html" | "htm" | "xhtml" => {
             let html = formats::text(bytes).ok_or("Could not decode the HTML document.")?;
-            Body::Html(super::super::html_view::Document::new(html))
+            Body::Html(Box::new(super::super::html_view::Document::new(html)))
         }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "pgm"
         | "ppm" | "pbm" | "pnm" | "pam" | "qoi" | "tga" | "hdr" | "dds" | "ff" => {
             let make_reader = || {
                 let mut reader = image::ImageReader::new(Cursor::new(bytes));
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(MAX_RASTER_DIM);
+                limits.max_image_height = Some(MAX_RASTER_DIM);
+                limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
+                reader.limits(limits);
                 if let Some(format) = image::ImageFormat::from_extension(ext) {
                     reader.set_format(format);
                 }
@@ -1847,4 +1928,61 @@ fn structured(
         return Err("Preview cancelled.".into());
     }
     Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_snapshot_digest_handles_ascii_and_multibyte_utf8() {
+        assert_eq!(short_snapshot_digest("0123456789abcdef"), "01234567");
+        assert_eq!(short_snapshot_digest("abc"), "abc");
+        assert_eq!(short_snapshot_digest(""), "");
+        // Multi-byte UTF-8 input must never panic on byte slicing at index 8.
+        let multibyte = "éééééééééé";
+        assert_eq!(short_snapshot_digest(multibyte), "éééééééé");
+        let emoji = "🦀🔥🚀✨🎯🧪📦🔒🎉";
+        assert_eq!(short_snapshot_digest(emoji), "🦀🔥🚀✨🎯🧪📦🔒");
+    }
+
+    #[test]
+    fn zstd_ratio_guard_rejects_bombs_and_oversized_streams() {
+        // Below 4 MiB threshold: allowed even with high ratio (e.g. zero-filled small file).
+        assert!(check_zstd_ratio(100, 2 * 1024 * 1024).is_ok());
+        // Normal ratio above 4 MiB: allowed.
+        assert!(check_zstd_ratio(1024 * 1024, 10 * 1024 * 1024).is_ok());
+        // Bomb: 10 KiB compressed -> 5 MiB decompressed (>200x above 4 MiB threshold).
+        assert!(check_zstd_ratio(10 * 1024, 5 * 1024 * 1024).is_err());
+        // Above MAX_DECODE_BYTES: rejected regardless of ratio.
+        assert!(check_zstd_ratio(MAX_DECODE_BYTES, MAX_DECODE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn zst_inner_name_strips_extensions_and_detects_ustar() {
+        assert_eq!(zst_inner_name("bundle.tzst", b""), "bundle.tar");
+        assert_eq!(zst_inner_name("report.csv.zst", b""), "report.csv");
+        let mut tar_prefix = vec![0u8; 300];
+        tar_prefix[257..262].copy_from_slice(b"ustar");
+        assert_eq!(zst_inner_name("blob", &tar_prefix), "archive.tar");
+        assert_eq!(zst_inner_name("blob", b"plain"), "decompressed.bin");
+    }
+
+    #[test]
+    fn artifact_blob_cache_enforces_lru_and_byte_budget() {
+        let mut cache = ArtifactBlobCache::default();
+        let half = ARTIFACT_CACHE_MAX_BYTES / 2;
+        let k1 = ArtifactCacheKey::ObjectDigest("aaa".into());
+        let k2 = ArtifactCacheKey::ObjectDigest("bbb".into());
+        let k3 = ArtifactCacheKey::ObjectDigest("ccc".into());
+        cache.insert(k1.clone(), Arc::from(vec![1u8; half]));
+        cache.insert(k2.clone(), Arc::from(vec![2u8; half]));
+        // Touch k1 so k2 becomes least-recently used.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3.clone(), Arc::from(vec![3u8; half]));
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+        assert!(cache.total_bytes <= ARTIFACT_CACHE_MAX_BYTES);
+    }
 }

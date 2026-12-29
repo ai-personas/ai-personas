@@ -248,7 +248,7 @@ impl SwimlaneCache {
 struct StanceWhisperCache {
     work: String,
     snapshot_generation: u64,
-    decisions_len: usize,
+    decisions_generation: u64,
     last_decision_inv: String,
     /// Pre-formatted whisper (`"↑ a  ·  ↑ b"`), tooltip (`"↑ a · ↑ b"`), and contextual flag keyed by invocation ID.
     by_invocation: std::collections::HashMap<String, (String, String, bool)>,
@@ -275,19 +275,20 @@ impl StanceWhisperCache {
     fn sync(
         &mut self,
         work: &str,
-        snapshot_generation: u64,
+        generations: (u64, u64),
         decisions: &[Value],
         participations: &[Value],
         evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
         characters: &BTreeMap<String, Arc<data::Character>>,
     ) {
+        let (snapshot_generation, decisions_generation) = generations;
         let last_inv = decisions
             .last()
             .and_then(|d| d["invocation"].as_str())
             .unwrap_or("");
         if self.work == work
             && self.snapshot_generation == snapshot_generation
-            && self.decisions_len == decisions.len()
+            && self.decisions_generation == decisions_generation
             && self.last_decision_inv == last_inv
         {
             return;
@@ -295,7 +296,7 @@ impl StanceWhisperCache {
         self.work.clear();
         self.work.push_str(work);
         self.snapshot_generation = snapshot_generation;
-        self.decisions_len = decisions.len();
+        self.decisions_generation = decisions_generation;
         self.last_decision_inv.clear();
         self.last_decision_inv.push_str(last_inv);
         self.by_invocation.clear();
@@ -1857,7 +1858,7 @@ impl App {
             .unwrap_or(&[]);
         self.live_board.stance_whispers.sync(
             &self.work,
-            self.snapshot_generation,
+            (self.snapshot_generation, self.decisions_generation),
             &self.character_decisions,
             participations,
             &self.snapshot.evaluations,
@@ -3332,14 +3333,13 @@ impl App {
                         if strip_resp.clicked() {
                             open_lab = true;
                         }
-                    } else if epoch.is_some() {
-                        if ui
+                    } else if epoch.is_some()
+                        && ui
                             .link(RichText::new("Mind →").size(10.5_f32))
                             .on_hover_text("Inspect character network in Character Lab")
                             .clicked()
-                        {
-                            open_lab = true;
-                        }
+                    {
+                        open_lab = true;
                     }
                 },
                 |ui| {

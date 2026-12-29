@@ -39,24 +39,28 @@ pub(crate) enum SortMode {
     Smallest,
 }
 
+struct HydratedMsg {
+    seq: u64,
+    hw: LocalHardwareProfile,
+    status: LocalServerStatus,
+    engine: Option<LocalServingEngine>,
+    live_state: Option<ManagedServerState>,
+}
+
+struct ProbedMsg {
+    seq: u64,
+    status: LocalServerStatus,
+    engine: Option<LocalServingEngine>,
+    live_state: Option<ManagedServerState>,
+}
+
 enum WorkerMsg {
-    Hydrated {
-        seq: u64,
-        hw: LocalHardwareProfile,
-        status: LocalServerStatus,
-        engine: Option<LocalServingEngine>,
-        live_state: Option<ManagedServerState>,
-    },
-    HardwareRefreshed(LocalHardwareProfile),
-    Probed(
-        u64,
-        LocalServerStatus,
-        Option<LocalServingEngine>,
-        Option<ManagedServerState>,
-    ),
+    Hydrated(Box<HydratedMsg>),
+    HardwareRefreshed(Box<LocalHardwareProfile>),
+    Probed(Box<ProbedMsg>),
     SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
     PullUpdate(PullProgress),
-    StartFinished(Result<ManagedServerState, String>),
+    StartFinished(Result<Box<ManagedServerState>, String>),
     StopFinished(Result<bool, String>),
 }
 
@@ -393,13 +397,13 @@ impl LocalLlmPanel {
             let status = local_llm::probe_server_blocking(&probe_target);
             let engine = status.healthy.then(|| status.detected_engine());
             let final_live = status.state.clone().or(live_state);
-            let _ = tx.send(WorkerMsg::Hydrated {
+            let _ = tx.send(WorkerMsg::Hydrated(Box::new(HydratedMsg {
                 seq,
                 hw,
                 status,
                 engine,
                 live_state: final_live,
-            });
+            })));
             ctx.request_repaint();
         });
     }
@@ -411,7 +415,7 @@ impl LocalLlmPanel {
             let ctx_hw = ctx.clone();
             std::thread::spawn(move || {
                 let hw = LocalHardwareProfile::detect();
-                let _ = tx.send(WorkerMsg::HardwareRefreshed(hw));
+                let _ = tx.send(WorkerMsg::HardwareRefreshed(Box::new(hw)));
                 ctx_hw.request_repaint();
             });
         }
@@ -438,7 +442,12 @@ impl LocalLlmPanel {
                 .state
                 .clone()
                 .or_else(local_llm::load_live_server_state);
-            let _ = tx.send(WorkerMsg::Probed(seq, status, engine, live_state));
+            let _ = tx.send(WorkerMsg::Probed(Box::new(ProbedMsg {
+                seq,
+                status,
+                engine,
+                live_state,
+            })));
             ctx.request_repaint();
         });
     }
@@ -557,7 +566,7 @@ impl LocalLlmPanel {
                         Some(cancel),
                     ))
                 });
-            let _ = tx.send(WorkerMsg::StartFinished(result));
+            let _ = tx.send(WorkerMsg::StartFinished(result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -691,13 +700,14 @@ impl LocalLlmPanel {
         let mut selection_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                WorkerMsg::Hydrated {
-                    seq,
-                    hw,
-                    status,
-                    engine,
-                    live_state,
-                } => {
+                WorkerMsg::Hydrated(msg) => {
+                    let HydratedMsg {
+                        seq,
+                        hw,
+                        status,
+                        engine,
+                        live_state,
+                    } = *msg;
                     self.hw = hw;
                     self.hw_ready = true;
                     if let Some(live) = live_state.as_ref() {
@@ -786,7 +796,7 @@ impl LocalLlmPanel {
                 }
                 WorkerMsg::HardwareRefreshed(hw) => {
                     self.busy_refreshing_hw = false;
-                    self.hw = hw;
+                    self.hw = *hw;
                     self.hw_ready = true;
                     self.rebuild_ranked();
                     self.notice = Some(format!(
@@ -794,7 +804,13 @@ impl LocalLlmPanel {
                         self.hw.accelerator.short_tag()
                     ));
                 }
-                WorkerMsg::Probed(seq, status, engine, live_state) => {
+                WorkerMsg::Probed(msg) => {
+                    let ProbedMsg {
+                        seq,
+                        status,
+                        engine,
+                        live_state,
+                    } = *msg;
                     self.in_flight_probe = false;
                     if seq != self.probe_seq {
                         continue;
@@ -850,6 +866,7 @@ impl LocalLlmPanel {
                     self.busy_pulling = false;
                     match res {
                         Ok(state) => {
+                            let state = *state;
                             self.endpoint_base = state.endpoint_base.clone();
                             self.selected_model_id = state.model_id.clone();
                             self.selected_hf_repo =

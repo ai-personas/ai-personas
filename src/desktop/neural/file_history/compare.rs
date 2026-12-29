@@ -16,12 +16,13 @@ const LINE_DISPLAY: usize = 360;
 const COMPARE_LRU_CAP: usize = 4;
 
 type CompareResult = Result<Arc<Comparison>, String>;
+type PendingCompareRx = (u64, mpsc::Receiver<(u64, Result<Comparison, String>)>);
 
 #[derive(Default)]
 pub(super) struct ComparisonSlot {
     pub comparing: Option<(String, String)>,
     serial: u64,
-    pending: Option<(u64, mpsc::Receiver<(u64, Result<Comparison, String>)>)>,
+    pending: Option<PendingCompareRx>,
     pub result: Option<CompareResult>,
     lru: VecDeque<((String, String), CompareResult)>,
 }

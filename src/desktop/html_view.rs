@@ -165,11 +165,11 @@ enum Block {
         ordered: Option<usize>,
         spans: Vec<InlineSpan>,
     },
-    BlockQuote {
+    Quote {
         depth: usize,
         spans: Vec<InlineSpan>,
     },
-    CodeBlock {
+    Code {
         language: Option<String>,
         text: String,
     },
@@ -223,7 +223,7 @@ impl Block {
                     out.push_str(&s.text);
                 }
             }
-            Self::BlockQuote { depth, spans } => {
+            Self::Quote { depth, spans } => {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
@@ -234,7 +234,7 @@ impl Block {
                     out.push_str(&s.text);
                 }
             }
-            Self::CodeBlock { text, .. } | Self::Math { text, .. } => {
+            Self::Code { text, .. } | Self::Math { text, .. } => {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
@@ -304,11 +304,11 @@ impl Block {
             Self::Title(t) | Self::Heading { text: t, .. } => count_ci(t, needle_lower),
             Self::Paragraph { spans }
             | Self::ListItem { spans, .. }
-            | Self::BlockQuote { spans, .. } => spans
+            | Self::Quote { spans, .. } => spans
                 .iter()
                 .map(|s| count_ci(&s.text, needle_lower))
                 .sum(),
-            Self::CodeBlock { text, .. } => count_ci(text, needle_lower),
+            Self::Code { text, .. } => count_ci(text, needle_lower),
             Self::Math { text, pretty, .. } => {
                 let p = count_ci(pretty, needle_lower);
                 if p > 0 {
@@ -738,8 +738,8 @@ impl Reader {
             Block::Title(t) | Block::Heading { text: t, .. } => t.len(),
             Block::Paragraph { spans }
             | Block::ListItem { spans, .. }
-            | Block::BlockQuote { spans, .. } => spans.iter().map(|s| s.text.len()).sum(),
-            Block::CodeBlock { text, .. } | Block::Math { text, .. } => text.len(),
+            | Block::Quote { spans, .. } => spans.iter().map(|s| s.text.len()).sum(),
+            Block::Code { text, .. } | Block::Math { text, .. } => text.len(),
             Block::Table(t) => {
                 t.caption.as_ref().map_or(0, String::len)
                     + t.rows
@@ -849,7 +849,7 @@ impl Reader {
         }
 
         if self.quote_depth > 0 {
-            self.push_block(Block::BlockQuote {
+            self.push_block(Block::Quote {
                 depth: self.quote_depth,
                 spans: cleaned,
             });
@@ -1013,11 +1013,9 @@ impl Reader {
                 self.flush_inline();
                 self.push_block(Block::Rule);
             }
-            "br" => {
-                if !self.spans.is_empty() {
-                    self.push_span_char('\n');
-                    self.pending_space = false;
-                }
+            "br" if !self.spans.is_empty() => {
+                self.push_span_char('\n');
+                self.pending_space = false;
             }
             "img" => {
                 let alt = tag
@@ -1143,7 +1141,7 @@ impl Reader {
                         .trim_end_matches(['\n', '\r'])
                         .to_owned();
                     if !trimmed.is_empty() {
-                        self.push_block(Block::CodeBlock {
+                        self.push_block(Block::Code {
                             language,
                             text: trimmed,
                         });
@@ -2136,10 +2134,8 @@ fn extract_url_host(raw: &str) -> Option<&str> {
         &trimmed[8..]
     } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
         &trimmed[7..]
-    } else if let Some(after) = trimmed.strip_prefix("//") {
-        after
     } else {
-        return None;
+        trimmed.strip_prefix("//")?
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority
@@ -3022,18 +3018,17 @@ fn render_math_block(
                                     "Copy math expression"
                                 },
                             );
-                            if can_toggle {
-                                if compact_seg_button(ui, "TeX", showing_raw, p)
+                            if can_toggle
+                                && compact_seg_button(ui, "TeX", showing_raw, p)
                                     .on_hover_text(if showing_raw {
                                         "Show formatted mathematical notation"
                                     } else {
                                         "View raw TeX source"
                                     })
                                     .clicked()
-                                {
-                                    show_tex = !show_tex;
-                                    ui.data_mut(|d| d.insert_temp(toggle_id, show_tex));
-                                }
+                            {
+                                show_tex = !show_tex;
+                                ui.data_mut(|d| d.insert_temp(toggle_id, show_tex));
                             }
                         },
                     );
@@ -3326,7 +3321,7 @@ fn render_single_block(
             ui.add_space(if compact { 2.0_f32 } else { 4.0_f32 });
             Some(row.response)
         }
-        Block::BlockQuote { depth, spans } => {
+        Block::Quote { depth, spans } => {
             let indent = ((*depth).saturating_sub(1).min(4) as f32) * 12.0_f32;
             let rail_color = if *depth <= 1 { p.accent } else { p.amber };
             let fill = p
@@ -3381,7 +3376,7 @@ fn render_single_block(
             ui.add_space(if compact { 5.0_f32 } else { 8.0_f32 });
             Some(row.response)
         }
-        Block::CodeBlock { language, text } => {
+        Block::Code { language, text } => {
             let lang = language.as_deref().unwrap_or("text");
             let lang_badge = document::language_label(lang);
             let line_count = text.split('\n').count().max(1);
@@ -3617,14 +3612,14 @@ fn estimate_html_block_height(block: &Block, content_w: f32) -> f32 {
                 .max(1.0_f32);
             lines * 23.0_f32 + 6.0_f32
         }
-        Block::BlockQuote { spans, .. } => {
+        Block::Quote { spans, .. } => {
             let chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
             let lines = ((chars as f32) / (chars_per_line - 6.0_f32).max(14.0_f32))
                 .ceil()
                 .max(1.0_f32);
             lines * 23.0_f32 + 26.0_f32
         }
-        Block::CodeBlock { text, .. } => {
+        Block::Code { text, .. } => {
             let lines = text.bytes().filter(|&b| b == b'\n').count().saturating_add(1);
             (lines.min(400) as f32) * 19.0_f32 + 44.0_f32
         }
@@ -3733,7 +3728,7 @@ fn render_empty_or_notice_plate(
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(20, 18))
         .show(ui, |ui| {
-            let inner_w = ui.available_width().min(READING_PLATE_MAX_W).max(1.0_f32);
+            let inner_w = ui.available_width().clamp(1.0_f32, READING_PLATE_MAX_W);
             ui.vertical(|ui| {
                 ui.set_width(inner_w);
                 ui.horizontal_wrapped(|ui| {

@@ -11,13 +11,15 @@ struct CachedUses {
     result: Result<Arc<Value>, String>,
 }
 
+type PendingUsesRx = (u64, mpsc::Receiver<(u64, Result<Value, String>)>);
+
 #[derive(Default)]
 pub(super) struct Uses {
     pending_subject: String,
     pending_issue: (usize, String),
     pending_offset: usize,
     serial: u64,
-    pending: Option<(u64, mpsc::Receiver<(u64, Result<Value, String>)>)>,
+    pending: Option<PendingUsesRx>,
     cache: HashMap<String, CachedUses>,
     cache_order: VecDeque<String>,
 }

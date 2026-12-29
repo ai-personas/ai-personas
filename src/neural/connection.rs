@@ -29,7 +29,7 @@ pub(super) enum Route {
         config: crate::neural::runner::WorkspaceRemoteEndpointConfig,
         model: Option<String>,
     },
-    ProviderConfig(crate::provider::DirectSettings),
+    ProviderConfig(Box<crate::provider::DirectSettings>),
     LocalLlm {
         config: crate::local_llm::WorkspaceLocalLlmConfig,
         model: Option<String>,
@@ -105,9 +105,10 @@ pub(super) fn route_from_config(cfg: &Config) -> Option<Route> {
     cfg.auth_route.clone().map(Route::Codex)
 }
 
-fn validate_ollama_model_tag(tag: &str) -> std::result::Result<(), String> {
+pub(super) fn validate_ollama_model_tag(tag: &str) -> std::result::Result<(), String> {
     let trimmed = tag.trim();
-    if trimmed.is_empty()
+    if tag.is_empty()
+        || tag != trimmed
         || trimmed.len() > 256
         || trimmed.starts_with('-')
         || trimmed.starts_with('.')
@@ -402,6 +403,9 @@ fn persona_matches_bound_route(
     bound: &crate::provider::DirectSettings,
 ) -> bool {
     persona.provider.mode == bound.mode
+        && persona.provider.model == bound.model
+        && persona.provider.effort == bound.effort
+        && persona.provider.custom_headers == bound.custom_headers
         && persona.provider.evidence.account_sha256 == bound.evidence.account_sha256
         && persona.provider.acp_agent == bound.acp_agent
         && persona.provider.endpoint_url == bound.endpoint_url
@@ -793,7 +797,7 @@ fn bind_route_inner(
                 local_llm: None,
                 colab_cli: None,
                 acp_cli: None,
-                bound: settings,
+                bound: *settings,
             }
         }
         Route::LocalLlm { mut config, model: chosen_model } => {
@@ -960,17 +964,14 @@ fn bind_route_inner(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-            let resolved_desc = crate::provider::acp::resolve_default_acp_brain_agent(
-                requested_agent,
-            )
-            .ok_or_else(|| {
+            let resolved_desc = resolve_enabled_acp_brain_agent(requested_agent).ok_or_else(|| {
                 if let Some(req) = requested_agent {
                     failure(format!(
-                        "ACP CLI agent '{req}' is not installed or does not support stdio ACP"
+                        "ACP CLI agent '{req}' is disabled, not installed, or does not support stdio ACP"
                     ))
                 } else {
                     failure(
-                        "No installed stdio ACP CLI agent found in PATH (supported: opencode, antigravity, gemini_cli, claude-agent-acp, codex-acp)",
+                        "No enabled installed stdio ACP CLI agent found in PATH (supported: opencode, antigravity, gemini_cli, claude-agent-acp, codex-acp)",
                     )
                 }
             })?;
@@ -1360,13 +1361,13 @@ fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if crate::platform::is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
             let exe = dir.join(format!("{binary}.exe"));
-            if exe.is_file() {
+            if crate::platform::is_executable_file(&exe) {
                 return Some(exe);
             }
         }
@@ -1391,7 +1392,9 @@ fn discover_codex_route() -> Option<AuthRoute> {
             PathBuf::from("/usr/local/bin/codex"),
             PathBuf::from("/opt/homebrew/bin/codex"),
         ];
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+            .into_iter()
+            .find(|p| crate::platform::is_executable_file(p))
     })?;
     Some(AuthRoute {
         codex_executable,
@@ -1419,12 +1422,9 @@ fn candidate_key_files(filename: &str) -> Vec<PathBuf> {
 }
 
 fn find_valid_key_file(mode: AccessMode, filename: &str) -> Option<PathBuf> {
-    for path in candidate_key_files(filename) {
-        if path.is_file() && platform_key::read_key_for_mode(mode, &path).is_ok() {
-            return Some(path);
-        }
-    }
-    None
+    candidate_key_files(filename)
+        .into_iter()
+        .find(|path| path.is_file() && platform_key::read_key_for_mode(mode, path).is_ok())
 }
 
 fn env_var_nonempty(name: &str) -> Option<String> {
@@ -1661,7 +1661,7 @@ pub(super) fn discover_logged_in_subscription(
                 return Some(DiscoveredSubscription {
                     source: "openai_api_key_env",
                     model_override: Some(settings.model.clone()),
-                    route: Route::ProviderConfig(settings),
+                    route: Route::ProviderConfig(Box::new(settings)),
                 });
             }
         }
@@ -1685,7 +1685,7 @@ pub(super) fn discover_logged_in_subscription(
                 return Some(DiscoveredSubscription {
                     source: "openrouter_api_key_env",
                     model_override: Some(settings.model.clone()),
-                    route: Route::ProviderConfig(settings),
+                    route: Route::ProviderConfig(Box::new(settings)),
                 });
             }
         }
@@ -1703,7 +1703,7 @@ pub(super) fn discover_logged_in_subscription(
                     return Some(DiscoveredSubscription {
                         source: "gemini_api_key_env",
                         model_override: Some(settings.model.clone()),
-                        route: Route::ProviderConfig(settings),
+                        route: Route::ProviderConfig(Box::new(settings)),
                     });
                 }
             }
@@ -1728,7 +1728,7 @@ pub(super) fn discover_logged_in_subscription(
                 return Some(DiscoveredSubscription {
                     source: "anthropic_api_key_env",
                     model_override: Some(settings.model.clone()),
-                    route: Route::ProviderConfig(settings),
+                    route: Route::ProviderConfig(Box::new(settings)),
                 });
             }
         }
@@ -1959,6 +1959,8 @@ fn find_manifest_for_pool(candidate: &crate::fabric::EnrolledPool) -> Option<cra
         .find(|m| m.manifest_id == manifest_id)
 }
 
+const MAX_REMOTE_MODELS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 fn probe_remote_endpoint_models_blocking(
     endpoint_base: &str,
     bearer_token: Option<&str>,
@@ -1985,6 +1987,7 @@ fn probe_remote_endpoint_models_blocking(
             .ok()?;
         rt.block_on(async move {
             let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_millis(1500))
                 .timeout(std::time::Duration::from_millis(2500));
             if is_loopback {
@@ -1998,38 +2001,49 @@ fn probe_remote_endpoint_models_blocking(
             for (k, v) in &headers_owned {
                 req = req.header(k.as_str(), v.as_str());
             }
-            let resp = req.send().await.ok()?;
+            let mut resp = req.send().await.ok()?;
             if !resp.status().is_success() {
                 return None;
             }
+            if resp
+                .content_length()
+                .is_some_and(|len| len > MAX_REMOTE_MODELS_RESPONSE_BYTES as u64)
+            {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.ok()? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_MODELS_RESPONSE_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             let mut served = Vec::new();
-            if let Ok(bytes) = resp.bytes().await {
-                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(arr) = val.get("data").and_then(Value::as_array) {
-                        for item in arr {
-                            if let Some(id) = item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if !served.iter().any(|existing| existing == id) {
-                                    served.push(id.to_owned());
-                                }
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(id) = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !served.iter().any(|existing| existing == id) {
+                                served.push(id.to_owned());
                             }
                         }
-                    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
-                        for item in arr {
-                            if let Some(id) = item
-                                .get("name")
-                                .or_else(|| item.get("id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if !served.iter().any(|existing| existing == id) {
-                                    served.push(id.to_owned());
-                                }
+                    }
+                } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(id) = item
+                            .get("name")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !served.iter().any(|existing| existing == id) {
+                                served.push(id.to_owned());
                             }
                         }
                     }
@@ -2077,7 +2091,7 @@ fn resolve_api_key_candidate_route(
     {
         if env_var_nonempty(env_name).is_some() {
             if let Ok(settings) = build_env_direct_settings(mode, env_name, model, effort) {
-                return Some(Route::ProviderConfig(settings));
+                return Some(Route::ProviderConfig(Box::new(settings)));
             }
         }
     }
@@ -2099,7 +2113,7 @@ fn resolve_api_key_candidate_route(
     for env_name in default_envs {
         if env_var_nonempty(env_name).is_some() {
             if let Ok(settings) = build_env_direct_settings(mode, env_name, model, effort) {
-                return Some(Route::ProviderConfig(settings));
+                return Some(Route::ProviderConfig(Box::new(settings)));
             }
         }
     }
@@ -2718,6 +2732,12 @@ pub(crate) fn failover_to_direct_wire_pool(
     resets_at_unix: Option<u64>,
 ) -> Result<Option<DirectWireFailoverOutcome>> {
     if !candidate.enabled || candidate.role != crate::fabric::ConstitutionalRole::DirectWire {
+        return Ok(None);
+    }
+    if crate::fabric::FabricRegistry::open_default()
+        .ok()
+        .is_some_and(|reg| reg.is_surface_explicitly_disabled(&candidate.surface))
+    {
         return Ok(None);
     }
     let prior = store::required(&store.db, "config", "runtime")?;
@@ -3553,6 +3573,8 @@ mod tests {
             .build()
             .expect("tokio runtime");
         let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_guard = EnvVarGuard::set("AI_PERSONAS_FABRIC_DB", &fabric_db);
         let stub_bin = create_stub_opencode_bin(tmp.path());
         let _opencode_guard = EnvVarGuard::set("OPENCODE_BIN", &stub_bin);
 
@@ -4321,6 +4343,131 @@ mod tests {
         assert_eq!(
             failover_events, 0,
             "must not emit a bogus no-op provider_failover event when 0 personas changed"
+        );
+    }
+
+    #[test]
+    fn persona_matches_bound_route_checks_model_effort_and_custom_headers() {
+        let mut base_headers = std::collections::BTreeMap::new();
+        base_headers.insert("X-Tenant".to_owned(), "alpha".to_owned());
+        let bound = crate::provider::DirectSettings::remote_endpoint(
+            "http://127.0.0.1:18088/v1",
+            "model-a",
+            "default",
+            None,
+            None,
+            base_headers.clone(),
+        )
+        .expect("bound remote settings");
+        let mut persona = Persona {
+            id: "p1".into(),
+            label: "P1".into(),
+            seed: "seed".into(),
+            seed_author: "operator".into(),
+            origin: PersonaOrigin::FreshSeed,
+            model: None,
+            epoch: 0,
+            lifecycle: "active".into(),
+            provider: bound.clone(),
+        };
+        assert!(persona_matches_bound_route(&persona, &bound));
+
+        // Different model must NOT match.
+        persona.provider.model = "model-b".to_owned();
+        assert!(!persona_matches_bound_route(&persona, &bound));
+        persona.provider.model = "model-a".to_owned();
+
+        // Different effort must NOT match.
+        persona.provider.effort = "high".to_owned();
+        assert!(!persona_matches_bound_route(&persona, &bound));
+        persona.provider.effort = "default".to_owned();
+
+        // Different custom_headers must NOT match.
+        persona
+            .provider
+            .custom_headers
+            .insert("X-Tenant".to_owned(), "beta".to_owned());
+        assert!(!persona_matches_bound_route(&persona, &bound));
+    }
+
+    #[test]
+    fn probe_remote_endpoint_blocks_redirects_and_oversized_bodies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. 302 redirect must NOT be followed to a reachable target server.
+        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target server");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_bg = target_hit.clone();
+        let target_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = target_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n > 0 && std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.contains("/leak")) {
+                    target_hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let body = r#"{"data":[{"id":"leaked-model"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let redirect_addr = redirect_listener.local_addr().expect("local addr");
+        let redirect_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let redirect_res = probe_remote_endpoint_models_blocking(
+            &format!("http://{redirect_addr}/v1"),
+            Some("secret-bearer"),
+            &Default::default(),
+        );
+        let _ = redirect_thread.join();
+        let _ = std::net::TcpStream::connect(target_addr);
+        let _ = target_thread.join();
+        assert!(
+            redirect_res.is_none(),
+            "3xx redirect responses must be rejected without following"
+        );
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "redirect target must never receive a forwarded request or credentials"
+        );
+
+        // 2. Oversized (> 2 MiB) Content-Length must be rejected.
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized server");
+        let big_addr = big_listener.local_addr().expect("local addr");
+        let big_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_REMOTE_MODELS_RESPONSE_BYTES + 1024
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+            }
+        });
+        let big_res = probe_remote_endpoint_models_blocking(
+            &format!("http://{big_addr}/v1"),
+            None,
+            &Default::default(),
+        );
+        let _ = big_thread.join();
+        assert!(
+            big_res.is_none(),
+            "oversized remote /models response must be rejected"
         );
     }
 }

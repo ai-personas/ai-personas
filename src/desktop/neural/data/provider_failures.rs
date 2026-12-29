@@ -280,7 +280,7 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             503 if is_local_llm && loading_model => {
                 "Local LLM server is still loading model (HTTP 503)".to_owned()
             }
-            502 | 503 | 504 if is_colab_cli => {
+            502..=504 if is_colab_cli => {
                 format!(
                     "Google Colab tunnel or runtime unavailable (HTTP {status}) — check Colab status in Connection Settings"
                 )
@@ -366,10 +366,8 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         } else {
             format!("{connection}: network error while contacting provider")
         })
-    } else if let Some(msg) = stream_err_msg {
-        Some(format!("{connection}: stream error: {}", short_msg(msg, 140)))
     } else {
-        None
+        stream_err_msg.map(|msg| format!("{connection}: stream error: {}", short_msg(msg, 140)))
     };
     Ok(json!({
         "receipt": format!("object:{digest}"),

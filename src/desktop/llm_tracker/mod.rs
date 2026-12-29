@@ -144,6 +144,17 @@ pub struct CallFilterCache {
     pub prefix_dirty: bool,
 }
 
+/// `(persona_idx, settled_offset, orig_offset, radius, color, cache_opt, cost_per_call)`
+pub type ConstellationNode = (
+    usize,
+    egui::Vec2,
+    egui::Vec2,
+    f32,
+    egui::Color32,
+    Option<f64>,
+    f64,
+);
+
 /// Memoized settled geometry for the Persona Cost & Efficiency Constellation
 /// so idle, hover, and scroll frames skip the 28-iteration overlap-separation pass.
 #[derive(Default)]
@@ -153,15 +164,7 @@ pub struct ConstellationLayoutCache {
     pub size_bits: [u32; 2],
     pub y_max: f64,
     /// `(persona_idx, settled_offset, orig_offset, radius, color, cache_opt, cost_per_call)`
-    pub nodes: Vec<(
-        usize,
-        egui::Vec2,
-        egui::Vec2,
-        f32,
-        egui::Color32,
-        Option<f64>,
-        f64,
-    )>,
+    pub nodes: Vec<ConstellationNode>,
 }
 
 /// Actions emitted by the LLM API Tracker UI for its host (Stage or Library) to execute.
@@ -242,6 +245,24 @@ impl TopBarSummary {
     }
 }
 
+struct ComputeRollupRequest {
+    gen: u64,
+    console_open: bool,
+    current_workspace: Option<PathBuf>,
+    current_work: Option<String>,
+    scope: TrackerScope,
+    window: TimeWindow,
+    filter_account: Option<String>,
+    filter_day_utc: Option<u64>,
+    workspaces: Vec<Arc<WorkspaceTelemetry>>,
+    catalog: Arc<PricingCatalogCache>,
+    config: EconomicsConfig,
+    plan_store: AccountPlanStore,
+    openrouter_quotas: Vec<OpenRouterKeyQuota>,
+    colab_live: Option<ColabLiveSnapshot>,
+    fabric_sync: store::FabricSafetySyncSnapshot,
+}
+
 enum LocalCmd {
     DetectHardware,
     Scan {
@@ -249,43 +270,30 @@ enum LocalCmd {
         force_emit: bool,
         extra_workspace: Option<PathBuf>,
     },
-    ComputeRollup {
-        gen: u64,
-        console_open: bool,
-        current_workspace: Option<PathBuf>,
-        current_work: Option<String>,
-        scope: TrackerScope,
-        window: TimeWindow,
-        filter_account: Option<String>,
-        filter_day_utc: Option<u64>,
-        workspaces: Vec<Arc<WorkspaceTelemetry>>,
-        catalog: Arc<PricingCatalogCache>,
-        config: EconomicsConfig,
-        plan_store: AccountPlanStore,
-        openrouter_quotas: Vec<OpenRouterKeyQuota>,
-        colab_live: Option<ColabLiveSnapshot>,
-        fabric_sync: store::FabricSafetySyncSnapshot,
+    ComputeRollup(Box<ComputeRollupRequest>),
+    PruneClosed {
+        active_workspace: Option<PathBuf>,
     },
-    SaveConfig(EconomicsConfig),
+    SaveConfig(Box<EconomicsConfig>),
     SavePlanStore(AccountPlanStore),
     SampleVitals {
-        hw: Option<hardware::LocalHardwareProfile>,
+        hw: Option<Box<hardware::LocalHardwareProfile>>,
     },
 }
 
 enum NetCmd {
-    FetchPricing,
-    FetchQuotas {
+    Pricing,
+    Quotas {
         extra_files: Vec<PathBuf>,
     },
-    FetchCodexAccounts {
+    CodexAccounts {
         seen_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
     },
-    FetchColabAccounts {
+    ColabAccounts {
         auth_mode: String,
         account_hashes: Vec<String>,
     },
-    FetchAgyUsage,
+    AgyUsage,
 }
 
 enum WorkerEvent {
@@ -561,13 +569,15 @@ fn spawn_local_worker(
                 if queue.len() > 1 {
                     let mut coalesced: VecDeque<LocalCmd> = VecDeque::with_capacity(queue.len());
                     let mut latest_full_scan: Option<(bool, Option<PathBuf>)> = None;
+                    let mut latest_prune: Option<LocalCmd> = None;
                     let mut latest_rollup: Option<LocalCmd> = None;
                     let mut latest_save_cfg: Option<LocalCmd> = None;
                     let mut latest_save_plan: Option<LocalCmd> = None;
                     let mut latest_vitals: Option<LocalCmd> = None;
                     while let Some(item) = queue.pop_front() {
                         match item {
-                            LocalCmd::ComputeRollup { .. } => latest_rollup = Some(item),
+                            LocalCmd::ComputeRollup(_) => latest_rollup = Some(item),
+                            LocalCmd::PruneClosed { .. } => latest_prune = Some(item),
                             LocalCmd::SaveConfig(_) => latest_save_cfg = Some(item),
                             LocalCmd::SavePlanStore(_) => latest_save_plan = Some(item),
                             LocalCmd::SampleVitals { .. } => latest_vitals = Some(item),
@@ -589,6 +599,9 @@ fn spawn_local_worker(
                         coalesced.push_back(c);
                     }
                     if let Some(c) = latest_save_plan {
+                        coalesced.push_back(c);
+                    }
+                    if let Some(c) = latest_prune {
                         coalesced.push_back(c);
                     }
                     if let Some(c) = latest_rollup {
@@ -666,23 +679,27 @@ fn spawn_local_worker(
                             }
                         }
                     }
-                    LocalCmd::ComputeRollup {
-                        gen,
-                        console_open,
-                        current_workspace,
-                        current_work,
-                        mut scope,
-                        window,
-                        filter_account,
-                        filter_day_utc,
-                        workspaces,
-                        catalog,
-                        config,
-                        plan_store,
-                        openrouter_quotas,
-                        colab_live,
-                        fabric_sync,
-                    } => {
+                    LocalCmd::PruneClosed { active_workspace } => {
+                        scan_cache.retain_only(active_workspace.as_deref());
+                    }
+                    LocalCmd::ComputeRollup(req) => {
+                        let ComputeRollupRequest {
+                            gen,
+                            console_open,
+                            current_workspace,
+                            current_work,
+                            mut scope,
+                            window,
+                            filter_account,
+                            filter_day_utc,
+                            workspaces,
+                            catalog,
+                            config,
+                            plan_store,
+                            openrouter_quotas,
+                            colab_live,
+                            fabric_sync,
+                        } = *req;
                         let mut resolved_scope = None;
                         if !console_open {
                             let (rollup, workspace_summary, global_summary) =
@@ -756,20 +773,16 @@ fn spawn_local_worker(
                             {
                                 workspace_summary = Some(summary_from_rollup(&rollup));
                             } else {
-                                let ws_rollup = compute_rollup_normalized(
+                                workspace_summary = Some(compute_summary_rollup_normalized(
                                     &workspaces,
                                     &TrackerScope::Workspace(ws.clone()),
-                                    TimeWindow::AllTime,
-                                    None,
-                                    None,
                                     &catalog,
                                     &config,
                                     &plan_store,
                                     &openrouter_quotas,
                                     colab_live.as_ref(),
                                     &fabric_sync,
-                                );
-                                workspace_summary = Some(summary_from_rollup(&ws_rollup));
+                                ));
                             }
                             if scope == TrackerScope::Global
                                 && window == TimeWindow::AllTime
@@ -785,20 +798,16 @@ fn spawn_local_worker(
                         {
                             global_summary = Some(summary_from_rollup(&rollup));
                         } else {
-                            let gl_rollup = compute_rollup_normalized(
+                            global_summary = Some(compute_summary_rollup_normalized(
                                 &workspaces,
                                 &TrackerScope::Global,
-                                TimeWindow::AllTime,
-                                None,
-                                None,
                                 &catalog,
                                 &config,
                                 &plan_store,
                                 &openrouter_quotas,
                                 colab_live.as_ref(),
                                 &fabric_sync,
-                            );
-                            global_summary = Some(summary_from_rollup(&gl_rollup));
+                            ));
                         }
 
                         if ev_tx
@@ -824,7 +833,7 @@ fn spawn_local_worker(
                         store.save();
                     }
                     LocalCmd::SampleVitals { hw } => {
-                        let snap = hardware::sample_live_vitals(&mut prev_cpu, hw.as_ref());
+                        let snap = hardware::sample_live_vitals(&mut prev_cpu, hw.as_deref());
                         if ev_tx.send(WorkerEvent::VitalsSampled(snap)).is_ok() {
                             request_tracker_repaint(&repaint_ctx);
                         }
@@ -861,7 +870,7 @@ fn spawn_net_worker(
             let mut last_agy_state: Option<(Option<u64>, Option<u64>)> = None;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    NetCmd::FetchPricing => {
+                    NetCmd::Pricing => {
                         if let Ok(models) = fetch_openrouter_market_pricing() {
                             let cache = PricingCatalogCache {
                                 fetched_at_unix: pricing::now_unix(),
@@ -879,7 +888,7 @@ fn spawn_net_worker(
                             let _ = ev_tx.send(WorkerEvent::PricingLoaded(None));
                         }
                     }
-                    NetCmd::FetchQuotas { extra_files } => {
+                    NetCmd::Quotas { extra_files } => {
                         let keys = locate_openrouter_keys(&extra_files);
                         let mut out = Vec::new();
                         for key in keys {
@@ -893,7 +902,7 @@ fn spawn_net_worker(
                             request_tracker_repaint(&repaint_ctx);
                         }
                     }
-                    NetCmd::FetchCodexAccounts { mut seen_routes } => {
+                    NetCmd::CodexAccounts { mut seen_routes } => {
                         if let Some(c) = crate::desktop::helpers::codex(None) {
                             seen_routes.insert((
                                 PathBuf::from(c.executable),
@@ -935,7 +944,7 @@ fn spawn_net_worker(
                             request_tracker_repaint(&repaint_ctx);
                         }
                     }
-                    NetCmd::FetchColabAccounts {
+                    NetCmd::ColabAccounts {
                         auth_mode,
                         account_hashes,
                     } => {
@@ -1116,7 +1125,7 @@ fn spawn_net_worker(
                             request_tracker_repaint(&repaint_ctx);
                         }
                     }
-                    NetCmd::FetchAgyUsage => {
+                    NetCmd::AgyUsage => {
                         let installed = *agy_installed_cached.get_or_insert_with(|| {
                             ai_personas::protocol::acp::scan_installed_acp_agents()
                                 .into_iter()
@@ -1467,6 +1476,12 @@ impl TrackerController {
                 self.has_full_scan = false;
                 self.force_emit_next_scan = true;
                 if let Some(ws) = canon {
+                    if !self.was_console_open {
+                        self.workspaces.retain(|w| w.dir == ws);
+                        let _ = self.local_cmd_tx.send(LocalCmd::PruneClosed {
+                            active_workspace: Some(ws.clone()),
+                        });
+                    }
                     self.scope = match work_ref {
                         Some(wid) => TrackerScope::Task {
                             workspace: ws,
@@ -1625,13 +1640,38 @@ impl TrackerController {
         let on_audit_tab = console_open && self.tab == TrackerTab::Audit;
         let active_console = console_open && !on_audit_tab;
         let console_just_opened = console_open && !self.was_console_open;
+        let console_just_closed = !console_open && self.was_console_open;
         let left_audit_tab = active_console && self.was_on_audit;
         self.was_console_open = console_open;
         self.was_on_audit = on_audit_tab;
         if !console_open {
-            // Release full `Arc<TrackerRollup>` (`recent_calls`, `flow`, `series`) while the
-            // Observatory console is closed so steady-state UI RSS stays low.
+            // Release full `Arc<TrackerRollup>` (`recent_calls`, `flow`, `series`),
+            // console-only UI caches, and non-active workspaces while the Observatory
+            // console is closed so steady-state UI RSS stays low.
             self.rollup = None;
+            if !self.call_filter_cache.indices.is_empty()
+                || !self.call_filter_cache.heights.is_empty()
+                || !self.call_filter_cache.prefix_y.is_empty()
+            {
+                self.call_filter_cache = CallFilterCache::default();
+            }
+            if !self.constellation_cache.nodes.is_empty() {
+                self.constellation_cache = ConstellationLayoutCache::default();
+            }
+            if !self.live_vitals.is_empty() {
+                self.live_vitals.clear();
+                self.live_vitals.shrink_to_fit();
+            }
+            if let Some(active) = self.current_workspace.as_deref() {
+                let before = self.workspaces.len();
+                self.workspaces.retain(|w| w.dir.as_path() == active);
+                if self.workspaces.len() != before || console_just_closed {
+                    self.has_full_scan = false;
+                    let _ = self.local_cmd_tx.send(LocalCmd::PruneClosed {
+                        active_workspace: Some(active.to_path_buf()),
+                    });
+                }
+            }
         }
         if (console_just_opened && !on_audit_tab) || left_audit_tab {
             self.needs_full_scan = true;
@@ -1678,7 +1718,22 @@ impl TrackerController {
                             new_colab_routes = true;
                         }
                     }
-                    self.workspaces = list;
+                    if !console_open {
+                        if let Some(active) = self.current_workspace.as_deref() {
+                            self.workspaces = list
+                                .into_iter()
+                                .filter(|w| w.dir.as_path() == active)
+                                .collect();
+                            self.has_full_scan = false;
+                            let _ = self.local_cmd_tx.send(LocalCmd::PruneClosed {
+                                active_workspace: Some(active.to_path_buf()),
+                            });
+                        } else {
+                            self.workspaces = list;
+                        }
+                    } else {
+                        self.workspaces = list;
+                    }
                     if new_or_files && !self.quota_in_flight {
                         self.last_quota_fetch = None;
                         self.quota_attempted_once = false;
@@ -1710,7 +1765,12 @@ impl TrackerController {
                         }
                     }
                     let new_colab_routes = self.record_colab_workspace(&ws);
-                    if let Some(slot) = self.workspaces.iter_mut().find(|w| w.dir == ws.dir) {
+                    if !console_open
+                        && self.current_workspace.as_deref() == Some(ws.dir.as_path())
+                    {
+                        self.workspaces = vec![ws];
+                        self.has_full_scan = false;
+                    } else if let Some(slot) = self.workspaces.iter_mut().find(|w| w.dir == ws.dir) {
                         *slot = ws;
                     } else {
                         self.workspaces.push(ws);
@@ -2206,7 +2266,7 @@ impl TrackerController {
             if vitals_due {
                 self.vitals_in_flight = true;
                 self.last_vitals_sample = Some(Instant::now());
-                let hw = self.local_hw_ready.then(|| self.local_hw.clone());
+                let hw = self.local_hw_ready.then(|| Box::new(self.local_hw.clone()));
                 let _ = self.local_cmd_tx.send(LocalCmd::SampleVitals { hw });
             }
         }
@@ -2222,30 +2282,32 @@ impl TrackerController {
         self.dirty_rollup = false;
         self.rollup_gen = self.rollup_gen.wrapping_add(1).max(1);
         self.rollup_in_flight = true;
-        let _ = self.local_cmd_tx.send(LocalCmd::ComputeRollup {
-            gen: self.rollup_gen,
-            console_open,
-            current_workspace: self.current_workspace.clone(),
-            current_work: self.current_work.clone(),
-            scope: self.scope.clone(),
-            window: self.window,
-            filter_account: self.filter_account.clone(),
-            filter_day_utc: self.filter_day_utc,
-            workspaces: self.workspaces.clone(),
-            catalog: Arc::clone(&self.catalog),
-            config: self.config.clone(),
-            plan_store: self.plan_store.clone(),
-            openrouter_quotas: self.openrouter_quotas.clone(),
-            colab_live: self.colab_live.clone(),
-            fabric_sync: self.fabric_sync.clone(),
-        });
+        let _ = self
+            .local_cmd_tx
+            .send(LocalCmd::ComputeRollup(Box::new(ComputeRollupRequest {
+                gen: self.rollup_gen,
+                console_open,
+                current_workspace: self.current_workspace.clone(),
+                current_work: self.current_work.clone(),
+                scope: self.scope.clone(),
+                window: self.window,
+                filter_account: self.filter_account.clone(),
+                filter_day_utc: self.filter_day_utc,
+                workspaces: self.workspaces.clone(),
+                catalog: Arc::clone(&self.catalog),
+                config: self.config.clone(),
+                plan_store: self.plan_store.clone(),
+                openrouter_quotas: self.openrouter_quotas.clone(),
+                colab_live: self.colab_live.clone(),
+                fabric_sync: self.fabric_sync.clone(),
+            })));
     }
 
     pub fn save_config(&mut self) {
         self.dirty_rollup = true;
         let _ = self
             .local_cmd_tx
-            .send(LocalCmd::SaveConfig(self.config.clone()));
+            .send(LocalCmd::SaveConfig(Box::new(self.config.clone())));
     }
 
     fn trigger_scan(&mut self, full: bool, force_emit: bool) {
@@ -2264,14 +2326,14 @@ impl TrackerController {
         }
         self.pricing_in_flight = true;
         self.last_pricing_attempt = Some(Instant::now());
-        let _ = self.net_cmd_tx.send(NetCmd::FetchPricing);
+        let _ = self.net_cmd_tx.send(NetCmd::Pricing);
     }
 
     fn trigger_quota_fetch(&mut self, _force: bool) {
         self.quota_in_flight = true;
         self.last_quota_fetch = Some(Instant::now());
         let extra_files: Vec<PathBuf> = self.seen_or_key_files.iter().cloned().collect();
-        let _ = self.net_cmd_tx.send(NetCmd::FetchQuotas { extra_files });
+        let _ = self.net_cmd_tx.send(NetCmd::Quotas { extra_files });
     }
 
     fn trigger_codex_account_fetch(&mut self) {
@@ -2280,7 +2342,7 @@ impl TrackerController {
         let seen_routes = self.seen_codex_routes.clone();
         let _ = self
             .net_cmd_tx
-            .send(NetCmd::FetchCodexAccounts { seen_routes });
+            .send(NetCmd::CodexAccounts { seen_routes });
     }
 
     fn trigger_colab_account_fetch(&mut self) {
@@ -2300,7 +2362,7 @@ impl TrackerController {
             .map(|r| r.auth_mode.clone())
             .unwrap_or_else(|| "oauth2".to_owned());
         let account_hashes: Vec<String> = self.seen_colab_account_hashes.iter().cloned().collect();
-        let _ = self.net_cmd_tx.send(NetCmd::FetchColabAccounts {
+        let _ = self.net_cmd_tx.send(NetCmd::ColabAccounts {
             auth_mode,
             account_hashes,
         });
@@ -2312,7 +2374,7 @@ impl TrackerController {
         }
         self.agy_usage_in_flight = true;
         self.last_agy_fetch = Some(Instant::now());
-        let _ = self.net_cmd_tx.send(NetCmd::FetchAgyUsage);
+        let _ = self.net_cmd_tx.send(NetCmd::AgyUsage);
     }
 }
 
@@ -2737,9 +2799,36 @@ fn normalize_unknown_usage_counts(
     }
 }
 
+/// Compute a lightweight `TopBarSummary` without constructing full Sankey flow graphs,
+/// time series, latency histograms, breakdown tables, or non-Colab `recent_calls`.
+#[allow(clippy::too_many_arguments)]
+fn compute_summary_rollup_normalized(
+    workspaces: &[Arc<WorkspaceTelemetry>],
+    scope: &TrackerScope,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
+    openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
+    fabric_sync: &store::FabricSafetySyncSnapshot,
+) -> TopBarSummary {
+    let mut rollup = store::compute_summary_rollup(
+        workspaces,
+        scope,
+        catalog,
+        config,
+        plan_store,
+        openrouter_quotas,
+        colab_live,
+    );
+    normalize_colab_rollup(&mut rollup, workspaces, config, colab_live);
+    store::merge_fabric_safety_into_rollup(&mut rollup, fabric_sync, now_unix());
+    summary_from_rollup(&rollup)
+}
+
 /// Compute ONLY the lightweight `TopBarSummary` while the Observatory console is closed,
-/// immediately dropping the full `TrackerRollup` (`recent_calls`, `flow`, `series`) so the UI
-/// thread never retains it in steady-state RSS.
+/// skipping full Sankey/series/breakdown/`recent_calls` construction so steady-state RSS
+/// and worker CPU stay low.
 #[allow(clippy::too_many_arguments)]
 fn compute_closed_console_summary(
     workspaces: &[Arc<WorkspaceTelemetry>],
@@ -2756,12 +2845,9 @@ fn compute_closed_console_summary(
     Option<TopBarSummary>,
 ) {
     if let Some(ws) = current_workspace {
-        let ws_rollup = compute_rollup_normalized(
+        let summary = compute_summary_rollup_normalized(
             workspaces,
             &TrackerScope::Workspace(ws.clone()),
-            TimeWindow::AllTime,
-            None,
-            None,
             catalog,
             config,
             plan_store,
@@ -2769,15 +2855,11 @@ fn compute_closed_console_summary(
             colab_live,
             fabric_sync,
         );
-        let summary = summary_from_rollup(&ws_rollup);
         (None, Some(summary), None)
     } else {
-        let gl_rollup = compute_rollup_normalized(
+        let summary = compute_summary_rollup_normalized(
             workspaces,
             &TrackerScope::Global,
-            TimeWindow::AllTime,
-            None,
-            None,
             catalog,
             config,
             plan_store,
@@ -2785,7 +2867,6 @@ fn compute_closed_console_summary(
             colab_live,
             fabric_sync,
         );
-        let summary = summary_from_rollup(&gl_rollup);
         (None, None, Some(summary))
     }
 }
@@ -3889,5 +3970,205 @@ mod tests {
         assert_eq!(closed_gl_sum.calls, expected_gl.calls);
         assert_eq!(closed_gl_sum.total_tokens, expected_gl.total_tokens);
         assert_eq!(closed_gl_sum.actual_usd, expected_gl.actual_usd);
+    }
+
+    #[test]
+    fn closed_console_summary_matches_full_rollup_across_billing_modes_and_alerts() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_dir = tmp.path().join("closed-parity-multi");
+        let now = now_unix() as i64;
+        seed_workspace_with_receipts(
+            &ws_dir,
+            &[
+                (
+                    "inv-paid-ok",
+                    "accepted",
+                    now - 120,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "openai_responses_v1",
+                            "account_sha256": "acct-paid-1"
+                        },
+                        "reported_model": "gpt-5.4-mini",
+                        "http_status": 200,
+                        "usage": { "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 250 }
+                    }),
+                ),
+                (
+                    "inv-paid-missing-usage",
+                    "accepted",
+                    now - 90,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "openai_responses_v1",
+                            "account_sha256": "acct-paid-1"
+                        },
+                        "reported_model": "gpt-5.4-mini",
+                        "http_status": 200
+                    }),
+                ),
+                (
+                    "inv-paid-failed",
+                    "provider_failed",
+                    now - 60,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "openai_responses_v1",
+                            "account_sha256": "acct-paid-1"
+                        },
+                        "reported_model": "gpt-5.4-mini",
+                        "http_status": 429,
+                        "error_message": "Rate limit exceeded"
+                    }),
+                ),
+                (
+                    "inv-local-ok",
+                    "accepted",
+                    now - 50,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "local_llm_chat_v1",
+                            "account_sha256": "acct-local-1"
+                        },
+                        "reported_model": "qwen3-32b",
+                        "http_status": 200,
+                        "elapsed_ms": 2000,
+                        "usage": { "input_tokens": 800, "output_tokens": 200 }
+                    }),
+                ),
+                (
+                    "inv-colab-ok",
+                    "accepted",
+                    now - 30,
+                    serde_json::json!({
+                        "audit": {
+                            "transport_profile": "colab_cli_chat_v1",
+                            "account_sha256": "acct-colab-1",
+                            "colab_runtime": {
+                                "accelerator": "A100",
+                                "variant": "GPU",
+                                "high_mem": true,
+                                "engine": "vllm",
+                                "endpoint_id": "ep-colab-1",
+                                "cu_rate_per_hour": 13.08,
+                                "cu_rate_is_live": true,
+                                "cu_balance_snapshot": 8.5
+                            }
+                        },
+                        "reported_model": "qwen3-32b",
+                        "http_status": 200,
+                        "elapsed_ms": 180_000,
+                        "usage": { "input_tokens": 1500, "output_tokens": 500 }
+                    }),
+                ),
+            ],
+        );
+
+        let mut cache = TelemetryCache::default();
+        let ws = cache
+            .load_single(&ws_dir, true)
+            .expect("load multi-mode workspace");
+        let catalog = PricingCatalogCache::default();
+        let config = EconomicsConfig::default();
+        let plan_store = AccountPlanStore::default();
+        let colab_live = ColabLiveSnapshot {
+            connected: true,
+            cli_available: true,
+            auth_mode: "oauth2".to_owned(),
+            cli_version: Some("1.0".to_owned()),
+            email: Some("studio@example.com".to_owned()),
+            status_summary: "Connected".to_owned(),
+            account_hashes: vec!["acct-colab-1".to_owned()],
+            balance_compute_units: Some(8.5),
+            consumption_rate_hourly: Some(13.08),
+            active_assignments: Some(1),
+            retrieved_unix: now_unix(),
+        };
+        let fabric_sync = store::FabricSafetySyncSnapshot::default();
+
+        let assert_summary_eq = |a: &TopBarSummary, b: &TopBarSummary| {
+            assert_eq!(a.has_data, b.has_data);
+            assert_eq!(a.calls, b.calls);
+            assert_eq!(a.total_tokens, b.total_tokens);
+            assert_eq!(a.open_weight_tokens, b.open_weight_tokens);
+            assert_eq!(a.unreported_token_calls, b.unreported_token_calls);
+            assert_eq!(a.unreported_cost_calls, b.unreported_cost_calls);
+            assert_eq!(a.uncertain_calls, b.uncertain_calls);
+            assert_eq!(a.measured_cost_calls, b.measured_cost_calls);
+            assert!((a.actual_usd - b.actual_usd).abs() < 1e-9);
+            assert!((a.market_equiv_usd - b.market_equiv_usd).abs() < 1e-9);
+            assert_eq!(a.active_quota_alert, b.active_quota_alert);
+            assert_eq!(a.active_quota_provider, b.active_quota_provider);
+            assert_eq!(a.quota_alert_is_paid_api, b.quota_alert_is_paid_api);
+            assert_eq!(a.colab_low_cu_alert, b.colab_low_cu_alert);
+            assert!((a.colab_estimated_cu_burned - b.colab_estimated_cu_burned).abs() < 1e-9);
+            assert_eq!(a.colab_live_balance_cu, b.colab_live_balance_cu);
+            assert_eq!(a.free_reqs_today, b.free_reqs_today);
+            assert_eq!(a.fabric_breaker_count, b.fabric_breaker_count);
+            assert_eq!(a.fabric_cooldown_count, b.fabric_cooldown_count);
+            assert_eq!(a.fabric_alert_surfaces, b.fabric_alert_surfaces);
+        };
+
+        let open_ws = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Workspace(ws.dir.clone()),
+            TimeWindow::AllTime,
+            None,
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            Some(&colab_live),
+            &fabric_sync,
+        );
+        let expected_ws = summary_from_rollup(&open_ws);
+        let (closed_rollup, closed_ws, closed_gl) = compute_closed_console_summary(
+            std::slice::from_ref(&ws),
+            Some(&ws.dir),
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            Some(&colab_live),
+            &fabric_sync,
+        );
+        assert!(closed_rollup.is_none());
+        assert!(closed_gl.is_none());
+        let closed_ws = closed_ws.expect("workspace summary");
+        assert_eq!(closed_ws.unreported_token_calls, 1);
+        assert_eq!(closed_ws.unreported_cost_calls, 1);
+        assert!(closed_ws.open_weight_tokens >= 3000);
+        assert!(closed_ws.colab_low_cu_alert);
+        assert!(closed_ws.colab_estimated_cu_burned > 0.5);
+        assert_summary_eq(&closed_ws, &expected_ws);
+
+        let open_gl = compute_rollup_normalized(
+            std::slice::from_ref(&ws),
+            &TrackerScope::Global,
+            TimeWindow::AllTime,
+            None,
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            Some(&colab_live),
+            &fabric_sync,
+        );
+        let expected_gl = summary_from_rollup(&open_gl);
+        let (closed_gl_rollup, closed_gl_ws, closed_gl_sum) = compute_closed_console_summary(
+            std::slice::from_ref(&ws),
+            None,
+            &catalog,
+            &config,
+            &plan_store,
+            &[],
+            Some(&colab_live),
+            &fabric_sync,
+        );
+        assert!(closed_gl_rollup.is_none());
+        assert!(closed_gl_ws.is_none());
+        assert_summary_eq(&closed_gl_sum.expect("global summary"), &expected_gl);
     }
 }

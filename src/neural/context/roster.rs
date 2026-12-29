@@ -15,9 +15,7 @@ pub(in crate::neural) fn shown<'a>(
     reference: &str,
 ) -> Option<(Value, &'a Value)> {
     let digest = reference.strip_prefix("object:")?;
-    if input.model.is_none() {
-        return None;
-    }
+    input.model.as_ref()?;
     for person in tray::peers_or_participants(&input.data) {
         let note = &person["latest_user_communication"];
         let (Some(author), Some(seq)) = (person["persona"].as_str(), note["event"].as_i64()) else {
@@ -67,7 +65,10 @@ pub(in crate::neural) fn shown<'a>(
             preview == expected_bytes_preview
                 || preview == expected_open_preview
                 || preview == expected_compact_preview
-                || raw_text.starts_with(preview.trim_end_matches("..."))
+                || {
+                    let prefix = preview.trim_end_matches("...");
+                    !prefix.is_empty() && raw_text.starts_with(prefix)
+                }
         } else {
             false
         };

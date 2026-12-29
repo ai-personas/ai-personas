@@ -16,10 +16,14 @@
   const TURN_MAX_TOTAL_MS = 600000;
   const TURN_ACTIVE_EXTENSION_MS = 180000;
   const TURN_HARD_CAP_MS = 1200000;
-  const STREAM_KEEPALIVE_INTERVAL_MS = 45000;
+  const STREAM_KEEPALIVE_INTERVAL_MS = 25000;
+  const MODEL_DETECT_THROTTLE_MS = 5000;
   const SUBSTANTIAL_FALLBACK_MIN_CHARS = 1200;
   const SEND_POLL_TIMEOUT_MS = 4000;
   const LAUNCH_HASH_MAX_AGE_MS = 5 * 60 * 1000;
+  const GATEWAY_PORT_MIN = 18090;
+  const GATEWAY_PORT_MAX = 18099;
+  const VALID_AP_TASK_RE = /^wc_[0-9a-fA-F]{8,32}$/;
   const UNUSUAL_TRAFFIC_STANDARD_COOLDOWN_SECS = 21600; // 6 hours
   const UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS = 86400; // 24 hours
   const UNUSUAL_TRAFFIC_HUD_MESSAGE =
@@ -205,6 +209,20 @@
     return Number.isInteger(n) && n > 0 && n <= 65535 ? n : null;
   }
 
+  function normalizeUrlPort(p) {
+    if (p == null || String(p).trim() === "") return null;
+    const n = Number(p);
+    return Number.isInteger(n) && n >= GATEWAY_PORT_MIN && n <= GATEWAY_PORT_MAX
+      ? n
+      : null;
+  }
+
+  function normalizeApTaskId(raw) {
+    if (raw == null) return null;
+    const s = String(raw).trim();
+    return VALID_AP_TASK_RE.test(s) ? s : null;
+  }
+
   // ── Bootstrap & Launch Parameter Resolution ──
 
   function parseHashParams(hashOverride, searchOverride) {
@@ -223,20 +241,32 @@
       return null;
     };
 
+    const rawTask = pick("ap_task");
+    const taskId = normalizeApTaskId(rawTask);
+    if (rawTask !== null && !taskId) {
+      return {
+        taskId: null,
+        mode: null,
+        surface: null,
+        port: null,
+        model: null,
+      };
+    }
     const modeVal = pick("ap_mode");
     return {
-      taskId: pick("ap_task"),
+      taskId,
       mode: modeVal ? modeVal.toLowerCase() : null,
       surface: pick("ap_surface"),
-      port: normalizePort(pick("ap_port")),
+      port: normalizeUrlPort(pick("ap_port")),
       model: pick("ap_model"),
     };
   }
 
   function readSessionBootstrap() {
     try {
-      const ts = Number(window.sessionStorage.getItem("__ap_launch_ts") || "0");
-      if (ts && Date.now() - ts > LAUNCH_HASH_MAX_AGE_MS) {
+      const ts = Number(window.sessionStorage.getItem("__ap_launch_ts"));
+      const ageMs = Date.now() - ts;
+      if (!Number.isFinite(ts) || ts <= 0 || ageMs < 0 || ageMs > LAUNCH_HASH_MAX_AGE_MS) {
         return {};
       }
       const completedTask = window.sessionStorage.getItem("__ap_completed_task") || "";
@@ -249,10 +279,10 @@
           const obj = JSON.parse(rawJson);
           if (obj && typeof obj === "object") {
             parsed = {
-              taskId: parsed.taskId || obj.taskId || null,
+              taskId: parsed.taskId || normalizeApTaskId(obj.taskId),
               mode: parsed.mode || (obj.mode ? String(obj.mode).toLowerCase() : null),
               surface: parsed.surface || obj.surface || null,
-              port: normalizePort(parsed.port) || normalizePort(obj.port) || null,
+              port: normalizeUrlPort(parsed.port) || normalizeUrlPort(obj.port) || null,
               model: parsed.model || obj.model || null,
             };
           }
@@ -394,6 +424,7 @@
 
   function ensureHud() {
     if (runtimeState.hudDeferred) return;
+    if (isSorryCaptchaOrSignInPage()) return;
     if (hudEl && document.body && document.body.contains(hudEl)) return;
     if (!document.body) return;
     hudEl = document.createElement("div");
@@ -650,8 +681,9 @@
       (detection && detection.reason) ||
       "Google unusual traffic / verification detected";
 
-    // Only attempt to stop generation on normal Gemini pages — NEVER click UI on /sorry, CAPTCHA, or sign-in pages
-    if (!isSorryCaptchaOrSignInPage()) {
+    // Only attempt to stop generation on normal Gemini pages — NEVER click UI or inject HUD on /sorry, CAPTCHA, or sign-in pages
+    const onBlockedPage = isSorryCaptchaOrSignInPage();
+    if (!onBlockedPage) {
       await stopGenerationAndConfirm({ waitForModalMs: 1200 });
     }
 
@@ -659,12 +691,14 @@
     runtimeState.unusualTrafficTriggered = true;
     runtimeState.cancelled = true;
     runtimeState.cancelReason = "unusual_traffic";
-    runtimeState.hudDeferred = false;
+    runtimeState.hudDeferred = onBlockedPage;
     runtimeState.phase = "paused_cooldown";
-    ensureHud();
-    hudLog(UNUSUAL_TRAFFIC_HUD_MESSAGE);
-    hudLog(`Detail (${severity}, ${cooldownSecs}s): ${reason}`);
-    updateHud();
+    if (!onBlockedPage) {
+      ensureHud();
+      hudLog(UNUSUAL_TRAFFIC_HUD_MESSAGE);
+      hudLog(`Detail (${severity}, ${cooldownSecs}s): ${reason}`);
+      updateHud();
+    }
     clearSessionBootstrap(taskId || runtimeState.taskId);
 
     if (!alreadyTriggered) {
@@ -693,9 +727,10 @@
 
     const visitedRoots = new Set();
     const queue = [root];
+    let head = 0;
 
-    while (queue.length > 0) {
-      const current = queue.shift();
+    while (head < queue.length) {
+      const current = queue[head++];
       if (!current || visitedRoots.has(current)) continue;
       if (current instanceof Element && isInsideHud(current)) continue;
       visitedRoots.add(current);
@@ -2153,17 +2188,26 @@
       return;
     }
 
-    // Stage 3: Build Quill <p> lines directly + remove .ql-blank + single Event("input")
-    comp.innerHTML = "";
+    // Stage 3: Build Quill <p> lines directly using Trusted Types-safe replaceChildren (no innerHTML)
     const lines = String(text).split(/\r?\n/);
-    for (const line of lines) {
+    const nodes = lines.map((line) => {
       const p = document.createElement("p");
       if (line.length === 0) {
         p.appendChild(document.createElement("br"));
       } else {
         p.textContent = line;
       }
-      comp.appendChild(p);
+      return p;
+    });
+    if (typeof comp.replaceChildren === "function") {
+      comp.replaceChildren(...nodes);
+    } else {
+      while (comp.firstChild) {
+        comp.removeChild(comp.firstChild);
+      }
+      for (const node of nodes) {
+        comp.appendChild(node);
+      }
     }
     comp.classList.remove("ql-blank");
     comp.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2580,15 +2624,12 @@
       }
 
       if (newNb) {
-        const opensBlank =
-          (newNb.getAttribute("target") || "").toLowerCase() === "_blank" ||
-          /notebook(?:lm)?\.google\.com/i.test(newNb.getAttribute("href") || "");
         newNb.click();
         hudLog(`Clicked: ${cleanLabel(newNb)}`);
         await sleep(1300);
 
-        // Check if clicking + New notebook opened a child Notebook tab that took over the task
-        if (taskContext && taskContext.taskId && (opensBlank || document.hidden)) {
+        // Unconditionally check if clicking + New notebook opened a child Notebook tab (incl. button-triggered background tabs)
+        if (taskContext && taskContext.taskId) {
           const handoff = await sendBg({
             type: "AP_CHECK_HANDOFF",
             taskId: taskContext.taskId,
@@ -3360,16 +3401,47 @@
     return { thought, text };
   }
 
-  // ── Longest-Common-Prefix Streaming Delta ──
+  // ── Longest-Common-Prefix Streaming Delta (Guarded Against Mid-Stream Reformat / Shrink) ──
+
+  function computeLcpDeltaWithBaseline(prev, next) {
+    const p = String(prev || "");
+    const n = String(next || "");
+    if (!n || n === p) return { delta: "", baseline: p };
+    if (!p) return { delta: n, baseline: n };
+
+    let lcp = 0;
+    const max = Math.min(p.length, n.length);
+    while (lcp < max && p.charCodeAt(lcp) === n.charCodeAt(lcp)) {
+      lcp += 1;
+    }
+
+    if (lcp === p.length) {
+      return { delta: n.slice(lcp), baseline: n };
+    }
+    if (lcp === n.length) {
+      // Transient DOM shrink (e.g. cursor/loading token removed): keep longer baseline until growth resumes
+      return { delta: "", baseline: p };
+    }
+    if (p.length - lcp <= 64) {
+      // Small tail edit/reformat near the end of previous text
+      return { delta: n.slice(lcp), baseline: n };
+    }
+    // Earlier DOM mutation (e.g. markdown/table/code-block reformat near the top):
+    // locate tail anchor so we never re-emit thousands of already-streamed characters.
+    const anchorLen = Math.min(40, p.length);
+    const anchor = p.slice(-anchorLen);
+    const pos = n.lastIndexOf(anchor);
+    if (pos !== -1) {
+      return { delta: n.slice(pos + anchorLen), baseline: n };
+    }
+    if (n.length > p.length) {
+      return { delta: n.slice(p.length), baseline: n };
+    }
+    return { delta: "", baseline: p };
+  }
 
   function computeLcpDelta(prev, next) {
-    if (!next || next === prev) return "";
-    let i = 0;
-    const max = Math.min(prev.length, next.length);
-    while (i < max && prev.charCodeAt(i) === next.charCodeAt(i)) {
-      i += 1;
-    }
-    return next.slice(i);
+    return computeLcpDeltaWithBaseline(prev, next).delta;
   }
 
   // ── Robust <acp_call> / Fenced / Standalone Allowlisted JSON Parsing ──
@@ -3549,14 +3621,14 @@
       calls.push(parsed);
     };
 
-    // 1) Explicit <acp_call>...</acp_call> tags (with optional attributes)
+    // 1) Explicit <acp_call>...</acp_call> tags (with optional attributes) — strictly allowlisted
     const tagRe = /<acp_call(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/acp_call>/gi;
     let m;
     while ((m = tagRe.exec(normalized)) !== null) {
-      addIfUnique(tryParseToolJson(m[1]), false, false);
+      addIfUnique(tryParseToolJson(m[1]), true, false);
     }
 
-    // 2) Fenced ```acp_call / ```acp-call / ```json blocks
+    // 2) Fenced ```acp_call / ```acp-call / ```json blocks — strictly allowlisted
     const fenceRe = /```(?:acp_call|acp-call|json)\s*\r?\n?([\s\S]*?)\s*```/gi;
     while ((m = fenceRe.exec(normalized)) !== null) {
       const inner = m[1];
@@ -3564,7 +3636,7 @@
         const innerTagRe = /<acp_call(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/acp_call>/gi;
         let im;
         while ((im = innerTagRe.exec(inner)) !== null) {
-          addIfUnique(tryParseToolJson(im[1]), false, false);
+          addIfUnique(tryParseToolJson(im[1]), true, false);
         }
       } else {
         addIfUnique(tryParseToolJson(inner), true, false);
@@ -3693,11 +3765,37 @@
     return false;
   }
 
+  function escapeXmlAttr(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
   function stripAcpCallMarkup(text) {
-    return String(text || "")
+    let cleaned = decodeHtmlEntities(String(text || ""));
+    cleaned = cleaned
       .replace(/```(?:acp_call|acp-call)\s*\r?\n?[\s\S]*?```/gi, "")
-      .replace(/<acp_call(?:\s[^>]*)?>[\s\S]*?<\/acp_call>/gi, "")
-      .trim();
+      .replace(/<acp_call(?:\s[^>]*)?>[\s\S]*?<\/acp_call>/gi, "");
+    // Strip fenced ```json blocks whose body is an allowlisted ACP tool call
+    cleaned = cleaned.replace(/```json\s*\r?\n?([\s\S]*?)\s*```/gi, (full, inner) => {
+      const parsed = tryParseToolJson(inner);
+      if (parsed && ALLOWLISTED_ACP_TOOLS.has(parsed.tool)) {
+        return "";
+      }
+      return full;
+    });
+    // Strip standalone allowlisted JSON tool-call objects
+    const standaloneObjs = extractBalancedJsonObjects(cleaned);
+    for (const rawObj of standaloneObjs) {
+      const parsed = tryParseToolJson(rawObj);
+      if (parsed && ALLOWLISTED_ACP_TOOLS.has(parsed.tool) && !isPlaceholderExampleCall(parsed)) {
+        cleaned = cleaned.replace(rawObj, "");
+      }
+    }
+    return cleaned.replace(/\n{3,}/g, "\n\n").trim();
   }
 
   function isComposerIdle() {
@@ -3729,7 +3827,12 @@
     };
   }
 
-  async function streamTurnUntilSettled(taskId, baselineNodes, promptMarker) {
+  async function streamTurnUntilSettled(
+    taskId,
+    baselineNodes,
+    promptMarker,
+    baselineUserNodes = null
+  ) {
     const startMs = Date.now();
     const turnIdleStallMs = getEffectiveTurnIdleStallMs();
     const baseMaxTotalMs = getEffectiveTurnMaxTotalMs();
@@ -3743,6 +3846,20 @@
     let lastChangedAt = startMs;
     let lastKeepaliveAt = startMs;
     let lastTrafficDomCheckAt = 0;
+    let cachedModelInfo = detectGeminiModel();
+    let lastModelDetectAt = startMs;
+    if (
+      cachedModelInfo.modelName &&
+      (!runtimeState.modelName ||
+        !isGenericGeminiModelName(cachedModelInfo.modelName) ||
+        isGenericGeminiModelName(runtimeState.modelName))
+    ) {
+      runtimeState.modelId = cachedModelInfo.modelId;
+      runtimeState.modelName = cachedModelInfo.modelName;
+    }
+    if (cachedModelInfo.planTier) {
+      runtimeState.detectedPlan = cachedModelInfo.planTier;
+    }
     let sawResponse = false;
     let settled = false;
     let timeoutKind = null;
@@ -3788,7 +3905,11 @@
       }
 
       const generating = isGeminiGenerating();
-      const userNodes = getUserQueryNodes();
+      const allUserNodes = getUserQueryNodes();
+      const userNodes =
+        baselineUserNodes && baselineUserNodes.size > 0
+          ? allUserNodes.filter((u) => !baselineUserNodes.has(u))
+          : allUserNodes;
       let promptAnchor = null;
       if (promptMarker && userNodes.length > 0) {
         for (let i = userNodes.length - 1; i >= 0; i--) {
@@ -3802,7 +3923,7 @@
       let newNodes = currentNodes.filter((n) => !baselineNodes.has(n));
       if (promptAnchor) {
         newNodes = newNodes.filter((n) => isNodeAfterAnchor(n, promptAnchor));
-      } else if (promptMarker && userNodes.length > 0 && Date.now() - startMs < 15000) {
+      } else if (promptMarker && allUserNodes.length > 0 && Date.now() - startMs < 15000) {
         // Wait for our submitted user-query bubble before reading any response node
         newNodes = [];
       }
@@ -3815,27 +3936,38 @@
       );
       const turnNodes = filterOuterElements([...newNodes, ...newArtifacts]);
 
-      const modelInfo = detectGeminiModel();
+      // Throttle full-DOM detectGeminiModel() inside the 250ms stream loop (skip once high-confidence locked)
       if (
-        modelInfo.modelName &&
-        (!runtimeState.modelName ||
-          !isGenericGeminiModelName(modelInfo.modelName) ||
-          isGenericGeminiModelName(runtimeState.modelName))
+        !isHighConfidencePlanAndModelLocked() &&
+        nowCheck - lastModelDetectAt >= MODEL_DETECT_THROTTLE_MS
       ) {
-        runtimeState.modelId = modelInfo.modelId;
-        runtimeState.modelName = modelInfo.modelName;
+        lastModelDetectAt = nowCheck;
+        cachedModelInfo = detectGeminiModel();
+        if (
+          cachedModelInfo.modelName &&
+          (!runtimeState.modelName ||
+            !isGenericGeminiModelName(cachedModelInfo.modelName) ||
+            isGenericGeminiModelName(runtimeState.modelName))
+        ) {
+          runtimeState.modelId = cachedModelInfo.modelId;
+          runtimeState.modelName = cachedModelInfo.modelName;
+        }
+        if (cachedModelInfo.planTier) {
+          runtimeState.detectedPlan = cachedModelInfo.planTier;
+        }
       }
-      if (modelInfo.planTier) {
-        runtimeState.detectedPlan = modelInfo.planTier;
-      }
+      const modelInfo = cachedModelInfo;
       const detectedPlan = modelInfo.planTier || runtimeState.detectedPlan || null;
 
       if (turnNodes.length > 0) {
         const { thought, text } = extractCombinedNodesThoughtAndText(turnNodes);
 
         if (thought && thought !== lastThought) {
-          const delta = computeLcpDelta(lastThought, thought);
-          lastThought = thought;
+          const { delta, baseline: nextThoughtBaseline } = computeLcpDeltaWithBaseline(
+            lastThought,
+            thought
+          );
+          lastThought = nextThoughtBaseline;
           if (delta.length > 0) {
             const changedNow = Date.now();
             lastChangedAt = changedNow;
@@ -3851,7 +3983,7 @@
               port: runtimeState.port,
               sessionUpdate: "agent_thought_chunk",
               delta,
-              reasoning: thought.slice(-1800),
+              reasoning: lastThought.slice(-1800),
               preview: lastText ? lastText.slice(-1800) : null,
               isThought: true,
               streamBytes: runtimeState.streamBytes,
@@ -3872,8 +4004,11 @@
         }
 
         if (text && text !== lastText) {
-          const delta = computeLcpDelta(lastText, text);
-          lastText = text;
+          const { delta, baseline: nextTextBaseline } = computeLcpDeltaWithBaseline(
+            lastText,
+            text
+          );
+          lastText = nextTextBaseline;
           if (delta.length > 0) {
             const changedNow = Date.now();
             lastChangedAt = changedNow;
@@ -3889,7 +4024,7 @@
               port: runtimeState.port,
               sessionUpdate: "agent_message_chunk",
               delta,
-              preview: text.slice(-1800),
+              preview: lastText.slice(-1800),
               reasoning: lastThought ? lastThought.slice(-1800) : null,
               isThought: false,
               streamBytes: runtimeState.streamBytes,
@@ -4074,17 +4209,30 @@
   // ── Bidirectional ACP -> MCP Tool Execution ──
 
   async function executeAcpCallAndFormat(taskId, call) {
+    const toolName = String((call && call.tool) || "").trim();
+    const safeAttrTool = escapeXmlAttr(toolName);
+    if (!ALLOWLISTED_ACP_TOOLS.has(toolName)) {
+      hudLog(`Rejected non-allowlisted ACP tool: ${toolName || "(empty)"}`);
+      return {
+        aborted: false,
+        completedTask: false,
+        resultBlock: `<acp_result tool="${safeAttrTool}">${JSON.stringify({
+          error: `Tool "${toolName}" is not allowlisted for Browser ACP`,
+        })}</acp_result>`,
+      };
+    }
+
     runtimeState.toolCallsCount += 1;
     runtimeState.mcpCalls = runtimeState.toolCallsCount;
-    runtimeState.phase = `MCP:${call.tool}`;
-    hudLog(`ACP → MCP: ${call.tool}`);
+    runtimeState.phase = `MCP:${toolName}`;
+    hudLog(`ACP → MCP: ${toolName}`);
     updateHud();
 
     const resp = await sendBg({
       type: "AP_ACP_TOOL",
       taskId,
       port: runtimeState.port,
-      tool: call.tool,
+      tool: toolName,
       arguments: call.arguments,
     });
 
@@ -4101,7 +4249,7 @@
     }
 
     if (
-      call.tool === "personas_consult_persona" &&
+      (toolName === "personas_consult_persona" || toolName === "personas_poll_consultation") &&
       resp &&
       resp.ok &&
       resp.result &&
@@ -4111,13 +4259,54 @@
       const cid = resp.result.consultation_id;
       hudLog(`Consulting persona (polling ${cid})…`);
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 180000) {
+      let lastKeepaliveAt = pollStart;
+      const keepaliveMs = getEffectiveStreamKeepaliveIntervalMs();
+      const hooks = typeof globalThis !== "undefined" ? globalThis.__AP_TEST_HOOKS__ : null;
+      const pollTimeoutMs =
+        hooks && Number(hooks.consultPollTimeoutMs) > 0
+          ? Number(hooks.consultPollTimeoutMs)
+          : 180000;
+      const pollIntervalMs =
+        hooks && Number(hooks.consultPollIntervalMs) > 0
+          ? Number(hooks.consultPollIntervalMs)
+          : 2500;
+      while (Date.now() - pollStart < pollTimeoutMs) {
         if (runtimeState.cancelled) {
           return { aborted: true, completedTask: false, resultBlock: "" };
         }
-        await sleep(2500);
+        await sleep(pollIntervalMs);
         if (runtimeState.cancelled) {
           return { aborted: true, completedTask: false, resultBlock: "" };
+        }
+        const nowPoll = Date.now();
+        if (nowPoll - lastKeepaliveAt >= keepaliveMs) {
+          lastKeepaliveAt = nowPoll;
+          const kaResp = await sendBg({
+            type: "AP_STREAM_CHUNK",
+            taskId,
+            port: runtimeState.port,
+            sessionUpdate: "agent_thought_chunk",
+            delta: "",
+            isThought: true,
+            keepalive: true,
+            streamBytes: runtimeState.streamBytes,
+            modelId: runtimeState.modelId,
+            modelName: runtimeState.modelName,
+            detectedPlan: runtimeState.detectedPlan,
+            detected_plan: runtimeState.detectedPlan,
+            phase: "waiting_consultation",
+          });
+          if (isResponseAborting(kaResp)) {
+            runtimeState.cancelled = true;
+            runtimeState.cancelReason =
+              (kaResp && (kaResp.task_status || kaResp.status)) || "cancelled";
+            await stopGenerationAndConfirm();
+            return {
+              aborted: true,
+              completedTask: String(runtimeState.cancelReason).toLowerCase() === "completed",
+              resultBlock: "",
+            };
+          }
         }
         const pollResp = await sendBg({
           type: "AP_POLL_CONSULTATION",
@@ -4125,25 +4314,51 @@
           port: runtimeState.port,
           consultationId: cid,
         });
-        if (pollResp && (pollResp.status === "completed" || pollResp.status === "expired")) {
+        if (isResponseAborting(pollResp)) {
+          runtimeState.cancelled = true;
+          runtimeState.cancelReason =
+            (pollResp && (pollResp.task_status || pollResp.status)) || "cancelled";
+          await stopGenerationAndConfirm();
+          return {
+            aborted: true,
+            completedTask: String(runtimeState.cancelReason).toLowerCase() === "completed",
+            resultBlock: "",
+          };
+        }
+        if (
+          pollResp &&
+          (pollResp.status === "completed" ||
+            pollResp.status === "answered" ||
+            pollResp.status === "expired")
+        ) {
           hudLog(`Persona answered consultation ${cid}`);
           return {
             aborted: false,
             completedTask: false,
-            resultBlock: `<acp_result tool="${call.tool}">${JSON.stringify(pollResp)}</acp_result>`,
+            resultBlock: `<acp_result tool="${safeAttrTool}">${JSON.stringify(pollResp)}</acp_result>`,
           };
         }
       }
+      hudLog(`Persona consultation ${cid} timed out while pending`);
+      return {
+        aborted: false,
+        completedTask: false,
+        resultBlock: `<acp_result tool="${safeAttrTool}">${JSON.stringify({
+          error: `Consultation ${cid} timed out waiting for persona reply`,
+          status: "timeout",
+          consultation_id: cid,
+        })}</acp_result>`,
+      };
     }
 
-    const completedTask = call.tool === "personas_complete_task" && Boolean(resp && resp.ok);
+    const completedTask = toolName === "personas_complete_task" && Boolean(resp && resp.ok);
     const body =
       resp && resp.ok ? resp.result : { error: (resp && resp.error) || "tool call failed" };
-    hudLog(`MCP ← ${call.tool}: ${resp && resp.ok ? "OK" : "ERR"}`);
+    hudLog(`MCP ← ${toolName}: ${resp && resp.ok ? "OK" : "ERR"}`);
     return {
       aborted: false,
       completedTask,
-      resultBlock: `<acp_result tool="${call.tool}">${JSON.stringify(body)}</acp_result>`,
+      resultBlock: `<acp_result tool="${safeAttrTool}">${JSON.stringify(body)}</acp_result>`,
     };
   }
 
@@ -4350,16 +4565,16 @@
       }
 
       let taskCompleted = false;
+      let needsFinalSynthesis = false;
+      let pendingSynthesisBlocks = [];
       finalTurnText = "";
 
-      for (let turn = 1; turn <= MAX_ACP_TURNS; turn++) {
-        if (runtimeState.cancelled) break;
-
+      const executeSingleAcpTurn = async (turnNum, promptText, markerText) => {
         // Check for unusual traffic / rate limit BEFORE pacing & submitting each turn
         const preTurnTraffic = detectUnusualTrafficOrRateLimit();
         if (preTurnTraffic) {
           await handleUnusualTrafficAbort(taskId, preTurnTraffic);
-          return;
+          return { unusualTraffic: true, turnOut: null };
         }
 
         // Gentle human pacing before submission (2.0-4.0s before Turn 1, 4.0-7.5s before Turn >= 2)
@@ -4370,37 +4585,55 @@
         );
         const paceMs = skipPacing
           ? 0
-          : turn === 1
+          : turnNum === 1
           ? 2000 + Math.floor(Math.random() * 2000)
           : 4000 + Math.floor(Math.random() * 3500);
-        runtimeState.phase = `pacing (turn ${turn})`;
+        runtimeState.phase = `pacing (turn ${turnNum})`;
         if (paceMs > 0) {
-          hudLog(`Pacing ${paceMs}ms before submitting ACP turn ${turn}…`);
+          hudLog(`Pacing ${paceMs}ms before submitting ACP turn ${turnNum}…`);
           updateHud();
           await interruptibleSleep(paceMs);
-          if (runtimeState.cancelled) break;
+          if (runtimeState.cancelled) return { unusualTraffic: false, turnOut: null };
         }
 
         const postPaceTraffic = detectUnusualTrafficOrRateLimit();
         if (postPaceTraffic) {
           await handleUnusualTrafficAbort(taskId, postPaceTraffic);
-          return;
+          return { unusualTraffic: true, turnOut: null };
         }
 
         const baselineNodes = new Set([...getResponseNodes(), ...getArtifactNodes()]);
-        const promptMarker = turn === 1 ? taskId : "<acp_result";
-        runtimeState.phase = `turn ${turn}`;
-        hudLog(`Submitting ACP turn ${turn} to Gemini (${runtimeState.mode})…`);
+        const baselineUserNodes = new Set(getUserQueryNodes());
+        runtimeState.phase = `turn ${turnNum}`;
+        hudLog(`Submitting ACP turn ${turnNum} to Gemini (${runtimeState.mode})…`);
         updateHud();
 
-        await submitPromptToGemini(nextPrompt, baselineNodes);
+        await submitPromptToGemini(promptText, baselineNodes);
+        if (runtimeState.cancelled) return { unusualTraffic: false, turnOut: null };
+
+        const turnOut = await streamTurnUntilSettled(
+          taskId,
+          baselineNodes,
+          markerText,
+          baselineUserNodes
+        );
+        if (runtimeState.unusualTrafficTriggered || (turnOut && turnOut.unusualTraffic)) {
+          return { unusualTraffic: true, turnOut };
+        }
+        return { unusualTraffic: false, turnOut };
+      };
+
+      for (let turn = 1; turn <= MAX_ACP_TURNS; turn++) {
         if (runtimeState.cancelled) break;
 
-        const turnOut = await streamTurnUntilSettled(taskId, baselineNodes, promptMarker);
-        if (runtimeState.unusualTrafficTriggered || (turnOut && turnOut.unusualTraffic)) {
-          return;
-        }
-        if (runtimeState.cancelled) break;
+        const promptMarker = turn === 1 ? taskId : "<acp_result";
+        const { unusualTraffic, turnOut } = await executeSingleAcpTurn(
+          turn,
+          nextPrompt,
+          promptMarker
+        );
+        if (unusualTraffic) return;
+        if (runtimeState.cancelled || !turnOut) break;
 
         if (turnOut.text && turnOut.text.trim()) {
           finalTurnText = turnOut.text;
@@ -4470,11 +4703,50 @@
         }
         if (taskCompleted || runtimeState.cancelled) break;
 
-        nextPrompt =
-          resultBlocks.join("\n\n") +
-          "\n\nContinue executing your delegated task using the ACP tool result above. Emit another `<acp_call>` if needed, or finish by calling `<acp_call>{\"tool\":\"personas_complete_task\",\"arguments\":{\"task_id\":\"" +
-          taskId +
-          "\",\"summary\":\"<grounded summary>\",\"artifacts\":[]}}</acp_call>`.";
+        if (turn === MAX_ACP_TURNS - 1) {
+          // Explicit Turn-8 synthesis nudge when approaching the turn limit
+          nextPrompt =
+            resultBlocks.join("\n\n") +
+            `\n\nAPPROACHING TURN LIMIT (Turn ${MAX_ACP_TURNS}/${MAX_ACP_TURNS} next): Synthesize all findings from the ACP tool results above into your complete grounded final answer now, and finish by calling <acp_call>{"tool":"personas_complete_task","arguments":{"task_id":"${taskId}","summary":"<grounded summary>","artifacts":[]}}</acp_call>. Avoid extra exploratory tool calls unless strictly required.`;
+        } else if (turn < MAX_ACP_TURNS) {
+          nextPrompt =
+            resultBlocks.join("\n\n") +
+            "\n\nContinue executing your delegated task using the ACP tool result above. Emit another `<acp_call>` if needed, or finish by calling `<acp_call>{\"tool\":\"personas_complete_task\",\"arguments\":{\"task_id\":\"" +
+            taskId +
+            "\",\"summary\":\"<grounded summary>\",\"artifacts\":[]}}</acp_call>`.";
+        } else {
+          needsFinalSynthesis = true;
+          pendingSynthesisBlocks = resultBlocks;
+        }
+      }
+
+      // If Turn MAX_ACP_TURNS executed tool calls, run one final synthesis turn (MAX_ACP_TURNS + 1) so results aren't discarded
+      if (needsFinalSynthesis && !taskCompleted && !runtimeState.cancelled && !runtimeState.unusualTrafficTriggered) {
+        const synthPrompt =
+          pendingSynthesisBlocks.join("\n\n") +
+          `\n\nFinal synthesis turn (Turn ${MAX_ACP_TURNS + 1}): incorporate all ACP tool results above and produce your complete grounded final answer, finishing with <acp_call>{"tool":"personas_complete_task","arguments":{"task_id":"${taskId}","summary":"<grounded summary>","artifacts":[]}}</acp_call>. Do NOT emit further exploratory tool calls.`;
+        const { unusualTraffic, turnOut: synthOut } = await executeSingleAcpTurn(
+          MAX_ACP_TURNS + 1,
+          synthPrompt,
+          "<acp_result"
+        );
+        if (unusualTraffic) return;
+        if (!runtimeState.cancelled && synthOut) {
+          if (synthOut.text && synthOut.text.trim()) {
+            finalTurnText = synthOut.text;
+          }
+          if (!synthOut.timedOut) {
+            const completeCalls = parseAcpCalls(synthOut.text).filter(
+              (c) => c.tool === "personas_complete_task"
+            );
+            if (completeCalls.length > 0) {
+              const execRes = await executeAcpCallAndFormat(taskId, completeCalls[0]);
+              if (execRes.completedTask) {
+                taskCompleted = true;
+              }
+            }
+          }
+        }
       }
 
       if (runtimeState.unusualTrafficTriggered) {
@@ -4581,6 +4853,7 @@
 
     if (msg.type === "AP_RUN_TASK") {
       if (msg.taskId && !runtimeState.runningTask) {
+        cancelIdleHydrationReprobes();
         runtimeState.cancelled = false;
         runtimeState.cancelReason = null;
         runtimeState.timedOut = false;
@@ -4594,7 +4867,7 @@
         runtimeState.surface = msg.surface || "gemini_web_tasks";
         runtimeState.port = normalizePort(msg.port) || runtimeState.port;
         runtimeState.model = msg.model || null;
-        runtimeState.hudDeferred = false;
+        runtimeState.hudDeferred = runtimeState.mode === "agent";
         updateHud();
 
         runAcpTaskSession(
@@ -4711,7 +4984,6 @@
     }
   }
 
-  window.addEventListener("beforeunload", cancelIdleHydrationReprobes);
   window.addEventListener("pagehide", cancelIdleHydrationReprobes);
 
   window.addEventListener("hashchange", () => {
@@ -4730,9 +5002,23 @@
   if (typeof globalThis !== "undefined" && globalThis.__AP_TEST_HOOKS__) {
     globalThis.__AP_TEST_HOOKS__.content = {
       runtimeState,
+      MAX_ACP_TURNS,
+      MODEL_DETECT_THROTTLE_MS,
+      GATEWAY_PORT_MIN,
+      GATEWAY_PORT_MAX,
+      VALID_AP_TASK_RE,
       ISOLATED_SESSION_BOUNDARY,
       ALLOWLISTED_ACP_TOOLS,
       IDLE_REPROBE_DELAYS_MS,
+      normalizeUrlPort,
+      normalizeApTaskId,
+      parseHashParams,
+      readSessionBootstrap,
+      computeLcpDelta,
+      computeLcpDeltaWithBaseline,
+      fillContentEditableComposer,
+      ensureHud,
+      handleUnusualTrafficAbort,
       normalizeScrapedText,
       normalizeGeminiBrandText,
       getElementAllLabelText,

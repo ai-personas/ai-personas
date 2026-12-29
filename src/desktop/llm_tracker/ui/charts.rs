@@ -15,7 +15,7 @@ use super::super::{
         fmt_span, FlowGraph, FlowLink, FlowNode, LatencyHistogram, MetricBucket, PersonaRow,
         TrackerRollup, TrackerScope,
     },
-    CallFilter, SankeyMode, TrackerController, TrackerTab,
+    CallFilter, ConstellationNode, SankeyMode, TrackerController, TrackerTab,
 };
 use crate::desktop::{design, theme};
 use eframe::egui::{
@@ -1883,7 +1883,7 @@ pub(super) fn show_persona_constellation_card(
             let h = inner.height();
 
             let shown = personas.len().min(24);
-            let mut settled: Vec<(usize, egui::Vec2, egui::Vec2, f32, Color32, Option<f64>, f64)> =
+            let mut settled: Vec<ConstellationNode> =
                 personas
                     .iter()
                     .take(shown)

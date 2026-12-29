@@ -233,9 +233,16 @@ fn acquire_persona_lock(dir: &Path, persona_id: &str) -> Result<VaultLockGuard> 
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(&lock_path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(failure(format!(
+            "Refusing to lock non-regular vault lockfile {}",
+            lock_path.display()
+        )));
+    }
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(VAULT_LOCK_TIMEOUT_SECS);
     loop {
@@ -332,6 +339,14 @@ pub fn save_adopted_persona_in(
 
     let path = entry_path(dir, &export.persona.id)?;
     let bytes = serde_json::to_vec_pretty(&entry)?;
+    if bytes.len() as u64 > MAX_VAULT_ENTRY_BYTES {
+        return Err(failure(format!(
+            "Vault entry for '{}' exceeds maximum allowed size ({} > {} bytes)",
+            export.persona.id,
+            bytes.len(),
+            MAX_VAULT_ENTRY_BYTES
+        )));
+    }
     let mut tmp = tempfile::Builder::new()
         .prefix(&format!(".vault-{}-", export.persona.id))
         .suffix(".json.tmp")
@@ -340,6 +355,10 @@ pub fn save_adopted_persona_in(
     tmp.as_file().sync_all()?;
     tmp.persist(&path)
         .map_err(|e| failure(format!("failed to persist vault entry {}: {}", path.display(), e.error)))?;
+    #[cfg(unix)]
+    if let Ok(dir_handle) = std::fs::File::open(dir) {
+        let _ = dir_handle.sync_all();
+    }
     Ok(Some(path))
 }
 
@@ -935,5 +954,30 @@ mod tests {
             assert!(!summaries.contains_key("zeroepoch"));
             assert!(!summaries.contains_key("oversize"));
         }
+    }
+
+    #[test]
+    fn vault_prewrite_rejects_entries_exceeding_one_mib() {
+        let vault_tmp = tempfile::tempdir().expect("vault tempdir");
+        let mut big_persona = sample_persona("giant", 1);
+        big_persona.seed = "x".repeat((MAX_VAULT_ENTRY_BYTES as usize) + 1024);
+        let export = VaultAdoptionExport {
+            persona: big_persona,
+            package: sample_package("giant", 0.25, None),
+            prior_numerical_digest: None,
+            transition: "initial_activation".to_owned(),
+            reason: Some("Oversized vault entry".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-giant"),
+        };
+        let err = save_adopted_persona_in(vault_tmp.path(), &export)
+            .expect_err("entry > 1 MiB must be rejected before write");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !vault_tmp.path().join("giant.json").exists(),
+            "oversized entry must not be written to disk"
+        );
     }
 }

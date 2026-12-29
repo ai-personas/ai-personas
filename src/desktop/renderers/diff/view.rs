@@ -1427,10 +1427,8 @@ impl DiffView {
         if next_split != self.split {
             self.set_split(next_split);
         }
-        if toggle_md_preview {
-            if !self.md_preview_files.remove(&0) {
-                self.md_preview_files.insert(0);
-            }
+        if toggle_md_preview && !self.md_preview_files.remove(&0) {
+            self.md_preview_files.insert(0);
         }
     }
 
@@ -1635,10 +1633,8 @@ impl DiffView {
         if next_split != self.split {
             self.set_split(next_split);
         }
-        if toggle_md_preview {
-            if !self.md_preview_files.remove(&0) {
-                self.md_preview_files.insert(0);
-            }
+        if toggle_md_preview && !self.md_preview_files.remove(&0) {
+            self.md_preview_files.insert(0);
         }
     }
 
@@ -1936,28 +1932,29 @@ impl DiffView {
                 ui.set_min_width(row_w);
             }
 
-                if !self.compact && !self.parsed.preamble.is_empty() {
-                    if self.parsed.preamble.iter().any(|l| !l.trim().is_empty()) {
-                        for idx in 0..self.parsed.preamble.len() {
-                            self.paint_display_row(
-                                ui,
-                                &DisplayRow::Preamble(idx),
-                                row_w,
-                                &metrics,
-                                &mono_font,
-                                &small_mono,
-                                0..0,
-                                false,
-                                top_right_inset,
-                                p,
-                                dark,
-                                &mut cache,
-                                &mut toggle_file,
-                                &mut set_md_preview,
-                            );
-                        }
-                        ui.add_space(6.0_f32);
+                if !self.compact
+                    && !self.parsed.preamble.is_empty()
+                    && self.parsed.preamble.iter().any(|l| !l.trim().is_empty())
+                {
+                    for idx in 0..self.parsed.preamble.len() {
+                        self.paint_display_row(
+                            ui,
+                            &DisplayRow::Preamble(idx),
+                            row_w,
+                            &metrics,
+                            &mono_font,
+                            &small_mono,
+                            0..0,
+                            false,
+                            top_right_inset,
+                            p,
+                            dark,
+                            &mut cache,
+                            &mut toggle_file,
+                            &mut set_md_preview,
+                        );
                     }
+                    ui.add_space(6.0_f32);
                 }
 
                 for file_idx in 0..self.parsed.files.len() {
@@ -3890,7 +3887,7 @@ fn render_markdown_diff_preview(
 ) {
     let avail_w = ui.available_width().max(180.0_f32);
     let margin_x = card_pad_x.max(6.0_f32);
-    let plate_w = (avail_w - margin_x * 2.0_f32).min(880.0_f32).max(160.0_f32);
+    let plate_w = (avail_w - margin_x * 2.0_f32).clamp(160.0_f32, 880.0_f32);
     let pad_x = ((avail_w - plate_w) * 0.5_f32).max(margin_x);
     let inner_w = (plate_w - 30.0_f32).max(120.0_f32);
     let default_item_spacing_x = ui.spacing().item_spacing.x;

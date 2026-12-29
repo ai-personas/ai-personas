@@ -26,31 +26,37 @@ impl Pages {
             return Ok(pages);
         }
         let is_broadcast = message.target == "*";
-        let mut stmt = db.prepare(if is_broadcast {
+        let mut stmt = db.prepare_cached(if is_broadcast {
             "SELECT e.seq, b.invocation, i.rowid, b.ordinal, b.operation, b.result, e.actor
              FROM events e JOIN objects notice ON e.digest=notice.digest
-             JOIN outbox b ON b.id=json_extract(CAST(notice.bytes AS TEXT),'$.effect')
+             JOIN outbox b ON json_valid(CAST(notice.bytes AS TEXT))
+               AND b.id=CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.effect') END
              JOIN objects result ON result.digest=b.result
              JOIN invocations i ON i.id=b.invocation AND i.work=b.work AND i.actor=b.actor
              WHERE e.work=?1 AND e.target=e.actor AND e.seq>?2
                AND e.kind='tool_result' AND e.invocation=b.invocation
                AND b.work=e.work AND b.actor=e.actor AND b.state='completed' AND i.state='accepted'
-               AND json_extract(CAST(notice.bytes AS TEXT),'$.tool')='document.render_pdf'
-               AND json_extract(CAST(notice.bytes AS TEXT),'$.result')='object:'||b.result
-               AND json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') IN (SELECT value FROM json_each(?3))
+               AND json_valid(CAST(notice.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.tool') END='document.render_pdf'
+               AND CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.result') END='object:'||b.result
+               AND json_valid(CAST(result.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(result.bytes AS TEXT)) THEN json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') END IN (SELECT value FROM json_each(?3))
              GROUP BY b.id HAVING count(*)=1 ORDER BY i.rowid,e.seq"
         } else {
             "SELECT e.seq, b.invocation, i.rowid, b.ordinal, b.operation, b.result, e.actor
              FROM events e JOIN objects notice ON e.digest=notice.digest
-             JOIN outbox b ON b.id=json_extract(CAST(notice.bytes AS TEXT),'$.effect')
+             JOIN outbox b ON json_valid(CAST(notice.bytes AS TEXT))
+               AND b.id=CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.effect') END
              JOIN objects result ON result.digest=b.result
              JOIN invocations i ON i.id=b.invocation AND i.work=b.work AND i.actor=b.actor
              WHERE e.work=?1 AND e.actor=?2 AND e.target=e.actor AND e.seq>?3
                AND e.kind='tool_result' AND e.invocation=b.invocation
                AND b.work=e.work AND b.actor=e.actor AND b.state='completed' AND i.state='accepted'
-               AND json_extract(CAST(notice.bytes AS TEXT),'$.tool')='document.render_pdf'
-               AND json_extract(CAST(notice.bytes AS TEXT),'$.result')='object:'||b.result
-               AND json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') IN (SELECT value FROM json_each(?4))
+               AND json_valid(CAST(notice.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.tool') END='document.render_pdf'
+               AND CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.result') END='object:'||b.result
+               AND json_valid(CAST(result.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(result.bytes AS TEXT)) THEN json_extract(CAST(result.bytes AS TEXT),'$.source_bytes') END IN (SELECT value FROM json_each(?4))
              GROUP BY b.id HAVING count(*)=1 ORDER BY i.rowid,e.seq"
         })?;
         let pdfs_json = serde_json::to_string(pdfs)?;

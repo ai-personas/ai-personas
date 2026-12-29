@@ -21,7 +21,7 @@ pub(super) fn parse_mermaid(source: &str) -> Result<(DiagramFlavor, DiagramModel
     let mut lines = body.lines().peekable();
 
     let mut header_line = None;
-    while let Some(raw) = lines.next() {
+    for raw in lines.by_ref() {
         let cleaned = strip_mermaid_comment(raw).trim();
         if cleaned.is_empty() {
             continue;
@@ -320,7 +320,9 @@ fn split_mermaid_edge_chain(stmt: &str) -> (Vec<&str>, Vec<MermaidArrow>) {
     let mut brace = 0i32;
 
     while i < bytes.len() {
-        let ch = stmt[i..].chars().next().unwrap();
+        let Some(ch) = stmt[i..].chars().next() else {
+            break;
+        };
         if ch == '"' {
             in_quotes = !in_quotes;
             i += 1;
@@ -398,7 +400,9 @@ fn parse_mermaid_node_group(
             ']' | ')' | '}' if !in_quotes => depth = (depth - 1).max(0),
             '&' if !in_quotes && depth == 0 => {
                 if let Some((id, lbl, sh)) = parse_mermaid_node_spec(&segment[start..idx]) {
-                    ids.push(builder.ensure_node(&id, lbl, sh, cluster));
+                    if let Some(node_idx) = builder.ensure_node(&id, lbl, sh, cluster) {
+                        ids.push(node_idx);
+                    }
                 }
                 start = idx + 1;
             }
@@ -406,7 +410,9 @@ fn parse_mermaid_node_group(
         }
     }
     if let Some((id, lbl, sh)) = parse_mermaid_node_spec(&segment[start..]) {
-        ids.push(builder.ensure_node(&id, lbl, sh, cluster));
+        if let Some(node_idx) = builder.ensure_node(&id, lbl, sh, cluster) {
+            ids.push(node_idx);
+        }
     }
     ids
 }
@@ -419,7 +425,7 @@ fn parse_mermaid_flowchart(
     let mut builder = GraphBuilder::new();
     builder.default_dir = default_dir;
     builder.title = title;
-    let mut cluster_stack: Vec<usize> = Vec::new();
+    let mut cluster_stack: Vec<Option<usize>> = Vec::new();
 
     for raw in lines {
         let cleaned = strip_mermaid_comment(raw).trim();
@@ -484,7 +490,7 @@ fn parse_mermaid_flowchart(
                 continue;
             }
 
-            let active_cluster = cluster_stack.last().copied();
+            let active_cluster = cluster_stack.last().copied().flatten();
             let (segments, arrows) = split_mermaid_edge_chain(stmt);
             if arrows.is_empty() {
                 if let Some(seg) = segments.first() {
@@ -496,17 +502,25 @@ fn parse_mermaid_flowchart(
                     groups.push(parse_mermaid_node_group(seg, &mut builder, active_cluster));
                 }
                 for (idx, arrow) in arrows.iter().enumerate() {
+                    if builder.edges_at_limit() {
+                        break;
+                    }
                     if let (Some(src_g), Some(dst_g)) = (groups.get(idx), groups.get(idx + 1)) {
                         for &u in src_g {
+                            if builder.edges_at_limit() {
+                                break;
+                            }
                             for &v in dst_g {
-                                builder.add_edge(
+                                if !builder.add_edge(
                                     u,
                                     v,
                                     arrow.label.clone(),
                                     arrow.style,
                                     arrow.directed,
                                     arrow.bidirectional,
-                                );
+                                ) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -742,7 +756,7 @@ fn parse_mermaid_sequence(lines: &[&str], title: Option<String>) -> Result<Seque
 fn parse_mermaid_state(lines: &[&str], title: Option<String>) -> Result<GraphModel, String> {
     let mut builder = GraphBuilder::new();
     builder.title = title;
-    let mut cluster_stack: Vec<usize> = Vec::new();
+    let mut cluster_stack: Vec<Option<usize>> = Vec::new();
 
     for raw in lines {
         let line = strip_mermaid_comment(raw).trim();
@@ -782,11 +796,11 @@ fn parse_mermaid_state(lines: &[&str], title: Option<String>) -> Result<GraphMod
             if let Some(pos) = rest_low.find(" as ") {
                 let lbl = clean_mermaid_label(rest[..pos].trim());
                 let id = rest[pos + 4..].trim();
-                builder.ensure_node(
+                let _ = builder.ensure_node(
                     id,
                     Some(lbl),
                     Some(NodeShape::Rounded),
-                    cluster_stack.last().copied(),
+                    cluster_stack.last().copied().flatten(),
                 );
             }
             continue;
@@ -798,7 +812,7 @@ fn parse_mermaid_state(lines: &[&str], title: Option<String>) -> Result<GraphMod
                 Some((r, m)) => (r.trim(), Some(clean_mermaid_label(m))),
                 None => (right_all, None),
             };
-            let active = cluster_stack.last().copied();
+            let active = cluster_stack.last().copied().flatten();
             let start_id = match active {
                 Some(cid) => format!("__start_c{cid}__"),
                 None => "__start__".to_owned(),
@@ -817,20 +831,23 @@ fn parse_mermaid_state(lines: &[&str], title: Option<String>) -> Result<GraphMod
             } else {
                 builder.ensure_node(right, None, Some(NodeShape::Rounded), active)
             };
-            builder.add_edge(u, v, lbl, EdgeStyle::Solid, true, false);
+            if let (Some(u), Some(v)) = (u, v) {
+                builder.add_edge(u, v, lbl, EdgeStyle::Solid, true, false);
+            }
             continue;
         }
         if let Some((id, desc)) = line.split_once(':') {
             let id = id.trim();
             let desc = desc.trim();
             if !id.is_empty() && !id.contains(' ') {
-                let idx = builder.ensure_node(
+                if let Some(idx) = builder.ensure_node(
                     id,
                     Some(format!("{id}\n{desc}")),
                     Some(NodeShape::Rounded),
-                    cluster_stack.last().copied(),
-                );
-                builder.nodes[idx].detail = Some(desc.to_owned());
+                    cluster_stack.last().copied().flatten(),
+                ) {
+                    builder.nodes[idx].detail = Some(desc.to_owned());
+                }
             }
         }
     }
@@ -878,9 +895,12 @@ fn parse_mermaid_class(lines: &[&str], title: Option<String>) -> Result<GraphMod
             let name = rest.trim_end_matches('{').trim();
             let name = name.split_whitespace().next().unwrap_or(name);
             if !name.is_empty() {
-                let idx = builder.ensure_node(name, Some(name.to_owned()), Some(NodeShape::Box), None);
-                if line.ends_with('{') {
-                    current_class = Some(idx);
+                if let Some(idx) =
+                    builder.ensure_node(name, Some(name.to_owned()), Some(NodeShape::Box), None)
+                {
+                    if line.ends_with('{') {
+                        current_class = Some(idx);
+                    }
                 }
             }
             continue;
@@ -917,12 +937,15 @@ fn parse_mermaid_class(lines: &[&str], title: Option<String>) -> Result<GraphMod
                 let left_id = lhs.split_whitespace().next().unwrap_or("").trim_matches('"');
                 let right_id = rhs.split_whitespace().last().unwrap_or("").trim_matches('"');
                 if !left_id.is_empty() && !right_id.is_empty() {
-                    let a = builder.ensure_node(left_id, None, Some(NodeShape::Box), None);
-                    let b = builder.ensure_node(right_id, None, Some(NodeShape::Box), None);
-                    if reverse {
-                        builder.add_edge(b, a, lbl, style, directed, false);
-                    } else {
-                        builder.add_edge(a, b, lbl, style, directed, false);
+                    if let (Some(a), Some(b)) = (
+                        builder.ensure_node(left_id, None, Some(NodeShape::Box), None),
+                        builder.ensure_node(right_id, None, Some(NodeShape::Box), None),
+                    ) {
+                        if reverse {
+                            builder.add_edge(b, a, lbl, style, directed, false);
+                        } else {
+                            builder.add_edge(a, b, lbl, style, directed, false);
+                        }
                     }
                     matched_rel = true;
                 }
@@ -937,8 +960,9 @@ fn parse_mermaid_class(lines: &[&str], title: Option<String>) -> Result<GraphMod
             let cls = cls_raw.trim().trim_matches('"');
             let member = member_raw.trim();
             if !cls.is_empty() && !cls.contains(' ') && !member.is_empty() {
-                let idx = builder.ensure_node(cls, None, Some(NodeShape::Box), None);
-                class_members.entry(idx).or_default().push(member.to_owned());
+                if let Some(idx) = builder.ensure_node(cls, None, Some(NodeShape::Box), None) {
+                    class_members.entry(idx).or_default().push(member.to_owned());
+                }
             }
         }
     }
@@ -1085,8 +1109,11 @@ fn parse_mermaid_er(lines: &[&str], title: Option<String>) -> Result<GraphModel,
         if line.ends_with('{') {
             let name = line.trim_end_matches('{').trim().trim_matches('"');
             if !name.is_empty() && !name.contains(' ') {
-                let idx = builder.ensure_node(name, Some(name.to_owned()), Some(NodeShape::Box), None);
-                in_entity = Some((idx, Vec::new()));
+                if let Some(idx) =
+                    builder.ensure_node(name, Some(name.to_owned()), Some(NodeShape::Box), None)
+                {
+                    in_entity = Some((idx, Vec::new()));
+                }
             }
             continue;
         }
@@ -1096,14 +1123,42 @@ fn parse_mermaid_er(lines: &[&str], title: Option<String>) -> Result<GraphModel,
             None => (line, None),
         };
         if let Some((left_id, conn, right_id, style)) = parse_er_relation(rel_part) {
-            let a = builder.ensure_node(&left_id, None, Some(NodeShape::Box), None);
-            let b = builder.ensure_node(&right_id, None, Some(NodeShape::Box), None);
-            let full_label = match lbl {
-                Some(l) if !l.is_empty() => Some(l),
-                _ => Some(conn),
-            };
-            builder.add_edge(a, b, full_label, style, false, false);
+            if let (Some(a), Some(b)) = (
+                builder.ensure_node(&left_id, None, Some(NodeShape::Box), None),
+                builder.ensure_node(&right_id, None, Some(NodeShape::Box), None),
+            ) {
+                let full_label = match lbl {
+                    Some(l) if !l.is_empty() => Some(l),
+                    _ => Some(conn),
+                };
+                builder.add_edge(a, b, full_label, style, false, false);
+            }
         }
     }
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::detect::MAX_DIAGRAM_EDGES;
+    use super::*;
+
+    #[test]
+    fn parse_mermaid_flowchart_caps_cartesian_edge_bomb() {
+        let lhs = (0..300)
+            .map(|i| format!("A{i}"))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let rhs = (0..300)
+            .map(|i| format!("B{i}"))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let src = format!("flowchart LR\n{lhs} --> {rhs}\n");
+        let (_, model) = parse_mermaid(&src).expect("mermaid edge bomb should parse within cap");
+        let DiagramModel::Graph(g) = model else {
+            panic!("expected graph model");
+        };
+        assert_eq!(g.edges.len(), MAX_DIAGRAM_EDGES);
+        assert_eq!(g.nodes.len(), 600);
+    }
 }

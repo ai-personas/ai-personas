@@ -362,13 +362,15 @@ pub(super) enum Publisher<'a> {
     Operator(&'a crate::neural::input_files::InputFiles),
 }
 
+type ObservedArtifactReads = (BTreeMap<String, Vec<Value>>, Vec<String>);
+
 fn collect_observed_artifact_reads(
     db: &Connection,
     work: &str,
     actor: &str,
     call: &str,
     members: &Members,
-) -> Result<(BTreeMap<String, Vec<Value>>, Vec<String>)> {
+) -> Result<ObservedArtifactReads> {
     let mut inspected: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut record_hit = |reference: &str, entry: Value| {
         let list = inspected.entry(reference.to_owned()).or_default();
@@ -431,7 +433,14 @@ fn collect_observed_artifact_reads(
 
         for source in context::supplied_resources(data) {
             let val = source.value;
-            if val["truncated"] == true {
+            let is_lead_only = val["lead_only_not_full_read"] == true
+                || val["truncated"] == true
+                || val["body_complete"] == false
+                || val["body_not_supplied"] == true;
+            if is_lead_only {
+                continue;
+            }
+            if val["binary"] == true && !val["image_blob"].is_string() {
                 continue;
             }
             let Some(body) = context::read_observations::ReadBody::from_result(val) else {
@@ -483,100 +492,227 @@ fn collect_observed_artifact_reads(
         }
 
         // Specialized binary inspection receipts (ZIP member text, rendered PDF pages,
-        // rendered SVG previews, STL mesh inspections/profiles).
+        // rendered SVG previews, STL mesh inspections/profiles) plus workspace write/edit,
+        // asset save, command stream, image/geometry render, and delegated workcell artifacts,
+        // aligned with `operations::scan_snapshot_observations`.
         for event in tray::new_events(data) {
-            if event["kind"] != "tool_result"
-                || event["actor"] != actor
-                || event["target"] != actor
-            {
+            if event["omitted"] == true {
                 continue;
             }
-            let Some(tool) = event["body"]["tool"].as_str() else {
-                continue;
-            };
-            let res = &event["supplied_result"];
-            match tool {
-                "asset.read_zip_text" if res["text_supplied"] == true => {
-                    let archive_ref = res["archive"]["reference"].as_str();
-                    let archive_blob = res["archive"]["sha256"]
-                        .as_str()
-                        .map(|s| format!("object:{s}"));
-                    for member in members.values() {
-                        if archive_ref == Some(member.reference.as_str())
-                            || archive_blob.as_deref() == Some(member.content.as_str())
+            if event["kind"] == "tool_result"
+                && event["actor"] == actor
+                && event["target"] == actor
+            {
+                let Some(tool) = event["body"]["tool"].as_str() else {
+                    continue;
+                };
+                let res = &event["supplied_result"];
+                if !res.is_object() {
+                    continue;
+                }
+                match tool {
+                    "asset.read_zip_text" if res["text_supplied"] == true => {
+                        let archive_ref = res["archive"]["reference"].as_str();
+                        let archive_blob = res["archive"]["sha256"]
+                            .as_str()
+                            .map(|s| format!("object:{s}"));
+                        for member in members.values() {
+                            if archive_ref == Some(member.reference.as_str())
+                                || archive_blob.as_deref() == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "member": res["member"],
+                                        "range": res["member_range"],
+                                        "bytes": res["member_bytes"],
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "document.render_pdf"
+                        if res["success"] == true && res["image_blob"].is_string() =>
+                    {
+                        let src = res["source"].as_str();
+                        let src_bytes = res["source_bytes"].as_str();
+                        for member in members.values() {
+                            if src == Some(member.reference.as_str())
+                                || src_bytes == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "page": res["page"],
+                                        "page_count": res["page_count"],
+                                        "bytes": res["source_byte_count"],
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "image.render_svg" if res["image_blob"].is_string() => {
+                        let src = res["source"].as_str();
+                        let src_bytes = res["source_bytes"].as_str();
+                        for member in members.values() {
+                            if src == Some(member.reference.as_str())
+                                || src_bytes == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "width": res["width"],
+                                        "height": res["height"],
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "geometry.inspect_stl" | "geometry.profile_stl"
+                        if res["error"].is_null() && res["mesh"].is_string() =>
+                    {
+                        let src = res["reference"].as_str();
+                        let mesh = res["mesh"].as_str();
+                        for member in members.values() {
+                            if src == Some(member.reference.as_str())
+                                || mesh == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "mesh": res["mesh"],
+                                        "bytes": res["bytes"],
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "workspace.write" | "workspace.edit" => {
+                        if let Some(obj_ref) = res["object"]
+                            .as_str()
+                            .or_else(|| res["reference"].as_str())
                         {
-                            record_hit(
-                                &member.reference,
-                                json!({
-                                    "via": tool,
-                                    "member": res["member"],
-                                    "range": res["member_range"],
-                                    "bytes": res["member_bytes"],
-                                }),
-                            );
+                            for member in members.values() {
+                                if obj_ref == member.reference || obj_ref == member.content {
+                                    record_hit(
+                                        &member.reference,
+                                        json!({
+                                            "via": tool,
+                                            "content": obj_ref,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "asset.save" => {
+                        let saved_ref = res["reference"].as_str();
+                        let saved_blob = res["blob"].as_str().map(|b| format!("object:{b}"));
+                        for member in members.values() {
+                            if saved_ref == Some(member.reference.as_str())
+                                || saved_blob.as_deref() == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "content": member.content,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "image.read" | "geometry.render" => {
+                        let img_ref = res["reference"].as_str();
+                        let img_blob = res["image_blob"].as_str().map(|b| format!("object:{b}"));
+                        for member in members.values() {
+                            if img_ref == Some(member.reference.as_str())
+                                || img_ref == Some(member.content.as_str())
+                                || img_blob.as_deref() == Some(member.content.as_str())
+                            {
+                                record_hit(
+                                    &member.reference,
+                                    json!({
+                                        "via": tool,
+                                        "content": member.content,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    "command.local" | "command.run" => {
+                        for stream in [
+                            &res["result"]["stdout"],
+                            &res["result"]["stderr"],
+                            &res["stdout"],
+                            &res["stderr"],
+                        ] {
+                            if !stream.is_object() {
+                                continue;
+                            }
+                            let s_lead_only = stream["lead_only_not_full_read"] == true
+                                || stream["truncated"] == true
+                                || stream["body_complete"] == false
+                                || stream["excerpt_complete"] == false;
+                            if s_lead_only
+                                || !(stream["text"].is_string()
+                                    || stream["excerpt"].is_string()
+                                    || stream["body_complete"] == true)
+                            {
+                                continue;
+                            }
+                            if let Some(s_ref) = stream["object"]
+                                .as_str()
+                                .or_else(|| stream["reference"].as_str())
+                            {
+                                for member in members.values() {
+                                    if s_ref == member.content || s_ref == member.reference {
+                                        record_hit(
+                                            &member.reference,
+                                            json!({
+                                                "via": tool,
+                                                "content": s_ref,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(
+                event["kind"].as_str(),
+                Some("delegated_task_completed" | "delegated_consultation")
+            ) && event["body"].is_object()
+            {
+                if let Some(arts) = event["body"]["artifacts"].as_array() {
+                    for art in arts {
+                        for key in ["content_reference", "reference"] {
+                            if let Some(r) = art
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .filter(|s| s.starts_with("object:") || s.starts_with("asset:"))
+                            {
+                                for member in members.values() {
+                                    if r == member.reference || r == member.content {
+                                        record_hit(
+                                            &member.reference,
+                                            json!({
+                                                "via": event["kind"],
+                                                "content": r,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                "document.render_pdf"
-                    if res["success"] == true && res["image_blob"].is_string() =>
-                {
-                    let src = res["source"].as_str();
-                    let src_bytes = res["source_bytes"].as_str();
-                    for member in members.values() {
-                        if src == Some(member.reference.as_str())
-                            || src_bytes == Some(member.content.as_str())
-                        {
-                            record_hit(
-                                &member.reference,
-                                json!({
-                                    "via": tool,
-                                    "page": res["page"],
-                                    "page_count": res["page_count"],
-                                    "bytes": res["source_byte_count"],
-                                }),
-                            );
-                        }
-                    }
-                }
-                "image.render_svg" if res["image_blob"].is_string() => {
-                    let src = res["source"].as_str();
-                    let src_bytes = res["source_bytes"].as_str();
-                    for member in members.values() {
-                        if src == Some(member.reference.as_str())
-                            || src_bytes == Some(member.content.as_str())
-                        {
-                            record_hit(
-                                &member.reference,
-                                json!({
-                                    "via": tool,
-                                    "width": res["width"],
-                                    "height": res["height"],
-                                }),
-                            );
-                        }
-                    }
-                }
-                "geometry.inspect_stl" | "geometry.profile_stl"
-                    if res["error"].is_null() && res["mesh"].is_string() =>
-                {
-                    let src = res["reference"].as_str();
-                    let mesh = res["mesh"].as_str();
-                    for member in members.values() {
-                        if src == Some(member.reference.as_str())
-                            || mesh == Some(member.content.as_str())
-                        {
-                            record_hit(
-                                &member.reference,
-                                json!({
-                                    "via": tool,
-                                    "mesh": res["mesh"],
-                                    "bytes": res["bytes"],
-                                }),
-                            );
-                        }
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -609,20 +745,39 @@ pub(super) fn publish(
         ));
     }
     let live_secrets = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
-    let mut scan = crate::secret_hygiene::scan_text(
+    let mut scan = crate::secret_hygiene::ScanReport::default();
+    operations::scan_text_hygiene(
         "package_review.criterion",
         &input.criterion,
         &live_secrets,
+        &mut scan,
     );
-    scan.merge(crate::secret_hygiene::scan_text(
+    operations::scan_text_hygiene(
         "package_review.finding",
         &input.finding,
         &live_secrets,
-    ));
+        &mut scan,
+    );
+    if let Publisher::Operator(files) = &publisher {
+        for (i, file) in files.captured().iter().enumerate() {
+            operations::scan_text_hygiene(
+                &format!("package_review.attachments[{i}].name"),
+                file.name(),
+                &live_secrets,
+                &mut scan,
+            );
+            operations::scan_bytes_hygiene(
+                &format!("package_review.attachments[{i}]({})", file.name()),
+                file.content(),
+                &live_secrets,
+                &mut scan,
+            );
+        }
+    }
     if !scan.is_clean() {
         return Err(failure(scan.format_block_error(
             "package_review",
-            "Remove secrets or credentials from package review criterion and finding before publishing.",
+            "Remove secrets or credentials from package review criterion, finding, and attachments before publishing.",
         )));
     }
     let reporting = store::required(db, "work", work)?;
@@ -857,6 +1012,246 @@ mod tests {
         assert!(
             alias_seq.to_string().contains("ambiguous alias"),
             "unexpected error: {alias_seq}"
+        );
+    }
+
+    #[test]
+    fn publish_blocks_single_user_url_userinfo_and_secret_operator_attachments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "phase": "open", "kind": "task"}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let subject = Subject {
+            delivery: None,
+            artifacts: vec!["asset:a-1@1".to_owned()],
+            inputs: Vec::new(),
+        };
+
+        // Single-username URL userinfo in criterion must be blocked via operations::scan_text_hygiene.
+        let secret_criterion = Review {
+            subject: subject.clone(),
+            expected_mandate: None,
+            criterion: "Verify https://tok_live_987654321@git.acme-corp.org/repo".to_owned(),
+            finding: "Looks clean".to_owned(),
+            verdict: Verdict::Concern,
+            evidence: Vec::new(),
+        };
+        let err = publish(
+            &store.db,
+            "w1",
+            "alice",
+            Publisher::Persona("call-1"),
+            &secret_criterion,
+        )
+        .expect_err("single-user URL userinfo in criterion must be rejected")
+        .to_string();
+        assert!(err.contains("package_review.criterion"), "got: {err}");
+
+        // Single-username URL userinfo in finding must be blocked.
+        let secret_finding = Review {
+            subject: subject.clone(),
+            expected_mandate: None,
+            criterion: "Auth check".to_owned(),
+            finding: "Found https://tok_live_987654321@git.acme-corp.org/token".to_owned(),
+            verdict: Verdict::Concern,
+            evidence: Vec::new(),
+        };
+        let err = publish(
+            &store.db,
+            "w1",
+            "alice",
+            Publisher::Persona("call-1"),
+            &secret_finding,
+        )
+        .expect_err("single-user URL userinfo in finding must be rejected")
+        .to_string();
+        assert!(err.contains("package_review.finding"), "got: {err}");
+
+        // Secret-bearing operator attachment must be rejected BEFORE retaining bytes into objects.
+        let secret_file = crate::neural::input_files::CapturedFile::from_bytes(
+            "notes.txt",
+            b"endpoint=https://tok_live_987654321@git.acme-corp.org/api".to_vec(),
+        );
+        let secret_sha = secret_file.sha256().to_owned();
+        let files = crate::neural::input_files::InputFiles::from(vec![secret_file]);
+        let clean_review = Review {
+            subject,
+            expected_mandate: None,
+            criterion: "Attachment review".to_owned(),
+            finding: "See attached notes".to_owned(),
+            verdict: Verdict::Concern,
+            evidence: Vec::new(),
+        };
+        let err = publish(
+            &store.db,
+            "w1",
+            "operator",
+            Publisher::Operator(&files),
+            &clean_review,
+        )
+        .expect_err("secret-bearing operator attachment must be rejected")
+        .to_string();
+        assert!(err.contains("package_review.attachments[0]"), "got: {err}");
+
+        let retained: bool = store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)",
+                [&secret_sha],
+                |r| r.get(0),
+            )
+            .expect("check objects table");
+        assert!(
+            !retained,
+            "blocked attachment bytes must not be retained in objects table"
+        );
+    }
+
+    #[test]
+    fn collect_observed_artifact_reads_filters_lead_only_and_accepts_workspace_and_workcell_receipts()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut lead_blob = String::new();
+        let mut ws_blob = String::new();
+        let mut wc_blob = String::new();
+        let store = store::Store::create(dir.path(), |tx| {
+            lead_blob = store::put_bytes(tx, "text/plain; charset=utf-8", b"hello")?;
+            ws_blob = store::put_bytes(tx, "text/plain; charset=utf-8", b"workspace written")?;
+            wc_blob = store::put_bytes(tx, "text/plain; charset=utf-8", b"workcell artifact")?;
+            for (id, path, blob) in [
+                ("a-lead", "lead.txt", &lead_blob),
+                ("a-ws", "ws.txt", &ws_blob),
+                ("a-wc", "wc.txt", &wc_blob),
+            ] {
+                store::write(
+                    tx,
+                    "asset",
+                    id,
+                    0,
+                    &json!({
+                        "work": "w1",
+                        "owner": "bob",
+                        "last_content_author": "bob",
+                        "path": path,
+                        "blob": blob,
+                        "cues": [],
+                        "qualifications": []
+                    }),
+                    None,
+                )?;
+            }
+            let snap = json!({
+                "model": "object:model-1",
+                "data": {
+                    "tray_3_chosen_pages": {
+                        "selected_resources": [
+                            {
+                                "reference": "asset:a-lead@1",
+                                "text": "hello",
+                                "range": [0, 5],
+                                "bytes": 5,
+                                "lead_only_not_full_read": true
+                            },
+                            {
+                                "reference": "asset:a-lead@1",
+                                "text": "hello",
+                                "range": [0, 5],
+                                "bytes": 5,
+                                "body_complete": false
+                            }
+                        ]
+                    },
+                    "tray_2_commission": {
+                        "new_events": [
+                            {
+                                "kind": "tool_result",
+                                "actor": "alice",
+                                "target": "alice",
+                                "body": {"tool": "workspace.write"},
+                                "supplied_result": {"object": format!("object:{ws_blob}")}
+                            },
+                            {
+                                "kind": "delegated_task_completed",
+                                "actor": "runtime",
+                                "target": "alice",
+                                "body": {
+                                    "artifacts": [
+                                        {"content_reference": format!("object:{wc_blob}")}
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    "tray_4_receipt": {}
+                }
+            });
+            let snap_d = store::put(tx, &snap)?;
+            let resp_d = store::put(tx, &json!({}))?;
+            let rec_d = store::put(tx, &json!({}))?;
+            tx.execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                 VALUES('call-rev-1','w1','alice','accepted',?1,?2,?3,1000,1000)",
+                params![snap_d, resp_d, rec_d],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let members: Members = BTreeMap::from([
+            (
+                "lead.txt".to_owned(),
+                Member {
+                    reference: "asset:a-lead@1".to_owned(),
+                    content: format!("object:{lead_blob}"),
+                    content_author: Some("bob".to_owned()),
+                },
+            ),
+            (
+                "ws.txt".to_owned(),
+                Member {
+                    reference: "asset:a-ws@1".to_owned(),
+                    content: format!("object:{ws_blob}"),
+                    content_author: Some("bob".to_owned()),
+                },
+            ),
+            (
+                "wc.txt".to_owned(),
+                Member {
+                    reference: "asset:a-wc@1".to_owned(),
+                    content: format!("object:{wc_blob}"),
+                    content_author: Some("bob".to_owned()),
+                },
+            ),
+        ]);
+
+        let (inspected, unread) =
+            collect_observed_artifact_reads(&store.db, "w1", "alice", "call-rev-1", &members)
+                .expect("collect observed reads");
+        assert!(
+            !inspected.contains_key("asset:a-lead@1"),
+            "lead_only_not_full_read / body_complete:false must not grant read credit"
+        );
+        assert!(
+            unread.iter().any(|u| u.starts_with("asset:a-lead@1")),
+            "lead-only artifact must remain unread, got: {unread:?}"
+        );
+        assert!(
+            inspected.contains_key("asset:a-ws@1"),
+            "workspace.write receipt must grant read credit"
+        );
+        assert!(
+            inspected.contains_key("asset:a-wc@1"),
+            "delegated_task_completed artifact must grant read credit"
         );
     }
 }

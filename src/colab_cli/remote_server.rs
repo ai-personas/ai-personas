@@ -114,6 +114,7 @@ struct BootstrapPayload {
     parallel_slots: u32,
     hf_token: Option<String>,
     pinned_llama_cpp_tag: String,
+    trust_remote_code: bool,
 }
 
 fn is_valid_api_key(key: &str) -> bool {
@@ -257,6 +258,15 @@ pub fn build_bootstrap_python_script(spec: &RemoteServerLaunchSpec) -> Result<St
     };
     let parallel_slots = spec.parallel_slots.max(1);
 
+    let trust_remote_code = std::env::var("AI_PERSONAS_COLAB_TRUST_REMOTE_CODE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+
     let payload = BootstrapPayload {
         engine: resolved_engine.as_str().to_owned(),
         accelerator: spec.accelerator.colab_name().to_owned(),
@@ -274,6 +284,7 @@ pub fn build_bootstrap_python_script(spec: &RemoteServerLaunchSpec) -> Result<St
         parallel_slots,
         hf_token,
         pinned_llama_cpp_tag: crate::local_llm::runtime::PINNED_LLAMA_CPP_TAG.to_owned(),
+        trust_remote_code,
     };
 
     let json_bytes = serde_json::to_vec(&payload)
@@ -387,8 +398,19 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(dir)
+            .map_err(|e| {
+                format!(
+                    "Failed opening directory {} without following symlinks: {e}",
+                    dir.display()
+                )
+            })?;
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("Failed setting 0700 permissions on {}: {e}", dir.display()))?;
     }
     Ok(())
@@ -442,6 +464,15 @@ pub fn write_kernel_proxy_script(dir: &Path) -> Result<PathBuf, String> {
         #[cfg(windows)]
         {
             let _ = e;
+            if let Ok(target_meta) = fs::symlink_metadata(&target) {
+                if crate::platform::is_reparse_or_symlink(&target_meta) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "Refusing to overwrite symlinked file {}",
+                        target.display()
+                    ));
+                }
+            }
             let _ = fs::remove_file(&target);
             if let Err(e2) = fs::rename(&tmp, &target) {
                 let _ = fs::remove_file(&tmp);
@@ -659,6 +690,56 @@ def _write_key_atomic(api_key):
         raise
 
 
+def _write_sglang_auth_launcher():
+    """Write a secret-free 0o600 Python launcher that injects SGLang's API key
+    from the 0o600 server.key file (or SGLANG_API_KEY env var) into sys.argv
+    in-process so the secret never appears in /proc/<pid>/cmdline or ps."""
+    launcher_path = os.path.join(WORK_DIR, "sglang_auth_launcher.py")
+    tmp = os.path.join(WORK_DIR, f".sglang_auth_launcher.{secrets.token_hex(8)}.tmp")
+    source = (
+        "import os, runpy, sys\n"
+        "_self_dir = os.path.dirname(os.path.abspath(__file__))\n"
+        "sys.path = [p for p in sys.path if os.path.abspath(p or '.') != _self_dir]\n"
+        "if len(sys.argv) < 2:\n"
+        "    raise SystemExit(2)\n"
+        "_mod = sys.argv[1]\n"
+        "_args = list(sys.argv[2:])\n"
+        "_key = ''\n"
+        "_kf = os.environ.get('AI_PERSONAS_SGLANG_KEY_FILE', '')\n"
+        "if _kf and os.path.isfile(_kf) and not os.path.islink(_kf):\n"
+        "    with open(_kf, 'r', encoding='utf-8') as _fh:\n"
+        "        _key = _fh.read().strip()\n"
+        "if not _key:\n"
+        "    _key = os.environ.get('SGLANG_API_KEY', '').strip()\n"
+        "if _key:\n"
+        "    os.environ.setdefault('SGLANG_API_KEY', _key)\n"
+        "    if os.environ.get('AI_PERSONAS_SGLANG_PASS_API_KEY_ARG') == '1' and '--api-key' not in _args:\n"
+        "        _args = ['--api-key', _key] + _args\n"
+        "sys.argv = [_mod] + _args\n"
+        "runpy.run_module(_mod, run_name='__main__', alter_sys=True)\n"
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(source)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, launcher_path)
+        try:
+            os.chmod(launcher_path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return launcher_path
+
+
 def _log_file_size():
     try:
         return os.path.getsize(LOG_FILE)
@@ -716,23 +797,52 @@ def _run_long_cmd_with_heartbeat(args, label, timeout=900, env=None):
     _log(f"{label}...")
     start = time.monotonic()
     last_beat = start
-    log_path = os.path.join(WORK_DIR, "bootstrap-step.log")
-    with open(log_path, "wb") as lf:
-        proc = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
+    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+    log_path = os.path.join(
+        WORK_DIR,
+        f"bootstrap-step-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(6)}.log",
+    )
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(log_path, open_flags, 0o600)
         try:
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    break
-                now = time.monotonic()
-                if now - start > timeout:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as lf:
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    now = time.monotonic()
+                    if now - start > timeout:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                        raise RuntimeError(f"{label} timed out after {int(timeout)}s")
+                    if now - last_beat >= 10.0:
+                        _log(f"{label} still running ({int(now - start)}s elapsed)...")
+                        last_beat = now
+                    time.sleep(0.5)
+            except BaseException:
+                if proc.poll() is None:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except Exception:
@@ -744,30 +854,17 @@ def _run_long_cmd_with_heartbeat(args, label, timeout=900, env=None):
                         proc.wait(timeout=5)
                     except Exception:
                         pass
-                    raise RuntimeError(f"{label} timed out after {int(timeout)}s")
-                if now - last_beat >= 10.0:
-                    _log(f"{label} still running ({int(now - start)}s elapsed)...")
-                    last_beat = now
-                time.sleep(0.5)
-        except BaseException:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
-            raise
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-            tail = _redact("".join(fh.readlines()[-25:]).strip())
-    except OSError:
-        tail = ""
+                raise
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                tail = _redact("".join(fh.readlines()[-25:]).strip())
+        except OSError:
+            tail = ""
+    finally:
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
     if rc != 0:
         raise RuntimeError(f"{label} failed (exit {rc}): {tail}")
     return tail
@@ -1274,15 +1371,25 @@ def _is_hf_https_url(url):
 
 
 class _SafeHfRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Authorization header when redirecting off Hugging Face HTTPS hosts so
-    signed CDN/LFS URLs never reject conflicting credentials and tokens never leak."""
+    """Enforce HTTPS-only redirects and strip Authorization header when redirecting
+    off Hugging Face HTTPS hosts so signed CDN/LFS URLs never reject conflicting
+    credentials and tokens never leak over scheme downgrades or third-party hosts."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        parsed_redir = urllib.parse.urlparse(resolved_url)
+        if (parsed_redir.scheme or "").lower() != "https":
+            raise urllib.error.HTTPError(
+                resolved_url,
+                code,
+                f"Refusing non-HTTPS redirect to scheme {parsed_redir.scheme!r}",
+                headers,
+                fp,
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
         if new_req is not None:
             if req.get_method() == "HEAD":
                 new_req.method = "HEAD"
-            resolved_url = urllib.parse.urljoin(req.full_url, newurl)
             if not _is_hf_https_url(resolved_url):
                 new_req.remove_header("Authorization")
                 new_req.remove_header("authorization")
@@ -4538,7 +4645,7 @@ except Exception as exc:
 """
     _log(
         f"Pre-downloading Hugging Face weights for {hf_repo} in isolated subprocess "
-        f"(cache_dir={HF_HUB_CACHE_DIR}, max_workers={2 if is_tpu else 8}) before switching listener..."
+        f"(cache_dir={HF_HUB_CACHE_DIR}, max_workers={4 if is_tpu else 8}) before switching listener..."
     )
     try:
         _run_long_cmd_with_heartbeat(
@@ -4792,6 +4899,7 @@ def _launch_vllm(hw):
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
     attempt_num = 0
+    max_vllm_attempts = 5
     oom_retries = 0
     opaque_crash_retries = 0
     use_optional_flags = True
@@ -4809,6 +4917,7 @@ def _launch_vllm(hw):
     retried_without_reasoning_parser = False
     retried_without_speculative = False
     bumped_gpu_mem_util = False
+    stepped_down_gpu_mem_util = False
 
     _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=False, env=env)
     _stop_prior_listener(port)
@@ -5070,6 +5179,13 @@ def _launch_vllm(hw):
         if _is_hf_auth_or_not_found_error(check_text) or _is_host_ram_oom_error(check_text):
             break
 
+        if attempt_num >= max_vllm_attempts:
+            _log(
+                f"vLLM reached hard cap of {max_vllm_attempts} cold-boot attempts; "
+                "aborting further retries."
+            )
+            break
+
         if dtype_arg == "half" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "half"
         ):
@@ -5232,6 +5348,17 @@ def _launch_vllm(hw):
                     "3 OOM adjustments; pick an FP8/AWQ/NVFP4 quantized checkpoint or a GGUF model."
                 )
                 break
+            if (not stepped_down_gpu_mem_util) and gpu_mem_util >= 0.92:
+                stepped_down_gpu_mem_util = True
+                gpu_mem_util = 0.88
+                if use_speculative and not retried_without_speculative:
+                    retried_without_speculative = True
+                    use_speculative = False
+                _log(
+                    f"Retrying vLLM with lower --gpu-memory-utilization 0.88 "
+                    f"(after {try_ctx} hit VRAM limit during activation/CUDA graph allocation)..."
+                )
+                continue
             if (not bumped_gpu_mem_util) and gpu_mem_util < 0.92:
                 bumped_gpu_mem_util = True
                 gpu_mem_util = 0.92
@@ -5647,6 +5774,9 @@ def _launch_sglang(hw):
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
     attempt_num = 0
+    max_sglang_attempts = 5
+    oom_retries = 0
+    opaque_crash_retries = 0
     use_optional_flags = True
     retried_without_optional_flags = False
     retried_without_grammar_backend = False
@@ -5662,6 +5792,10 @@ def _launch_sglang(hw):
     _prefetch_hf_snapshot(hf_repo, _SPEC.get("hf_token"), py_bin=py_bin, is_tpu=False, env=env)
     _stop_prior_listener(port)
     _write_key_atomic(api_key)
+    sglang_launcher = _write_sglang_auth_launcher()
+    env["SGLANG_API_KEY"] = api_key
+    env["AI_PERSONAS_SGLANG_KEY_FILE"] = KEY_FILE
+    env["AI_PERSONAS_SGLANG_PASS_API_KEY_ARG"] = "1" if sglang_flags.get("api_key") else "0"
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -5670,7 +5804,8 @@ def _launch_sglang(hw):
 
         cmd = [
             py_bin,
-            "-m",
+            "-u",
+            sglang_launcher,
             "sglang.launch_server",
             "--model-path",
             hf_repo,
@@ -5681,8 +5816,6 @@ def _launch_sglang(hw):
         ]
         if sglang_flags.get("served_model_name"):
             cmd.extend(["--served-model-name", model_id])
-        if sglang_flags.get("api_key"):
-            cmd.extend(["--api-key", api_key])
         if sglang_flags.get("context_length"):
             cmd.extend(["--context-length", str(try_ctx)])
         if sglang_flags.get("mem_fraction_static"):
@@ -5841,7 +5974,6 @@ def _launch_sglang(hw):
             return proc.pid, fallback_note
 
         last_err = err
-        was_alive = proc.poll() is None
         _terminate_pid(proc.pid)
         err_low = err.lower()
         if "rejected bearer api key" in err_low:
@@ -5856,6 +5988,13 @@ def _launch_sglang(hw):
             raise RuntimeError(f"SGLang failed due to Hugging Face repository access error: {last_err}")
         if _is_host_ram_oom_error(check_text):
             raise RuntimeError(f"SGLang failed due to host RAM OOM: {last_err}")
+
+        if attempt_num >= max_sglang_attempts:
+            _log(
+                f"SGLang reached hard cap of {max_sglang_attempts} cold-boot attempts; "
+                "aborting further retries."
+            )
+            break
 
         if (
             (not retried_triton_backend)
@@ -5958,6 +6097,10 @@ def _launch_sglang(hw):
             continue
 
         if (not _is_flashinfer_or_ninja_error(check_text)) and _is_vllm_oom_or_ctx_error(check_text):
+            oom_retries += 1
+            if oom_retries > 3:
+                _log("SGLang still hit memory limits after 3 OOM adjustments; aborting retries.")
+                break
             if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -6004,6 +6147,13 @@ def _launch_sglang(hw):
                 continue
             break
 
+        if opaque_crash_retries >= 3:
+            _log(
+                f"SGLang failed {opaque_crash_retries} opaque crash recovery attempts; "
+                "aborting further cold-boot retries."
+            )
+            break
+        opaque_crash_retries += 1
         if kv_cache_dtype_arg and not retried_kv_dtype_fallback:
             retried_kv_dtype_fallback = True
             kv_cache_dtype_arg = None
@@ -6304,6 +6454,9 @@ def _launch_vllm_tpu(hw):
         ctx_candidates = _build_ctx_candidates(ctx_size)
         last_err = ""
         attempt_num = 0
+        max_vllm_tpu_attempts = 4
+        oom_retries = 0
+        opaque_crash_retries = 0
         retried_dtype_fallback = False
         retried_kv_dtype_fallback = False
         use_structured_outputs_cfg = bool(
@@ -6527,6 +6680,13 @@ def _launch_vllm_tpu(hw):
         if _is_hf_auth_or_not_found_error(check_text) or _is_host_ram_oom_error(check_text):
             break
 
+        if attempt_num >= max_vllm_tpu_attempts:
+            _log(
+                f"vLLM TPU reached hard cap of {max_vllm_tpu_attempts} cold-boot attempts; "
+                "aborting further retries."
+            )
+            break
+
         if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "bfloat16"
         ):
@@ -6616,6 +6776,10 @@ def _launch_vllm_tpu(hw):
             continue
 
         if _is_tpu_batch_or_oom_error(check_text):
+            oom_retries += 1
+            if oom_retries > 2:
+                _log("vLLM TPU still hit HBM/batch limits after 2 OOM adjustments; aborting retries.")
+                break
             if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -6656,6 +6820,13 @@ def _launch_vllm_tpu(hw):
             break
 
         # Safety net for opaque TPU errors (e.g., FP8 KV assertion, optional flag, or multi-seq batching).
+        if opaque_crash_retries >= 2:
+            _log(
+                f"vLLM TPU failed {opaque_crash_retries} opaque crash recovery attempts; "
+                "aborting further cold-boot retries."
+            )
+            break
+        opaque_crash_retries += 1
         if use_no_async_scheduling and not retried_without_no_async_sched:
             retried_without_no_async_sched = True
             use_no_async_scheduling = False
@@ -6994,10 +7165,12 @@ def _launch_sglang_jax(hw):
         sj_kv_val = sj_flags.get("kv_cache_dtype_value") or (
             "fp8_e4m3" if sj_flags.get("kv_cache_dtype") else None
         )
+        # Restrict FP8 KV cache strictly to TPU v6e-1 Trillium (native FP8 MXU);
+        # TPU v5e-1 lacks native FP8 and OOMs/crashes when FP8 KV is enabled.
         kv_cache_dtype_arg = (
             sj_kv_val
             if (
-                (accel in ("V6E1", "V5E1") or not accel)
+                accel == "V6E1"
                 and sj_flags.get("kv_cache_dtype")
                 and sj_kv_val
                 and not fp8_kv_unsafe_tpu
@@ -7014,6 +7187,9 @@ def _launch_sglang_jax(hw):
         ctx_candidates = _build_ctx_candidates(ctx_size)
         last_err = ""
         attempt_num = 0
+        max_sglang_jax_attempts = 4
+        oom_retries = 0
+        opaque_crash_retries = 0
         retried_dtype_fallback = False
         retried_kv_dtype_fallback = False
         retried_without_grammar_backend = False
@@ -7029,6 +7205,14 @@ def _launch_sglang_jax(hw):
     _stop_prior_listener(port)
     _release_tpu_lock(include_vfio=True)
     _write_key_atomic(api_key)
+    sj_launcher = _write_sglang_auth_launcher()
+    env["SGLANG_API_KEY"] = api_key
+    env["AI_PERSONAS_SGLANG_KEY_FILE"] = KEY_FILE
+    env["AI_PERSONAS_SGLANG_PASS_API_KEY_ARG"] = "1" if sj_flags.get("api_key") else "0"
+    allow_trust_remote_code = bool(_SPEC.get("trust_remote_code")) or (
+        os.environ.get("AI_PERSONAS_COLAB_TRUST_REMOTE_CODE", "").strip().lower()
+        in ("1", "true", "yes")
+    )
     ctx_idx = 0
     while ctx_idx < len(ctx_candidates):
         try_ctx = ctx_candidates[ctx_idx]
@@ -7039,7 +7223,7 @@ def _launch_sglang_jax(hw):
         cmd = [
             py_bin,
             "-u",
-            "-m",
+            sj_launcher,
             mod_name,
             "--model-path",
             hf_repo,
@@ -7050,8 +7234,6 @@ def _launch_sglang_jax(hw):
         ]
         if sj_flags.get("served_model_name"):
             cmd.extend(["--served-model-name", model_id])
-        if sj_flags.get("api_key"):
-            cmd.extend(["--api-key", api_key])
         if sj_flags.get("device"):
             cmd.extend(["--device", "tpu"])
         if sj_flags.get("tp_size"):
@@ -7066,7 +7248,7 @@ def _launch_sglang_jax(hw):
             cmd.extend(["--mem-fraction-static", mem_fraction_str])
         if sj_flags.get("download_dir"):
             cmd.extend(["--download-dir", HF_HUB_CACHE_DIR])
-        if sj_flags.get("trust_remote_code"):
+        if allow_trust_remote_code and sj_flags.get("trust_remote_code"):
             cmd.append("--trust-remote-code")
 
         use_max_reqs = bool(sj_flags.get("max_running_requests"))
@@ -7191,7 +7373,6 @@ def _launch_sglang_jax(hw):
             return proc.pid, fallback_note
 
         last_err = err
-        was_alive = proc.poll() is None
         _terminate_pid(proc.pid)
         err_low = err.lower()
         if "rejected bearer api key" in err_low:
@@ -7206,6 +7387,13 @@ def _launch_sglang_jax(hw):
             raise RuntimeError(f"SGLang-JAX failed due to Hugging Face repository access error: {last_err}")
         if _is_host_ram_oom_error(check_text):
             raise RuntimeError(f"SGLang-JAX failed due to host RAM OOM: {last_err}")
+
+        if attempt_num >= max_sglang_jax_attempts:
+            _log(
+                f"SGLang-JAX reached hard cap of {max_sglang_jax_attempts} cold-boot attempts; "
+                "aborting further retries."
+            )
+            break
 
         if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
             check_text, "bfloat16"
@@ -7264,6 +7452,10 @@ def _launch_sglang_jax(hw):
             continue
 
         if _is_tpu_batch_or_oom_error(check_text):
+            oom_retries += 1
+            if oom_retries > 2:
+                _log("SGLang-JAX still hit HBM/batch limits after 2 OOM adjustments; aborting retries.")
+                break
             if _is_vllm_ctx_limit_error(check_text) and ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -7303,6 +7495,13 @@ def _launch_sglang_jax(hw):
                 continue
             break
 
+        if opaque_crash_retries >= 2:
+            _log(
+                f"SGLang-JAX failed {opaque_crash_retries} opaque crash recovery attempts; "
+                "aborting further cold-boot retries."
+            )
+            break
+        opaque_crash_retries += 1
         if kv_cache_dtype_arg and not retried_kv_dtype_fallback:
             retried_kv_dtype_fallback = True
             kv_cache_dtype_arg = None
@@ -8593,5 +8792,155 @@ assert run_case(51.0, True, 45000 * 1024, True, False, 4) == 25088
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    fn sample_tpu_sglang_jax_spec(accel: ColabAccelerator) -> RemoteServerLaunchSpec {
+        RemoteServerLaunchSpec {
+            engine: ColabServingEngine::SglangJax,
+            accelerator: accel,
+            high_mem: false,
+            model_id: "Qwen/Qwen3-8B".to_owned(),
+            hf_repo: "Qwen/Qwen3-8B".to_owned(),
+            hf_file: None,
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            remote_port: 18081,
+            api_key: "secret-sglang-key-abcdef0123456789".to_owned(),
+            ctx_size: 16384,
+            parallel_slots: 4,
+            hf_token: None,
+        }
+    }
+
+    #[test]
+    fn sglang_and_sglang_jax_launch_args_are_safe_and_bounded() {
+        let script_v5 = build_bootstrap_python_script(&sample_tpu_sglang_jax_spec(
+            ColabAccelerator::TpuV5e1,
+        ))
+        .expect("bootstrap script for TPU v5e-1 builds cleanly");
+
+        // 1. No unconditional --trust-remote-code (must be gated by allow_trust_remote_code).
+        assert!(script_v5.contains("if allow_trust_remote_code and sj_flags.get(\"trust_remote_code\"):"));
+        assert!(!script_v5.contains("if sj_flags.get(\"trust_remote_code\"):\n            cmd.append(\"--trust-remote-code\")"));
+
+        // 2. API key is NEVER passed in CLI argv for SGLang or SGLang-JAX.
+        assert!(!script_v5.contains("cmd.extend([\"--api-key\", api_key])"));
+        assert!(script_v5.contains("def _write_sglang_auth_launcher():"));
+        assert!(script_v5.contains("env[\"SGLANG_API_KEY\"] = api_key"));
+        assert!(script_v5.contains("env[\"AI_PERSONAS_SGLANG_KEY_FILE\"] = KEY_FILE"));
+
+        // 3. TPU v5e-1 FP8 KV cache guard: strictly V6E1 only.
+        assert!(!script_v5.contains("accel in (\"V6E1\", \"V5E1\")"));
+        assert!(script_v5.contains("accel == \"V6E1\""));
+
+        // 4. Cold-boot retry hard caps present across SGLang, vLLM-TPU, and SGLang-JAX.
+        assert!(script_v5.contains("max_sglang_attempts = 5"));
+        assert!(script_v5.contains("max_vllm_tpu_attempts = 4"));
+        assert!(script_v5.contains("max_sglang_jax_attempts = 4"));
+
+        // 5. Concurrent bootstrap-step log uses unique per-call temp file, not shared bootstrap-step.log.
+        assert!(!script_v5.contains("os.path.join(WORK_DIR, \"bootstrap-step.log\")"));
+        assert!(script_v5.contains("bootstrap-step-{os.getpid()}-{threading.get_ident()}-"));
+
+        // 6. When python3 is available, compile full script and test _SafeHfRedirectHandler
+        //    and SGLang-JAX TPU v5e-1 vs v6e-1 FP8 KV selection.
+        let harness = r#"
+import base64, io, json, sys, urllib.error, urllib.parse, urllib.request
+script = sys.stdin.read()
+compile(script, "bootstrap.py", "exec")
+
+# Verify embedded _SPEC defaults trust_remote_code to False unless opted in.
+marker = '_SPEC = json.loads(base64.b64decode("'
+s = script.index(marker) + len(marker)
+e = script.index('"', s)
+spec = json.loads(base64.b64decode(script[s:e]).decode("utf-8"))
+assert spec["accelerator"] == "V5E1"
+assert spec["trust_remote_code"] is False
+
+# Extract _is_hf_https_url and _SafeHfRedirectHandler and test HTTPS enforcement.
+fn_start = script.index("def _is_hf_https_url(url):")
+fn_end = script.index("_URL_OPENER = urllib.request.build_opener")
+ns = {"urllib": urllib}
+exec(script[fn_start:fn_end], ns)
+handler = ns["_SafeHfRedirectHandler"]()
+
+req = urllib.request.Request(
+    "https://huggingface.co/org/repo/resolve/main/model.gguf",
+    headers={"Authorization": "Bearer hf_secret_token"},
+)
+# Non-HTTPS redirects (http://, file://) MUST raise HTTPError.
+for bad_url in ("http://huggingface.co/model.gguf", "http://169.254.169.254/latest", "file:///etc/passwd"):
+    try:
+        handler.redirect_request(req, io.BytesIO(), 302, "Found", {}, bad_url)
+        raise AssertionError(f"Expected non-HTTPS redirect rejection for {bad_url}")
+    except urllib.error.HTTPError as err:
+        assert "non-HTTPS" in str(err.reason)
+
+# Cross-host HTTPS redirect MUST strip Authorization header.
+cdn_req = handler.redirect_request(
+    req, io.BytesIO(), 302, "Found", {}, "https://cdn-lfs.example.com/blob"
+)
+assert cdn_req is not None
+assert cdn_req.get_header("Authorization") is None
+assert "Authorization" not in getattr(cdn_req, "unredirected_hdrs", {})
+
+# Same-host Hugging Face HTTPS redirect preserves Authorization.
+hf_req = handler.redirect_request(
+    req, io.BytesIO(), 302, "Found", {}, "/org/repo/resolve/main/file2.gguf"
+)
+assert hf_req is not None
+assert hf_req.get_header("Authorization") == "Bearer hf_secret_token"
+"#;
+        if let Ok(mut child) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(harness)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(script_v5.as_bytes()).expect("write script");
+            }
+            let output = child.wait_with_output().expect("wait python3");
+            assert!(
+                output.status.success(),
+                "python3 verification failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn build_bootstrap_rejects_traversal_and_invalid_inputs() {
+        let mut bad_repo = sample_t4_spec(false, 2);
+        bad_repo.hf_repo = "../evil/repo".to_owned();
+        assert!(build_bootstrap_python_script(&bad_repo).is_err());
+
+        let mut bad_dash = sample_t4_spec(false, 2);
+        bad_dash.model_id = "--evil-flag".to_owned();
+        assert!(build_bootstrap_python_script(&bad_dash).is_err());
+
+        let mut bad_file = sample_t4_spec(false, 2);
+        bad_file.hf_file = Some("../secret.gguf".to_owned());
+        assert!(build_bootstrap_python_script(&bad_file).is_err());
+
+        let mut bad_key = sample_t4_spec(false, 2);
+        bad_key.api_key = "key with spaces".to_owned();
+        assert!(build_bootstrap_python_script(&bad_key).is_err());
+    }
+
+    #[test]
+    fn parse_bootstrap_report_parses_marker_and_redacts_errors() {
+        let valid = format!(
+            "boot log line\n{READY_MARKER_PREFIX}{{\"engine\":\"vllm\",\"remote_pid\":42,\"remote_port\":18081,\"model_id\":\"qwen3\",\"ctx_size\":8192,\"parallel_slots\":2,\"tpu_detected\":false,\"gpu_name\":\"NVIDIA L4\",\"vram_gb\":24.0,\"driver_version\":\"550.0\",\"cpu_cores\":8,\"ram_gb\":53.0,\"fallback_note\":null}}\n"
+        );
+        let parsed = parse_bootstrap_report(&valid).expect("valid bootstrap marker parses");
+        assert_eq!(parsed.remote_pid, 42);
+        assert_eq!(parsed.remote_port, 18081);
+        assert_eq!(parsed.model_id, "qwen3");
+
+        let err = parse_bootstrap_report("fatal error without marker").expect_err("missing marker");
+        assert!(err.contains("did not emit readiness marker"));
     }
 }

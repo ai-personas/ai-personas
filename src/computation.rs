@@ -1,7 +1,7 @@
 //! WebAssembly computation with bounded fuel, memory, table, and stack limits.
 //! This embedded ABI supplies memory and run; host commands expose installed host runtimes.
-use crate::store::sha256_bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use wasmi::{
@@ -32,7 +32,6 @@ struct CachedModuleInterface {
 #[derive(Clone)]
 struct CachedCompiledModule {
     exact_bytes: Arc<[u8]>,
-    digest: String,
     module: Module,
     interface: Arc<CachedModuleInterface>,
 }
@@ -46,14 +45,11 @@ static COMPILED_MODULE_CACHE: OnceLock<Mutex<VecDeque<CachedCompiledModule>>> = 
 pub fn engine_revision() -> String {
     ENGINE_REVISION_CACHE
         .get_or_init(|| {
-            sha256_bytes(
-                &[
-                    include_bytes!("computation.rs").as_slice(),
-                    include_bytes!("../Cargo.toml").as_slice(),
-                    CARGO_LOCK.as_bytes(),
-                ]
-                .concat(),
-            )
+            let mut hasher = Sha256::new();
+            hasher.update(include_bytes!("computation.rs"));
+            hasher.update(include_bytes!("../Cargo.toml"));
+            hasher.update(CARGO_LOCK.as_bytes());
+            hex::encode(hasher.finalize())
         })
         .clone()
 }
@@ -138,26 +134,22 @@ fn compile_cached(program: &[u8]) -> Result<(Engine, CachedCompiledModule), &'st
     if !cacheable {
         let entry = CachedCompiledModule {
             exact_bytes: Arc::from([]),
-            digest: String::new(),
             module,
             interface,
         };
         return Ok((engine.clone(), entry));
     }
-    let digest = sha256_bytes(program);
     let entry = CachedCompiledModule {
         exact_bytes: Arc::from(program),
-        digest: digest.clone(),
         module,
         interface,
     };
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.iter().any(|e| {
-            e.exact_bytes.len() == program.len()
-                && e.digest == digest
-                && e.exact_bytes.as_ref() == program
-        }) {
+        if !guard
+            .iter()
+            .any(|e| e.exact_bytes.len() == program.len() && e.exact_bytes.as_ref() == program)
+        {
             if guard.len() >= MODULE_CACHE_CAP {
                 guard.pop_front();
             }
@@ -267,5 +259,42 @@ pub(crate) fn execute_bytes(program: &[u8], input: &str) -> Outcome {
             failure: Some(failure.into()),
             fuel_consumed,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_revision_streaming_matches_concatenated_sha256() {
+        let expected = crate::store::sha256_bytes(
+            &[
+                include_bytes!("computation.rs").as_slice(),
+                include_bytes!("../Cargo.toml").as_slice(),
+                CARGO_LOCK.as_bytes(),
+            ]
+            .concat(),
+        );
+        assert_eq!(engine_revision(), expected);
+    }
+
+    #[test]
+    fn compile_and_module_interface_deduplicate_cached_wasm() {
+        let wat = br#"(module
+            (memory (export "memory") 1)
+            (func (export "run") (param i32 i32) (result i64)
+                i64.const 0)
+        )"#;
+        let iface1 = module_interface(wat).expect("first module_interface");
+        let iface2 = module_interface(wat).expect("cached module_interface");
+        assert!(iface1.compute_exports);
+        assert_eq!(iface1.exports, iface2.exports);
+        assert_eq!(iface1.imports, iface2.imports);
+
+        assert!(compile(wat).is_ok());
+        let outcome = execute_bytes(wat, "hello");
+        assert!(outcome.succeeded, "expected success, got {:?}", outcome.failure);
+        assert_eq!(outcome.output.as_deref(), Some(""));
     }
 }

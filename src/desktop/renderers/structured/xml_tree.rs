@@ -1,9 +1,9 @@
 //! Virtualized searchable XML/SVG DOM tree renderer with tag/attribute pills and XPath copy.
 
 use super::common::{
-    chip_pill, clickable_path_pill, compact_action_button, compact_seg_button, copy_with_toast,
-    counted, hairline_bar_28, highlighted_job, lazy_hover_text, lower_basename,
-    single_line_excerpt, MAX_STRUCTURED_BYTES, MAX_TREE_NODES,
+    chip_pill, clickable_path_pill, compact_action_button, compact_seg_button,
+    contains_ignore_case, copy_with_toast, counted, hairline_bar_28, highlighted_job,
+    lazy_hover_text, lower_basename, single_line_excerpt, MAX_STRUCTURED_BYTES, MAX_TREE_NODES,
 };
 use crate::desktop::renderers::{
     chrome_kit, shell, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
@@ -138,6 +138,8 @@ enum XmlKind {
     Pi,
 }
 
+const MAX_XML_EXTRA_COPY_BYTES: usize = 16 * 1024;
+
 struct XmlNode {
     parent: Option<usize>,
     depth: u16,
@@ -145,13 +147,100 @@ struct XmlNode {
     tag: String,
     attrs: Vec<(String, String)>,
     inline_text: Option<String>,
-    copy_value: String,
-    xpath: String,
+    extra_copy_text: Option<String>,
+    /// 0 = unique element name among siblings; >= 1 = 1-based XPath predicate ordinal.
+    sibling_ord: u32,
     element_children: usize,
     child_count: usize,
     subtree_end: usize,
     expanded: bool,
-    search_haystack: String,
+}
+
+impl XmlNode {
+    fn copy_value(&self) -> String {
+        if let Some(ref t) = self.inline_text {
+            return t.clone();
+        }
+        if let Some(ref extra) = self.extra_copy_text {
+            return extra.clone();
+        }
+        match self.kind {
+            XmlKind::Element => format!("<{}>", self.tag),
+            XmlKind::Text | XmlKind::Comment | XmlKind::Pi => String::new(),
+        }
+    }
+
+    fn text_preview_src(&self) -> &str {
+        self.inline_text
+            .as_deref()
+            .or(self.extra_copy_text.as_deref())
+            .unwrap_or("")
+    }
+
+    fn xpath_segment(&self) -> String {
+        match self.kind {
+            XmlKind::Element => {
+                if self.sibling_ord > 0 {
+                    format!("{}[{}]", self.tag, self.sibling_ord)
+                } else {
+                    self.tag.clone()
+                }
+            }
+            XmlKind::Text => format!("text()[{}]", self.sibling_ord.max(1)),
+            XmlKind::Comment => format!("comment()[{}]", self.sibling_ord.max(1)),
+            XmlKind::Pi => "processing-instruction()".to_owned(),
+        }
+    }
+}
+
+fn node_xpath(nodes: &[XmlNode], idx: usize) -> String {
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = Some(idx);
+    while let Some(i) = cur {
+        let Some(node) = nodes.get(i) else {
+            break;
+        };
+        segs.push(node.xpath_segment());
+        cur = node.parent;
+    }
+    segs.reverse();
+    let mut out = String::new();
+    for seg in segs {
+        out.push('/');
+        out.push_str(&seg);
+    }
+    out
+}
+
+fn node_matches_needle(nodes: &[XmlNode], idx: usize, needle_lower: &str) -> bool {
+    let node = &nodes[idx];
+    if contains_ignore_case(&node.tag, needle_lower) {
+        return true;
+    }
+    if let Some(ref txt) = node.inline_text {
+        if contains_ignore_case(txt, needle_lower) {
+            return true;
+        }
+    }
+    let check_kv = needle_lower.contains('=');
+    for (ak, av) in &node.attrs {
+        if contains_ignore_case(ak, needle_lower) || contains_ignore_case(av, needle_lower) {
+            return true;
+        }
+        if check_kv {
+            let pair = format!("{ak}={av}");
+            if contains_ignore_case(&pair, needle_lower) {
+                return true;
+            }
+        }
+    }
+    if needle_lower.contains('/') || needle_lower.contains('[') {
+        let xp = node_xpath(nodes, idx);
+        if contains_ignore_case(&xp, needle_lower) {
+            return true;
+        }
+    }
+    false
 }
 
 fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize, u16, bool) {
@@ -159,7 +248,7 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
         Enter {
             parent: Option<usize>,
             depth: u16,
-            xpath: String,
+            sibling_ord: u32,
             node: roxmltree::Node<'a, 'input>,
         },
         Exit(usize),
@@ -171,7 +260,7 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
     stack.push(Work::Enter {
         parent: None,
         depth: 0,
-        xpath: format!("/{}", root.tag_name().name()),
+        sibling_ord: 0,
         node: root,
     });
 
@@ -188,7 +277,7 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
             Work::Enter {
                 parent,
                 depth,
-                xpath,
+                sibling_ord,
                 node,
             } => {
                 if nodes.len() >= MAX_TREE_NODES {
@@ -235,25 +324,31 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
                     } else {
                         None
                     };
-                    let copy_value = if let Some(ref t) = inline_text {
-                        t.clone()
-                    } else if !text_parts.is_empty() {
-                        text_parts.join(" ")
+                    let extra_copy_text = if inline_text.is_none() && !text_parts.is_empty() {
+                        let mut buf = String::new();
+                        for (ti, part) in text_parts.iter().enumerate() {
+                            if buf.len() >= MAX_XML_EXTRA_COPY_BYTES {
+                                break;
+                            }
+                            if ti > 0 {
+                                buf.push(' ');
+                            }
+                            let rem = MAX_XML_EXTRA_COPY_BYTES.saturating_sub(buf.len());
+                            if part.len() <= rem {
+                                buf.push_str(part);
+                            } else {
+                                let mut cut = rem;
+                                while cut > 0 && !part.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                buf.push_str(&part[..cut]);
+                                break;
+                            }
+                        }
+                        Some(buf)
                     } else {
-                        format!("<{tag}>")
+                        None
                     };
-
-                    let mut haystack = format!("{}\n{}", tag.to_lowercase(), xpath.to_lowercase());
-                    for (ak, av) in &attrs {
-                        haystack.push('\n');
-                        haystack.push_str(&ak.to_lowercase());
-                        haystack.push('=');
-                        haystack.push_str(&av.to_lowercase());
-                    }
-                    if let Some(ref t) = inline_text {
-                        haystack.push('\n');
-                        haystack.push_str(&t.to_lowercase());
-                    }
 
                     let actual_children = if fold_inline_text {
                         Vec::new()
@@ -269,13 +364,12 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
                         tag,
                         attrs,
                         inline_text,
-                        copy_value,
-                        xpath: xpath.clone(),
+                        extra_copy_text,
+                        sibling_ord,
                         element_children: elem_children,
                         child_count,
                         subtree_end: idx + 1,
                         expanded: depth < 2 && child_count > 0,
-                        search_haystack: haystack,
                     });
                     stack.push(Work::Exit(idx));
 
@@ -287,98 +381,92 @@ fn flatten_xml_doc(doc: &roxmltree::Document<'_>) -> (Vec<XmlNode>, usize, usize
                                 *tag_totals.entry(ch.tag_name().name()).or_insert(0) += 1;
                             }
                         }
-                        let mut tag_seen: HashMap<&str, usize> = HashMap::new();
-                        let mut child_xpaths: Vec<(roxmltree::Node<'_, '_>, String)> =
+                        let mut tag_seen: HashMap<&str, u32> = HashMap::new();
+                        let mut child_ords: Vec<(roxmltree::Node<'_, '_>, u32)> =
                             Vec::with_capacity(actual_children.len());
-                        let mut text_ord = 0_usize;
-                        let mut comment_ord = 0_usize;
+                        let mut text_ord = 0_u32;
+                        let mut comment_ord = 0_u32;
                         for ch in actual_children {
-                            let child_xp = if ch.is_element() {
+                            let ord = if ch.is_element() {
                                 let name = ch.tag_name().name();
-                                let ord = tag_seen.entry(name).or_insert(0);
-                                *ord += 1;
+                                let seen = tag_seen.entry(name).or_insert(0);
+                                *seen = seen.saturating_add(1);
                                 if tag_totals.get(name).copied().unwrap_or(0) > 1 {
-                                    format!("{xpath}/{name}[{}]", *ord)
+                                    *seen
                                 } else {
-                                    format!("{xpath}/{name}")
+                                    0
                                 }
                             } else if ch.is_text() {
-                                text_ord += 1;
-                                format!("{xpath}/text()[{text_ord}]")
+                                text_ord = text_ord.saturating_add(1);
+                                text_ord
                             } else if ch.is_comment() {
-                                comment_ord += 1;
-                                format!("{xpath}/comment()[{comment_ord}]")
+                                comment_ord = comment_ord.saturating_add(1);
+                                comment_ord
                             } else {
-                                format!("{xpath}/processing-instruction()")
+                                0
                             };
-                            child_xpaths.push((ch, child_xp));
+                            child_ords.push((ch, ord));
                         }
                         let next_depth = depth.saturating_add(1);
-                        for (ch, ch_xp) in child_xpaths.into_iter().rev() {
+                        for (ch, ch_ord) in child_ords.into_iter().rev() {
                             stack.push(Work::Enter {
                                 parent: Some(idx),
                                 depth: next_depth,
-                                xpath: ch_xp,
+                                sibling_ord: ch_ord,
                                 node: ch,
                             });
                         }
                     }
                 } else if node.is_text() {
                     let body = node.text().unwrap_or("").trim().to_owned();
-                    let haystack = body.to_lowercase();
                     nodes.push(XmlNode {
                         parent,
                         depth,
                         kind: XmlKind::Text,
                         tag: "#text".to_owned(),
                         attrs: Vec::new(),
-                        inline_text: Some(body.clone()),
-                        copy_value: body,
-                        xpath,
+                        inline_text: Some(body),
+                        extra_copy_text: None,
+                        sibling_ord,
                         element_children: 0,
                         child_count: 0,
                         subtree_end: idx + 1,
                         expanded: false,
-                        search_haystack: haystack,
                     });
                 } else if node.is_comment() {
                     let body = node.text().unwrap_or("").trim().to_owned();
-                    let haystack = body.to_lowercase();
                     nodes.push(XmlNode {
                         parent,
                         depth,
                         kind: XmlKind::Comment,
                         tag: "comment".to_owned(),
                         attrs: Vec::new(),
-                        inline_text: Some(body.clone()),
-                        copy_value: body,
-                        xpath,
+                        inline_text: Some(body),
+                        extra_copy_text: None,
+                        sibling_ord,
                         element_children: 0,
                         child_count: 0,
                         subtree_end: idx + 1,
                         expanded: false,
-                        search_haystack: haystack,
                     });
                 } else if node.is_pi() {
                     let (target, val) = node
                         .pi()
                         .map(|pi| (pi.target.to_owned(), pi.value.unwrap_or("").to_owned()))
                         .unwrap_or_else(|| ("pi".to_owned(), String::new()));
-                    let haystack = format!("{} {}", target.to_lowercase(), val.to_lowercase());
                     nodes.push(XmlNode {
                         parent,
                         depth,
                         kind: XmlKind::Pi,
                         tag: format!("?{target}?"),
                         attrs: Vec::new(),
-                        inline_text: (!val.is_empty()).then_some(val.clone()),
-                        copy_value: val,
-                        xpath,
+                        inline_text: (!val.is_empty()).then_some(val),
+                        extra_copy_text: None,
+                        sibling_ord,
                         element_children: 0,
                         child_count: 0,
                         subtree_end: idx + 1,
                         expanded: false,
-                        search_haystack: haystack,
                     });
                 }
             }
@@ -659,7 +747,7 @@ impl XmlTreeView {
                 if !self.show_comments && node.kind == XmlKind::Comment {
                     continue;
                 }
-                if node.search_haystack.contains(&self.needle_lower) {
+                if node_matches_needle(&self.nodes, i, &self.needle_lower) {
                     self.matched[i] = true;
                     self.match_indices.push(i);
                     show[i] = true;
@@ -740,12 +828,12 @@ impl RenderedView for XmlTreeView {
                 }
             }
             ViewCommand::Copy => {
-                if let Some(node) = self
+                let idx = self
                     .selected
-                    .and_then(|i| self.nodes.get(i))
-                    .or_else(|| self.nodes.first())
-                {
-                    ctx.copy_text(node.xpath.clone());
+                    .filter(|&i| i < self.nodes.len())
+                    .or_else(|| (!self.nodes.is_empty()).then_some(0));
+                if let Some(i) = idx {
+                    ctx.copy_text(node_xpath(&self.nodes, i));
                 }
             }
             ViewCommand::ResetZoom | ViewCommand::ToggleWrap => {}
@@ -780,8 +868,11 @@ impl RenderedView for XmlTreeView {
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let mut chips = self.cached_chips.clone();
-        if let Some(node) = self.selected.and_then(|i| self.nodes.get(i)) {
-            chips.push(MetadataChip::tinted(node.xpath.clone(), theme::BLUE));
+        if let Some(idx) = self.selected.filter(|&i| i < self.nodes.len()) {
+            chips.push(MetadataChip::tinted(
+                node_xpath(&self.nodes, idx),
+                theme::BLUE,
+            ));
         }
         chips
     }
@@ -822,10 +913,9 @@ impl RenderedView for XmlTreeView {
             285.0_f32
         };
         let right_max_w = (bar_w - left_reserve).max(48.0_f32);
-        let focus_xpath: Option<&str> = self
-            .nodes
-            .get(self.selected.unwrap_or(0))
-            .map(|n| n.xpath.as_str());
+        let focus_idx = self.selected.unwrap_or(0);
+        let focus_xpath: Option<String> = (focus_idx < self.nodes.len())
+            .then(|| node_xpath(&self.nodes, focus_idx));
         let mut copy_req: Option<(String, String)> = None;
         let mut action_cmd: Option<u8> = None;
 
@@ -876,7 +966,7 @@ impl RenderedView for XmlTreeView {
             },
             |ui| {
                 if safe.top_right_inset <= 0.0_f32 {
-                    if let Some(xpath) = focus_xpath {
+                    if let Some(ref xpath) = focus_xpath {
                         if clickable_path_pill(
                             ui,
                             xpath,
@@ -887,7 +977,7 @@ impl RenderedView for XmlTreeView {
                         )
                         .clicked()
                         {
-                            copy_req = Some((xpath.to_owned(), format!("Copied XPath {xpath}")));
+                            copy_req = Some((xpath.clone(), format!("Copied XPath {xpath}")));
                         }
                     }
                 }
@@ -1201,7 +1291,7 @@ impl RenderedView for XmlTreeView {
                                                 (pill.size().x + 9.0_f32).min(60.0_f32) + 6.0_f32;
                                             let avail = (bucket_w - pill_w).max(8.0_f32);
                                             let excerpt =
-                                                single_line_excerpt(&node.copy_value, 120);
+                                                single_line_excerpt(node.text_preview_src(), 120);
                                             let job = highlighted_job(
                                                 &excerpt,
                                                 needle,
@@ -1225,7 +1315,7 @@ impl RenderedView for XmlTreeView {
                                                 (pill.size().x + 9.0_f32).min(70.0_f32) + 6.0_f32;
                                             let avail = (bucket_w - pill_w).max(8.0_f32);
                                             let excerpt =
-                                                single_line_excerpt(&node.copy_value, 120);
+                                                single_line_excerpt(node.text_preview_src(), 120);
                                             let job = highlighted_job(
                                                 &excerpt,
                                                 needle,
@@ -1250,7 +1340,7 @@ impl RenderedView for XmlTreeView {
                                                 + 6.0_f32;
                                             let avail = (bucket_w - pill_w).max(8.0_f32);
                                             let excerpt =
-                                                single_line_excerpt(&node.copy_value, 100);
+                                                single_line_excerpt(node.text_preview_src(), 100);
                                             let job = highlighted_job(
                                                 &excerpt,
                                                 needle,
@@ -1435,7 +1525,7 @@ impl RenderedView for XmlTreeView {
                                             egui::Sense::click(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand),
-                                        || format!("Copy XPath: {}", node.xpath),
+                                        || format!("Copy XPath: {}", node_xpath(nodes, node_idx)),
                                     );
                                     for (r, lbl, active) in [
                                         (val_rect, "Val", val_resp.hovered()),
@@ -1465,21 +1555,19 @@ impl RenderedView for XmlTreeView {
                                     }
                                     if val_resp.clicked() {
                                         copy_req = Some((
-                                            node.copy_value.clone(),
+                                            node.copy_value(),
                                             format!("Copied value for <{}>", node.tag),
                                         ));
                                     } else if xp_resp.clicked() {
-                                        copy_req = Some((
-                                            node.xpath.clone(),
-                                            format!("Copied XPath {}", node.xpath),
-                                        ));
+                                        let xp = node_xpath(nodes, node_idx);
+                                        copy_req = Some((xp.clone(), format!("Copied XPath {xp}")));
                                     }
                                 }
 
                                 let resp = lazy_hover_text(
                                     resp.on_hover_cursor(egui::CursorIcon::PointingHand),
                                     || {
-                                        let mut tip = node.xpath.clone();
+                                        let mut tip = node_xpath(nodes, node_idx);
                                         if !node.attrs.is_empty() {
                                             tip.push('\n');
                                             for (ak, av) in node.attrs.iter().take(12) {
@@ -1508,25 +1596,21 @@ impl RenderedView for XmlTreeView {
                                     if node.child_count > 0 && !filtering {
                                         toggle_idx = Some(node_idx);
                                     } else {
-                                        copy_req = Some((
-                                            node.xpath.clone(),
-                                            format!("Copied XPath {}", node.xpath),
-                                        ));
+                                        let xp = node_xpath(nodes, node_idx);
+                                        copy_req = Some((xp.clone(), format!("Copied XPath {xp}")));
                                     }
                                 } else if resp.clicked() {
                                     selected = Some(node_idx);
                                 }
                                 resp.context_menu(|ui| {
                                     if ui.button("Copy XPath").clicked() {
-                                        copy_req = Some((
-                                            node.xpath.clone(),
-                                            format!("Copied XPath {}", node.xpath),
-                                        ));
+                                        let xp = node_xpath(nodes, node_idx);
+                                        copy_req = Some((xp.clone(), format!("Copied XPath {xp}")));
                                         ui.close();
                                     }
                                     if ui.button("Copy value").clicked() {
                                         copy_req = Some((
-                                            node.copy_value.clone(),
+                                            node.copy_value(),
                                             format!("Copied value for <{}>", node.tag),
                                         ));
                                         ui.close();

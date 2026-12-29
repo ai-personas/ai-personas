@@ -28,7 +28,7 @@ impl ConfigOutlineRenderer {
                 "Outline",
                 RendererGroup::Structured,
                 85,
-                Some(12 * 1024 * 1024),
+                Some(MAX_STRUCTURED_BYTES),
                 true,
                 "Searchable section/key-value outline for YAML/TOML/INI/ENV and violation cards for KiCad DRC/ERC reports",
             ),

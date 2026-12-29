@@ -61,7 +61,7 @@ pub(super) struct Window {
     peer: bool,
     resume: Option<resume::Request>,
     trail: Vec<i64>,
-    decisions: usize,
+    decisions_generation: u64,
     cursor: i64,
     asking: outside::Asking,
     reader: Option<mpsc::Receiver<Result<Value, String>>>,
@@ -90,7 +90,7 @@ impl App {
     fn refresh_message_receipt(&mut self, ctx: &egui::Context, event: i64) {
         let (root, ctx) = (self.root.clone(), ctx.clone());
         let (tx, rx) = mpsc::channel();
-        self.message_receipt.decisions = self.character_decisions.len();
+        self.message_receipt.decisions_generation = self.decisions_generation;
         self.message_receipt.cursor = self.cursor;
         self.message_receipt.reader = Some(rx);
         std::thread::spawn(move || {
@@ -750,7 +750,8 @@ impl App {
                         }
                         let mut should_refresh = refresh
                             || (self.message_receipt.cache.pending
-                                && self.message_receipt.decisions != self.character_decisions.len());
+                                && self.message_receipt.decisions_generation
+                                    != self.decisions_generation);
                         let since = self.message_receipt.cursor;
                         if !should_refresh && self.cursor != since {
                             if self.message_receipt.cache.has_pdf_pages {

@@ -153,10 +153,23 @@ impl App {
 }
 
 impl Finder {
+    fn release_memory(&mut self) {
+        self.query.clear();
+        self.query.shrink_to_fit();
+        self.kind = None;
+        self.index.clear_and_shrink();
+        self.hits.clear();
+        self.hits.shrink_to_fit();
+        self.all_count = 0;
+        self.kind_counts = [0; 6];
+        self.cursor = 0;
+    }
+
     pub(super) fn close(&mut self) {
         self.open = false;
         self.focus_input = false;
         self.previous_focus = None;
+        self.release_memory();
     }
 
     fn show(&mut self, ctx: &egui::Context, app: &App) -> FindOutcome {
@@ -889,8 +902,7 @@ impl Finder {
             dark,
         );
         if switch_to_commands {
-            self.open = false;
-            self.previous_focus = None;
+            self.close();
             ctx.memory_mut(|m| m.surrender_focus(field_id));
             ctx.request_repaint();
             return FindOutcome::SwitchToCommands;
@@ -902,11 +914,14 @@ impl Finder {
                         .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
                         .is_none_or(|pos| !modal_rect.contains(pos))));
         if chosen.is_some() || dismissed_cleanly {
-            self.open = false;
-            ctx.memory_mut(|m| m.surrender_focus(field_id));
             if chosen.is_some() {
-                self.previous_focus = None;
+                self.close();
+            } else {
+                self.open = false;
+                self.focus_input = false;
+                self.release_memory();
             }
+            ctx.memory_mut(|m| m.surrender_focus(field_id));
             ctx.request_repaint();
         }
         match chosen {
@@ -1276,6 +1291,7 @@ fn row_metrics(ui: &Ui) -> (f32, f32) {
     (wide_row_h, narrow_row_h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn result_row(
     ui: &mut Ui,
     app: &App,
@@ -2062,5 +2078,47 @@ fn keycap_hint(ui: &mut Ui, key: &str, action: &str) {
             design::paint_keycap(ui, key, p);
             ui.label(design::medium(action, 10.5_f32).color(p.muted));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finder_close_clears_and_shrinks_index_and_buffers() {
+        let mut finder = Finder {
+            open: true,
+            focus_input: true,
+            query: "searchable query text ".repeat(16),
+            kind: Some(Kind::File),
+            hits: (0..64).collect(),
+            all_count: 64,
+            kind_counts: [1, 2, 3, 4, 5, 49],
+            cursor: 5,
+            ..Default::default()
+        };
+        finder.index.seed_for_test(64);
+        assert!(finder.index.entries.capacity() >= 64);
+        assert!(finder.hits.capacity() >= 64);
+        assert!(finder.query.capacity() > 0);
+        assert!(finder.index.generation.is_some());
+
+        finder.close();
+
+        assert!(!finder.open);
+        assert!(!finder.focus_input);
+        assert!(finder.previous_focus.is_none());
+        assert!(finder.kind.is_none());
+        assert_eq!(finder.all_count, 0);
+        assert_eq!(finder.kind_counts, [0; 6]);
+        assert_eq!(finder.cursor, 0);
+        assert!(finder.query.is_empty());
+        assert_eq!(finder.query.capacity(), 0);
+        assert!(finder.hits.is_empty());
+        assert_eq!(finder.hits.capacity(), 0);
+        assert!(finder.index.generation.is_none());
+        assert!(finder.index.entries.is_empty());
+        assert_eq!(finder.index.entries.capacity(), 0);
     }
 }

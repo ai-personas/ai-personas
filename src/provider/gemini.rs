@@ -7,7 +7,7 @@
 //! fallback to a forced `submit_decision` function declaration for preview models.
 
 use super::{
-    chat_completions, digest, error_classify, http_error, identifier, json_object_schema,
+    chat_completions, digest, error_classify, identifier, json_object_schema,
     model_matches_requested, output_items, public_reply, repetition, reply_progress, sse,
     sse_frame, AccessMode, AttemptReceipt, Cancellation, Failure, ImageInput, InputHistory,
     ReportedTerminalStatus, RetainedOutputItems, RetainedResponseId, StreamDiagnostic, Usage,
@@ -54,7 +54,10 @@ pub fn stream_generate_content_url_with_base(
 /// Build the paginated models catalogue URL (`GET /v1beta/models`).
 pub fn models_list_url(page_token: Option<&str>) -> String {
     match page_token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(tok) => format!("{GEMINI_API_BASE}/models?pageSize=100&pageToken={tok}"),
+        Some(tok) => {
+            let encoded: String = url::form_urlencoded::byte_serialize(tok.as_bytes()).collect();
+            format!("{GEMINI_API_BASE}/models?pageSize=100&pageToken={encoded}")
+        }
         None => format!("{GEMINI_API_BASE}/models?pageSize=100"),
     }
 }
@@ -472,11 +475,14 @@ fn classify_gemini_error(err: &Value) -> error_classify::RemoteErrorLabels {
         msg,
     );
     match status {
-        Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION") => {
-            if labels.error_type != Some("insufficient_quota") {
-                labels.error_type = Some("invalid_request_error");
-                labels.error_type_sha256 = None;
-            }
+        Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION")
+            if !matches!(
+                labels.error_type,
+                Some("insufficient_quota" | "billing_error")
+            ) =>
+        {
+            labels.error_type = Some("invalid_request_error");
+            labels.error_type_sha256 = None;
         }
         Some("UNAUTHENTICATED") => {
             labels.error_type = Some("authentication_error");
@@ -529,7 +535,7 @@ fn classify_gemini_error(err: &Value) -> error_classify::RemoteErrorLabels {
             }
         }
     }
-    if msg.is_some_and(http_error::is_context_length_exceeded_message) {
+    if msg.is_some_and(error_classify::is_context_length_overflow_message) {
         labels.error_type = Some("invalid_request_error");
         labels.error_code = Some("context_length_exceeded");
         labels.error_type_sha256 = None;
@@ -717,7 +723,9 @@ impl GeminiStream {
             None
         };
         if let (Some(pub_reply), Some(off)) = (&mut self.public_reply, off) {
-            pub_reply.observe_item_buffered(0, &self.output[off..], false);
+            if let Some(tail) = self.output.get(off..) {
+                pub_reply.observe_item_buffered(0, tail, false);
+            }
         }
     }
 
@@ -740,8 +748,9 @@ impl GeminiStream {
         }
         if let Some(off) = self.json_tail_offset {
             self.flush_final_reasoning_preview();
-            self.live_preview
-                .observe_json(&self.cancellation, &self.output[off..]);
+            if let Some(tail) = self.output.get(off..) {
+                self.live_preview.observe_json(&self.cancellation, tail);
+            }
         } else if self.tool_args.as_deref().is_some_and(|s| !s.is_empty()) {
             self.flush_final_reasoning_preview();
             if let Some(args) = self.tool_args.as_deref() {
@@ -802,10 +811,24 @@ impl GeminiStream {
                 },
             )
         })?;
-        if !v.is_object() {
+        // Gemini streaming endpoints can emit array-wrapped errors `[{"error": {...}}]`.
+        let root = if let Some(arr) = v.as_array() {
+            if arr.len() == 1
+                && arr[0].is_object()
+                && arr[0].get("error").is_some_and(|e| !e.is_null())
+            {
+                &arr[0]
+            } else {
+                return Err(self.protocol("event", "invalid_json_chunk"));
+            }
+        } else if v.is_object() {
+            &v
+        } else {
             return Err(self.protocol("event", "invalid_json_chunk"));
-        }
-        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        };
+        if let Some(err) = root.get("error").filter(|e| !e.is_null()) {
+            self.public_reply = None;
+            self.cancellation.clear_live_preview();
             self.remote_error_event = Some(raw_data.as_bytes().to_vec());
             let classified = classify_gemini_error(err);
             self.diagnostic = Some(
@@ -815,7 +838,7 @@ impl GeminiStream {
             );
             return Err(Failure::RemoteFailure);
         }
-        if let Some(model_val) = v.get("modelVersion").filter(|m| !m.is_null()) {
+        if let Some(model_val) = root.get("modelVersion").filter(|m| !m.is_null()) {
             match model_val.as_str() {
                 Some("") => {}
                 Some(m) => self.observe_reported_model(m)?,
@@ -823,28 +846,89 @@ impl GeminiStream {
             }
         }
 
-        let delta = parse_sse_chunk(&v);
         let mut made_progress = false;
 
         if self.response_id.is_none() {
-            if let Some(id) = delta.response_id {
-                self.response_id = Some(id);
+            if let Some(id) = root
+                .get("responseId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.response_id = Some(id.to_owned());
             }
         }
-        if let Some(block_reason) = delta.prompt_block_reason {
-            self.block_reason = Some(block_reason);
+        if let Some(block_reason) = root
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.block_reason = Some(block_reason.to_owned());
             made_progress = true;
         }
-        if !delta.reasoning_delta.is_empty() {
-            if self
-                .reasoning
-                .len()
-                .checked_add(delta.reasoning_delta.len())
-                .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
-            {
-                return Err(self.limit("event", "reasoning_text_bytes"));
+
+        let mut saw_reasoning = false;
+        let mut saw_output = false;
+        let mut tool_args_json: Option<String> = None;
+        if let Some(cand) = root
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+                for part in parts {
+                    let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                    if let Some(text) = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if is_thought {
+                            if self
+                                .reasoning
+                                .len()
+                                .checked_add(text.len())
+                                .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                            {
+                                return Err(self.limit("event", "reasoning_text_bytes"));
+                            }
+                            self.reasoning.push_str(text);
+                            saw_reasoning = true;
+                        } else {
+                            if self
+                                .output
+                                .len()
+                                .checked_add(text.len())
+                                .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
+                            {
+                                return Err(self.limit("event", "carrier_text_bytes"));
+                            }
+                            self.output.push_str(text);
+                            saw_output = true;
+                        }
+                    }
+                    if let Some(s) = part
+                        .get("functionCall")
+                        .filter(|fc| {
+                            fc.get("name").and_then(Value::as_str) == Some("submit_decision")
+                        })
+                        .and_then(|fc| fc.get("args"))
+                        .and_then(|args| serde_json::to_string(args).ok())
+                    {
+                        tool_args_json = Some(s);
+                    }
+                }
             }
-            self.reasoning.push_str(&delta.reasoning_delta);
+            if let Some(reason) = cand
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.record_finish_reason(reason);
+                made_progress = true;
+            }
+        }
+
+        if saw_reasoning {
             self.reasoning_delta_events = self.reasoning_delta_events.saturating_add(1);
             if repetition::maybe_detect_runaway_repetition(
                 &self.reasoning,
@@ -856,16 +940,7 @@ impl GeminiStream {
             }
             made_progress = true;
         }
-        if !delta.output_delta.is_empty() {
-            if self
-                .output
-                .len()
-                .checked_add(delta.output_delta.len())
-                .is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES)
-            {
-                return Err(self.limit("event", "carrier_text_bytes"));
-            }
-            self.output.push_str(&delta.output_delta);
+        if saw_output {
             self.output_delta_events = self.output_delta_events.saturating_add(1);
             if repetition::maybe_detect_runaway_repetition(
                 &self.output,
@@ -878,41 +953,45 @@ impl GeminiStream {
             self.observe_public_reply_tail();
             made_progress = true;
         }
-        if let Some(args) = delta.tool_args_json {
+        if let Some(args) = tool_args_json {
             if args.len() > sse::MAX_CARRIER_TEXT_BYTES {
                 return Err(self.limit("event", "carrier_text_bytes"));
             }
             if self.output.is_empty() {
                 if let Some(pub_reply) = &mut self.public_reply {
-                    pub_reply.observe_item_buffered(0, &args, false);
+                    // Use distinct item index 1 (output text uses 0) and unbind before
+                    // replacing `tool_args` so non-monotonic snapshots never corrupt or panic.
+                    pub_reply.unbind_item_buffered();
+                    pub_reply.observe_item_buffered(1, &args, false);
                 }
             }
             self.tool_args = Some(args);
             made_progress = true;
         }
-        if let Some(reason) = delta.finish_reason {
-            self.record_finish_reason(&reason);
-            made_progress = true;
-        }
-        if let Some(n) = delta.prompt_tokens {
-            self.raw_prompt_tokens = Some(n);
-            made_progress = true;
-        }
-        if let Some(n) = delta.output_tokens {
-            self.raw_candidates_tokens = Some(n);
-            made_progress = true;
-        }
-        if let Some(n) = delta.thoughts_tokens {
-            self.raw_thoughts_tokens = Some(n);
-            made_progress = true;
-        }
-        if let Some(n) = delta.cached_content_tokens {
-            self.raw_cached_tokens = Some(self.raw_cached_tokens.map_or(n, |prev| prev.max(n)));
-            made_progress = true;
-        }
-        if let Some(n) = delta.total_tokens {
-            self.raw_total_tokens = Some(n);
-            made_progress = true;
+        if let Some(usage) = root.get("usageMetadata") {
+            if let Some(n) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+                self.raw_prompt_tokens = Some(n);
+                made_progress = true;
+            }
+            if let Some(n) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
+                self.raw_candidates_tokens = Some(n);
+                made_progress = true;
+            }
+            if let Some(n) = usage.get("thoughtsTokenCount").and_then(Value::as_u64) {
+                self.raw_thoughts_tokens = Some(n);
+                made_progress = true;
+            }
+            if let Some(n) = usage
+                .get("cachedContentTokenCount")
+                .and_then(Value::as_u64)
+            {
+                self.raw_cached_tokens = Some(self.raw_cached_tokens.map_or(n, |prev| prev.max(n)));
+                made_progress = true;
+            }
+            if let Some(n) = usage.get("totalTokenCount").and_then(Value::as_u64) {
+                self.raw_total_tokens = Some(n);
+                made_progress = true;
+            }
         }
 
         if made_progress {
@@ -974,6 +1053,8 @@ impl GeminiStream {
         }
 
         if self.finish_reason.is_none() && self.block_reason.is_some() {
+            self.public_reply = None;
+            self.cancellation.clear_live_preview();
             self.diagnostic = Some(
                 StreamDiagnostic::new("stream_eof", Some(self.events), "prompt_blocked")
                     .with_field("blockReason")
@@ -988,6 +1069,8 @@ impl GeminiStream {
                 return Err(self.protocol("stream_eof", "eof_unfinished_or_uncompleted"));
             }
             Some("MAX_TOKENS") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new("stream_eof", Some(self.events), "finish_reason_length")
                         .with_field("finishReason")
@@ -996,6 +1079,8 @@ impl GeminiStream {
                 return Err(Failure::RemoteFailure);
             }
             Some(reason) if is_content_filter_finish_reason(reason) => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "stream_eof",
@@ -1008,6 +1093,8 @@ impl GeminiStream {
                 return Err(Failure::RemoteFailure);
             }
             Some(_) => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "stream_eof",
@@ -1145,5 +1232,104 @@ mod tests {
         }));
         assert_eq!(validation.error_type, Some("invalid_request_error"));
         assert_eq!(validation.error_code, None);
+    }
+
+    #[test]
+    fn gemini_context_length_overflow_and_billing_guard() {
+        let overflow = classify_gemini_error(&json!({
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "The input token count (1500000) exceeds the maximum number of tokens allowed (1048576)."
+        }));
+        assert_eq!(overflow.error_type, Some("invalid_request_error"));
+        assert_eq!(overflow.error_code, Some("context_length_exceeded"));
+
+        // FAILED_PRECONDITION with billing_error must not overwrite billing_error.
+        let billing = classify_gemini_error(&json!({
+            "code": 400,
+            "status": "FAILED_PRECONDITION",
+            "type": "billing_error",
+            "message": "Billing account disabled."
+        }));
+        assert_eq!(billing.error_type, Some("billing_error"));
+        assert_eq!(billing.error_code, Some("insufficient_quota"));
+    }
+
+    #[test]
+    fn gemini_models_list_url_percent_encodes_page_token() {
+        assert_eq!(
+            models_list_url(None),
+            format!("{GEMINI_API_BASE}/models?pageSize=100")
+        );
+        let url = models_list_url(Some("tok+with/base64==&injected=1"));
+        assert_eq!(
+            url,
+            format!("{GEMINI_API_BASE}/models?pageSize=100&pageToken=tok%2Bwith%2Fbase64%3D%3D%26injected%3D1")
+        );
+    }
+
+    #[test]
+    fn gemini_stream_parses_array_wrapped_sse_error_and_handles_mixed_function_call_utf8() {
+        // Array-wrapped SSE error `[{"error": {...}}]` classifies as RemoteFailure with context_length_exceeded.
+        let cancel = Cancellation::with_public_reply("inv-err");
+        let mut stream = GeminiStream::new("gemini-2.5-flash", &cancel, "inv-err", "default");
+        let sse_err = format!(
+            "data: {}\n\n",
+            json!([{
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."
+                }
+            }])
+        );
+        assert_eq!(stream.push(sse_err.as_bytes()), Err(Failure::RemoteFailure));
+        let diag = stream.diagnostic.as_ref().expect("diagnostic populated");
+        assert_eq!(diag.remote_error_type, Some("invalid_request_error"));
+        assert_eq!(diag.remote_error_code, Some("context_length_exceeded"));
+        assert!(stream.error_event().is_some());
+
+        // Mixed functionCall followed by multi-byte UTF-8 text DecisionV5 must never panic
+        // and must stream live public_reply cleanly across distinct item indices.
+        let cancel2 = Cancellation::with_public_reply("inv-v5-mix");
+        let mut stream2 = GeminiStream::new("gemini-2.5-flash", &cancel2, "inv-v5-mix", "low");
+        let fc_chunk = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "name": "submit_decision",
+                                "args": {"version": 5, "invocation": "inv-v5-mix", "reply": "abcde"}
+                            }
+                        }]
+                    }
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        stream2.push(fc_chunk.as_bytes()).unwrap();
+        let text_chunk = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "text": r#"{"version":5,"invocation":"inv-v5-mix","reply":"🚀 世界"}"#
+                        }]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        stream2.push(text_chunk.as_bytes()).unwrap();
+        let (_, reply) = cancel2.public_reply_since(0).expect("live v5 reply");
+        assert_eq!(reply, Some(("🚀 世界".to_owned(), false)));
+        let final_out = stream2.finish().unwrap();
+        assert!(final_out.contains("🚀 世界"));
     }
 }

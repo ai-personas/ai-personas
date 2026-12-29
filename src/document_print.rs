@@ -24,7 +24,7 @@ pub struct Printed {
 const WORKER: &str = include_str!("document_print.py");
 const CANCELLED: &str = "Document printing was cancelled";
 const INSTALL: &str = "Use the packaged document printer or set PERSONAS_PRINT_PYTHON to an absolute Python interpreter with WeasyPrint 70 and its Pango libraries installed.";
-const PRINT_TIMEOUT: Duration = Duration::from_secs(120);
+const PRINT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// File and directory names share one virtual tree, like members of a delivery.
@@ -32,12 +32,9 @@ pub fn validate_resource_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> 
     let mut files = BTreeSet::new();
     for path in paths {
         if path.contains('\\')
+            || path.contains(':')
             || path.chars().any(char::is_control)
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || path
-                .split('/')
-                .next()
-                .is_some_and(|part| part.contains(':'))
         {
             return Err("Print resource names must be relative paths with ordinary file and directory components".into());
         }
@@ -115,11 +112,7 @@ fn interpreter() -> Result<PathBuf, String> {
             }
         }
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["python3", "python"]
-    } else {
-        &["python3", "python"]
-    };
+    let names: &[&str] = &["python3", "python"];
     let path_env = env::var_os("PATH").unwrap_or_default();
     for name in names {
         if let Some(found) = env::split_paths(&path_env)
@@ -213,12 +206,7 @@ fn print(
             "/opt/homebrew/lib:/usr/local/lib:/usr/lib",
         );
     }
-    crate::platform::configure_no_window(&mut command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    crate::platform::configure_process_group(&mut command);
     #[cfg(target_os = "linux")]
     crate::pdf_preview::deny_network(&mut command);
     let mut child = command
@@ -237,13 +225,6 @@ fn print(
             Ok(None) if !stopped && !timed_out => std::thread::sleep(Duration::from_millis(60)),
             result => {
                 // The leader has not been reaped. Stop its whole renderer group.
-                #[cfg(unix)]
-                if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
-                }
-                #[cfg(not(unix))]
                 crate::platform::kill_process_tree(&mut child);
                 let _ = child.wait();
                 if timed_out {
@@ -359,4 +340,21 @@ pub(crate) fn complete_pdf(pdf: &[u8]) -> bool {
     dictionary.starts_with(b"<<")
         && dictionary.ends_with(b">>")
         && dictionary.windows(5).any(|w| w == b"/XRef")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_resource_paths_blocks_windows_ads_and_traversal() {
+        assert!(validate_resource_paths(["styles/main.css", "assets/logo.png"]).is_ok());
+        assert!(validate_resource_paths(["assets/logo.png:ads"]).is_err());
+        assert!(validate_resource_paths(["C:/styles/main.css"]).is_err());
+        assert!(validate_resource_paths(["../secret.css"]).is_err());
+        assert!(validate_resource_paths(["/etc/passwd"]).is_err());
+        assert!(validate_resource_paths(["assets\\logo.png"]).is_err());
+        assert!(validate_resource_paths(["dup.css", "dup.css"]).is_err());
+        assert!(validate_resource_paths(["assets", "assets/logo.png"]).is_err());
+    }
 }

@@ -446,8 +446,7 @@ fn centered_state_card(
     let avail = ui.available_size();
     let pad_x = 24.0_f32;
     let card_w = (avail.x - pad_x * 2.0_f32)
-        .max(160.0_f32)
-        .min(480.0_f32)
+        .clamp(160.0_f32, 480.0_f32)
         .min(avail.x.max(1.0_f32));
     ui.add_space((avail.y * 0.16_f32).clamp(24.0_f32, 120.0_f32));
     ui.horizontal(|ui| {
@@ -3788,9 +3787,11 @@ impl App {
                         }
                         ui.add_space(4.0_f32);
 
+                        type DrawerTabSpec<'a> =
+                            (DrawerPane, &'a str, Option<(&'a str, Color32)>, String);
                         let files_count_str = p.files.len().to_string();
                         let files_badge = Some((files_count_str.as_str(), colors.muted));
-                        let tab_specs: [(DrawerPane, &str, Option<(&str, Color32)>, String); 4] = [
+                        let tab_specs: [DrawerTabSpec<'_>; 4] = [
                             (
                                 DrawerPane::Files,
                                 "Files",
@@ -4141,13 +4142,10 @@ impl App {
                                 );
                             }
                             if !file.qualifications.is_empty() {
-                                let q_tip = format!(
-                                    "{}",
-                                    counted(
-                                        file.qualifications.len() as u64,
-                                        "file qualification",
-                                        "file qualifications"
-                                    )
+                                let q_tip = counted(
+                                    file.qualifications.len() as u64,
+                                    "file qualification",
+                                    "file qualifications",
                                 );
                                 status_pill(
                                     ui,
@@ -5999,7 +5997,7 @@ impl App {
                                 desk.inline.verified_popover_pill(
                                     ui,
                                     cur,
-                                    author_label.as_deref(),
+                                    author_label,
                                 );
 
                                 if let Err(reason) = &viewed_member {

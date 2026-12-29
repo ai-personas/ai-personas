@@ -224,6 +224,200 @@ pub fn configure_process_group(cmd: &mut Command) -> &mut Command {
     }
 }
 
+#[cfg(windows)]
+fn windows_taskkill_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("taskkill.exe")
+}
+
+#[cfg(windows)]
+mod win_proc {
+    use std::ffi::c_void;
+
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const STILL_ACTIVE: u32 = 259;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    impl FileTime {
+        pub fn to_i64(self) -> i64 {
+            let raw = (u64::from(self.dw_high_date_time) << 32) | u64::from(self.dw_low_date_time);
+            raw as i64
+        }
+    }
+
+    pub struct HandleGuard(*mut c_void);
+
+    impl HandleGuard {
+        pub fn open_query_limited(pid: u32) -> Result<Self, u32> {
+            // SAFETY: `OpenProcess` is a standard Win32 call; non-null handles are closed on Drop.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(Self(handle))
+            }
+        }
+
+        pub fn is_still_active(&self) -> bool {
+            let mut exit_code: u32 = 0;
+            // SAFETY: `self.0` is an open process handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+            unsafe { GetExitCodeProcess(self.0, &mut exit_code) != 0 && exit_code == STILL_ACTIVE }
+        }
+
+        pub fn creation_time_ticks(&self) -> Option<i64> {
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            // SAFETY: `self.0` is an open process handle and all out-pointers are valid stack structs.
+            let ok = unsafe {
+                GetProcessTimes(self.0, &mut creation, &mut exit, &mut kernel, &mut user)
+            };
+            (ok != 0).then_some(creation.to_i64())
+        }
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is owned exclusively by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+}
+
+#[cfg(windows)]
+mod win_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_IO_PENDING: i32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    fn zero_overlapped() -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
+        let flags = if exclusive {
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            LOCKFILE_FAIL_IMMEDIATELY
+        };
+        let mut overlapped = zero_overlapped();
+        // SAFETY: `file.as_raw_handle()` is a valid OS handle for this call and
+        // `overlapped` is a zero-initialized `OVERLAPPED` struct.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                flags,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_LOCK_VIOLATION | ERROR_IO_PENDING)
+        ) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let mut overlapped = zero_overlapped();
+        // SAFETY: `file.as_raw_handle()` is a valid OS handle matching the range locked by `try_lock`.
+        unsafe {
+            let _ = UnlockFileEx(
+                file.as_raw_handle(),
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+        }
+    }
+}
+
 pub fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -240,7 +434,7 @@ pub fn kill_process_tree(child: &mut Child) {
         use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = child.id().to_string();
-        let _ = Command::new("taskkill")
+        let _ = Command::new(windows_taskkill_path())
             .args(["/PID", &pid, "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -277,7 +471,7 @@ pub fn kill_process_group_by_pid(pid: u32) {
         use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid_str = pid.to_string();
-        let _ = Command::new("taskkill")
+        let _ = Command::new(windows_taskkill_path())
             .args(["/PID", &pid_str, "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -302,7 +496,15 @@ pub fn process_start_ticks(pid: u32) -> Option<i64> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         parse_proc_stat_start_ticks(&stat)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if pid == 0 {
+            return None;
+        }
+        let guard = win_proc::HandleGuard::open_query_limited(pid).ok()?;
+        guard.creation_time_ticks()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
@@ -327,13 +529,45 @@ pub fn is_same_process_alive(pid: u32, expected_start_ticks: Option<i64>) -> boo
             return false;
         }
         if let Some(expected) = expected_start_ticks {
-            if let Some(actual) = process_start_ticks(pid) {
-                return actual == expected;
+            #[cfg(target_os = "linux")]
+            {
+                match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => {
+                        if let Some(actual) = parse_proc_stat_start_ticks(&stat) {
+                            return actual == expected;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+                    Err(_) => {}
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Some(actual) = process_start_ticks(pid) {
+                    return actual == expected;
+                }
             }
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match win_proc::HandleGuard::open_query_limited(pid) {
+            Ok(guard) => {
+                if !guard.is_still_active() {
+                    return false;
+                }
+                if let Some(expected) = expected_start_ticks {
+                    guard.creation_time_ticks() == Some(expected)
+                } else {
+                    true
+                }
+            }
+            Err(win_proc::ERROR_ACCESS_DENIED) => expected_start_ticks.is_none(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = expected_start_ticks;
         false
@@ -378,13 +612,17 @@ pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        match file.try_lock() {
-            Ok(()) => Ok(true),
-            Err(fs::TryLockError::WouldBlock) => Ok(false),
-            Err(fs::TryLockError::Error(err)) => Err(err),
-        }
+        win_lock::try_lock(file, true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file locking is unsupported on this platform",
+        ))
     }
 }
 
@@ -404,13 +642,17 @@ pub fn try_lock_shared(file: &File) -> io::Result<bool> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        match file.try_lock_shared() {
-            Ok(()) => Ok(true),
-            Err(fs::TryLockError::WouldBlock) => Ok(false),
-            Err(fs::TryLockError::Error(err)) => Err(err),
-        }
+        win_lock::try_lock(file, false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file locking is unsupported on this platform",
+        ))
     }
 }
 
@@ -427,9 +669,13 @@ pub fn unlock_file(file: &File) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = file.unlock();
+        win_lock::unlock(file);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
     }
 }
 
@@ -535,16 +781,42 @@ mod tests {
     fn liveness_rejects_pid_zero_and_one_and_checks_self() {
         assert!(!is_same_process_alive(0, None));
         assert!(!is_same_process_alive(1, None));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let me = std::process::id();
             let ticks = process_start_ticks(me);
             assert!(is_same_process_alive(me, ticks));
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
-                let t = ticks.expect("linux /proc/self/stat provides start ticks");
+                let t = ticks.expect("platform provides start ticks for current process");
                 assert!(!is_same_process_alive(me, Some(t.wrapping_add(1))));
             }
         }
+    }
+
+    #[test]
+    fn file_lock_exclusive_and_shared_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock.bin");
+        let f1 = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open f1");
+        let f2 = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open f2");
+        assert!(try_lock_exclusive(&f1).expect("lock f1"));
+        assert!(!try_lock_exclusive(&f2).expect("contended exclusive lock"));
+        assert!(!try_lock_shared(&f2).expect("contended shared lock"));
+        unlock_file(&f1);
+        assert!(try_lock_shared(&f1).expect("shared lock f1"));
+        assert!(try_lock_shared(&f2).expect("shared lock f2"));
+        unlock_file(&f1);
+        unlock_file(&f2);
     }
 }

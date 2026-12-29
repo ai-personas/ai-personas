@@ -107,6 +107,68 @@ fn estimate_cell_height(cell: &NotebookCell, output_open: bool) -> f32 {
     }
 }
 
+const NOTEBOOK_TEX_LRU_MAX_COUNT: usize = 16;
+const NOTEBOOK_TEX_LRU_MAX_BYTES: usize = 48 * 1024 * 1024;
+
+struct NotebookTextureEntry {
+    tex: egui::TextureHandle,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct NotebookTextureLru {
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<String, NotebookTextureEntry>,
+}
+
+impl NotebookTextureLru {
+    fn get(&mut self, key: &str) -> Option<egui::TextureHandle> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.tex.clone())
+    }
+
+    fn insert(&mut self, key: String, tex: egui::TextureHandle, bytes: usize) {
+        if bytes > NOTEBOOK_TEX_LRU_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= NOTEBOOK_TEX_LRU_MAX_COUNT
+                || self.total_bytes.saturating_add(bytes) > NOTEBOOK_TEX_LRU_MAX_BYTES)
+        {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                if let Some(removed) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            NotebookTextureEntry {
+                tex,
+                bytes,
+                last_used: self.tick,
+            },
+        );
+    }
+}
+
 pub(super) struct NotebookView {
     nb: ParsedNotebook,
     base_dir: Option<PathBuf>,
@@ -127,6 +189,7 @@ pub(super) struct NotebookView {
     cell_heights: Vec<f32>,
     last_layout_key: (i32, bool, bool),
     output_galleys: OutputGalleyCache,
+    image_textures: NotebookTextureLru,
 }
 
 impl NotebookView {
@@ -157,6 +220,7 @@ impl NotebookView {
             cell_heights,
             last_layout_key: (0, false, true),
             output_galleys: OutputGalleyCache::default(),
+            image_textures: NotebookTextureLru::default(),
         }
     }
 
@@ -186,9 +250,7 @@ impl NotebookView {
                 self.visible_indices.push(idx);
             }
         }
-        if self.match_indices.is_empty() {
-            self.active_match = 0;
-        } else if self.active_match >= self.match_indices.len() {
+        if self.match_indices.is_empty() || self.active_match >= self.match_indices.len() {
             self.active_match = 0;
         }
     }
@@ -511,9 +573,9 @@ impl RenderedView for NotebookView {
                                         }
                                     },
                                     |ui| {
-                                        if self.nb.with_outputs_count > 0 && !place_collapse_inline
-                                        {
-                                            if compact_seg_button(
+                                        if self.nb.with_outputs_count > 0
+                                            && !place_collapse_inline
+                                            && compact_seg_button(
                                                 ui,
                                                 toggle_text,
                                                 !self.outputs_expanded,
@@ -523,9 +585,8 @@ impl RenderedView for NotebookView {
                                                 "Expand or collapse outputs for all code cells",
                                             )
                                             .clicked()
-                                            {
-                                                toggled_all_outputs_right = true;
-                                            }
+                                        {
+                                            toggled_all_outputs_right = true;
                                         }
                                         if let Some(ref label) = standalone_match_label {
                                             if match_count == 0 {
@@ -550,8 +611,8 @@ impl RenderedView for NotebookView {
                                         next_filter = Some(*kind);
                                     }
                                 }
-                                if self.nb.with_outputs_count > 0 {
-                                    if compact_seg_button(
+                                if self.nb.with_outputs_count > 0
+                                    && compact_seg_button(
                                         ui,
                                         toggle_text,
                                         !self.outputs_expanded,
@@ -559,9 +620,8 @@ impl RenderedView for NotebookView {
                                     )
                                     .on_hover_text("Expand or collapse outputs for all code cells")
                                     .clicked()
-                                    {
-                                        toggled_all_outputs_left = true;
-                                    }
+                                {
+                                    toggled_all_outputs_left = true;
                                 }
                                 if let Some(ref label) = standalone_match_label {
                                     if match_count == 0 {
@@ -660,6 +720,7 @@ impl RenderedView for NotebookView {
         let expanded_long_streams = &mut self.expanded_long_streams;
         let raw_tex_outputs = &mut self.raw_tex_outputs;
         let output_galleys = &mut self.output_galleys;
+        let image_textures = &mut self.image_textures;
         let mut pending_scroll = self.pending_scroll_to_cell.take();
         let mut toggle_output_cell: Option<usize> = None;
 
@@ -813,6 +874,7 @@ impl RenderedView for NotebookView {
                                                     base_dir.as_deref(),
                                                     &search_query,
                                                     is_calm_md,
+                                                    image_textures,
                                                     p,
                                                 );
                                             }
@@ -1000,6 +1062,7 @@ impl RenderedView for NotebookView {
                                                         expanded_long_streams,
                                                         raw_tex_outputs,
                                                         output_galleys,
+                                                        image_textures,
                                                         p,
                                                         dark,
                                                     );
@@ -1164,20 +1227,29 @@ fn render_notebook_image(
     ui: &mut Ui,
     tex_name: String,
     img: &mut NotebookImage,
+    tex_cache: &mut NotebookTextureLru,
     max_w_avail: f32,
     alt_caption: Option<&str>,
     p: theme::Palette,
 ) {
-    if img.texture.is_none() {
-        if let Some(pixels) = img.pixels.take() {
-            img.texture = Some(ui.ctx().load_texture(
-                tex_name,
-                pixels,
-                egui::TextureOptions::LINEAR,
-            ));
-        }
-    }
-    if let Some(tex) = &img.texture {
+    let tex_opt = if let Some(cached) = tex_cache.get(&tex_name) {
+        Some(cached)
+    } else if img.error.is_none() {
+        img.decode_pixels().map(|pixels| {
+            let bytes = pixels
+                .size[0]
+                .saturating_mul(pixels.size[1])
+                .saturating_mul(4);
+            let handle =
+                ui.ctx()
+                    .load_texture(tex_name.clone(), pixels, egui::TextureOptions::LINEAR);
+            tex_cache.insert(tex_name, handle.clone(), bytes);
+            handle
+        })
+    } else {
+        None
+    };
+    if let Some(tex) = &tex_opt {
         let nat = tex.size_vec2();
         let max_w = (max_w_avail - 20.0_f32).clamp(1.0_f32, 840.0_f32);
         let max_h = 560.0_f32;
@@ -1264,6 +1336,7 @@ fn render_markdown_cell(
     base_dir: Option<&Path>,
     search_query: &str,
     is_calm_md: bool,
+    image_textures: &mut NotebookTextureLru,
     p: theme::Palette,
 ) {
     let dark = ui.visuals().dark_mode;
@@ -1303,6 +1376,7 @@ fn render_markdown_cell(
             ui,
             format!("nb-att-{cell_index}-{att_idx}"),
             &mut att.image,
+            image_textures,
             avail_w,
             caption,
             p,
@@ -1326,6 +1400,7 @@ fn render_markdown_cell(
                 ui,
                 format!("nb-att-{cell_index}-{att_idx}"),
                 &mut att.image,
+                image_textures,
                 avail_w,
                 Some(name.as_str()),
                 p,
@@ -1349,6 +1424,7 @@ fn render_cell_output(
     expanded_streams: &mut HashSet<(usize, usize)>,
     raw_tex_outputs: &mut HashSet<(usize, usize)>,
     output_galleys: &mut OutputGalleyCache,
+    image_textures: &mut NotebookTextureLru,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -1614,17 +1690,18 @@ fn render_cell_output(
             ui.painter()
                 .rect_filled(rail, CornerRadius::same(2), coral);
         }
-        CellOutput::Display {
-            execution_count,
-            images,
-            markdown,
-            latex,
-            latex_unicode,
-            html,
-            json,
-            plain,
-            styled_plain,
-        } => {
+        CellOutput::Display(display) => {
+            let super::parse::DisplayOutput {
+                execution_count,
+                images,
+                markdown,
+                latex,
+                latex_unicode,
+                html,
+                json,
+                plain,
+                styled_plain,
+            } = display.as_mut();
             let disp_w = ui.available_width().max(1.0_f32);
             ui.vertical(|ui| {
                 ui.set_width(disp_w);
@@ -1644,6 +1721,7 @@ fn render_cell_output(
                         ui,
                         format!("nb-img-{cell_index}-{out_idx}-{img_idx}"),
                         img,
+                        image_textures,
                         disp_w,
                         None,
                         p,
@@ -2126,7 +2204,7 @@ fn render_notebook_notice(
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {
-            let notice_w = ui.available_width().min(NOTEBOOK_MAX_W).max(1.0_f32);
+            let notice_w = ui.available_width().clamp(1.0_f32, NOTEBOOK_MAX_W);
             ui.vertical(|ui| {
                 ui.set_width(notice_w);
                 ui.horizontal_wrapped(|ui| {

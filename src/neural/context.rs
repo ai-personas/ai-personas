@@ -794,9 +794,30 @@ const TRAY_AND_FOOTER_KEYS: &[&str] = &[
     "you",
 ];
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 /// Order snapshot JSON fields strictly from epoch-static prefix -> 4 recessed trays -> volatile tail.
 fn data_order(data: &Value) -> Vec<String> {
-    let fields = data.as_object().expect("snapshot is an object");
+    let Some(fields) = data.as_object() else {
+        return Vec::new();
+    };
     TIER_1_EPOCH_STATIC
         .iter()
         .copied()
@@ -1038,9 +1059,9 @@ fn dir_has_visible_entries(dir: &std::path::Path) -> bool {
 const WORKSPACE_SCAN_CACHE_MAX_ENTRIES: usize = 32;
 const WORKSPACE_TOOLCHAIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
-static WORKSPACE_TOOLCHAIN_CACHE: OnceLock<
-    Mutex<BTreeMap<std::path::PathBuf, (std::time::Instant, Option<WorkspaceToolchain>)>>,
-> = OnceLock::new();
+type ToolchainCacheMap = BTreeMap<PathBuf, (std::time::Instant, Option<WorkspaceToolchain>)>;
+
+static WORKSPACE_TOOLCHAIN_CACHE: OnceLock<Mutex<ToolchainCacheMap>> = OnceLock::new();
 
 fn prune_ttl_cache<V>(
     cache: &mut BTreeMap<std::path::PathBuf, (std::time::Instant, V)>,
@@ -1396,7 +1417,7 @@ fn parse_git_config_remote_url(config_text: &str) -> Option<String> {
                 Some(end_q) => &quoted[..end_q],
                 None => quoted,
             };
-        } else if let Some(comment_pos) = val.find(|c| c == '#' || c == ';') {
+        } else if let Some(comment_pos) = val.find(['#', ';']) {
             if comment_pos > 0 && val.as_bytes()[comment_pos - 1].is_ascii_whitespace() {
                 val = val[..comment_pos].trim_end();
             }
@@ -1492,17 +1513,8 @@ pub(crate) fn canonical_git_remote_origin(working_dir: &Path) -> Option<String> 
 }
 
 fn is_hidden_or_sensitive_top_level_entry(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == ".git"
-        || lower == ".agents"
-        || lower.starts_with(".env")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".pfx")
-        || lower == ".netrc"
-        || lower == ".ssh"
-        || lower == ".aws"
+    crate::secret_hygiene::is_sensitive_workspace_filename(name)
+        || name.to_ascii_lowercase().starts_with(".env")
 }
 
 fn probe_workspace_host(working_dir: &Path) -> WorkspaceHostProbe {
@@ -1584,8 +1596,136 @@ fn collect_json_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
+fn http_url_regex() -> Option<&'static regex::Regex> {
+    static HTTP_URL_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    HTTP_URL_RE
+        .get_or_init(|| regex::Regex::new(r#"https?://[^\s<>"'`]+"#).ok())
+        .as_ref()
+}
+
+fn is_sensitive_url_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth"
+            | "auth_token"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "signature"
+            | "sig"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "session"
+            | "session_id"
+            | "cookie"
+            | "jwt"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "private_key"
+            | "pat"
+            | "code"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_key")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_passwd")
+        || lower.ends_with("_pwd")
+        || lower.ends_with("_auth")
+        || lower.ends_with("_sig")
+        || lower.ends_with("_signature")
+        || lower.ends_with("_credential")
+        || lower.ends_with("_credentials")
+}
+
+fn redact_url_secrets(raw: &str, live: &crate::secret_hygiene::LiveSecretSet) -> String {
+    let stripped = crate::secret_hygiene::strip_url_userinfo(raw)
+        .unwrap_or_else(|| raw.to_owned());
+    let cleaned = if let Ok(mut parsed) = url::Url::parse(&stripped) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        if parsed.query().is_some() {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    if is_sensitive_url_param_key(&k) {
+                        (k.into_owned(), "REDACTED".to_owned())
+                    } else {
+                        let redacted = crate::secret_hygiene::redact_text(&v, live);
+                        (k.into_owned(), redacted.text)
+                    }
+                })
+                .collect();
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in pairs {
+                ser.append_pair(&k, &v);
+            }
+            let encoded = ser.finish();
+            parsed.set_query((!encoded.is_empty()).then_some(encoded.as_str()));
+        }
+        if let Some(frag) = parsed.fragment().map(str::to_owned) {
+            let frag_has_secret_param = frag.contains('=')
+                && frag.split('&').any(|pair| {
+                    pair.split_once('=')
+                        .is_some_and(|(k, _)| is_sensitive_url_param_key(k))
+                });
+            if frag_has_secret_param {
+                parsed.set_fragment(None);
+            } else {
+                let redacted = crate::secret_hygiene::redact_text(&frag, live);
+                if redacted.redacted_count > 0 {
+                    parsed.set_fragment(Some(&redacted.text));
+                }
+            }
+        }
+        String::from(parsed)
+    } else {
+        stripped
+    };
+    crate::secret_hygiene::redact_text(&cleaned, live).text
+}
+
+fn redact_text_and_url_secrets(
+    text: &str,
+    live: &crate::secret_hygiene::LiveSecretSet,
+) -> String {
+    let replaced: std::borrow::Cow<'_, str> = if let Some(re) = http_url_regex() {
+        re.replace_all(text, |caps: &regex::Captures<'_>| {
+            let matched = caps.get(0).map_or("", |m| m.as_str());
+            let trimmed = matched.trim_end_matches([
+                '.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"',
+            ]);
+            let suffix = &matched[trimmed.len()..];
+            let mut out = redact_url_secrets(trimmed, live);
+            out.push_str(suffix);
+            out
+        })
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    crate::secret_hygiene::redact_text(&replaced, live).text
+}
+
 fn matching_brief_urls_for_remote(work_body: &Value, canonical_origin: &str) -> Vec<String> {
-    static HTTP_URL_RE: OnceLock<regex::Regex> = OnceLock::new();
     let Ok(origin_parsed) = url::Url::parse(canonical_origin) else {
         return Vec::new();
     };
@@ -1606,18 +1746,18 @@ fn matching_brief_urls_for_remote(work_body: &Value, canonical_origin: &str) -> 
         collect_json_strings(amendments, &mut texts);
     }
 
-    let re = HTTP_URL_RE.get_or_init(|| {
-        regex::Regex::new(r#"https?://[^\s<>"'`]+"#).expect("valid http url regex")
-    });
+    let Some(re) = http_url_regex() else {
+        return Vec::new();
+    };
+    let live = crate::secret_hygiene::LiveSecretSet::default();
     let mut matches: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for text in texts {
         for m in re.find_iter(text) {
             let raw = m
                 .as_str()
-                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"'));
-            let cleaned = crate::secret_hygiene::strip_url_userinfo(raw)
-                .unwrap_or_else(|| raw.to_owned());
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"']);
+            let cleaned = redact_url_secrets(raw, &live);
             let Ok(parsed) = url::Url::parse(&cleaned) else {
                 continue;
             };
@@ -1737,12 +1877,15 @@ fn render_data_with_splits(snapshot: &Snapshot) -> Result<RenderedData> {
         } else if name == "shared_commission" {
             before_shared_commission = Some(out.len());
             checkpoints.push(out.len());
-        } else if !passed_t2_volatile_split && name == "tray_2_commission" {
-            if before_shared_commission.is_none()
-                || out.len().saturating_sub(checkpoints.last().copied().unwrap_or(0)) >= 512
-            {
-                checkpoints.push(out.len());
-            }
+        } else if !passed_t2_volatile_split
+            && name == "tray_2_commission"
+            && (before_shared_commission.is_none()
+                || out
+                    .len()
+                    .saturating_sub(checkpoints.last().copied().unwrap_or(0))
+                    >= 512)
+        {
+            checkpoints.push(out.len());
         }
         if fallback_split.is_none()
             && matches!(
@@ -2338,13 +2481,12 @@ fn peer_recent_activity(
             omitted_count = rows_len.saturating_sub(idx);
             break;
         }
-        if kind == "reply" || (kind == "message" && target == "user") {
-            if compact
+        if (kind == "reply" || (kind == "message" && target == "user"))
+            && (compact
                 || Some(seq) == latest_user_comm_seq
-                || open_user_comm_pairs.contains(&(peer.to_owned(), seq))
-            {
-                continue;
-            }
+                || open_user_comm_pairs.contains(&(peer.to_owned(), seq)))
+        {
+            continue;
         }
         if kind == "message" && target != viewer && target != "user" && target != "*" {
             continue;
@@ -2800,6 +2942,12 @@ fn peer_latest_user_communication(
     }
 }
 
+struct OpenPeerUserComms {
+    summary: Option<Value>,
+    surfaced_pairs: BTreeSet<(String, i64)>,
+    latest_user_seq: i64,
+}
+
 /// Compact factual summary of peer messages sent to `"user"` after the latest
 /// controlling user/operator event in `work_id` (excluding `viewer`), using only
 /// work-roster `object:<digest>` handles (never another peer's private
@@ -2809,7 +2957,7 @@ fn open_peer_user_communications(
     db: &rusqlite::Connection,
     work_id: &str,
     viewer: &str,
-) -> Result<(Option<Value>, BTreeSet<(String, i64)>)> {
+) -> Result<OpenPeerUserComms> {
     let latest_user_seq: i64 = {
         let mut stmt = db.prepare_cached(
             "SELECT COALESCE(MAX(seq), 0)
@@ -2846,7 +2994,11 @@ fn open_peer_user_communications(
         out
     };
     if rows.is_empty() {
-        return Ok((None, BTreeSet::new()));
+        return Ok(OpenPeerUserComms {
+            summary: None,
+            surfaced_pairs: BTreeSet::new(),
+            latest_user_seq,
+        });
     }
     const MAX_OPEN_USER_COMM_ITEMS: usize = 8;
     let mut seen_peers = BTreeSet::<String>::new();
@@ -2886,7 +3038,11 @@ fn open_peer_user_communications(
         items.push(entry);
     }
     if items.is_empty() {
-        return Ok((None, BTreeSet::new()));
+        return Ok(OpenPeerUserComms {
+            summary: None,
+            surfaced_pairs: BTreeSet::new(),
+            latest_user_seq,
+        });
     }
     items.reverse();
     let mut summary = json!({
@@ -2897,7 +3053,11 @@ fn open_peer_user_communications(
     if total_peers > MAX_OPEN_USER_COMM_ITEMS {
         summary["omitted_count"] = json!(total_peers - MAX_OPEN_USER_COMM_ITEMS);
     }
-    Ok((Some(summary), surfaced_pairs))
+    Ok(OpenPeerUserComms {
+        summary: Some(summary),
+        surfaced_pairs,
+        latest_user_seq,
+    })
 }
 
 /// Strictly actor-independent work-wide leads index of the most recent
@@ -2990,7 +3150,9 @@ fn recent_web_evidence(
             "lead_only_not_full_read": true,
         });
         if let Some(url) = url_opt {
-            let (u_preview, _) = single_line_preview(url, 120);
+            let live = crate::secret_hygiene::LiveSecretSet::default();
+            let redacted_url = redact_url_secrets(url, &live);
+            let (u_preview, _) = single_line_preview(&redacted_url, 120);
             item["url"] = json!(u_preview);
         } else if let Some(query) = res["query"].as_str().filter(|s| !s.is_empty()) {
             let (q_preview, _) = single_line_preview(query, 72);
@@ -3171,7 +3333,7 @@ fn recent_user_messages(
         let mut used_bytes = 0usize;
         let mut byte_dropped: Vec<i64> = Vec::new();
         for (seq, entry) in built.into_iter().rev() {
-            let entry_bytes = serde_json::to_vec(&entry)?.len();
+            let entry_bytes = json_serialized_len(&entry)?;
             if kept_rev.is_empty()
                 || used_bytes.saturating_add(entry_bytes) <= MAX_USER_MESSAGES_BYTES
             {
@@ -3297,18 +3459,18 @@ fn supply_shared_workspace_file_heads(
                                 entry["current_disk_bytes"] = json!(bytes);
                             }
                         }
-                        Some(super::workspace::open::DiskProbeResult::NotFound) => {
-                            if tracked_sha.is_some() {
-                                entry["stale_vs_disk"] = json!(true);
-                                entry["current_disk_sha256"] = Value::Null;
-                                entry["deleted_on_disk"] = json!(true);
-                            }
+                        Some(super::workspace::open::DiskProbeResult::NotFound)
+                            if tracked_sha.is_some() =>
+                        {
+                            entry["stale_vs_disk"] = json!(true);
+                            entry["current_disk_sha256"] = Value::Null;
+                            entry["deleted_on_disk"] = json!(true);
                         }
                         Some(super::workspace::open::DiskProbeResult::Unreadable(err)) => {
                             entry["stale_vs_disk"] = json!(true);
                             entry["disk_check_error"] = json!(err);
                         }
-                        None => {}
+                        Some(super::workspace::open::DiskProbeResult::NotFound) | None => {}
                     }
                 }
                 entry
@@ -3870,16 +4032,18 @@ pub fn execution_status(
                     "decision_created": created,
                 });
                 if effect_work == work {
+                    let live = crate::secret_hygiene::LiveSecretSet::default();
                     let inp = &operation["input"];
                     if let Some(q) = inp["query"].as_str().filter(|s| !s.is_empty()) {
-                        let (preview, truncated) = single_line_preview(q, 120);
+                        let safe_q = redact_text_and_url_secrets(q, &live);
+                        let (preview, truncated) = single_line_preview(&safe_q, 120);
                         entry["query"] = json!(preview);
                         if truncated {
                             entry["full_text_supplied"] = json!(false);
                         }
                     }
                     if let Some(u) = inp["url"].as_str().filter(|s| !s.is_empty()) {
-                        entry["url"] = json!(u);
+                        entry["url"] = json!(redact_url_secrets(u, &live));
                     }
                     if let Some(p) = inp["path"]
                         .as_str()
@@ -3892,7 +4056,8 @@ pub fn execution_status(
                         entry["program"] = json!(prog);
                     }
                     if let Some(cmd) = inp["command"].as_str().filter(|s| !s.is_empty()) {
-                        let (preview, truncated) = single_line_preview(cmd, 120);
+                        let safe_cmd = redact_text_and_url_secrets(cmd, &live);
+                        let (preview, truncated) = single_line_preview(&safe_cmd, 120);
                         entry["command"] = json!(preview);
                         if truncated {
                             entry["full_text_supplied"] = json!(false);
@@ -3920,15 +4085,12 @@ fn snapshot_has_output_recovery(data: &Value) -> bool {
 }
 
 fn snapshot_active_recovery(data: &Value) -> Option<&Value> {
-    for candidate in [
+    [
         &data["tray_4_receipt"]["context_recovery"],
         &data["tray_4_receipt"]["output_recovery"],
-    ] {
-        if !candidate.is_null() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| !candidate.is_null())
 }
 
 fn is_max_output_tokens_failure(attempt: &Value, invocation: &str) -> bool {
@@ -4095,13 +4257,13 @@ pub fn pending_context_recovery(
         return Ok(None);
     }
 
-    let prior = latest_prior.expect("non-empty streak has latest snapshot");
+    let (Some(prior), Some(attempt)) = (latest_prior, latest_attempt) else {
+        return Ok(None);
+    };
     // Assessment probes have no ordinary decision authority.
     if prior.get("contract_object").is_none() {
         return Ok(None);
     }
-
-    let attempt = latest_attempt.expect("non-empty streak has latest receipt");
     let max_output_tokens = is_max_output_tokens_failure(&attempt, invocation);
     let local_output_limit = is_local_output_limit_failure(&attempt, invocation);
 
@@ -4316,6 +4478,7 @@ fn collect_cited_handles(kind: &str, body: &Value) -> Vec<String> {
 
 fn probe_uninspectable_evidence(
     db: &rusqlite::Connection,
+    actor: Option<&str>,
     cited: &[String],
 ) -> Result<Vec<Value>> {
     let mut seen = BTreeSet::new();
@@ -4325,11 +4488,13 @@ fn probe_uninspectable_evidence(
             continue;
         }
         if let Some(digest) = raw.strip_prefix("object:") {
-            if !object_exists(db, digest)? {
+            if !object_exists(db, digest)?
+                && read_scope::object(db, actor, digest, raw).is_ok()
+            {
                 missing.push(missing_blob_stub(db, raw, digest, None)?);
             }
         } else if raw.starts_with("experience:") {
-            if let Ok(meta) = super::experience::metadata(db, None, raw) {
+            if let Ok(meta) = super::experience::metadata(db, actor, raw) {
                 if let Some(digest) = meta["source"]
                     .as_str()
                     .and_then(|s| s.strip_prefix("object:"))
@@ -4349,12 +4514,19 @@ fn probe_uninspectable_evidence(
                 }
             }
         } else if let Some((kind, digest)) = version_digest(db, raw)? {
+            if read_scope::lookup(db, actor, raw).is_err() {
+                continue;
+            }
             if !object_exists(db, &digest)? {
-                missing.push(missing_blob_stub(db, raw, &digest, None)?);
+                if read_scope::object(db, actor, &digest, raw).is_ok() {
+                    missing.push(missing_blob_stub(db, raw, &digest, None)?);
+                }
             } else if kind == "asset" {
                 if let Ok(asset_body) = store::object::<Value>(db, &digest) {
                     if let Some(blob) = asset_body["blob"].as_str() {
-                        if !object_exists(db, blob)? {
+                        if !object_exists(db, blob)?
+                            && read_scope::object(db, actor, blob, raw).is_ok()
+                        {
                             missing.push(missing_blob_stub(db, raw, blob, None)?);
                         }
                     }
@@ -4799,7 +4971,7 @@ fn read_resource(
             if record.reference.kind == "package_review" {
                 let mut observed = super::package_review::read_finding(db, reference, &record)?;
                 let cited = collect_cited_handles("package_review", &record.body);
-                let uninspectable = probe_uninspectable_evidence(db, &cited)?;
+                let uninspectable = probe_uninspectable_evidence(db, actor, &cited)?;
                 if !uninspectable.is_empty() {
                     observed["uninspectable_evidence"] = json!(uninspectable);
                 }
@@ -4808,7 +4980,7 @@ fn read_resource(
             if record.reference.kind == "relationship" {
                 let mut observed = super::relationships::read_note(db, actor, &record, reference)?;
                 let cited = collect_cited_handles("relationship", &record.body);
-                let uninspectable = probe_uninspectable_evidence(db, &cited)?;
+                let uninspectable = probe_uninspectable_evidence(db, actor, &cited)?;
                 if !uninspectable.is_empty() {
                     observed["uninspectable_evidence"] = json!(uninspectable);
                 }
@@ -4840,7 +5012,7 @@ fn read_resource(
                     }
                 }
                 let cited = collect_cited_handles("development", &record.body);
-                let uninspectable = probe_uninspectable_evidence(db, &cited)?;
+                let uninspectable = probe_uninspectable_evidence(db, actor, &cited)?;
                 if !uninspectable.is_empty() {
                     observed["uninspectable_evidence"] = json!(uninspectable);
                 }
@@ -4858,7 +5030,7 @@ fn read_resource(
     };
     let asset_uninspectable = if reference.starts_with("asset:") && body.is_object() {
         let cited = collect_cited_handles("asset", &body);
-        probe_uninspectable_evidence(db, &cited)?
+        probe_uninspectable_evidence(db, actor, &cited)?
     } else {
         Vec::new()
     };
@@ -5229,44 +5401,80 @@ pub fn appraisal_context(db: &rusqlite::Connection, part: &Participation) -> Res
 
 pub fn bootstrap_reference(db: &rusqlite::Connection, actor: &str, reference: &str) -> Result<()> {
     let owned = if let Some(digest) = reference.strip_prefix("object:") {
-        let own_response: bool = {
-            let mut stmt = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM invocations WHERE actor=?1 AND response=?2)",
-            )?;
-            stmt.query_row(params![actor, digest], |r| r.get(0))?
-        };
-        if own_response {
-            true
+        if !super::is_sha256_hex(digest) {
+            false
         } else {
-            let value: Value = store::object(db, digest)?;
-            let own_model = value["persona"] == actor && value.get("parameters").is_some();
-            let mut own_receipt = false;
-            if !own_model {
-                let event_digests = {
-                    let mut statement = db.prepare_cached(
-                        "SELECT digest FROM events WHERE actor=?1 AND target=?1 AND kind='tool_result'",
+            let own_response: bool = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM invocations WHERE actor=?1 AND response=?2)",
+                )?;
+                stmt.query_row(params![actor, digest], |r| r.get(0))?
+            };
+            if own_response {
+                true
+            } else {
+                let own_version_model: bool = {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM versions v
+                            JOIN objects o ON o.digest = v.digest
+                            WHERE (v.kind = 'persona' AND v.id = ?1
+                                   AND (v.digest = ?2
+                                        OR (json_valid(CAST(o.bytes AS TEXT))
+                                            AND json_extract(CAST(o.bytes AS TEXT), '$.model') = ?2)))
+                               OR (v.kind = 'candidate'
+                                   AND json_valid(CAST(o.bytes AS TEXT))
+                                   AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1
+                                   AND (v.digest = ?2
+                                        OR json_extract(CAST(o.bytes AS TEXT), '$.model') = ?2
+                                        OR json_extract(CAST(o.bytes AS TEXT), '$.baseline') = 'object:' || ?2
+                                        OR json_extract(CAST(o.bytes AS TEXT), '$.candidate_baseline') = 'object:' || ?2))
+                        )",
                     )?;
-                    let out = statement
-                        .query_map([actor], |r| r.get::<_, String>(0))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    out
+                    stmt.query_row(params![actor, digest], |r| r.get(0))?
                 };
-                for event_digest in event_digests {
-                    let event: Value = store::object(db, &event_digest)?;
-                    if event["bootstrap"] == true
-                        && (event_digest == digest || event["result"] == reference)
-                    {
-                        own_receipt = true;
-                        break;
+                let own_model = own_version_model
+                    || store::bytes_arc(db, digest)
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<ModelPackage>(&raw).ok())
+                        .is_some_and(|pkg| {
+                            pkg.persona == actor
+                                && pkg.validate(FeatureContract::standard_ref()).is_ok()
+                        });
+                let mut own_receipt = false;
+                if !own_model {
+                    let event_digests = {
+                        let mut statement = db.prepare_cached(
+                            "SELECT digest FROM events WHERE actor=?1 AND target=?1 AND kind='tool_result'",
+                        )?;
+                        let out = statement
+                            .query_map([actor], |r| r.get::<_, String>(0))?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        out
+                    };
+                    for event_digest in event_digests {
+                        let Ok(event) = store::object::<Value>(db, &event_digest) else {
+                            continue;
+                        };
+                        if event["bootstrap"] == true
+                            && (event_digest == digest || event["result"] == reference)
+                        {
+                            own_receipt = true;
+                            break;
+                        }
                     }
                 }
+                own_model || own_receipt
             }
-            own_model || own_receipt
         }
     } else {
-        let record = store::exact(db, reference)?;
-        (record.reference.kind == "persona" && record.reference.id == actor)
-            || (record.reference.kind == "candidate" && record.body["owner"] == actor)
+        match store::exact(db, reference) {
+            Ok(record) => {
+                (record.reference.kind == "persona" && record.reference.id == actor)
+                    || (record.reference.kind == "candidate" && record.body["owner"] == actor)
+            }
+            Err(_) => false,
+        }
     };
     if !owned {
         return Err(failure(
@@ -5461,12 +5669,22 @@ pub(super) struct PreparedCommit {
     guard: PrepareGuard,
     pre_slot_ctx_tokens: Option<u32>,
     workspace_probe: Option<WorkspaceHostProbe>,
+    fabric_probe: Option<ExternalFabricProbe>,
 }
 
+// `runner.rs` matches `Committed(snapshot)` by value; preserve signature compatibility.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Phase2CommitOutcome {
     Committed(Snapshot),
     Withheld,
     GuardMismatch,
+}
+
+struct PrepareExternalProbes<'a> {
+    pre_slot_ctx_tokens: Option<u32>,
+    workspace_probe: Option<&'a WorkspaceHostProbe>,
+    fabric_probe: Option<&'a ExternalFabricProbe>,
+    allow_disk_io: bool,
 }
 
 fn head_revision(db: &rusqlite::Connection, kind: &str, id: &str) -> Result<Option<i64>> {
@@ -5603,18 +5821,14 @@ fn collect_disk_probe_targets(
     db: &rusqlite::Connection,
     work_id: &str,
     actor: &str,
+    is_bootstrap: bool,
+    cfg_dir: Option<&Path>,
 ) -> Vec<(std::path::PathBuf, String)> {
     let mut targets = BTreeSet::<(std::path::PathBuf, String)>::new();
-    let is_bootstrap = store::required(db, "persona", actor)
-        .ok()
-        .is_some_and(|p| p.body["model"].is_null());
     if is_bootstrap {
         return Vec::new();
     }
-    let cfg_dir = store::required(db, "config", "runtime")
-        .ok()
-        .and_then(|c| c.body["working_directory"].as_str().map(std::path::PathBuf::from))
-        .filter(|d| d.is_dir());
+    let cfg_dir = cfg_dir.filter(|d| d.is_dir()).map(Path::to_path_buf);
 
     if let Ok(Some(view)) = store::head(db, "project_view", &format!("{work_id}/{actor}")) {
         let live_dir = cfg_dir.clone().or_else(|| {
@@ -5651,7 +5865,7 @@ pub(super) fn prepare_phase1(
     disk_cache: &mut super::workspace::open::DiskProbeCache,
 ) -> Result<Option<PreparedCommit>> {
     // 1. Pre-flight check + gather paths to hash OUTSIDE any SQLite write lock.
-    let Some((persona_mode, is_bootstrap, runtime_cfg, working_dir_opt, targets)) =
+    let Some((persona_mode, is_bootstrap, runtime_cfg, working_dir_opt, ws_root_opt, targets)) =
         store.snapshot(|db| {
             if !admit(db)? {
                 return Ok(None);
@@ -5672,12 +5886,20 @@ pub(super) fn prepare_phase1(
                 .and_then(|c| c.body["working_directory"].as_str().map(PathBuf::from));
             let runtime_cfg = config_rec
                 .and_then(|c| serde_json::from_value::<super::runner::Config>(c.body).ok());
-            let targets = collect_disk_probe_targets(db, work_id, actor);
+            let ws_root_opt = super::workcell::workspace_root_from_conn(db);
+            let targets = collect_disk_probe_targets(
+                db,
+                work_id,
+                actor,
+                is_bootstrap,
+                working_dir_opt.as_deref(),
+            );
             Ok(Some((
                 persona_mode,
                 is_bootstrap,
                 runtime_cfg,
                 working_dir_opt,
+                ws_root_opt,
                 targets,
             )))
         })?
@@ -5687,7 +5909,9 @@ pub(super) fn prepare_phase1(
     let pre_slot_ctx_tokens = persona_mode
         .and_then(|mode| live_per_slot_context_tokens(mode, runtime_cfg.as_ref()));
 
-    // 2. Hash workspace files and probe git/top-level directory completely OUTSIDE SQLite transactions.
+    // 2. Hash workspace files, probe git/top-level directory, and capture fabric/browser
+    //    readiness (fabric.sqlite, bridge HTTP/disk state, Chrome CDP 127.0.0.1:9222 probe)
+    //    completely OUTSIDE SQLite transactions so DB write locks are never held across I/O.
     disk_cache.clear();
     for (dir, path) in targets {
         let res = super::workspace::open::probe_disk_file(&dir, &path);
@@ -5701,6 +5925,8 @@ pub(super) fn prepare_phase1(
     } else {
         None
     };
+    let fabric_probe = (!is_bootstrap)
+        .then(|| capture_default_external_fabric_probe(ws_root_opt.as_deref()));
 
     // 3. Phase 1 (`BEGIN DEFERRED` read-only snapshot — zero SQLite write lock).
     let Some(built) = store.snapshot(|db| {
@@ -5714,10 +5940,13 @@ pub(super) fn prepare_phase1(
             db,
             work_id,
             actor,
-            pre_slot_ctx_tokens,
             disk_cache,
-            workspace_probe.as_ref(),
-            true,
+            PrepareExternalProbes {
+                pre_slot_ctx_tokens,
+                workspace_probe: workspace_probe.as_ref(),
+                fabric_probe: fabric_probe.as_ref(),
+                allow_disk_io: true,
+            },
         )?))
     })?
     else {
@@ -5733,6 +5962,7 @@ pub(super) fn prepare_phase1(
         guard: built.guard,
         pre_slot_ctx_tokens,
         workspace_probe,
+        fabric_probe,
     }))
 }
 
@@ -5772,15 +6002,19 @@ pub(super) fn prepare_phase2_commit(
         // Release BEGIN IMMEDIATE immediately (<0.2ms) and retry Phase 1 lock-free.
         return Ok(Phase2CommitOutcome::GuardMismatch);
     }
-    // Final-attempt starvation safeguard: rebuild using cached disk hashes & workspace probe (ZERO disk I/O!).
+    // Final-attempt starvation safeguard: rebuild using cached disk hashes, workspace probe,
+    // and pre-captured fabric/browser readiness (ZERO disk I/O and ZERO network probes!).
     let rebuilt = build_prepared_snapshot(
         db,
         work_id,
         actor,
-        commit.pre_slot_ctx_tokens,
         disk_cache,
-        commit.workspace_probe.as_ref(),
-        false,
+        PrepareExternalProbes {
+            pre_slot_ctx_tokens: commit.pre_slot_ctx_tokens,
+            workspace_probe: commit.workspace_probe.as_ref(),
+            fabric_probe: commit.fabric_probe.as_ref(),
+            allow_disk_io: false,
+        },
     )?;
     for (media, digest, bytes) in &rebuilt.pending_objects {
         store::put_prehashed_bytes(db, digest, media, bytes)?;
@@ -6003,12 +6237,8 @@ fn stub_overflow_tool_result(
     }
     if let (Some(conn), Some(digest)) = (db, primary_ref.strip_prefix("object:")) {
         if let Ok(Some(retained_i64)) = conn
-            .query_row(
-                "SELECT length(bytes) FROM objects WHERE digest = ?1",
-                params![digest],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
+            .prepare_cached("SELECT length(bytes) FROM objects WHERE digest = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![digest], |r| r.get::<_, i64>(0)).optional())
         {
             let retained_bytes = retained_i64.max(0) as usize;
             stub["total_bytes"] = json!(retained_bytes);
@@ -6046,7 +6276,7 @@ fn trim_overflow_delegated_task_completed(event: &mut Value) -> bool {
     if body.get("body_not_supplied_truncated_to_budget") == Some(&Value::Bool(true)) {
         return false;
     }
-    let body_bytes = serde_json::to_vec(&*body).map_or(0, |b| b.len());
+    let body_bytes = json_serialized_len(&*body).unwrap_or(0);
     if body_bytes <= DELEGATED_TASK_BODY_TRIM_THRESHOLD {
         return false;
     }
@@ -6107,7 +6337,7 @@ fn apply_new_events_byte_budget_with_db_and_limit(
         .iter()
         .map(|e| {
             if is_budgeted_tool_event(e) {
-                Ok(serde_json::to_vec(e)?.len())
+                json_serialized_len(e)
             } else {
                 Ok(0)
             }
@@ -6126,7 +6356,7 @@ fn apply_new_events_byte_budget_with_db_and_limit(
             && trim_overflow_delegated_task_completed(&mut events[idx])
         {
             let old_len = sizes[idx];
-            let new_len = serde_json::to_vec(&events[idx])?.len();
+            let new_len = json_serialized_len(&events[idx])?;
             total = total.saturating_sub(old_len).saturating_add(new_len);
             sizes[idx] = new_len;
         }
@@ -6160,7 +6390,9 @@ fn apply_new_events_byte_budget_with_db_and_limit(
     let mut ordered_candidates = Vec::with_capacity(non_reads.len() + explicit_reads.len());
     ordered_candidates.extend(non_reads);
     ordered_candidates.extend(explicit_reads);
-    let last_candidate = *ordered_candidates.last().expect("eligible non-empty");
+    let Some(&last_candidate) = ordered_candidates.last() else {
+        return Ok(());
+    };
     for &idx in &ordered_candidates {
         if total <= soft_byte_budget {
             break;
@@ -6170,7 +6402,7 @@ fn apply_new_events_byte_budget_with_db_and_limit(
         }
         let old_len = sizes[idx];
         stub_overflow_tool_result(db, &mut events[idx], old_len);
-        let new_len = serde_json::to_vec(&events[idx])?.len();
+        let new_len = json_serialized_len(&events[idx])?;
         total = total.saturating_sub(old_len).saturating_add(new_len);
         sizes[idx] = new_len;
     }
@@ -6181,16 +6413,19 @@ fn apply_new_events_byte_budget_with_db_and_limit(
     Ok(())
 }
 
-fn load_cas_json_compact(db: &rusqlite::Connection, digest: &str) -> Option<Value> {
-    let bytes: Vec<u8> = db
-        .query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            params![digest],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()??;
-    serde_json::from_slice(&bytes).ok()
+fn load_cas_json_compact_cached(
+    db: &rusqlite::Connection,
+    digest: &str,
+    cache: &mut BTreeMap<String, Option<Value>>,
+) -> Option<Value> {
+    if let Some(cached) = cache.get(digest) {
+        return cached.clone();
+    }
+    let parsed = store::bytes_arc(db, digest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    cache.insert(digest.to_owned(), parsed.clone());
+    parsed
 }
 
 const RECENT_SURFACE_ERROR_DECAY_SECS: i64 = 600;
@@ -6857,39 +7092,61 @@ fn rank_parallel_surfaces(
     (top, idle_tier0_count)
 }
 
-pub fn build_persona_fabric_and_workcell_context(
-    db: &rusqlite::Connection,
-    work: &str,
-    actor: &str,
-) -> Value {
-    let fabric_registry_opt = crate::fabric::FabricRegistry::open_default().ok();
-    let now_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_else(|_| (now().max(0) as u64).saturating_mul(1_000));
-    build_persona_fabric_and_workcell_context_with_registry(
-        db,
-        work,
-        actor,
-        fabric_registry_opt.as_ref(),
-        now_unix_ms,
-    )
+/// Pre-captured external fabric and browser readiness snapshot collected OUTSIDE
+/// SQLite transactions so DB write locks (`BEGIN IMMEDIATE`) are never held across
+/// `fabric.sqlite` disk I/O, loopback HTTP bridge status checks, or `127.0.0.1:9222`
+/// Chrome CDP TCP probes.
+struct ExternalFabricProbe {
+    now_unix_ms: u64,
+    enrolled_pools_json: Vec<Value>,
+    safety_snapshots: Vec<crate::fabric::SurfaceSafetySnapshot>,
+    browser_budget_opt: Option<crate::fabric::BrowserBudgetSnapshot>,
+    routing_strategy: crate::fabric::RoutingStrategy,
+    browser_status: super::mcp_gateway::BrowserBridgeStatus,
+    browser_cdp_live: bool,
+    browser_max_conc: usize,
+    browser_cb_state: Option<(i64, String)>,
+    browser_min_spacing_secs: u64,
+    bridge_spacing_wait_secs: u64,
 }
 
-fn build_persona_fabric_and_workcell_context_with_registry(
-    db: &rusqlite::Connection,
-    work: &str,
-    actor: &str,
+impl ExternalFabricProbe {
+    fn empty(now_unix_ms: u64) -> Self {
+        Self {
+            now_unix_ms,
+            enrolled_pools_json: Vec::new(),
+            safety_snapshots: Vec::new(),
+            browser_budget_opt: None,
+            routing_strategy: crate::fabric::RoutingStrategy::default(),
+            browser_status: super::mcp_gateway::BrowserBridgeStatus::default(),
+            browser_cdp_live: false,
+            browser_max_conc: super::mcp_gateway::browser_max_concurrency(),
+            browser_cb_state: None,
+            browser_min_spacing_secs: 60,
+            bridge_spacing_wait_secs: 0,
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_else(|_| (now().max(0) as u64).saturating_mul(1_000))
+}
+
+fn capture_external_fabric_probe(
+    ws_root_opt: Option<&Path>,
     fabric_registry_opt: Option<&crate::fabric::FabricRegistry>,
     now_unix_ms: u64,
-) -> Value {
+) -> ExternalFabricProbe {
     let now_unix_secs = now_unix_ms / 1_000;
     let mut enrolled_pools_json: Vec<Value> = Vec::new();
 
     if let Some(registry) = fabric_registry_opt {
         type QuotaWindowRow = (f64, Option<f64>, Option<i64>, String, f64);
         let mut windows_by_pool: BTreeMap<String, Vec<QuotaWindowRow>> = BTreeMap::new();
-        if let Ok(mut stmt) = registry.db.prepare(
+        if let Ok(mut stmt) = registry.db.prepare_cached(
             "SELECT pool_id, headroom, remaining_units, reset_at_unix, health_json, marginal_usd
              FROM quota_windows
              ORDER BY pool_id, window_name",
@@ -6946,8 +7203,8 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                                 }
                             }
                             Err(_) => {
-                                let parsed = serde_json::from_str::<Value>(&health_json)
-                                    .unwrap_or_else(|_| Value::String(health_json));
+                                let parsed_res = serde_json::from_str::<Value>(&health_json);
+                                let parsed = parsed_res.unwrap_or(Value::String(health_json));
                                 let is_legacy_healthy =
                                     parsed == Value::String("Healthy".to_owned())
                                         || parsed == Value::String("healthy".to_owned())
@@ -6991,13 +7248,104 @@ fn build_persona_fabric_and_workcell_context_with_registry(
         }
     }
 
+    let safety_snapshots = fabric_registry_opt
+        .and_then(|r| r.list_surface_safety(now_unix_ms).ok())
+        .unwrap_or_default();
+    let browser_budget_opt =
+        fabric_registry_opt.and_then(|r| r.browser_budget_snapshot(now_unix_secs).ok());
+    let routing_strategy = fabric_registry_opt
+        .and_then(|r| r.get_routing_strategy().ok())
+        .unwrap_or_default();
+    let browser_status = ws_root_opt
+        .map(super::mcp_gateway::browser_bridge_status_live)
+        .unwrap_or_else(super::mcp_gateway::any_browser_bridge_status);
+    let browser_cdp_live =
+        !browser_status.connected && super::workcell::detect_live_chrome_cdp_url().is_some();
+    let browser_max_conc = super::mcp_gateway::browser_max_concurrency();
+    let browser_cb_state = ws_root_opt.and_then(super::mcp_gateway::browser_circuit_breaker_state);
+    let browser_min_spacing_secs = browser_budget_opt
+        .as_ref()
+        .map(|b| b.min_spacing_secs)
+        .unwrap_or_else(|| {
+            super::workcell::browser_inter_task_cooldown_secs_in(fabric_registry_opt)
+        });
+    let bridge_spacing_wait_secs = ws_root_opt
+        .map(|r| super::mcp_gateway::browser_cooldown_remaining_secs(r, browser_min_spacing_secs))
+        .unwrap_or_else(|| {
+            let last = browser_status.last_browser_task_unix;
+            if browser_min_spacing_secs == 0 || last <= 0 {
+                0
+            } else {
+                (last as u64)
+                    .saturating_add(browser_min_spacing_secs)
+                    .saturating_sub(now_unix_secs)
+            }
+        });
+
+    ExternalFabricProbe {
+        now_unix_ms,
+        enrolled_pools_json,
+        safety_snapshots,
+        browser_budget_opt,
+        routing_strategy,
+        browser_status,
+        browser_cdp_live,
+        browser_max_conc,
+        browser_cb_state,
+        browser_min_spacing_secs,
+        bridge_spacing_wait_secs,
+    }
+}
+
+fn capture_default_external_fabric_probe(ws_root_opt: Option<&Path>) -> ExternalFabricProbe {
+    let fabric_registry_opt = crate::fabric::FabricRegistry::open_default().ok();
+    capture_external_fabric_probe(ws_root_opt, fabric_registry_opt.as_ref(), current_unix_ms())
+}
+
+pub fn build_persona_fabric_and_workcell_context(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+) -> Value {
+    let ws_root_opt = super::workcell::workspace_root_from_conn(db);
+    let probe = capture_default_external_fabric_probe(ws_root_opt.as_deref());
+    let mut cas_cache = BTreeMap::new();
+    build_persona_fabric_and_workcell_context_with_probe(db, work, actor, &probe, &mut cas_cache).0
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_persona_fabric_and_workcell_context_with_registry(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    fabric_registry_opt: Option<&crate::fabric::FabricRegistry>,
+    now_unix_ms: u64,
+) -> Value {
+    let ws_root_opt = super::workcell::workspace_root_from_conn(db);
+    let probe =
+        capture_external_fabric_probe(ws_root_opt.as_deref(), fabric_registry_opt, now_unix_ms);
+    let mut cas_cache = BTreeMap::new();
+    build_persona_fabric_and_workcell_context_with_probe(db, work, actor, &probe, &mut cas_cache).0
+}
+
+fn build_persona_fabric_and_workcell_context_with_probe(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+    probe: &ExternalFabricProbe,
+    cas_cache: &mut BTreeMap<String, Option<Value>>,
+) -> (Value, bool) {
+    let now_unix_secs = probe.now_unix_ms / 1_000;
+    let now_unix_secs_i64 = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
+    let enrolled_pools_json = &probe.enrolled_pools_json;
+
     let mut pending_consultations: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = db.prepare_cached(
         "SELECT c.consultation_id, c.task_id, c.question_digest, c.question_event_seq,
                 c.created, c.expires_at, t.surface
          FROM delegated_consultations c
          JOIN delegated_tasks t ON t.task_id = c.task_id
-         WHERE c.work=?1 AND c.target_actor=?2 AND c.status='pending'
+         WHERE c.work=?1 AND c.target_actor=?2 AND c.status IN ('pending','open')
          ORDER BY c.created ASC
          LIMIT 20",
     ) {
@@ -7013,7 +7361,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
             ))
         }) {
             for (cid, tid, q_digest, q_seq, created, expires_at, surface) in rows.flatten() {
-                let question_payload = load_cas_json_compact(db, &q_digest);
+                let question_payload = load_cas_json_compact_cached(db, &q_digest, cas_cache);
                 let question = question_payload
                     .as_ref()
                     .and_then(|v| v.get("question").and_then(Value::as_str))
@@ -7034,6 +7382,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
             }
         }
     }
+    let has_pending_consultations_found = !pending_consultations.is_empty();
 
     let mut your_active_assets: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = db.prepare_cached(
@@ -7149,7 +7498,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                 let brief_limit = if is_active || is_own { 200 } else { 140 };
                 let result_limit = if is_own { 400 } else { 240 };
 
-                let brief_json = load_cas_json_compact(db, &brief_digest);
+                let brief_json = load_cas_json_compact_cached(db, &brief_digest, cas_cache);
                 let brief_preview = brief_json
                     .as_ref()
                     .and_then(|v| v.get("brief").and_then(Value::as_str))
@@ -7164,7 +7513,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                     .map(str::to_owned);
                 let result_json = result_digest
                     .as_deref()
-                    .and_then(|d| load_cas_json_compact(db, d));
+                    .and_then(|d| load_cas_json_compact_cached(db, d, cas_cache));
                 let resolved_model = eff_model
                     .or_else(|| {
                         result_json
@@ -7230,7 +7579,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                     if is_own && status == "completed" {
                         let workcell_event_actor = format!("workcell:{tid}");
                         let handled_after_task: bool = db
-                            .query_row(
+                            .prepare_cached(
                                 "SELECT EXISTS(
                                     SELECT 1 FROM events d
                                     WHERE d.work = ?1
@@ -7262,9 +7611,13 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                                         )
                                       )
                                 )",
-                                params![work, actor, updated, workcell_event_actor],
-                                |r| r.get::<_, i64>(0),
                             )
+                            .and_then(|mut stmt| {
+                                stmt.query_row(
+                                    params![work, actor, updated, workcell_event_actor],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                            })
                             .unwrap_or(0)
                             != 0;
                         if !handled_after_task {
@@ -7408,38 +7761,29 @@ fn build_persona_fabric_and_workcell_context_with_registry(
         }
     }
 
-    let surface_recent_error = collect_recent_surface_errors(&recent_completed_tasks, now());
+    let surface_recent_error =
+        collect_recent_surface_errors(&recent_completed_tasks, now_unix_secs_i64);
     for occ_key in &surface_recent_error {
         surface_occupancy_map.entry(occ_key.clone()).or_default();
     }
 
-    let safety_snapshots = fabric_registry_opt
-        .and_then(|r| r.list_surface_safety(now_unix_ms).ok())
-        .unwrap_or_default();
+    let safety_snapshots = &probe.safety_snapshots;
     let mut safety_by_canon: BTreeMap<String, crate::fabric::SurfaceSafetySnapshot> =
         BTreeMap::new();
-    for snap in &safety_snapshots {
+    for snap in safety_snapshots {
         let canon = crate::fabric::PoolSurfaceKind::canonical_preference_slug(&snap.surface_slug);
         safety_by_canon.insert(canon, snap.clone());
     }
-    let browser_budget_opt =
-        fabric_registry_opt.and_then(|r| r.browser_budget_snapshot(now_unix_secs).ok());
-    let routing_strategy = fabric_registry_opt
-        .and_then(|r| r.get_routing_strategy().ok())
-        .unwrap_or_default();
+    let browser_budget_opt = &probe.browser_budget_opt;
+    let routing_strategy = &probe.routing_strategy;
     let (paused_or_capped_surfaces, paused_or_capped_slugs) =
-        summarize_paused_or_capped_surfaces(&safety_snapshots, now_unix_secs);
+        summarize_paused_or_capped_surfaces(safety_snapshots, now_unix_secs);
 
-    let ws_root_opt = super::workcell::workspace_root_from_conn(db);
-    let browser_status = ws_root_opt
-        .as_deref()
-        .map(super::mcp_gateway::browser_bridge_status_live)
-        .unwrap_or_else(super::mcp_gateway::any_browser_bridge_status);
+    let browser_status = &probe.browser_status;
     let browser_extension_connected = browser_status.connected;
-    let browser_cdp_live =
-        !browser_extension_connected && super::workcell::detect_live_chrome_cdp_url().is_some();
+    let browser_cdp_live = probe.browser_cdp_live;
     let browser_bridge_live = browser_extension_connected || browser_cdp_live;
-    let browser_max_conc = super::mcp_gateway::browser_max_concurrency();
+    let browser_max_conc = probe.browser_max_conc;
 
     let browser_safety_opt = safety_by_canon.get("gemini_web_tasks");
     let browser_safety_cb = browser_safety_opt.and_then(|snap| {
@@ -7459,9 +7803,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
                 _ => None,
             })
     });
-    let browser_cb_state = ws_root_opt
-        .as_deref()
-        .and_then(super::mcp_gateway::browser_circuit_breaker_state);
+    let browser_cb_state = &probe.browser_cb_state;
     let browser_budget_cb_until = browser_budget_opt
         .as_ref()
         .and_then(|b| b.breaker_until_unix);
@@ -7488,7 +7830,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
         .filter(|s| !s.trim().is_empty());
 
     let browser_active_db: usize = {
-        let now_ts = now();
+        let now_ts = now_unix_secs_i64;
         let sql = if has_exec_cols {
             "SELECT surface, execution_surface, execution_transport FROM delegated_tasks
              WHERE status IN ('queued','running','waiting_consultation')
@@ -7499,7 +7841,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
              WHERE status IN ('queued','running','waiting_consultation')
                AND lease_expires_at >= ?1"
         };
-        db.prepare(sql)
+        db.prepare_cached(sql)
             .and_then(|mut stmt| {
                 stmt.query_map(params![now_ts], |r| {
                     Ok((
@@ -7547,7 +7889,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
         .max(browser_status.active_sessions.len());
 
     let (browser_hourly_used, browser_hourly_cap, browser_daily_used, browser_daily_cap) =
-        if let Some(ref b) = browser_budget_opt {
+        if let Some(ref b) = *browser_budget_opt {
             (b.hourly_used, b.hourly_cap, b.daily_used, b.daily_cap)
         } else if let Some(snap) = browser_safety_opt {
             (
@@ -7563,23 +7905,8 @@ fn build_persona_fabric_and_workcell_context_with_registry(
     let browser_daily_remaining = browser_daily_cap.saturating_sub(browser_daily_used);
     let browser_budget_remaining = browser_hourly_remaining.min(browser_daily_remaining);
 
-    let browser_min_spacing_secs = browser_budget_opt
-        .as_ref()
-        .map(|b| b.min_spacing_secs)
-        .unwrap_or_else(super::workcell::browser_inter_task_cooldown_secs);
-    let bridge_spacing_wait_secs = ws_root_opt
-        .as_deref()
-        .map(|r| super::mcp_gateway::browser_cooldown_remaining_secs(r, browser_min_spacing_secs))
-        .unwrap_or_else(|| {
-            let last = browser_status.last_browser_task_unix;
-            if browser_min_spacing_secs == 0 || last <= 0 {
-                0
-            } else {
-                (last as u64)
-                    .saturating_add(browser_min_spacing_secs)
-                    .saturating_sub(now_unix_secs)
-            }
-        });
+    let browser_min_spacing_secs = probe.browser_min_spacing_secs;
+    let bridge_spacing_wait_secs = probe.bridge_spacing_wait_secs;
     let safety_spacing_wait_secs = browser_safety_opt
         .map(|s| s.spacing_wait_ms.div_ceil(1_000))
         .unwrap_or(0);
@@ -7703,7 +8030,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
     let mut idle_dispatch_surfaces: Vec<String> = Vec::new();
     let mut has_gemini_browser_avenue = false;
 
-    for pool in &enrolled_pools_json {
+    for pool in enrolled_pools_json {
         if pool["role"].as_str() != Some("delegated_workcell") {
             continue;
         }
@@ -7950,7 +8277,7 @@ fn build_persona_fabric_and_workcell_context_with_registry(
     let your_active_tasks_count = your_active_task_ids.len();
     let peer_active_tasks_count = active_tasks.len().saturating_sub(your_active_tasks_count);
 
-    json!({
+    let payload = json!({
         "capability_fabric": capability_fabric,
         "delegated_workcells": ({
             let mut dw = json!({
@@ -8018,7 +8345,8 @@ fn build_persona_fabric_and_workcell_context_with_registry(
             }
             dw
         }),
-    })
+    });
+    (payload, has_pending_consultations_found)
 }
 
 fn selected_resource_is_stub(value: &Value) -> bool {
@@ -8140,7 +8468,7 @@ fn selected_item_payload_bytes(item: &Value) -> usize {
         return text.len();
     }
     if let Some(record) = item.get("record") {
-        return serde_json::to_vec(record).map_or(0, |v| v.len());
+        return json_serialized_len(record).unwrap_or(0);
     }
     0
 }
@@ -8306,12 +8634,17 @@ fn build_prepared_snapshot(
     db: &rusqlite::Connection,
     work_id: &str,
     actor: &str,
-    pre_slot_ctx_tokens: Option<u32>,
     disk_cache: &mut super::workspace::open::DiskProbeCache,
-    workspace_probe: Option<&WorkspaceHostProbe>,
-    allow_disk_io: bool,
+    probes: PrepareExternalProbes<'_>,
 ) -> Result<PreparedSnapshot> {
+    let PrepareExternalProbes {
+        pre_slot_ctx_tokens,
+        workspace_probe,
+        fabric_probe,
+        allow_disk_io,
+    } = probes;
     let mut pending_objects: Vec<(&'static str, String, Vec<u8>)> = Vec::with_capacity(2);
+    let mut cas_json_cache: BTreeMap<String, Option<Value>> = BTreeMap::new();
     let p = store::required(db, "persona", actor)?;
     let persona: Persona = serde_json::from_value(p.body.clone())?;
     let bootstrap = persona.model.is_none();
@@ -8407,7 +8740,10 @@ fn build_prepared_snapshot(
                 "omitted_middle_events": omitted_slice.len(),
                 "omitted_by_kind": by_kind,
                 "first_omitted_seq": events[omitted_slice[0]]["event"],
-                "last_omitted_seq": events[*omitted_slice.last().expect("omitted slice non-empty")]["event"],
+                "last_omitted_seq": omitted_slice
+                    .last()
+                    .map(|&i| events[i]["event"].clone())
+                    .unwrap_or(Value::Null),
             });
             (set, Some(summary))
         } else {
@@ -8431,7 +8767,10 @@ fn build_prepared_snapshot(
                 "total_rejection_events": rejection_indices.len(),
                 "omitted_older_rejections": omitted_slice.len(),
                 "first_omitted_seq": events[omitted_slice[0]]["event"],
-                "last_omitted_seq": events[*omitted_slice.last().expect("omitted slice non-empty")]["event"],
+                "last_omitted_seq": omitted_slice
+                    .last()
+                    .map(|&i| events[i]["event"].clone())
+                    .unwrap_or(Value::Null),
             });
             (set, Some(summary))
         } else {
@@ -8458,7 +8797,6 @@ fn build_prepared_snapshot(
     let compact_room_events =
         !bootstrap && !recovering && participating_peer_count > COMPACT_PEER_ROSTER_THRESHOLD;
 
-    let mut image_blobs = Vec::new();
     let mut supplied_events = Vec::new();
     for (ev_idx, mut event) in events.into_iter().enumerate() {
         if omitted_retry_indices.contains(&ev_idx) || omitted_rejection_indices.contains(&ev_idx) {
@@ -8624,11 +8962,6 @@ fn build_prepared_snapshot(
                 {
                     super::commands::local::project_streams(db, &mut result)?;
                 }
-                if let (Some(blob), Some(mime)) =
-                    (result["image_blob"].as_str(), result["mime"].as_str())
-                {
-                    image_blobs.push((blob.to_owned(), mime.to_owned()));
-                }
                 if event["body"]["context"] != "reference" {
                     let mut supplied = if event["body"]["context"] == "output"
                         && result.get("outcome").is_some()
@@ -8678,7 +9011,9 @@ fn build_prepared_snapshot(
         && evaluation["provenance"]["choice"].as_str() == Some("refresh")
         && evaluation["selection"]["decision"] == evaluation["provenance"]["invocation"]
     {
-        evaluation.as_object_mut().unwrap().remove("outputs");
+        if let Some(obj) = evaluation.as_object_mut() {
+            obj.remove("outputs");
+        }
         evaluation["status"] = json!("refresh_appraisal");
         evaluation["outputs_supplied"] = json!(false);
     }
@@ -8796,6 +9131,19 @@ fn build_prepared_snapshot(
             .map(|selection| {
                 let r = selection.reference();
                 let (start, end) = selection.range();
+                if bootstrap {
+                    bootstrap_reference(db, actor, r)?;
+                }
+                if let Some(mut missing_stub) =
+                    authorize_unranged_reference_for_metadata(db, actor, r)?
+                {
+                    if let ContextResource::Considered { considered, .. } = selection {
+                        missing_stub["considered"] = json!(considered);
+                    } else if start.is_some() || end.is_some() {
+                        missing_stub["selected_range"] = json!({"start": start, "end": end});
+                    }
+                    return Ok(missing_stub);
+                }
                 if let Some(digest) = r.strip_prefix("object:") {
                     if !object_exists(db, digest)? {
                         let mut stub = missing_blob_stub(db, r, digest, None)?;
@@ -8805,27 +9153,6 @@ fn build_prepared_snapshot(
                             stub["selected_range"] = json!({"start": start, "end": end});
                         }
                         return Ok(stub);
-                    }
-                }
-                if bootstrap {
-                    bootstrap_reference(db, actor, r)?;
-                }
-                if r.starts_with("experience:") {
-                    super::experience::metadata(db, Some(actor), r)?;
-                }
-                if r.starts_with("relationship:") {
-                    match store::exact(db, r) {
-                        Ok(rec) => {
-                            super::relationships::read_note(db, Some(actor), &rec, r)?;
-                        }
-                        Err(err) => {
-                            if let Some((_, d)) = version_digest(db, r)? {
-                                if !object_exists(db, &d)? {
-                                    return missing_blob_stub(db, r, &d, None);
-                                }
-                            }
-                            return Err(err);
-                        }
                     }
                 }
                 let mut metadata = reference_metadata(db, r)?;
@@ -8863,8 +9190,12 @@ fn build_prepared_snapshot(
         for (idx, selection) in participation.context.iter().enumerate() {
             let r = selection.reference();
             let (start, end) = selection.range();
+            if bootstrap {
+                bootstrap_reference(db, actor, r)?;
+            }
             if let Some(digest) = r.strip_prefix("object:") {
                 if !object_exists(db, digest)? {
+                    read_scope::object(db, Some(actor), digest, r)?;
                     let mut stub = missing_blob_stub(db, r, digest, None)?;
                     if let ContextResource::Considered { considered, .. } = selection {
                         stub["considered"] = json!(considered);
@@ -8874,9 +9205,6 @@ fn build_prepared_snapshot(
                     resolved[idx] = Some(stub);
                     continue;
                 }
-            }
-            if bootstrap {
-                bootstrap_reference(db, actor, r)?;
             }
             if matches!(selection, ContextResource::Considered { .. }) {
                 let item = read_selection(db, actor, selection)?;
@@ -8926,7 +9254,7 @@ fn build_prepared_snapshot(
                 continue;
             }
             let meta = reference_metadata(db, r)?;
-            if meta["object_missing"] == true {
+            if meta["uninspectable"] == true {
                 resolved[idx] = Some(meta);
                 continue;
             }
@@ -8992,26 +9320,48 @@ fn build_prepared_snapshot(
         }
     }
 
-    for resource in &selected {
-        if let (Some(blob), Some(mime)) =
-            (resource["image_blob"].as_str(), resource["mime"].as_str())
-        {
-            image_blobs.push((blob.to_owned(), mime.to_owned()));
+    let (mut fabric_and_workcells, fabric_pending_consultations): (Option<Value>, Option<bool>) =
+        if !bootstrap && !recovering {
+            let owned_probe;
+            let active_probe = if let Some(cached) = fabric_probe {
+                cached
+            } else if allow_disk_io {
+                let ws_root_opt = super::workcell::workspace_root_from_conn(db);
+                owned_probe = capture_default_external_fabric_probe(ws_root_opt.as_deref());
+                &owned_probe
+            } else {
+                owned_probe = ExternalFabricProbe::empty(
+                    (observed_at.max(0) as u64).saturating_mul(1_000),
+                );
+                &owned_probe
+            };
+            let (fwc, has_pending) = build_persona_fabric_and_workcell_context_with_probe(
+                db,
+                work_id,
+                actor,
+                active_probe,
+                &mut cas_json_cache,
+            );
+            (Some(fwc), Some(has_pending))
+        } else {
+            (None, None)
+        };
+    let has_pending_consultations = if !bootstrap && participation.accepted {
+        match fabric_pending_consultations {
+            Some(flag) => flag,
+            None => db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM delegated_consultations WHERE work=?1 AND target_actor=?2 AND status IN ('pending','open'))",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(rusqlite::params![work_id, actor], |r| r.get::<_, i64>(0))
+                })
+                .unwrap_or(0)
+                != 0,
         }
-    }
-    let mut seen_images = BTreeSet::new();
-    image_blobs.retain(|(blob, _)| seen_images.insert(blob.clone()));
-
-    if !recovering {
-        read_observations::share_bodies(
-            &mut supplied_events,
-            &selected,
-            (!bootstrap).then_some(&work),
-        );
-    }
-
-    let mut fabric_and_workcells = (!bootstrap && !recovering)
-        .then(|| build_persona_fabric_and_workcell_context(db, work_id, actor));
+    } else {
+        false
+    };
     let has_enabled_delegated_workcell = fabric_and_workcells
         .as_ref()
         .and_then(|v| v["capability_fabric"]["delegation_avenues"].as_array())
@@ -9024,8 +9374,8 @@ fn build_prepared_snapshot(
         .tools
         .iter()
         .filter(|name| {
-            !(participation.accepted && *name == "peer.respond")
-                && !tools::NAMES.iter().any(|(n, _)| *name == n)
+            !(tools::NAMES.iter().any(|(n, _)| *name == n)
+                || (participation.accepted && *name == "peer.respond"))
         })
         .cloned()
         .collect();
@@ -9112,16 +9462,7 @@ fn build_prepared_snapshot(
         if is_social && (!participation.accepted || active_turns <= 1) {
             push_tool_name("peer.message");
         }
-        if participation.accepted
-            && db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM delegated_consultations WHERE work=?1 AND target_actor=?2 AND status IN ('pending','open'))",
-                    rusqlite::params![work_id, actor],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0
-        {
+        if has_pending_consultations {
             push_tool_name("workcell.answer_consultation");
         }
     }
@@ -9190,17 +9531,7 @@ fn build_prepared_snapshot(
         {
             requested.push("peer.message");
         }
-        if participation.accepted
-            && db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM delegated_consultations WHERE work=?1 AND target_actor=?2 AND status IN ('pending','open'))",
-                    rusqlite::params![work_id, actor],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0
-            && seen_requested.insert("workcell.answer_consultation")
-        {
+        if has_pending_consultations && seen_requested.insert("workcell.answer_consultation") {
             requested.push("workcell.answer_consultation");
         }
         requested
@@ -9215,11 +9546,9 @@ fn build_prepared_snapshot(
         let is_auto_pinned = schema["name"]
             .as_str()
             .is_some_and(|n| auto_pinned_core_tools.contains(n));
-        if compact_tool_schemas || is_auto_pinned {
-            if compact_schema_descriptions(schema, 120) {
-                if let Some(obj) = schema.as_object_mut() {
-                    obj.insert("descriptions_compacted".into(), json!(true));
-                }
+        if (compact_tool_schemas || is_auto_pinned) && compact_schema_descriptions(schema, 120) {
+            if let Some(obj) = schema.as_object_mut() {
+                obj.insert("descriptions_compacted".into(), json!(true));
             }
         }
     }
@@ -9265,6 +9594,15 @@ fn build_prepared_snapshot(
             }
         }
     }
+    if !recovering {
+        // Phase A: deduplicate only against immutable external trays (`selected_resources`, `work`)
+        // BEFORE byte-budgeting so already-pinned pages never consume `new_events` budget.
+        read_observations::share_bodies_external_only(
+            &mut supplied_events,
+            &selected,
+            (!bootstrap).then_some(&work),
+        );
+    }
     if !bootstrap && !recovering {
         let new_events_budget = if is_constrained_backend {
             NEW_EVENTS_SOFT_BYTE_BUDGET_CONSTRAINED
@@ -9277,6 +9615,40 @@ fn build_prepared_snapshot(
             new_events_budget,
         )?;
     }
+    if !recovering {
+        // Phase B: run event-to-event `share_bodies` AFTER byte-budgeting so no
+        // `*_supplied_at` pointer can ever point into a stubbed `new_events` entry.
+        read_observations::share_bodies(
+            &mut supplied_events,
+            &selected,
+            (!bootstrap).then_some(&work),
+        );
+    }
+
+    // Collect `image_blobs` AFTER byte-budgeting so stubbed tool results never leave
+    // orphaned image payloads attached to the provider request.
+    let mut image_blobs: Vec<(String, String)> = Vec::new();
+    for event in &supplied_events {
+        let supplied = &event["supplied_result"];
+        if supplied["body_not_supplied"] != true {
+            if let (Some(blob), Some(mime)) =
+                (supplied["image_blob"].as_str(), supplied["mime"].as_str())
+            {
+                image_blobs.push((blob.to_owned(), mime.to_owned()));
+            }
+        }
+    }
+    for resource in &selected {
+        if resource["body_not_supplied"] != true {
+            if let (Some(blob), Some(mime)) =
+                (resource["image_blob"].as_str(), resource["mime"].as_str())
+            {
+                image_blobs.push((blob.to_owned(), mime.to_owned()));
+            }
+        }
+    }
+    let mut seen_images = BTreeSet::new();
+    image_blobs.retain(|(blob, _)| seen_images.insert(blob.clone()));
 
     // Build `shared_commission` (work-shared, cross-persona-identical) and
     // Tray 2 (`tray_2_commission`, strictly per-persona).
@@ -9423,14 +9795,14 @@ fn build_prepared_snapshot(
         if let Some(omitted_um) = omitted_older_user_messages {
             tray_2_commission.insert("omitted_older_user_messages".into(), omitted_um);
         }
-        let open_user_comm_pairs = if !recovering && !is_social {
-            let (open_comms, pairs) = open_peer_user_communications(db, work_id, actor)?;
-            if let Some(open_comms) = open_comms {
+        let (open_user_comm_pairs, cached_latest_user_seq) = if !recovering && !is_social {
+            let comms = open_peer_user_communications(db, work_id, actor)?;
+            if let Some(open_comms) = comms.summary {
                 tray_2_commission.insert("open_user_communications".into(), open_comms);
             }
-            pairs
+            (comms.surfaced_pairs, Some(comms.latest_user_seq))
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), None)
         };
 
         // Outcomes: work-shared register in `shared_commission` (100% byte-identical
@@ -9929,15 +10301,18 @@ fn build_prepared_snapshot(
                 .and_then(|dw| dw.get("recent_completed_tasks"))
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
-            let latest_user_seq: i64 = {
-                let mut stmt = db.prepare_cached(
-                    "SELECT COALESCE(MAX(seq), 0)
-                     FROM events
-                     WHERE work = ?1
-                       AND target IN (?2, '*')
-                       AND kind IN ('user_message', 'requirements_amended', 'user_acceptance')",
-                )?;
-                stmt.query_row(params![work_id, actor], |r| r.get(0))?
+            let latest_user_seq: i64 = match cached_latest_user_seq {
+                Some(seq) => seq,
+                None => {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT COALESCE(MAX(seq), 0)
+                         FROM events
+                         WHERE work = ?1
+                           AND target IN (?2, '*')
+                           AND kind IN ('user_message', 'requirements_amended', 'user_acceptance')",
+                    )?;
+                    stmt.query_row(params![work_id, actor], |r| r.get(0))?
+                }
             };
             let user_replies_since_latest_user_event: usize = {
                 let mut stmt = db.prepare_cached(
@@ -11066,7 +11441,7 @@ fn build_prepared_snapshot(
     let shared_commission_value = (!bootstrap && !shared_commission.is_empty())
         .then_some(Value::Object(shared_commission));
     let sc_bytes = match &shared_commission_value {
-        Some(v) => serde_json::to_vec(v)?.len(),
+        Some(v) => json_serialized_len(v)?,
         None => 0usize,
     };
     if let Some(sc_val) = shared_commission_value {
@@ -11100,10 +11475,10 @@ fn build_prepared_snapshot(
     let tray_2_value = Value::Object(tray_2_commission);
     let tray_3_value = Value::Object(tray_3_chosen_pages);
 
-    let t1_bytes = serde_json::to_vec(&tray_1_compass)?.len();
-    let t2_bytes = serde_json::to_vec(&tray_2_value)?.len();
-    let t3_bytes = serde_json::to_vec(&tray_3_value)?.len();
-    let new_events_supplied_bytes = serde_json::to_vec(&tray_2_value["new_events"])?.len();
+    let t1_bytes = json_serialized_len(&tray_1_compass)?;
+    let t2_bytes = json_serialized_len(&tray_2_value)?;
+    let t3_bytes = json_serialized_len(&tray_3_value)?;
+    let new_events_supplied_bytes = json_serialized_len(&tray_2_value["new_events"])?;
 
     let supplied_pages: Vec<Value> = tray_3_value["selected_resources"]
         .as_array()
@@ -11124,7 +11499,7 @@ fn build_prepared_snapshot(
                 "range": value["range"],
                 "body_supplied": body_supplied,
                 "stale_on_disk": stale_on_disk,
-                "serialized_bytes": serde_json::to_vec(value)?.len(),
+                "serialized_bytes": json_serialized_len(value)?,
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -11136,7 +11511,7 @@ fn build_prepared_snapshot(
         .map(|schema| {
             Ok(json!({
                 "name": schema["name"],
-                "serialized_bytes": serde_json::to_vec(schema)?.len(),
+                "serialized_bytes": json_serialized_len(schema)?,
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -11187,9 +11562,17 @@ fn build_prepared_snapshot(
     if let Some(summary) = omitted_rejection_summary {
         tray_4_receipt["omitted_rejection_summary"] = summary;
     }
-    let t4_pass1 = serde_json::to_vec(&tray_4_receipt)?.len();
-    tray_4_receipt["tray_bytes"]["tray_4_receipt"] = json!(t4_pass1);
-    let t4_bytes = serde_json::to_vec(&tray_4_receipt)?.len();
+    let t4_pass1 = json_serialized_len(&tray_4_receipt)?;
+    let t4_pass1_digits = {
+        let mut n = t4_pass1;
+        let mut digits = 1usize;
+        while n >= 10 {
+            digits += 1;
+            n /= 10;
+        }
+        digits
+    };
+    let t4_bytes = t4_pass1.saturating_sub(1).saturating_add(t4_pass1_digits);
     tray_4_receipt["tray_bytes"]["tray_4_receipt"] = json!(t4_bytes);
 
     data_map.insert("tray_1_compass".into(), tray_1_compass);
@@ -11268,7 +11651,13 @@ pub(super) fn image_inputs(
 const RETAINED_IMAGE_CACHE_MAX_ENTRIES: usize = 32;
 const RETAINED_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-static RETAINED_IMAGE_DATA_URL_CACHE: OnceLock<Mutex<VecDeque<((String, String), String)>>> =
+struct RetainedImageCacheEntry {
+    digest: String,
+    mime: String,
+    data_url: String,
+}
+
+static RETAINED_IMAGE_DATA_URL_CACHE: OnceLock<Mutex<VecDeque<RetainedImageCacheEntry>>> =
     OnceLock::new();
 
 pub(super) fn retained_images(
@@ -11286,17 +11675,19 @@ pub(super) fn retained_images(
             .saturating_add(encoded_len);
         let cached_url = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|((d, m), url)| d == blob && m == mime && url.len() == expected_url_len)
-            {
+            if let Some(pos) = guard.iter().position(|e| {
+                e.digest == *blob && e.mime == *mime && e.data_url.len() == expected_url_len
+            }) {
                 if pos + 1 < guard.len() {
-                    let entry = guard.remove(pos).expect("verified cache position");
-                    let url = entry.1.clone();
-                    guard.push_back(entry);
-                    Some(url)
+                    if let Some(entry) = guard.remove(pos) {
+                        let url = entry.data_url.clone();
+                        guard.push_back(entry);
+                        Some(url)
+                    } else {
+                        None
+                    }
                 } else {
-                    Some(guard[pos].1.clone())
+                    Some(guard[pos].data_url.clone())
                 }
             } else {
                 None
@@ -11316,27 +11707,40 @@ pub(super) fn retained_images(
                     .saturating_add(url.len());
                 if entry_bytes <= RETAINED_IMAGE_CACHE_MAX_BYTES {
                     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pos) = guard.iter().position(|((d, m), _)| d == blob && m == mime) {
+                    if let Some(pos) = guard
+                        .iter()
+                        .position(|e| e.digest == *blob && e.mime == *mime)
+                    {
                         guard.remove(pos);
                     }
                     let mut total_bytes: usize = guard
                         .iter()
-                        .map(|((d, m), u)| d.len().saturating_add(m.len()).saturating_add(u.len()))
+                        .map(|e| {
+                            e.digest
+                                .len()
+                                .saturating_add(e.mime.len())
+                                .saturating_add(e.data_url.len())
+                        })
                         .sum();
                     while !guard.is_empty()
                         && (guard.len() >= RETAINED_IMAGE_CACHE_MAX_ENTRIES
                             || total_bytes.saturating_add(entry_bytes)
                                 > RETAINED_IMAGE_CACHE_MAX_BYTES)
                     {
-                        if let Some(((ed, em), eu)) = guard.pop_front() {
-                            let evicted_bytes = ed
+                        if let Some(evicted) = guard.pop_front() {
+                            let evicted_bytes = evicted
+                                .digest
                                 .len()
-                                .saturating_add(em.len())
-                                .saturating_add(eu.len());
+                                .saturating_add(evicted.mime.len())
+                                .saturating_add(evicted.data_url.len());
                             total_bytes = total_bytes.saturating_sub(evicted_bytes);
                         }
                     }
-                    guard.push_back(((blob.clone(), mime.clone()), url.clone()));
+                    guard.push_back(RetainedImageCacheEntry {
+                        digest: blob.clone(),
+                        mime: mime.clone(),
+                        data_url: url.clone(),
+                    });
                 }
                 url
             }
@@ -13627,5 +14031,425 @@ mod tests {
         assert!(ACTIVE_CONTRACT.contains("{\"kind\":\"wait\",\"reason\":\"...\",\"on_events\":...}"));
         assert!(ACTIVE_CONTRACT.contains("{\"kind\":\"stop\",\"reason\":\"...\"}"));
         assert!(ACTIVE_CONTRACT.contains("working_note alone does not advance"));
+    }
+
+    #[test]
+    fn is_hidden_or_sensitive_top_level_entry_and_secret_redaction_hygiene() {
+        for sensitive in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "id_rsa",
+            "id_ed25519",
+            "credentials.json",
+            "auth.json",
+            "secrets.json",
+            "plugin-secrets.json",
+            "provider-credentials.json",
+            "neural.sqlite",
+            "neural.sqlite-wal",
+            "fabric.sqlite",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".pgpass",
+            ".kube",
+            ".docker",
+            ".gnupg",
+            ".claude",
+            ".gemini",
+            ".codex",
+            "cert.p8",
+            "store.jks",
+            "vault.kdbx",
+        ] {
+            assert!(
+                is_hidden_or_sensitive_top_level_entry(sensitive),
+                "expected sensitive entry '{sensitive}' to be filtered out"
+            );
+        }
+        for safe in ["README.md", "src", "Cargo.toml", "CHANGELOG.md"] {
+            assert!(
+                !is_hidden_or_sensitive_top_level_entry(safe),
+                "expected safe entry '{safe}' to remain visible"
+            );
+        }
+
+        // Brief URL extraction redacts userinfo, secret query params, and secret fragments.
+        let work_body = json!({
+            "original_need": "Inspect https://alice:pass99@github.com/AcmeOrg/WidgetRepo/issues/42?token=BriefQuerySecret77&tab=files#access_token=FragSecret88",
+            "amendments": [],
+        });
+        let matched =
+            matching_brief_urls_for_remote(&work_body, "https://github.com/AcmeOrg/WidgetRepo");
+        assert_eq!(matched.len(), 1);
+        let url = &matched[0];
+        assert!(url.starts_with("https://github.com/AcmeOrg/WidgetRepo/issues/42"));
+        assert!(!url.contains("pass99"), "userinfo leaked: {url}");
+        assert!(!url.contains("BriefQuerySecret77"), "query secret leaked: {url}");
+        assert!(!url.contains("FragSecret88"), "fragment secret leaked: {url}");
+        assert!(url.contains("tab=files"), "benign query param dropped: {url}");
+
+        // Outbox `execution_status` redacts secrets in URLs and shell commands before exposure.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let mut store = setup_test_store(&store_dir, &ws, "Run checks", "alpha", true, true, 1);
+        store
+            .transaction(|tx| {
+                let snap_d = store::put(tx, &json!({"snapshot": true}))?;
+                tx.execute(
+                    "INSERT INTO invocations VALUES('inv-sec','w1','alpha','accepted',?1,?1,NULL,100,100)",
+                    params![snap_d],
+                )?;
+                let op1 = store::put(
+                    tx,
+                    &json!({
+                        "tool": "web.fetch",
+                        "input": {
+                            "url": "https://bob:UrlPass123@api.example.com/v1?access_token=OutboxUrlTok456&page=2"
+                        }
+                    }),
+                )?;
+                let op2 = store::put(
+                    tx,
+                    &json!({
+                        "tool": "command.local",
+                        "input": {
+                            "command": "curl -H 'Authorization: Bearer OutboxBearerSecret7890abcd' https://api.example.com/x?api_key=CmdKeySecret999"
+                        }
+                    }),
+                )?;
+                tx.execute(
+                    "INSERT INTO outbox(id, invocation, ordinal, work, actor, operation, state, result)
+                     VALUES('ob-s1', 'inv-sec', 0, 'w1', 'alpha', ?1, 'pending', NULL)",
+                    params![op1],
+                )?;
+                tx.execute(
+                    "INSERT INTO outbox(id, invocation, ordinal, work, actor, operation, state, result)
+                     VALUES('ob-s2', 'inv-sec', 1, 'w1', 'alpha', ?1, 'pending', NULL)",
+                    params![op2],
+                )?;
+                Ok(())
+            })
+            .expect("seed outbox secrets");
+
+        let status = execution_status(&store.db, "w1", "alpha").expect("execution_status");
+        let rendered = status.to_string();
+        for secret in [
+            "UrlPass123",
+            "OutboxUrlTok456",
+            "OutboxBearerSecret7890abcd",
+            "CmdKeySecret999",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "outbox secret '{secret}' leaked into execution_status: {rendered}"
+            );
+        }
+        assert!(rendered.contains("page=2"));
+    }
+
+    #[test]
+    fn recovery_mode_enforces_read_scope_blocks_tombstone_oracle_and_flags_uninspectable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let mut store = setup_test_store(&store_dir, &ws, "Recover safely", "alpha", true, true, 1);
+
+        let (beta_persona_ref, beta_tombstoned_ref, missing_asset_ref, big_ok_ref) = store
+            .transaction(|tx| {
+                // Seed a second persona `beta` and a private deleted/tombstoned blob owned by `beta`.
+                let beta_rec = store::write(
+                    tx,
+                    "persona",
+                    "beta",
+                    0,
+                    &json!({
+                        "id": "beta",
+                        "label": "beta",
+                        "seed": "Beta private seed.",
+                        "seed_author": "operator",
+                        "origin": {"kind": "fresh_seed"},
+                        "model": Value::Null,
+                        "epoch": 0,
+                        "lifecycle": "pending",
+                        "provider": test_provider_json(),
+                    }),
+                    None,
+                )?;
+                let tomb_digest = "e".repeat(64);
+                tx.execute(
+                    "INSERT INTO deletion_tombstone(digest, reason, actor, deleted_at)
+                     VALUES(?1, 'private purge', 'beta', 100)",
+                    params![tomb_digest],
+                )?;
+
+                // Seed a public asset whose blob was deleted (uninspectable) + a 70 KB valid blob.
+                let missing_blob = "f".repeat(64);
+                let missing_asset = store::write(
+                    tx,
+                    "asset",
+                    "gone-asset",
+                    0,
+                    &json!({
+                        "owner": "alpha",
+                        "work": "w1",
+                        "path": "gone.txt",
+                        "blob": missing_blob,
+                        "media": "text/plain",
+                        "bytes": 128,
+                    }),
+                    None,
+                )?;
+                let big_ok_d =
+                    store::put_bytes(tx, "text/plain; charset=utf-8", "b".repeat(70_000).as_bytes())?;
+
+                Ok((
+                    beta_rec.handle(),
+                    format!("object:{tomb_digest}"),
+                    missing_asset.handle(),
+                    format!("object:{big_ok_d}"),
+                ))
+            })
+            .expect("seed beta and missing asset");
+
+        // 1. In normal mode, pinning `beta`'s tombstoned private blob MUST be rejected by read_scope
+        //    (never leaking `missing_blob_stub` tombstone status).
+        store
+            .transaction(|tx| {
+                let part = store::required(tx, "participation", "w1/alpha")?;
+                let mut body = part.body;
+                body["context"] = json!([beta_tombstoned_ref]);
+                store::write(tx, "participation", "w1/alpha", part.reference.revision, &body, None)?;
+                Ok(())
+            })
+            .expect("pin beta tombstone");
+        let normal_err = prepare(&mut store, "w1", "alpha")
+            .expect_err("normal mode must reject unauthorized tombstoned blob");
+        assert!(
+            normal_err
+                .to_string()
+                .contains("unavailable in this persona's read scope"),
+            "unexpected error: {normal_err}"
+        );
+
+        // 2. In normal mode, when `used_bytes > selected_resources_budget`, a missing/uninspectable
+        //    asset must keep `uninspectable: true` (never mis-stubbed as budget overflow).
+        store
+            .transaction(|tx| {
+                let part = store::required(tx, "participation", "w1/alpha")?;
+                let mut body = part.body;
+                body["context"] = json!([
+                    {"reference": big_ok_ref, "start": 0, "end": 66_000},
+                    missing_asset_ref,
+                ]);
+                store::write(tx, "participation", "w1/alpha", part.reference.revision, &body, None)?;
+                Ok(())
+            })
+            .expect("pin ranged big + missing asset");
+        let snap_normal = prepare(&mut store, "w1", "alpha").expect("normal snapshot");
+        let sel = snap_normal.data["tray_3_chosen_pages"]["selected_resources"]
+            .as_array()
+            .expect("selected_resources");
+        let gone = sel
+            .iter()
+            .find(|v| v["reference"] == missing_asset_ref)
+            .expect("missing asset present");
+        assert_eq!(gone["uninspectable"], json!(true));
+        assert!(gone.get("omitted_due_to_selected_resources_budget").is_none());
+
+        // 3. Enter context_recovery mode by marking the prior invocation `provider_failed`
+        //    with `context_length_exceeded`.
+        store
+            .transaction(|tx| {
+                let receipt_d = store::put(
+                    tx,
+                    &json!({"http_diagnostic": {"error_code": "context_length_exceeded"}}),
+                )?;
+                tx.execute(
+                    "UPDATE invocations SET state='provider_failed', receipt=?1 WHERE id=?2",
+                    params![receipt_d, snap_normal.invocation],
+                )?;
+                Ok(())
+            })
+            .expect("trigger context_recovery");
+        assert!(
+            pending_context_recovery(&store.db, "w1", "alpha")
+                .expect("check recovery")
+                .is_some(),
+            "expected context_recovery to be active"
+        );
+
+        // 4. In recovery mode, cross-actor `persona:beta@1` MUST be rejected by read_scope.
+        store
+            .transaction(|tx| {
+                let part = store::required(tx, "participation", "w1/alpha")?;
+                let mut body = part.body;
+                body["context"] = json!([beta_persona_ref]);
+                store::write(tx, "participation", "w1/alpha", part.reference.revision, &body, None)?;
+                Ok(())
+            })
+            .expect("pin beta persona in recovery");
+        let rec_persona_err = prepare(&mut store, "w1", "alpha")
+            .expect_err("recovery mode must reject cross-actor persona record");
+        assert!(
+            rec_persona_err
+                .to_string()
+                .contains("unavailable in this persona's read scope"),
+            "unexpected error: {rec_persona_err}"
+        );
+
+        // 5. In recovery mode, `beta`'s tombstoned private object MUST be rejected before `missing_blob_stub`.
+        store
+            .transaction(|tx| {
+                let part = store::required(tx, "participation", "w1/alpha")?;
+                let mut body = part.body;
+                body["context"] = json!([beta_tombstoned_ref]);
+                store::write(tx, "participation", "w1/alpha", part.reference.revision, &body, None)?;
+                Ok(())
+            })
+            .expect("pin beta tombstone in recovery");
+        let rec_tomb_err = prepare(&mut store, "w1", "alpha")
+            .expect_err("recovery mode must reject unauthorized tombstoned blob");
+        assert!(
+            rec_tomb_err
+                .to_string()
+                .contains("unavailable in this persona's read scope"),
+            "unexpected error: {rec_tomb_err}"
+        );
+    }
+
+    #[test]
+    fn byte_budget_trim_leaves_no_dangling_supplied_at_pointers_or_orphaned_image_blobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let mut store = setup_test_store(&store_dir, &ws, "Budget safely", "alpha", true, true, 1);
+
+        let img_digest = store
+            .transaction(|tx| {
+                let doc_text = "x".repeat(26_000);
+                let doc_d = store::put_bytes(tx, "text/plain; charset=utf-8", doc_text.as_bytes())?;
+                let doc_ref = format!("object:{doc_d}");
+
+                // Events 1, 2, 3: three identical 26 KB `asset.read` results (78 KB > 64 KiB frontier budget).
+                // Byte-budgeting stubs `i1` first, then oldest read `r1`, leaving `r2` and `r3` (~52 KB <= 64 KiB);
+                // post-budget `share_bodies` then points `r3` at surviving `r2` (never at stubbed `r1`).
+                let read_res_d = store::put(
+                    tx,
+                    &json!({
+                        "reference": doc_ref,
+                        "range": [0, doc_text.len()],
+                        "bytes": doc_text.len(),
+                        "text": doc_text,
+                    }),
+                )?;
+                for op_id in ["r1", "r2", "r3"] {
+                    store::event(
+                        tx,
+                        "w1",
+                        "alpha",
+                        "alpha",
+                        "tool_result",
+                        &json!({
+                            "operation": op_id,
+                            "tool": "asset.read",
+                            "context": "complete",
+                            "result": format!("object:{read_res_d}"),
+                        }),
+                        None,
+                    )?;
+                }
+
+                // Event 4: oversized `asset.import` returning an `image_blob` (> 20 KB metadata so
+                // byte-budgeting stubs it before explicit `asset.read` results).
+                let png_bytes = b"\x89PNG\r\n\x1a\n0123456789abcdef";
+                let img_d = store::put_bytes(tx, "image/png", png_bytes)?;
+                let import_res_d = store::put(
+                    tx,
+                    &json!({
+                        "reference": format!("object:{img_d}"),
+                        "image_blob": img_d,
+                        "mime": "image/png",
+                        "bytes": png_bytes.len(),
+                        "path": "oversized.png",
+                        "extra_metadata": "m".repeat(20_000),
+                    }),
+                )?;
+                store::event(
+                    tx,
+                    "w1",
+                    "alpha",
+                    "alpha",
+                    "tool_result",
+                    &json!({
+                        "operation": "i1",
+                        "tool": "asset.import",
+                        "context": "complete",
+                        "result": format!("object:{import_res_d}"),
+                    }),
+                    None,
+                )?;
+
+                Ok(img_d)
+            })
+            .expect("seed overflowing events");
+
+        let snap = prepare(&mut store, "w1", "alpha").expect("prepare snapshot");
+
+        // Every `*_supplied_at` JSON pointer anywhere inside `new_events` MUST resolve to a live value.
+        fn collect_supplied_at_pointers<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+            match val {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if k.ends_with("_supplied_at") {
+                            if let Some(ptr) = v.as_str() {
+                                out.push(ptr);
+                            }
+                        } else {
+                            collect_supplied_at_pointers(v, out);
+                        }
+                    }
+                }
+                Value::Array(arr) => {
+                    for item in arr {
+                        collect_supplied_at_pointers(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let new_events = &snap.data["tray_2_commission"]["new_events"];
+        let mut pointers = Vec::new();
+        collect_supplied_at_pointers(new_events, &mut pointers);
+        assert!(
+            !pointers.is_empty(),
+            "expected text_excerpt_supplied_at pointer to surviving read in {new_events}"
+        );
+        for ptr in pointers {
+            let target = snap.data.pointer(ptr);
+            assert!(
+                target.is_some_and(|v| !v.is_null()),
+                "dangling *_supplied_at pointer '{ptr}' in snapshot new_events"
+            );
+        }
+
+        // The stubbed `asset.import` must NOT leave its `image_blob` orphaned in `snap.image_blobs`.
+        let import_ev = new_events
+            .as_array()
+            .expect("new_events array")
+            .iter()
+            .find(|e| e["body"]["tool"] == "asset.import")
+            .expect("asset.import event");
+        assert_eq!(import_ev["supplied_result"]["body_not_supplied"], json!(true));
+        assert!(
+            !snap.image_blobs.iter().any(|(b, _)| b == &img_digest),
+            "stubbed asset.import leaked orphaned image_blob into snap.image_blobs"
+        );
     }
 }

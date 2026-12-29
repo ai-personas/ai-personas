@@ -70,7 +70,7 @@ pub enum SustainingBrainSource {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AtomicBootstrapConfig {
     pub workspace_root: PathBuf,
     pub mcp_port: u16,
@@ -80,6 +80,7 @@ pub struct AtomicBootstrapConfig {
     pub local_llm_endpoint_base: String,
     pub probe_timeout_ms: u64,
     pub write_mcp_config: bool,
+    #[serde(default, skip_serializing)]
     pub mcp_lease_token: Option<String>,
     pub prewarm_gemini_browser: bool,
     pub probe_workcells: bool,
@@ -87,6 +88,28 @@ pub struct AtomicBootstrapConfig {
     /// never mutate the user's live `~/.local/share/ai-personas/fabric.sqlite`).
     #[serde(default)]
     pub isolated_fabric_db: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AtomicBootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicBootstrapConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("mcp_port", &self.mcp_port)
+            .field("public_base_url", &self.public_base_url)
+            .field("allowed_public_hosts", &self.allowed_public_hosts)
+            .field("colab_endpoint_base", &self.colab_endpoint_base)
+            .field("local_llm_endpoint_base", &self.local_llm_endpoint_base)
+            .field("probe_timeout_ms", &self.probe_timeout_ms)
+            .field("write_mcp_config", &self.write_mcp_config)
+            .field(
+                "mcp_lease_token",
+                &self.mcp_lease_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("prewarm_gemini_browser", &self.prewarm_gemini_browser)
+            .field("probe_workcells", &self.probe_workcells)
+            .field("isolated_fabric_db", &self.isolated_fabric_db)
+            .finish()
+    }
 }
 
 impl AtomicBootstrapConfig {
@@ -204,16 +227,21 @@ impl PersonaBootstrapFsm {
 
     pub async fn advance_storage_and_gateway(&mut self) -> Result<(), String> {
         self.require_phase(BootstrapPhase::Cold)?;
-        let db_path = self.config.workspace_root.join("neural.sqlite");
-        let mut store = if db_path.is_file() {
-            Store::open(&self.config.workspace_root)
-        } else {
-            Store::create(&self.config.workspace_root, |_| Ok(()))
-        }
-        .map_err(|e| e.to_string())?;
-        let reconciled = store
-            .transaction(workcell::reconcile_delegated_tasks)
+        let workspace_root = self.config.workspace_root.clone();
+        let reconciled = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            let db_path = workspace_root.join("neural.sqlite");
+            let mut store = if db_path.is_file() {
+                Store::open(&workspace_root)
+            } else {
+                Store::create(&workspace_root, |_| Ok(()))
+            }
             .map_err(|e| e.to_string())?;
+            store
+                .transaction(workcell::reconcile_delegated_tasks)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("storage bootstrap task failed: {e}"))??;
         let isolated_fabric_db = self.config.isolated_fabric_db.clone();
         let pools = tokio::task::spawn_blocking(move || {
             let reg_res = match isolated_fabric_db {
@@ -233,21 +261,29 @@ impl PersonaBootstrapFsm {
             }
         })
         .await
-        .unwrap_or_default();
-        let bootstrap_token = self
+        .map_err(|e| format!("fabric registry discovery task failed: {e}"))?;
+        let bootstrap_token = match self
             .config
             .mcp_lease_token
-            .clone()
-            .filter(|tok| !tok.trim().is_empty())
-            .or_else(|| workcell::mint_lease_token().ok().map(|(tok, _)| tok));
-        self.config.mcp_lease_token = bootstrap_token.clone();
+            .as_deref()
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+        {
+            Some(tok) => tok.to_owned(),
+            None => {
+                let (tok, _) = workcell::mint_lease_token()
+                    .map_err(|e| format!("failed to mint bootstrap MCP lease token: {e}"))?;
+                tok
+            }
+        };
+        self.config.mcp_lease_token = Some(bootstrap_token.clone());
         let gateway = spawn_mcp_gateway(
             self.config.mcp_port,
             McpGatewayConfig {
                 workspace_root: self.config.workspace_root.clone(),
                 public_base_url: self.config.public_base_url.clone(),
                 allowed_public_hosts: self.config.allowed_public_hosts.clone(),
-                bootstrap_bearer_token: bootstrap_token,
+                bootstrap_bearer_token: Some(bootstrap_token),
             },
         )
         .await?;
@@ -266,95 +302,134 @@ impl PersonaBootstrapFsm {
         self.require_phase(BootstrapPhase::StorageAndGatewayBound)?;
         let timeout = Duration::from_millis(self.config.probe_timeout_ms.max(50));
 
-        let colab_res = tokio::time::timeout(
-            timeout,
-            probe_colab_server(&self.config.colab_endpoint_base),
-        )
+        let env_api_key = detect_direct_wire_env_key();
+        let workspace_root = self.config.workspace_root.clone();
+        let isolated_fabric_db = self.config.isolated_fabric_db.clone();
+        let pools_for_filter = self.pools.clone();
+        let (
+            confidential_workspace,
+            acp_harness,
+            eligible_pools,
+            colab_disabled,
+            local_disabled,
+        ) = tokio::task::spawn_blocking(move || {
+            let confidential = crate::neural::store::open_inspection(&workspace_root)
+                .ok()
+                .and_then(|db| {
+                    crate::neural::store::head(&db, "config", "runtime")
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|rec| {
+                    rec.body
+                        .get("confidential_workspace")
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false);
+            let registry = match isolated_fabric_db {
+                Some(ref path) => FabricRegistry::open(path).ok(),
+                None => FabricRegistry::open_default().ok(),
+            };
+            let strict_zero_retention = registry
+                .as_ref()
+                .and_then(|reg| reg.get_routing_strategy().ok())
+                .unwrap_or_default()
+                == crate::fabric::RoutingStrategy::StrictZeroRetention;
+            let effective_confidential = confidential || strict_zero_retention;
+            let colab_disabled = registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_surface_explicitly_disabled("colab_cu"));
+            let local_disabled = registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_surface_explicitly_disabled("local"));
+            let acp = if effective_confidential {
+                None
+            } else {
+                let installed = crate::provider::acp::list_installed_acp_brain_agents();
+                let enabled: Vec<_> = installed
+                    .into_iter()
+                    .filter(|desc| {
+                        !registry
+                            .as_ref()
+                            .is_some_and(|reg| reg.is_surface_explicitly_disabled(&desc.id))
+                    })
+                    .collect();
+                crate::provider::acp::resolve_acp_brain_agent_from(&enabled, None).map(|desc| {
+                    SustainingBrainSource::AcpStdioHarness {
+                        agent_id: desc.id,
+                        label: desc.display_name,
+                    }
+                })
+            };
+            let eligible_pools: Vec<EnrolledPool> = pools_for_filter
+                .into_iter()
+                .filter(|p| {
+                    !registry
+                        .as_ref()
+                        .is_some_and(|reg| reg.is_surface_explicitly_disabled(&p.surface))
+                })
+                .collect();
+            (
+                effective_confidential,
+                acp,
+                eligible_pools,
+                colab_disabled,
+                local_disabled,
+            )
+        })
         .await
-        .ok();
+        .map_err(|e| format!("sustaining brain discovery task failed: {e}"))?;
+
+        let (colab_res, local_res) = tokio::join!(
+            async {
+                if colab_disabled {
+                    None
+                } else {
+                    tokio::time::timeout(
+                        timeout,
+                        probe_colab_server(&self.config.colab_endpoint_base),
+                    )
+                    .await
+                    .ok()
+                }
+            },
+            async {
+                if local_disabled {
+                    None
+                } else {
+                    tokio::time::timeout(
+                        timeout,
+                        probe_local_llm_server(&self.config.local_llm_endpoint_base),
+                    )
+                    .await
+                    .ok()
+                }
+            },
+        );
+
         let colab_ready = colab_res
             .as_ref()
             .filter(|s| s.healthy || s.busy_but_alive)
             .map(|s| SustainingBrainSource::ColabLoopback {
                 endpoint_base: s.endpoint_base.clone(),
-                model: s.active_model.clone().or_else(|| s.served_models.first().cloned()),
+                model: s
+                    .active_model
+                    .clone()
+                    .or_else(|| s.served_models.first().cloned()),
                 busy_but_alive: s.busy_but_alive,
             });
 
-        let local_res = tokio::time::timeout(
-            timeout,
-            probe_local_llm_server(&self.config.local_llm_endpoint_base),
-        )
-        .await
-        .ok();
         let local_ready = local_res
             .as_ref()
             .filter(|s| s.healthy)
             .map(|s| SustainingBrainSource::LocalLlmLoopback {
                 endpoint_base: s.endpoint_base.clone(),
-                model: s.active_model.clone().or_else(|| s.served_models.first().cloned()),
+                model: s
+                    .active_model
+                    .clone()
+                    .or_else(|| s.served_models.first().cloned()),
             });
 
-        let env_api_key = detect_direct_wire_env_key();
-        let workspace_root = self.config.workspace_root.clone();
-        let isolated_fabric_db = self.config.isolated_fabric_db.clone();
-        let pools_for_filter = self.pools.clone();
-        let (confidential_workspace, acp_harness, eligible_pools) =
-            tokio::task::spawn_blocking(move || {
-                let confidential = crate::neural::store::open_inspection(&workspace_root)
-                    .ok()
-                    .and_then(|db| {
-                        crate::neural::store::head(&db, "config", "runtime")
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|rec| {
-                        rec.body
-                            .get("confidential_workspace")
-                            .and_then(serde_json::Value::as_bool)
-                    })
-                    .unwrap_or(false);
-                let registry = match isolated_fabric_db {
-                    Some(ref path) => FabricRegistry::open(path).ok(),
-                    None => FabricRegistry::open_default().ok(),
-                };
-                let strict_zero_retention = registry
-                    .as_ref()
-                    .and_then(|reg| reg.get_routing_strategy().ok())
-                    .unwrap_or_default()
-                    == crate::fabric::RoutingStrategy::StrictZeroRetention;
-                let effective_confidential = confidential || strict_zero_retention;
-                let acp = if effective_confidential {
-                    None
-                } else {
-                    let installed = crate::provider::acp::list_installed_acp_brain_agents();
-                    let enabled: Vec<_> = installed
-                        .into_iter()
-                        .filter(|desc| {
-                            !registry
-                                .as_ref()
-                                .is_some_and(|reg| reg.is_surface_explicitly_disabled(&desc.id))
-                        })
-                        .collect();
-                    crate::provider::acp::resolve_acp_brain_agent_from(&enabled, None).map(|desc| {
-                        SustainingBrainSource::AcpStdioHarness {
-                            agent_id: desc.id,
-                            label: desc.display_name,
-                        }
-                    })
-                };
-                let eligible_pools: Vec<EnrolledPool> = pools_for_filter
-                    .into_iter()
-                    .filter(|p| {
-                        !registry
-                            .as_ref()
-                            .is_some_and(|reg| reg.is_surface_explicitly_disabled(&p.surface))
-                    })
-                    .collect();
-                (effective_confidential, acp, eligible_pools)
-            })
-            .await
-            .unwrap_or_else(|_| (false, None, self.pools.clone()));
         let brain = resolve_sustaining_brain_priority(
             colab_ready,
             local_ready,
@@ -367,8 +442,7 @@ impl PersonaBootstrapFsm {
         let now_unix = u64::try_from(crate::neural::now()).unwrap_or(0);
         let colab_ok = colab_res.as_ref().is_some_and(|s| s.healthy || s.busy_but_alive);
         let local_ok = local_res.as_ref().is_some_and(|s| s.healthy);
-        self.wire_readiness = self
-            .pools
+        self.wire_readiness = eligible_pools
             .iter()
             .filter(|p| p.enabled)
             .map(|pool| evaluate_pool_readiness(pool, colab_ok, local_ok, now_unix))
@@ -395,17 +469,20 @@ impl PersonaBootstrapFsm {
         };
 
         if self.config.write_mcp_config {
-            let token = match self.config.mcp_lease_token.clone() {
-                Some(t) if !t.trim().is_empty() => t,
-                _ => {
-                    let (tok, _) = workcell::mint_lease_token().map_err(|e| e.to_string())?;
-                    tok
-                }
-            };
+            let token = self
+                .config
+                .mcp_lease_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    "MCP gateway bootstrap lease token missing; cannot write workspace MCP config"
+                        .to_owned()
+                })?;
             let path = write_workspace_agents_mcp_config(
                 &self.config.workspace_root,
                 &local_mcp_url,
-                &token,
+                token,
             )?;
             self.mcp_config_path = Some(path);
         }
@@ -755,5 +832,86 @@ mod tests {
                 env_key: None,
             }
         );
+    }
+
+    #[test]
+    fn atomic_bootstrap_config_redacts_lease_token_in_debug_and_serialize() {
+        let mut cfg = AtomicBootstrapConfig::for_workspace("/tmp/ws-redact", 0);
+        cfg.mcp_lease_token = Some("super-secret-lease-token-9999".to_owned());
+
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("super-secret-lease-token-9999"),
+            "Debug output must redact mcp_lease_token: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+
+        let json_str = serde_json::to_string(&cfg).expect("serialize config");
+        assert!(
+            !json_str.contains("super-secret-lease-token-9999"),
+            "Serialize output must omit mcp_lease_token: {json_str}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_honors_disabled_colab_and_local_surfaces_in_wire_readiness() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let reg = FabricRegistry::open(&fabric_db).expect("open fabric");
+        reg.set_surface_enabled("colab_cu", false)
+            .expect("disable colab");
+        reg.set_surface_enabled("local", false)
+            .expect("disable local");
+        let colab_pool = EnrolledPool {
+            pool_id: QuotaPoolId::new("google", "colab_cu", "acct1"),
+            vendor: "google".to_owned(),
+            surface: "colab_cu".to_owned(),
+            role: ConstitutionalRole::DirectWire,
+            label: "Colab GPU".to_owned(),
+            account_hint: "acct1".to_owned(),
+            endpoint: Some("http://127.0.0.1:18081/v1".to_owned()),
+            default_model: None,
+            plan_slug: None,
+            monthly_list_usd: None,
+            included_units: None,
+            enabled: true,
+            updated_unix: 1,
+        };
+        reg.upsert_pool(&colab_pool).expect("upsert colab pool");
+        drop(reg);
+
+        let mut cfg = AtomicBootstrapConfig::for_workspace(&ws, 0);
+        cfg.isolated_fabric_db = Some(fabric_db);
+        cfg.probe_timeout_ms = 50;
+        cfg.probe_workcells = false;
+        cfg.write_mcp_config = true;
+
+        let runtime = rt
+            .block_on(PersonaBootstrapFsm::new(cfg).run())
+            .expect("bootstrap run");
+        assert_eq!(runtime.report.phase, BootstrapPhase::PersonaAwake);
+        assert!(
+            !runtime
+                .report
+                .wire_readiness
+                .iter()
+                .any(|w| w.pool_id == colab_pool.pool_id),
+            "explicitly disabled colab_cu surface must not appear in wire_readiness"
+        );
+        assert!(
+            !matches!(
+                runtime.report.sustaining_brain,
+                SustainingBrainSource::ColabLoopback { .. }
+                    | SustainingBrainSource::LocalLlmLoopback { .. }
+            ),
+            "disabled colab/local surfaces must not be selected as sustaining brain"
+        );
+        assert!(runtime.report.mcp_config_path.is_some());
+        runtime.gateway.shutdown();
     }
 }

@@ -1194,8 +1194,8 @@ impl Overlay {
 }
 
 enum Reply {
-    Directory(Archive),
-    Layers(Plot),
+    Directory(Box<Archive>),
+    Layers(Box<Plot>),
 }
 type Answer = Result<Reply, String>;
 
@@ -1258,7 +1258,8 @@ impl Window {
     fn open_archive(&mut self, ctx: &egui::Context) {
         let (root, edition, file) = (self.root.clone(), self.edition.clone(), self.file.clone());
         self.run(ctx, move |cancel| {
-            Archive::open(&root, &edition, &file, cancel).map(Reply::Directory)
+            Archive::open(&root, &edition, &file, cancel)
+                .map(|archive| Reply::Directory(Box::new(archive)))
         });
     }
 
@@ -1273,7 +1274,9 @@ impl Window {
             .filter(|(_, on)| **on)
             .map(|(p, _)| p.clone())
             .collect::<Vec<_>>();
-        self.run(ctx, move |cancel| a.plot(&paths, cancel).map(Reply::Layers));
+        self.run(ctx, move |cancel| {
+            a.plot(&paths, cancel).map(|plot| Reply::Layers(Box::new(plot)))
+        });
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -1295,12 +1298,12 @@ impl Window {
                         .windows(2)
                         .all(|w| folder_of(&w[0]) == folder_of(&w[1]));
                 self.chosen = vec![one; a.paths.len()];
-                self.archive = Some(Arc::new(a));
+                self.archive = Some(Arc::new(*a));
                 if one {
                     self.plot(ctx);
                 }
             }
-            Ok(Reply::Layers(p)) => self.overlay = Some(Overlay::new(ctx, p)),
+            Ok(Reply::Layers(p)) => self.overlay = Some(Overlay::new(ctx, *p)),
             Err(e) => self.error = Some(e),
         }
     }

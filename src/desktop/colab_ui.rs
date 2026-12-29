@@ -305,23 +305,33 @@ struct HfSearchOutcome {
     error: Option<String>,
 }
 
+struct AuthRefreshedMsg {
+    seq: u64,
+    auth: ColabAuthStatus,
+    detected_binary: Option<PathBuf>,
+    public_api: ColabPublicApiStatus,
+}
+
+struct ProbedMsg {
+    seq: u64,
+    status: ColabServerStatus,
+    live_state: Option<ManagedColabState>,
+}
+
+struct SearchFinishedMsg {
+    seq: u64,
+    query: String,
+    outcome: HfSearchOutcome,
+}
+
 enum WorkerMsg {
-    AuthRefreshed {
-        seq: u64,
-        auth: ColabAuthStatus,
-        detected_binary: Option<PathBuf>,
-        public_api: ColabPublicApiStatus,
-    },
+    AuthRefreshed(Box<AuthRefreshedMsg>),
     UsageSessionsRefreshed {
         seq: u64,
         usage: Result<ColabUsageInfo, String>,
         sessions: Result<Vec<ColabSessionEntry>, String>,
     },
-    Probed {
-        seq: u64,
-        status: ColabServerStatus,
-        live_state: Option<ManagedColabState>,
-    },
+    Probed(Box<ProbedMsg>),
     CliInstalled(Result<PathBuf, String>),
     LoginPromptReady {
         seq: u64,
@@ -335,11 +345,7 @@ enum WorkerMsg {
         seq: u64,
         result: Result<ColabAuthStatus, String>,
     },
-    SearchFinished {
-        seq: u64,
-        query: String,
-        outcome: HfSearchOutcome,
-    },
+    SearchFinished(Box<SearchFinishedMsg>),
     TrendingFinished {
         seq: u64,
         manual: bool,
@@ -348,7 +354,7 @@ enum WorkerMsg {
     },
     PublicApiConfigured(Result<ColabPublicApiStatus, String>),
     StartProgress(u64, ColabProgress),
-    StartFinished(u64, Result<ManagedColabState, String>),
+    StartFinished(u64, Result<Box<ManagedColabState>, String>),
     StopFinished(Result<ColabStopOutcome, String>),
 }
 
@@ -1513,10 +1519,9 @@ impl ColabPanel {
     fn selected_memory_budget(&self) -> (&'static str, f64) {
         let resolved = self.resolved_engine();
         let obs_vram = self.observed_vram_gb_for(self.accelerator, self.high_mem);
-        if self.accelerator.is_cpu() {
-            let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
-            ("Usable Host RAM", usable_ram)
-        } else if self.accelerator.is_tpu() && resolved == ColabServingEngine::LlamaServer {
+        if self.accelerator.is_cpu()
+            || (self.accelerator.is_tpu() && resolved == ColabServingEngine::LlamaServer)
+        {
             let usable_ram = colab_usable_ram_gb(self.accelerator, self.high_mem);
             ("Usable Host RAM", usable_ram)
         } else if self.accelerator.is_tpu() {
@@ -2299,11 +2304,11 @@ impl ColabPanel {
             };
             let status = runtime::probe_colab_server_blocking(&probe_target);
             let final_live = live_state.or_else(|| status.managed_state.clone());
-            let _ = probe_tx.send(WorkerMsg::Probed {
+            let _ = probe_tx.send(WorkerMsg::Probed(Box::new(ProbedMsg {
                 seq,
                 status,
                 live_state: final_live,
-            });
+            })));
             probe_ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
 
@@ -2320,12 +2325,12 @@ impl ColabPanel {
             let auth = cli_bridge::probe_auth(bin_override.as_deref(), effective_auth_mode);
             let is_signed_in = auth.is_signed_in();
             let public_api = cli_bridge::probe_public_api_status();
-            let _ = tx.send(WorkerMsg::AuthRefreshed {
+            let _ = tx.send(WorkerMsg::AuthRefreshed(Box::new(AuthRefreshedMsg {
                 seq: auth_seq,
                 auth,
                 detected_binary,
                 public_api,
-            });
+            })));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
 
             // Phase 2b: slower Compute Units usage & remote sessions in background
@@ -2372,12 +2377,12 @@ impl ColabPanel {
             let auth = colab_cli::probe_auth_fresh(bin_override.as_deref(), auth_mode);
             let is_signed_in = auth.is_signed_in();
             let public_api = cli_bridge::probe_public_api_status();
-            let _ = tx.send(WorkerMsg::AuthRefreshed {
+            let _ = tx.send(WorkerMsg::AuthRefreshed(Box::new(AuthRefreshedMsg {
                 seq,
                 auth,
                 detected_binary,
                 public_api,
-            });
+            })));
             ctx.request_repaint();
 
             if is_signed_in {
@@ -2504,11 +2509,11 @@ impl ColabPanel {
             let live_state = runtime::load_live_colab_state();
             let status = runtime::probe_colab_server_blocking(&endpoint);
             let final_live = live_state.or_else(|| status.managed_state.clone());
-            let _ = tx.send(WorkerMsg::Probed {
+            let _ = tx.send(WorkerMsg::Probed(Box::new(ProbedMsg {
                 seq,
                 status,
                 live_state: final_live,
-            });
+            })));
             ctx.request_repaint();
         });
     }
@@ -2968,11 +2973,11 @@ impl ColabPanel {
                     error: Some(e.to_string()),
                 },
             };
-            let _ = tx.send(WorkerMsg::SearchFinished {
+            let _ = tx.send(WorkerMsg::SearchFinished(Box::new(SearchFinishedMsg {
                 seq: search_seq,
                 query: query_for_msg,
                 outcome,
-            });
+            })));
             ctx.request_repaint();
         });
     }
@@ -3161,7 +3166,7 @@ impl ColabPanel {
                     rt.shutdown_timeout(std::time::Duration::from_secs(2));
                     res
                 });
-            let _ = tx.send(WorkerMsg::StartFinished(start_gen, result));
+            let _ = tx.send(WorkerMsg::StartFinished(start_gen, result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -3438,12 +3443,13 @@ impl ColabPanel {
         let mut selection_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                WorkerMsg::AuthRefreshed {
-                    seq,
-                    mut auth,
-                    detected_binary,
-                    public_api,
-                } => {
+                WorkerMsg::AuthRefreshed(msg) => {
+                    let AuthRefreshedMsg {
+                        seq,
+                        mut auth,
+                        detected_binary,
+                        public_api,
+                    } = *msg;
                     if seq != self.auth_seq {
                         continue;
                     }
@@ -3541,11 +3547,12 @@ impl ColabPanel {
                         }
                     }
                 }
-                WorkerMsg::Probed {
-                    seq,
-                    status,
-                    live_state,
-                } => {
+                WorkerMsg::Probed(msg) => {
+                    let ProbedMsg {
+                        seq,
+                        status,
+                        live_state,
+                    } = *msg;
                     self.in_flight_probe = false;
                     if seq != self.probe_seq {
                         continue;
@@ -3748,11 +3755,12 @@ impl ColabPanel {
                         }
                     }
                 }
-                WorkerMsg::SearchFinished {
-                    seq,
-                    query: searched_query,
-                    outcome,
-                } => {
+                WorkerMsg::SearchFinished(msg) => {
+                    let SearchFinishedMsg {
+                        seq,
+                        query: searched_query,
+                        outcome,
+                    } = *msg;
                     if seq != self.search_seq {
                         continue;
                     }
@@ -4031,6 +4039,7 @@ impl ColabPanel {
                     }
                     match res {
                         Ok(state) => {
+                            let state = *state;
                             if let Ok(mut guard) = self.last_prefetch_key.lock() {
                                 *guard = None;
                             }
@@ -4877,16 +4886,15 @@ impl ColabPanel {
                             {
                                 do_begin_login = true;
                             }
-                        } else if !self.is_signed_in() {
-                            if theme::ghost_btn(ui, "Copy gcloud ADC cmd")
+                        } else if !self.is_signed_in()
+                            && theme::ghost_btn(ui, "Copy gcloud ADC cmd")
                                 .on_hover_text(
                                     "Copy the `gcloud auth application-default login` command with the required Google Colab scopes.",
                                 )
                                 .clicked()
-                            {
-                                ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
-                                copied_adc_cmd = true;
-                            }
+                        {
+                            ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                            copied_adc_cmd = true;
                         }
 
                         // Auth mode toggle: [Auth: OAuth2 | ADC]
@@ -6178,13 +6186,7 @@ impl ColabPanel {
                                 || cur_is_ollama;
                             if eng == ColabServingEngine::Auto && !has_custom {
                                 if self.engine.auto_prefers_safetensors_preset(self.accelerator)
-                                    && cur_is_gguf_or_ollama
-                                {
-                                    self.pick_default_model_for_accelerator();
-                                } else if !self
-                                    .engine
-                                    .auto_prefers_safetensors_preset(self.accelerator)
-                                    && !cur_is_gguf_or_ollama
+                                    == cur_is_gguf_or_ollama
                                 {
                                     self.pick_default_model_for_accelerator();
                                 }
@@ -9057,9 +9059,9 @@ fn format_ctx_label(ctx_size: u32) -> String {
     if ctx_size == 0 {
         return "default ctx".to_owned();
     }
-    if ctx_size >= 1024 && ctx_size % 1024 == 0 {
+    if ctx_size >= 1024 && ctx_size.is_multiple_of(1024) {
         format!("{}K ctx", ctx_size / 1024)
-    } else if ctx_size >= 1000 && ctx_size % 1000 == 0 {
+    } else if ctx_size >= 1000 && ctx_size.is_multiple_of(1000) {
         format!("{}K ctx", ctx_size / 1000)
     } else if ctx_size >= 1024 {
         format!("{:.1}K ctx", ctx_size as f64 / 1024.0)

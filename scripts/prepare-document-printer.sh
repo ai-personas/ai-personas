@@ -5,7 +5,7 @@ set -eu
 destination=$1
 [ ! -e "$destination" ] || { echo "The output directory already exists: $destination" >&2; exit 1; }
 mkdir -p "$(dirname "$destination")"
-parent=$(CDPATH= cd -P "$(dirname "$destination")" && pwd -P)
+parent=$(CDPATH= cd -P -- "$(dirname "$destination")" && pwd -P)
 destination="$parent/$(basename "$destination")"
 stage=$(mktemp -d "$parent/.document-printer.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -15,7 +15,7 @@ trap 'exit 1' HUP INT TERM
 # Pango, GLib, HarfBuzz and Fontconfig are supplied by the desktop OS.
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) target=x86_64-unknown-linux-gnu; digest=6a9e62dad033790aef722dbd370e0ce76ce17b73627ba3ae679f537049350b39 ;;
-    Linux-aarch64) target=aarch64-unknown-linux-gnu; digest=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab ;;
+    Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu; digest=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab ;;
     Darwin-arm64) target=aarch64-apple-darwin; digest=2f11b8aa3726bdbd87dd9eb76568412faddf4f47e26913fa45d6a2e424972acd ;;
     Darwin-x86_64) target=x86_64-apple-darwin; digest=b78a4c479f1964ec484880bee567568266f68da102269fb93a05fe8716b45f91 ;;
     *) echo "No packaged print interpreter is configured for this platform." >&2; exit 1 ;;
@@ -26,13 +26,13 @@ verify() {
 }
 release=20261110
 archive="cpython-3.12.16%2B$release-$target-install_only_stripped.tar.gz"
-curl -fsSL --retry 2 "https://github.com/astral-sh/python-build-standalone/releases/download/$release/$archive" -o "$stage/runtime.tar.gz"
+curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "https://github.com/astral-sh/python-build-standalone/releases/download/$release/$archive" -o "$stage/runtime.tar.gz"
 verify "$stage/runtime.tar.gz" "$digest"
 tar -xzf "$stage/runtime.tar.gz" -C "$stage"
 
 # The stripped upstream archive keeps CPython's own license. Restore the
 # complete notices for its other bundled components from the same source tag.
-curl -fsSL --retry 2 "https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/refs/tags/$release" -o "$stage/source.tar.gz"
+curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/refs/tags/$release" -o "$stage/source.tar.gz"
 verify "$stage/source.tar.gz" 63b8166347616283ee6d3ed449e957bc71b65368bc60945d21ab957e6fcaee49
 tar -xzf "$stage/source.tar.gz" -C "$stage"
 licenses="$stage/python/licenses"
@@ -52,7 +52,8 @@ python="$stage/python/bin/python3"
 # Studio runs only the embedded worker. The wheel entry-point launchers have
 # absolute build-time shebangs; install just the importable packages and metadata.
 rm -rf "$stage/wheels/bin"
-mv "$stage/wheels/"* "$stage/python/lib/python3.12/site-packages/"
+cp -RP "$stage/wheels/." "$stage/python/lib/python3.12/site-packages/"
+rm -rf "$stage/wheels"
 "$python" -I -B - "$stage/wheels.json" "$licenses/wheels.json" <<'PY'
 import json
 import sys

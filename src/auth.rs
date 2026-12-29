@@ -671,6 +671,7 @@ pub struct IdTokenVerifier {
 
 impl IdTokenVerifier {
     pub fn from_jwks(bytes: &[u8]) -> Result<Self, AuthError> {
+        const MIN_RSA_MODULUS_BITS: usize = 2048;
         let jwks: Jwks = decode_json(bytes).map_err(|_| AuthError::Identity)?;
         if jwks.keys.is_empty() {
             return Err(AuthError::Identity);
@@ -702,6 +703,13 @@ impl IdTokenVerifier {
                 || URL_SAFE_NO_PAD.encode(&n) != key.n
                 || URL_SAFE_NO_PAD.encode(&e) != key.e
             {
+                return Err(AuthError::Identity);
+            }
+            let modulus_bits = n
+                .len()
+                .saturating_mul(8)
+                .saturating_sub(n[0].leading_zeros() as usize);
+            if modulus_bits < MIN_RSA_MODULUS_BITS {
                 return Err(AuthError::Identity);
             }
             if (e.len() == 1 && e[0] < 3) || e.last().is_none_or(|byte| byte & 1 == 0) {
@@ -1049,3 +1057,119 @@ opaque_debug!(
     CredentialRecord,
     RuntimeHandoff
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedClock(u64);
+    impl Clock for FixedClock {
+        fn now_unix(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct DeterministicEntropy(u8);
+    impl Entropy for DeterministicEntropy {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), AuthError> {
+            for b in out.iter_mut() {
+                self.0 = self.0.wrapping_add(17);
+                *b = self.0;
+            }
+            Ok(())
+        }
+    }
+
+    fn build_rsa_jwks(n_bytes: &[u8], e_bytes: &[u8]) -> Vec<u8> {
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "k1",
+                "alg": "RS256",
+                "use": "sig",
+                "n": URL_SAFE_NO_PAD.encode(n_bytes),
+                "e": URL_SAFE_NO_PAD.encode(e_bytes),
+            }]
+        });
+        serde_json::to_vec(&jwks).unwrap_or_default()
+    }
+
+    #[test]
+    fn from_jwks_rejects_rsa_keys_under_2048_bits() {
+        // 1024-bit RSA modulus (128 bytes) must be rejected.
+        let mut n_1024 = vec![0xaa_u8; 128];
+        n_1024[0] = 0x80;
+        n_1024[127] = 0x01;
+        let jwks_1024 = build_rsa_jwks(&n_1024, &[0x01, 0x00, 0x01]);
+        assert_eq!(IdTokenVerifier::from_jwks(&jwks_1024).err(), Some(AuthError::Identity));
+
+        // 2047-bit RSA modulus (256 bytes, MSB unset) must also be rejected.
+        let mut n_2047 = vec![0xaa_u8; 256];
+        n_2047[0] = 0x7f;
+        n_2047[255] = 0x01;
+        let jwks_2047 = build_rsa_jwks(&n_2047, &[0x01, 0x00, 0x01]);
+        assert_eq!(IdTokenVerifier::from_jwks(&jwks_2047).err(), Some(AuthError::Identity));
+    }
+
+    #[test]
+    fn from_jwks_accepts_2048_and_3072_bit_rsa_keys_and_rejects_bad_components() {
+        let mut n_2048 = vec![0x55_u8; 256];
+        n_2048[0] = 0x80;
+        n_2048[255] = 0x01;
+        let jwks_2048 = build_rsa_jwks(&n_2048, &[0x01, 0x00, 0x01]);
+        assert!(IdTokenVerifier::from_jwks(&jwks_2048).is_ok());
+
+        let mut n_3072 = vec![0x55_u8; 384];
+        n_3072[0] = 0x80;
+        n_3072[383] = 0x01;
+        let jwks_3072 = build_rsa_jwks(&n_3072, &[0x01, 0x00, 0x01]);
+        assert!(IdTokenVerifier::from_jwks(&jwks_3072).is_ok());
+
+        // Even modulus must fail.
+        let mut n_even = n_2048.clone();
+        n_even[255] = 0x00;
+        assert_eq!(
+            IdTokenVerifier::from_jwks(&build_rsa_jwks(&n_even, &[0x01, 0x00, 0x01])).err(),
+            Some(AuthError::Identity)
+        );
+
+        // Exponent < 3 or even exponent must fail.
+        assert_eq!(
+            IdTokenVerifier::from_jwks(&build_rsa_jwks(&n_2048, &[0x01])).err(),
+            Some(AuthError::Identity)
+        );
+        assert_eq!(
+            IdTokenVerifier::from_jwks(&build_rsa_jwks(&n_2048, &[0x02])).err(),
+            Some(AuthError::Identity)
+        );
+    }
+
+    #[test]
+    fn pending_authorization_rejects_wrong_state_and_accepts_matching_state() {
+        let mut entropy = DeterministicEntropy(3);
+        let clock = FixedClock(1_700_000_000);
+        let host_id = new_host_id(&mut entropy).expect("valid host id");
+        let redirect = "http://127.0.0.1:43123/auth/callback".to_owned();
+        let flow = AuthFlow::new(host_id.clone(), redirect.clone()).expect("valid flow");
+        let pending = flow.begin(&mut entropy, &clock, None).expect("begin");
+
+        let parsed = url::Url::parse(pending.authorization_url()).expect("valid auth url");
+        let state = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+            .expect("state query param");
+
+        let wrong_cb = format!("{redirect}?state=wrong-state&code=abc123&client_id=client-42");
+        assert_eq!(
+            pending.validate_callback_registration(&wrong_cb, &clock).err(),
+            Some(AuthError::State)
+        );
+
+        let right_cb = format!("{redirect}?state={state}&code=abc123&client_id=client-42");
+        let reg = pending
+            .validate_callback_registration(&right_cb, &clock)
+            .expect("matching callback");
+        assert_eq!(reg.client_id(), "client-42");
+        assert_eq!(reg.host_id(), host_id);
+    }
+}

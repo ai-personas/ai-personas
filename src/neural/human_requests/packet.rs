@@ -144,7 +144,7 @@ pub(in crate::neural) fn verify(
     let mut stmt = db.prepare(
         "SELECT seq,digest FROM events e JOIN objects o USING(digest)
         WHERE e.work=?1 AND e.actor=?2 AND e.target='user' AND e.kind='human_request_packet'
-        AND e.invocation=?3 AND json_extract(CAST(o.bytes AS TEXT),'$.reference')=?4",
+        AND e.invocation=?3 AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reference') END=?4",
     )?;
     let mut rows = stmt.query(params![work, actor, call, handle])?;
     let row = rows

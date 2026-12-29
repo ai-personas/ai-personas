@@ -233,7 +233,7 @@ fn first_receipt(
     // The JSON predicates find candidates, not proof. Avoid re-verifying all
     // later choices just because they retained the same reply address.
     let sql = format!(
-        "SELECT i.id,i.updated FROM invocations i NOT INDEXED JOIN objects s ON s.digest=i.snapshot
+        "SELECT i.id,i.updated FROM invocations i JOIN objects s ON s.digest=i.snapshot
         WHERE i.rowid>(SELECT rowid FROM invocations WHERE id=?1) AND i.actor=?2 AND i.work=?3 AND i.state='accepted'
         AND instr(s.bytes,CAST(?4 AS BLOB))>0 AND (
             EXISTS(SELECT 1 FROM json_each({}) e WHERE
@@ -353,8 +353,13 @@ pub(super) fn exchange(db: &Connection, event: &Event) -> Result<Value> {
     let (received, gaps) = first_receipt(db, event, &handle)?;
     // Only reciprocal, explicitly threaded peer.message operations in this
     // activity. The sender's next general status update isn't a direct reply.
-    let mut q = db.prepare("SELECT e.seq FROM events e JOIN objects o USING(digest) WHERE e.work=?1 AND e.target=?2
-        AND e.actor=?3 AND e.kind='message' AND e.seq>?4 AND json_extract(CAST(o.bytes AS TEXT),'$.reply_to')=?5 ORDER BY e.seq")?;
+    let mut q = db.prepare_cached(
+        "SELECT e.seq FROM events e JOIN objects o USING(digest) WHERE e.work=?1 AND e.target=?2
+        AND e.actor=?3 AND e.kind='message' AND e.seq>?4
+        AND json_valid(CAST(o.bytes AS TEXT))
+        AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.reply_to') END=?5
+        ORDER BY e.seq",
+    )?;
     let mut replies = Vec::new();
     let mut unverified = Vec::new();
     for seq in q.query_map(

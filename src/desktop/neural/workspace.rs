@@ -2031,13 +2031,12 @@ impl App {
                                                 ui.close();
                                             }
                                         }
-                                        if ends_with_ascii_ci(&meta_path, ".stl")
-                                            || self.preview_metadata["format"] == "stl"
+                                        if (ends_with_ascii_ci(&meta_path, ".stl")
+                                            || self.preview_metadata["format"] == "stl")
+                                            && ui.button("Measure mesh…").clicked()
                                         {
-                                            if ui.button("Measure mesh…").clicked() {
-                                                do_measure_mesh = true;
-                                                ui.close();
-                                            }
+                                            do_measure_mesh = true;
+                                            ui.close();
                                         }
                                         if self.selected_reference.starts_with("asset:")
                                             && ends_with_ascii_ci(&meta_path, ".scad")
@@ -2475,33 +2474,29 @@ impl App {
 
     fn artifact_utility_button(&mut self, ui: &mut Ui, index: usize) {
         match index {
-            0 => {
-                if ui
-                    .add(
-                        egui::Button::new("Package reviews…")
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .clicked()
-                {
-                    let delivery = self
-                        .selected_reference
-                        .starts_with("delivery:")
-                        .then_some(self.selected_reference.as_str());
-                    self.package_reviews
-                        .open(ui.ctx(), &self.root, &self.work, delivery);
-                    ui.close();
-                }
+            0 if ui
+                .add(
+                    egui::Button::new("Package reviews…")
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .clicked() =>
+            {
+                let delivery = self
+                    .selected_reference
+                    .starts_with("delivery:")
+                    .then_some(self.selected_reference.as_str());
+                self.package_reviews
+                    .open(ui.ctx(), &self.root, &self.work, delivery);
+                ui.close();
             }
-            1 => {
-                if ui
-                    .add(
-                        egui::Button::new("Search library…").wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .clicked()
-                {
-                    self.library_search.catalogue(self.asset_filter.clone());
-                    ui.close();
-                }
+            1 if ui
+                .add(
+                    egui::Button::new("Search library…").wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .clicked() =>
+            {
+                self.library_search.catalogue(self.asset_filter.clone());
+                ui.close();
             }
             2 => {
                 egui::containers::menu::MenuButton::new("Open reference")
@@ -2522,16 +2517,14 @@ impl App {
                         }
                     });
             }
-            3 => {
-                if ui
-                    .add(
-                        egui::Button::new("Command bench…").wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .clicked()
-                {
-                    self.command_bench.open = true;
-                    ui.close();
-                }
+            3 if ui
+                .add(
+                    egui::Button::new("Command bench…").wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .clicked() =>
+            {
+                self.command_bench.open = true;
+                ui.close();
             }
             4 => {
                 let has_issue = if self.work.is_empty() {

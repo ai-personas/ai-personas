@@ -24,7 +24,7 @@ use std::{
 
 const INITIAL_EVENT_WINDOW: i64 = 300;
 const BACKFILL_EVENT_CHUNK: i64 = 2500;
-const BACKFILL_DECISION_CHUNK: i64 = 1200;
+const BACKFILL_DECISION_WINDOW: i64 = 320;
 const MAX_RECENT_INACTIVE_DELEGATED_TASKS: i64 = 24;
 const PERIODIC_ACTIVE_DB_SHRINK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -441,7 +441,7 @@ impl Monitor {
                 "PRAGMA trusted_schema = OFF;
                  PRAGMA query_only = ON;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -4096;
+                 PRAGMA cache_size = -2048;
                  PRAGMA mmap_size = 0;",
             );
             let format: String = db.query_row(
@@ -1365,10 +1365,10 @@ fn phase2_backfill_chunk(
     let mut clear_priority = false;
 
     if choose_backfill_decisions(&hydration, priority) {
-        let (chunk, min_rowid, has_more) = load_decisions_chunk(
+        let (chunk, min_rowid, _has_more) = load_decisions_chunk(
             db,
             decisions_before_rowid,
-            BACKFILL_DECISION_CHUNK,
+            BACKFILL_DECISION_WINDOW,
             known_decisions,
             None,
         )?;
@@ -1376,11 +1376,11 @@ fn phase2_backfill_chunk(
         if let Some(min_id) = min_rowid {
             decisions_before_rowid = Some(min_id);
         }
-        if !has_more || min_rowid.is_none_or(|id| id <= 1) {
-            hydration.decisions_complete = true;
-            if priority == Some(BackfillPriority::Decisions) {
-                clear_priority = true;
-            }
+        // App retains only the newest 256..=320 decisions, so one bounded window
+        // completes decision backfill without scanning older history to rowid 1.
+        hydration.decisions_complete = true;
+        if priority == Some(BackfillPriority::Decisions) {
+            clear_priority = true;
         }
     } else if !hydration.events_complete {
         let (chunk, has_more) =
@@ -1542,10 +1542,10 @@ fn steady_state_snapshot(
                 .iter()
                 .filter_map(|d| d["invocation"].as_str().map(str::to_owned))
                 .collect();
-            let (mut chunk, min_rowid, has_more) = load_decisions_chunk(
+            let (mut chunk, min_rowid, _has_more) = load_decisions_chunk(
                 db,
                 decisions_before_rowid,
-                BACKFILL_DECISION_CHUNK,
+                BACKFILL_DECISION_WINDOW,
                 known_decisions,
                 Some(&live_seen),
             )?;
@@ -1553,11 +1553,9 @@ fn steady_state_snapshot(
             if let Some(min_id) = min_rowid {
                 decisions_before_rowid = Some(min_id);
             }
-            if !has_more || min_rowid.is_none_or(|id| id <= 1) {
-                hydration.decisions_complete = true;
-                if priority == Some(BackfillPriority::Decisions) {
-                    clear_priority = true;
-                }
+            hydration.decisions_complete = true;
+            if priority == Some(BackfillPriority::Decisions) {
+                clear_priority = true;
             }
         } else if !hydration.events_complete {
             let (chunk, has_more) =

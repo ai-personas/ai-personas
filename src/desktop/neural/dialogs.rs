@@ -76,7 +76,7 @@ pub(super) enum Dialog {
         provider: String,
     },
     Review(edition_review::Form),
-    Settings(connection::Form),
+    Settings(Box<connection::Form>),
     Render(super::render::RenderDialog),
 }
 
@@ -476,7 +476,7 @@ fn dialog_contents(
 impl App {
     pub(super) fn open_workspace_settings(&mut self) {
         if self.dialog.is_none() {
-            self.dialog = Some(Dialog::Settings(connection::Form::new(self)));
+            self.dialog = Some(Dialog::Settings(Box::new(connection::Form::new(self))));
         } else if !matches!(self.dialog, Some(Dialog::Settings(_))) {
             self.notice = "Close the current form before opening settings. To keep the draft, open another operator desk from the command palette (⌘K).".into();
         }

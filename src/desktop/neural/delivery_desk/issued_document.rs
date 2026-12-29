@@ -204,10 +204,10 @@ impl Document {
                         section_has_body = true;
                     }
                 }
-                Event::Html(raw) | Event::InlineHtml(raw) => {
-                    if heading.is_none() && !raw.trim().is_empty() {
-                        section_has_body = true;
-                    }
+                Event::Html(raw) | Event::InlineHtml(raw)
+                    if heading.is_none() && !raw.trim().is_empty() =>
+                {
+                    section_has_body = true;
                 }
                 Event::SoftBreak | Event::HardBreak => {
                     if let Some((_, name)) = &mut heading {

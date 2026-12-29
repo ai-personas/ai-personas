@@ -146,11 +146,45 @@ struct InlineTextureEntry {
     stamp: u64,
 }
 
+const MAX_DATA_URI_PTR_CACHE_ENTRIES: usize = 32;
+
+/// O(1) sampled fingerprint over 16 windows + length used solely to validate
+/// steady-state `(ptr, len)` data-URI key hits without re-hashing multi-MB
+/// base64 strings every frame.
+fn sampled_data_uri_fp(uri: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let bytes = uri.as_bytes();
+    let len = bytes.len();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut h);
+    if len <= 1024 {
+        bytes.hash(&mut h);
+        return h.finish();
+    }
+    bytes[..64].hash(&mut h);
+    bytes[len - 64..].hash(&mut h);
+    let inner = len - 128;
+    for i in 1..=14 {
+        let off = (64 + (inner * i) / 15).min(len - 64);
+        bytes[off..off + 64].hash(&mut h);
+    }
+    h.finish()
+}
+
+#[derive(Clone)]
+struct DataUriPtrKeyEntry {
+    ptr: usize,
+    len: usize,
+    sample_fp: u64,
+    key: (u64, usize),
+}
+
 #[derive(Clone, Default)]
 struct InlineTextureCache {
     clock: u64,
     total_bytes: usize,
     entries: HashMap<(u64, usize), InlineTextureEntry>,
+    ptr_keys: Vec<DataUriPtrKeyEntry>,
 }
 
 fn inline_svg_texture_cache_id() -> egui::Id {
@@ -162,6 +196,54 @@ fn inline_data_image_texture_cache_id() -> egui::Id {
 }
 
 impl InlineTextureCache {
+    fn resolve_ptr_key(&mut self, uri: &str) -> Option<(u64, usize)> {
+        let ptr = uri.as_ptr() as usize;
+        let len = uri.len();
+        let sample_fp = sampled_data_uri_fp(uri);
+        if let Some(pos) = self
+            .ptr_keys
+            .iter()
+            .position(|e| e.ptr == ptr && e.len == len && e.sample_fp == sample_fp)
+        {
+            let key = self.ptr_keys[pos].key;
+            if pos > 0 {
+                let entry = self.ptr_keys.remove(pos);
+                self.ptr_keys.insert(0, entry);
+            }
+            return Some(key);
+        }
+        None
+    }
+
+    fn remember_ptr_key(&mut self, uri: &str, key: (u64, usize)) {
+        let ptr = uri.as_ptr() as usize;
+        let len = uri.len();
+        let sample_fp = sampled_data_uri_fp(uri);
+        if let Some(pos) = self
+            .ptr_keys
+            .iter()
+            .position(|e| e.ptr == ptr && e.len == len)
+        {
+            let mut entry = self.ptr_keys.remove(pos);
+            entry.sample_fp = sample_fp;
+            entry.key = key;
+            self.ptr_keys.insert(0, entry);
+            return;
+        }
+        while self.ptr_keys.len() >= MAX_DATA_URI_PTR_CACHE_ENTRIES {
+            self.ptr_keys.pop();
+        }
+        self.ptr_keys.insert(
+            0,
+            DataUriPtrKeyEntry {
+                ptr,
+                len,
+                sample_fp,
+                key,
+            },
+        );
+    }
+
     fn get(&mut self, key: (u64, usize)) -> Option<CachedTextureValue> {
         let entry = self.entries.get_mut(&key)?;
         self.clock = self.clock.wrapping_add(1);
@@ -172,6 +254,9 @@ impl InlineTextureCache {
     fn insert(&mut self, key: (u64, usize), value: CachedTextureValue, bytes: usize) {
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        if bytes > INLINE_TEX_CACHE_MAX_BYTES {
+            return;
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_INLINE_TEXTURE_CACHE_ENTRIES
@@ -308,19 +393,18 @@ fn decode_data_uri_color_image(uri: &str) -> Option<(egui::ColorImage, [u32; 2],
             let make_reader = || {
                 let mut r = image::ImageReader::new(std::io::Cursor::new(&decoded));
                 r.set_format(img_fmt);
-                let mut r = r.with_guessed_format().ok()?;
                 let mut limits = image::Limits::default();
                 limits.max_image_width = Some(4096);
                 limits.max_image_height = Some(4096);
                 limits.max_alloc = Some(64 * 1024 * 1024);
                 r.limits(limits);
-                Some(r)
+                r
             };
-            let (w, h) = make_reader()?.into_dimensions().ok()?;
+            let (w, h) = make_reader().into_dimensions().ok()?;
             if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DATA_URI_IMAGE_PIXELS {
                 return None;
             }
-            let dynamic = make_reader()?.decode().ok()?;
+            let dynamic = make_reader().decode().ok()?;
             let display = if w.max(h) > MAX_DATA_URI_IMAGE_SIDE {
                 dynamic.thumbnail(MAX_DATA_URI_IMAGE_SIDE, MAX_DATA_URI_IMAGE_SIDE)
             } else {
@@ -343,11 +427,33 @@ pub(super) fn load_data_uri_image_texture(
     if !is_safe_data_image_uri(uri) {
         return None;
     }
+    let fast_hit = ctx.data_mut(|data| {
+        let cache =
+            data.get_temp_mut_or_default::<InlineTextureCache>(inline_data_image_texture_cache_id());
+        cache
+            .resolve_ptr_key(uri)
+            .and_then(|key| cache.get(key))
+    });
+    if let Some(hit) = fast_hit {
+        return match hit {
+            CachedTextureValue::Ok {
+                texture,
+                natural_size,
+                is_svg,
+            } => Some((texture, natural_size, is_svg)),
+            CachedTextureValue::Err => None,
+        };
+    }
     let digest = content_digest(uri);
     let key = (digest, uri.len());
     let cached = ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<InlineTextureCache>(inline_data_image_texture_cache_id())
-            .get(key)
+        let cache =
+            data.get_temp_mut_or_default::<InlineTextureCache>(inline_data_image_texture_cache_id());
+        let hit = cache.get(key);
+        if hit.is_some() {
+            cache.remember_ptr_key(uri, key);
+        }
+        hit
     });
     if let Some(hit) = cached {
         return match hit {
@@ -381,8 +487,12 @@ pub(super) fn load_data_uri_image_texture(
         None => (CachedTextureValue::Err, 0),
     };
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<InlineTextureCache>(inline_data_image_texture_cache_id())
-            .insert(key, value, tex_bytes);
+        let cache =
+            data.get_temp_mut_or_default::<InlineTextureCache>(inline_data_image_texture_cache_id());
+        cache.insert(key, value, tex_bytes);
+        if tex_bytes <= INLINE_TEX_CACHE_MAX_BYTES {
+            cache.remember_ptr_key(uri, key);
+        }
     });
     loaded.map(|(texture, natural_size, is_svg, _)| (texture, natural_size, is_svg))
 }
@@ -439,6 +549,31 @@ pub(super) fn record_local_image_uri(ctx: &egui::Context, uri: &str) {
     }
 }
 
+fn collect_markdown_image_targets(text: &str) -> Vec<String> {
+    let has_md_img = text.contains("![");
+    let has_html_img = text
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<img"));
+    if !has_md_img && !has_html_img {
+        return Vec::new();
+    }
+    let events = cached_markdown_events(text);
+    let mut targets = Vec::new();
+    for (event, _) in events.iter() {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                targets.push(dest_url.as_ref().to_owned());
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                targets.extend(super::markdown::extract_html_img_srcs(html.as_ref()));
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
 /// Invalidate only the local `file://` images referenced by one workspace Markdown
 /// document, leaving every other cached image across Studio untouched.
 pub(crate) fn forget_local_images_for(
@@ -453,16 +588,14 @@ pub(crate) fn forget_local_images_for(
         guard.entries.retain(|(b, _), _| b.as_path() != base);
         guard.order.retain(|(b, _)| b.as_path() != base);
     }
-    if !text.contains("![") {
+    let targets = collect_markdown_image_targets(text);
+    if targets.is_empty() {
         return;
     }
-    let events = cached_markdown_events(text);
     let mut uris = Vec::new();
-    for (event, _) in events.iter() {
-        if let Event::Start(Tag::Image { dest_url, .. }) = event {
-            if let Some(uri) = resolve_local_image_uri_for_forget(base, dest_url.as_ref()) {
-                uris.push(uri);
-            }
+    for target in &targets {
+        if let Some(uri) = resolve_local_image_uri_for_forget(base, target) {
+            uris.push(uri);
         }
     }
     if uris.is_empty() {
@@ -630,4 +763,39 @@ pub(super) fn render_prose_image_block(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_texture_cache_refuses_single_oversized_entry() {
+        let mut cache = InlineTextureCache::default();
+        cache.insert((1, 10), CachedTextureValue::Err, 1024);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, 1024);
+
+        cache.insert((2, 20), CachedTextureValue::Err, INLINE_TEX_CACHE_MAX_BYTES + 1);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&(1, 10)));
+        assert_eq!(cache.total_bytes, 1024);
+    }
+
+    #[test]
+    fn decode_data_uri_enforces_declared_mime_without_sniffing() {
+        let gif_1x1 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let spoofed_png = format!("data:image/png;base64,{gif_1x1}");
+        assert!(decode_data_uri_color_image(&spoofed_png).is_none());
+        let real_gif = format!("data:image/gif;base64,{gif_1x1}");
+        assert!(decode_data_uri_color_image(&real_gif).is_some());
+    }
+
+    #[test]
+    fn collect_markdown_image_targets_finds_html_img_tags() {
+        let md = "Hello <img src=\"plots/out.png\" alt=\"plot\" /> and ![md](a.jpg)";
+        let targets = collect_markdown_image_targets(md);
+        assert!(targets.iter().any(|t| t == "plots/out.png"));
+        assert!(targets.iter().any(|t| t == "a.jpg"));
+    }
 }

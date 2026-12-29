@@ -29,23 +29,96 @@ pub const PROTECTED_CONSTITUTIONAL_PREFIXES: &[&str] = &[
     "src/auth/",
     "src/neural/workcell.rs",
     "src/neural/mcp_gateway.rs",
+    "src/neural/vault.rs",
+    "src/neural/homeostasis.rs",
+    "src/neural/connection.rs",
+    "src/neural/platform_key.rs",
+    "src/neural/bootstrap.rs",
+    "src/neural/mod.rs",
+    "src/neural/commands/",
     "src/protocol/acp.rs",
     "src/persona_model.rs",
+    "src/persona_model/",
+    "src/host_command.rs",
+    "src/platform.rs",
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
     ".github/",
+    ".cargo/",
 ];
+
+fn normalize_constitutional_path(raw: &str) -> Result<(String, bool), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("constitutional firewall blocks empty path entry".to_owned());
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "constitutional firewall blocks path containing NUL or control characters: {raw:?}"
+        ));
+    }
+    if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        return Err(format!(
+            "constitutional firewall blocks quoted/ambiguous path '{trimmed}'"
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!(
+            "constitutional firewall blocks absolute path '{trimmed}'"
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "constitutional firewall blocks drive-qualified path '{trimmed}'"
+        ));
+    }
+    let slashed = trimmed.replace('\\', "/");
+    let mut components: Vec<String> = Vec::new();
+    let mut saw_parent_dir = false;
+    for part in slashed.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                saw_parent_dir = true;
+                if components.pop().is_none() {
+                    return Err(format!(
+                        "constitutional firewall blocks parent-directory traversal '{trimmed}'"
+                    ));
+                }
+            }
+            other => components.push(other.to_ascii_lowercase()),
+        }
+    }
+    if components.is_empty() {
+        return Err(format!(
+            "constitutional firewall blocks empty normalized path '{trimmed}'"
+        ));
+    }
+    Ok((components.join("/"), saw_parent_dir))
+}
 
 pub fn assert_patch_respects_constitutional_firewall(changed_paths: &[String]) -> Result<(), String> {
     for raw in changed_paths {
-        let norm = raw.trim().replace('\\', "/");
+        let (norm, saw_parent_dir) = normalize_constitutional_path(raw)?;
         for prefix in PROTECTED_CONSTITUTIONAL_PREFIXES {
-            if norm == *prefix || (prefix.ends_with('/') && norm.starts_with(prefix)) {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let matched = if let Some(dir_stem) = prefix_lower.strip_suffix('/') {
+                norm == dir_stem || norm.starts_with(&prefix_lower)
+            } else {
+                norm == prefix_lower
+            };
+            if matched {
                 return Err(format!(
                     "constitutional firewall blocks autonomous modification of protected path '{norm}' (requires human PR review)"
                 ));
             }
+        }
+        if saw_parent_dir {
+            return Err(format!(
+                "constitutional firewall blocks parent-directory traversal in path '{raw}'"
+            ));
         }
     }
     Ok(())
@@ -117,23 +190,18 @@ impl Drop for EvolutionWorktree {
     }
 }
 
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 /// Online consistent snapshot of an active WAL `neural.sqlite` database using
-/// `rusqlite::backup::Backup` followed by `PRAGMA quick_check`. Never uses `fs::copy`.
+/// `rusqlite::backup::Backup` followed by `PRAGMA quick_check`. Never uses `fs::copy`
+/// or `?immutable=1` (which ignores `-wal` and produces stale/torn snapshots).
 pub fn snapshot_wal_database(src_db_path: &Path, dst_db_path: &Path) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         let src = Connection::open_with_flags(src_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .or_else(|_| {
-                let encoded = src_db_path
-                    .to_string_lossy()
-                    .replace('%', "%25")
-                    .replace('?', "%3F")
-                    .replace('#', "%23");
-                let uri = format!("file:{encoded}?immutable=1");
-                Connection::open_with_flags(
-                    uri,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-                )
-            })
             .map_err(|e| format!("open source WAL db failed: {e}"))?;
         let _ = src.busy_timeout(std::time::Duration::from_secs(10));
         let mut dst = Connection::open(dst_db_path)
@@ -142,9 +210,30 @@ pub fn snapshot_wal_database(src_db_path: &Path, dst_db_path: &Path) -> Result<(
         {
             let backup = Backup::new(&src, &mut dst)
                 .map_err(|e| format!("rusqlite Backup::new failed: {e}"))?;
-            backup
-                .step(-1)
-                .map_err(|e| format!("rusqlite Backup::step(-1) failed: {e}"))?;
+            let mut busy_retries = 0usize;
+            loop {
+                match backup
+                    .step(128)
+                    .map_err(|e| format!("rusqlite Backup::step failed: {e}"))?
+                {
+                    rusqlite::backup::StepResult::Done => break,
+                    rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                        busy_retries += 1;
+                        if busy_retries > 200 {
+                            return Err(
+                                "timed out waiting for consistent WAL backup snapshot".to_owned(),
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    rusqlite::backup::StepResult::More => {
+                        busy_retries = 0;
+                    }
+                    _ => {
+                        busy_retries = 0;
+                    }
+                }
+            }
         }
         let check: String = dst
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
@@ -156,8 +245,8 @@ pub fn snapshot_wal_database(src_db_path: &Path, dst_db_path: &Path) -> Result<(
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(dst_db_path);
-        let _ = std::fs::remove_file(format!("{}-wal", dst_db_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", dst_db_path.display()));
+        let _ = std::fs::remove_file(append_path_suffix(dst_db_path, "-wal"));
+        let _ = std::fs::remove_file(append_path_suffix(dst_db_path, "-shm"));
     }
     result
 }
@@ -174,18 +263,6 @@ pub struct ForgeVerifyReport {
 
 fn open_readonly_sqlite(path: &Path) -> Result<Connection, String> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .or_else(|_| {
-            let encoded = path
-                .to_string_lossy()
-                .replace('%', "%25")
-                .replace('?', "%3F")
-                .replace('#', "%23");
-            let uri = format!("file:{encoded}?immutable=1");
-            Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-            )
-        })
         .map_err(|e| format!("failed to open shadow db {}: {e}", path.display()))?;
     let _ = db.busy_timeout(std::time::Duration::from_secs(5));
     Ok(db)
@@ -331,59 +408,31 @@ impl ForgeCircuitBreaker {
 }
 
 fn prev_binary_path(current_bin: &Path) -> PathBuf {
-    let mut name = current_bin.as_os_str().to_os_string();
-    name.push(".prev");
-    PathBuf::from(name)
+    append_path_suffix(current_bin, ".prev")
 }
 
-fn move_file_atomic_cross_fs(src: &Path, dst: &Path) -> Result<(), String> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(e)
-            if matches!(e.raw_os_error(), Some(18) | Some(17))
-                || (cfg!(windows) && e.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            let tmp_name = format!(
-                ".{}.swap.{}.tmp",
-                dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin"),
-                std::process::id()
-            );
-            let tmp_dst = parent.join(tmp_name);
-            let copy_res = (|| -> std::io::Result<()> {
-                let mut from = std::fs::File::open(src)?;
-                let mut to = std::fs::File::create(&tmp_dst)?;
-                std::io::copy(&mut from, &mut to)?;
-                let perms = from.metadata()?.permissions();
-                let _ = to.set_permissions(perms);
-                to.sync_all()?;
-                drop(to);
-                #[cfg(windows)]
-                if dst.exists() {
-                    let _ = std::fs::remove_file(dst);
-                }
-                std::fs::rename(&tmp_dst, dst)?;
-                Ok(())
-            })();
-            if let Err(copy_err) = copy_res {
-                let _ = std::fs::remove_file(&tmp_dst);
-                return Err(format!(
-                    "cross-fs atomic move {} -> {} failed: {copy_err}",
-                    src.display(),
-                    dst.display()
-                ));
-            }
-            let _ = std::fs::remove_file(src);
-            Ok(())
-        }
-        Err(e) => Err(format!("rename {} -> {} failed: {e}", src.display(), dst.display())),
+fn parent_dir_or_dot(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let parent = parent_dir_or_dot(path);
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
 
 static SWAP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn unique_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir_or_dot(target);
     let base = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -392,102 +441,158 @@ fn unique_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     parent.join(format!(".{base}.{tag}.{}.{seq}.tmp", std::process::id()))
 }
 
-fn copy_file_with_perms_and_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn stage_copy_in_dir(
+    src: &Path,
+    parent: &Path,
+    tag: &str,
+) -> std::io::Result<tempfile::NamedTempFile> {
     let mut from = std::fs::File::open(src)?;
-    let mut to = std::fs::File::create(dst)?;
-    std::io::copy(&mut from, &mut to)?;
     let perms = from.metadata()?.permissions();
-    let _ = to.set_permissions(perms);
-    to.sync_all()?;
-    Ok(())
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{tag}-"))
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    std::io::copy(&mut from, tmp.as_file_mut())?;
+    let _ = tmp.as_file().set_permissions(perms);
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+#[cfg(not(windows))]
+enum PrevStage {
+    HardLink(PathBuf),
+    TempFile(tempfile::NamedTempFile),
+}
+
+#[cfg(not(windows))]
+impl PrevStage {
+    fn stage(current_bin: &Path, parent: &Path) -> std::io::Result<Self> {
+        let link_path = unique_sibling_temp_path(current_bin, "prev");
+        if std::fs::hard_link(current_bin, &link_path).is_ok() {
+            Ok(Self::HardLink(link_path))
+        } else {
+            Ok(Self::TempFile(stage_copy_in_dir(
+                current_bin,
+                parent,
+                "bin-prev",
+            )?))
+        }
+    }
+
+    fn commit(self, dst: &Path) -> std::io::Result<()> {
+        match self {
+            Self::HardLink(path) => {
+                if let Err(err) = std::fs::rename(&path, dst) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Self::TempFile(tmp) => tmp.persist(dst).map(|_| ()).map_err(|e| e.error),
+        }
+    }
+
+    fn discard(self) {
+        if let Self::HardLink(path) = self {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Stage `new_bin` to a sibling temp file in `current_bin`'s directory first, then archive
 /// `current_bin` -> `<current_bin>.prev`, and atomically rename the staged binary into
-/// `current_bin` so staging failures never clobber `.prev` and Unix never sees a missing-binary
-/// crash window.
+/// `current_bin` so staging or install failures never clobber `.prev` and Unix never sees
+/// a missing-binary crash window.
 pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf, String> {
-    if !new_bin.is_file() {
+    let new_meta = std::fs::symlink_metadata(new_bin).map_err(|e| {
+        format!(
+            "new binary {} does not exist or cannot be inspected: {e}",
+            new_bin.display()
+        )
+    })?;
+    if crate::platform::is_reparse_or_symlink(&new_meta) || !new_meta.is_file() {
         return Err(format!(
             "new binary {} does not exist or is not a regular file",
             new_bin.display()
         ));
     }
+    if let Ok(cur_meta) = std::fs::symlink_metadata(current_bin) {
+        if cur_meta.is_dir() {
+            return Err(format!(
+                "target binary path {} is a directory",
+                current_bin.display()
+            ));
+        }
+    }
+    let parent = parent_dir_or_dot(current_bin);
     let prev_bin = prev_binary_path(current_bin);
 
-    // Step 1: Stage `new_bin` into a sibling temp file in `current_bin`'s directory BEFORE
-    // touching `<current_bin>.prev`, so an ENOSPC or read error never clobbers a known-good backup.
-    let staged = unique_sibling_temp_path(current_bin, "stage");
-    if let Err(e) = copy_file_with_perms_and_sync(new_bin, &staged) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("failed to stage new binary: {e}"));
-    }
+    // Step 1: Stage `new_bin` into a private O_EXCL sibling temp file BEFORE touching
+    // `current_bin` or `<current_bin>.prev`, so ENOSPC or read errors never clobber backup.
+    let staged = stage_copy_in_dir(new_bin, parent, "bin-stage")
+        .map_err(|e| format!("failed to stage new binary: {e}"))?;
 
-    // Step 2 & 3: Archive `current_bin` -> `<current_bin>.prev` and install `staged` -> `current_bin`.
+    // Step 2 & 3: Install `staged` -> `current_bin` and publish `<current_bin>.prev`
+    // only once install succeeds so install errors never clobber a known-good `.prev`.
     #[cfg(not(windows))]
     {
-        if current_bin.exists() {
-            let prev_tmp = unique_sibling_temp_path(current_bin, "prev");
-            let archive_res = (|| -> std::io::Result<()> {
-                if std::fs::hard_link(current_bin, &prev_tmp).is_err() {
-                    copy_file_with_perms_and_sync(current_bin, &prev_tmp)?;
-                }
-                std::fs::rename(&prev_tmp, &prev_bin)?;
-                Ok(())
-            })();
-            if let Err(e) = archive_res {
-                let _ = std::fs::remove_file(&prev_tmp);
-                let _ = std::fs::remove_file(&staged);
-                return Err(format!("failed to archive previous binary: {e}"));
+        let prev_stage = if current_bin.exists() {
+            Some(
+                PrevStage::stage(current_bin, parent)
+                    .map_err(|e| format!("failed to archive previous binary: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if let Err(e) = staged.persist(current_bin) {
+            if let Some(ps) = prev_stage {
+                ps.discard();
+            }
+            return Err(format!("failed to install new binary: {}", e.error));
+        }
+        if let Some(ps) = prev_stage {
+            if let Err(e) = ps.commit(&prev_bin) {
+                return Err(format!("failed to publish previous binary backup: {e}"));
             }
         }
-        if let Err(e) = std::fs::rename(&staged, current_bin) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("failed to install new binary: {e}"));
-        }
+        sync_parent_dir(current_bin);
     }
 
     #[cfg(windows)]
     {
+        let staged_path = staged.into_temp_path();
+        let mut old_prev_aside: Option<PathBuf> = None;
         let mut moved_current_to_prev = false;
         if current_bin.exists() {
             // On Windows, a running executable cannot be unlinked (`remove_file` fails with
-            // access denied), so rename `current_bin` aside to `.prev` before installing `staged`.
-            let move_res = std::fs::rename(current_bin, &prev_bin).or_else(|first_err| {
-                if prev_bin.exists() {
-                    let _ = std::fs::remove_file(&prev_bin);
-                    std::fs::rename(current_bin, &prev_bin)
-                } else {
-                    Err(first_err)
+            // access denied), so rename any existing `.prev` aside, then rename `current_bin`
+            // to `.prev` before installing `staged`.
+            if prev_bin.exists() {
+                let aside = unique_sibling_temp_path(current_bin, "oldprev");
+                std::fs::rename(&prev_bin, &aside)
+                    .map_err(|e| format!("failed to preserve prior backup binary: {e}"))?;
+                old_prev_aside = Some(aside);
+            }
+            if let Err(e) = std::fs::rename(current_bin, &prev_bin) {
+                if let Some(ref aside) = old_prev_aside {
+                    let _ = std::fs::rename(aside, &prev_bin);
                 }
-            });
-            if let Err(e) = move_res {
-                let _ = std::fs::remove_file(&staged);
                 return Err(format!("failed to archive previous binary: {e}"));
             }
             moved_current_to_prev = true;
         }
-        if let Err(e) = std::fs::rename(&staged, current_bin) {
+        if let Err(e) = staged_path.persist(current_bin) {
             if moved_current_to_prev {
                 let _ = std::fs::rename(&prev_bin, current_bin);
             }
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("failed to install new binary: {e}"));
+            if let Some(ref aside) = old_prev_aside {
+                let _ = std::fs::rename(aside, &prev_bin);
+            }
+            return Err(format!("failed to install new binary: {}", e.error));
         }
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = current_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        if let Some(aside) = old_prev_aside {
+            let _ = std::fs::remove_file(aside);
         }
-    }
-
-    let canon_new = std::fs::canonicalize(new_bin).unwrap_or_else(|_| new_bin.to_path_buf());
-    let canon_cur =
-        std::fs::canonicalize(current_bin).unwrap_or_else(|_| current_bin.to_path_buf());
-    if canon_new != canon_cur {
-        let _ = std::fs::remove_file(new_bin);
     }
 
     Ok(prev_bin)
@@ -496,12 +601,62 @@ pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf,
 /// Roll back `current_bin` from `<current_bin>.prev` if the 15-second post-restart health sentinel fails.
 pub fn rollback_binary(current_bin: &Path) -> Result<(), String> {
     let prev_bin = prev_binary_path(current_bin);
-    if !prev_bin.exists() {
-        return Err(format!("rollback binary {} not found", prev_bin.display()));
+    let prev_meta = std::fs::symlink_metadata(&prev_bin).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("rollback binary {} not found", prev_bin.display())
+        } else {
+            format!("cannot inspect rollback binary {}: {err}", prev_bin.display())
+        }
+    })?;
+    if crate::platform::is_reparse_or_symlink(&prev_meta) || !prev_meta.is_file() {
+        return Err(format!(
+            "rollback binary {} is not a regular file",
+            prev_bin.display()
+        ));
     }
-    move_file_atomic_cross_fs(&prev_bin, current_bin)
-        .map_err(|e| format!("failed to restore previous binary: {e}"))?;
-    Ok(())
+
+    #[cfg(not(windows))]
+    {
+        match std::fs::rename(&prev_bin, current_bin) {
+            Ok(()) => {
+                sync_parent_dir(current_bin);
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let parent = parent_dir_or_dot(current_bin);
+                let staged = stage_copy_in_dir(&prev_bin, parent, "bin-rollback")
+                    .map_err(|err| format!("failed to stage rollback binary: {err}"))?;
+                staged
+                    .persist(current_bin)
+                    .map_err(|err| format!("failed to restore previous binary: {}", err.error))?;
+                let _ = std::fs::remove_file(&prev_bin);
+                sync_parent_dir(current_bin);
+                Ok(())
+            }
+            Err(e) => Err(format!("failed to restore previous binary: {e}")),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut failed_aside: Option<PathBuf> = None;
+        if current_bin.exists() {
+            let aside = unique_sibling_temp_path(current_bin, "failed");
+            std::fs::rename(current_bin, &aside)
+                .map_err(|e| format!("failed to move current binary aside during rollback: {e}"))?;
+            failed_aside = Some(aside);
+        }
+        if let Err(e) = std::fs::rename(&prev_bin, current_bin) {
+            if let Some(ref aside) = failed_aside {
+                let _ = std::fs::rename(aside, current_bin);
+            }
+            return Err(format!("failed to restore previous binary: {e}"));
+        }
+        if let Some(aside) = failed_aside {
+            let _ = std::fs::remove_file(aside);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -945,5 +1100,48 @@ mod tests {
             fk_err.contains("PRAGMA foreign_key_check failed"),
             "unexpected fk error: {fk_err}"
         );
+    }
+
+    #[test]
+    fn constitutional_firewall_blocks_normalization_bypasses_and_protected_paths() {
+        let blocked = [
+            "./src/neural/evolution.rs",
+            "src/neural/../neural/evolution.rs",
+            "src//neural//evolution.rs",
+            r"src\neural\evolution.rs",
+            "SRC/NEURAL/EVOLUTION.RS",
+            "CARGO.TOML",
+            "./Cargo.lock",
+            "src/persona_model/paths.rs",
+            "src/persona_model",
+            r".\src\persona_model\paths.rs",
+            "src/neural/vault.rs",
+            "./src/neural/homeostasis.rs",
+            "SRC/NEURAL/CONNECTION.RS",
+            ".cargo/config.toml",
+            r".\.CARGO\config.toml",
+            "src/neural/platform_key.rs",
+            "src/neural/bootstrap.rs",
+            "src/neural/mod.rs",
+            "src/neural/commands/local.rs",
+            "../outside.rs",
+            "src/foo/../bar.rs",
+            "/etc/passwd",
+            "\"src/neural/evolution.rs\"",
+            "",
+        ];
+        for path in blocked {
+            assert!(
+                assert_patch_respects_constitutional_firewall(&[path.to_owned()]).is_err(),
+                "constitutional firewall must block '{path}'"
+            );
+        }
+
+        let allowed = [
+            "src/neural/tray.rs".to_owned(),
+            "./src/neural/footprint.rs".to_owned(),
+            "docs/notes.md".to_owned(),
+        ];
+        assert!(assert_patch_respects_constitutional_firewall(&allowed).is_ok());
     }
 }

@@ -1251,11 +1251,10 @@ impl ViewerShell {
                                 }
                             }
 
-                            if caps.searchable {
-                                if find_header_button(ui, &p, dark, self.find_open, narrow_switcher)
-                                {
-                                    toggled_find = true;
-                                }
+                            if caps.searchable
+                                && find_header_button(ui, &p, dark, self.find_open, narrow_switcher)
+                            {
+                                toggled_find = true;
                             }
 
                             // Compact amber `!` clickable diagnostics popover button
@@ -1453,8 +1452,8 @@ impl ViewerShell {
                                                         ui.close();
                                                     }
                                                 }
-                                                if show_menu_zoom {
-                                                    if ui
+                                                if show_menu_zoom
+                                                    && ui
                                                         .add(
                                                             egui::Button::new(
                                                                 RichText::new("    Fit to canvas")
@@ -1471,10 +1470,9 @@ impl ViewerShell {
                                                             egui::CursorIcon::PointingHand,
                                                         )
                                                         .clicked()
-                                                    {
-                                                        clicked_reset_zoom = true;
-                                                        ui.close();
-                                                    }
+                                                {
+                                                    clicked_reset_zoom = true;
+                                                    ui.close();
                                                 }
                                             }
                                         });
@@ -1717,12 +1715,10 @@ impl ViewerShell {
             RenderProfile::FullDesk if avail_h.is_finite() => {
                 (avail_h - FOOTER_RESERVE_PX).max(120.0_f32)
             }
-            RenderProfile::InlineBounded { .. } => {
-                if avail_h.is_finite() && avail_h >= 160.0_f32 && avail_h <= 720.0_f32 {
-                    (avail_h - FOOTER_RESERVE_PX).max(120.0_f32)
-                } else {
-                    320.0_f32
-                }
+            RenderProfile::InlineBounded { .. }
+                if avail_h.is_finite() && (160.0_f32..=720.0_f32).contains(&avail_h) =>
+            {
+                (avail_h - FOOTER_RESERVE_PX).max(120.0_f32)
             }
             _ => 320.0_f32,
         };
@@ -2028,7 +2024,7 @@ impl ViewerShell {
                             }
 
                             let can_step = !self.find_query.is_empty()
-                                && find_status.map_or(true, |(_, total)| total > 0);
+                                && find_status.is_none_or(|(_, total)| total > 0);
                             if ui
                                 .add_enabled(
                                     can_step,

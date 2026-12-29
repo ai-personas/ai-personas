@@ -116,6 +116,7 @@ impl<'a> Page<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         time: &Moment<'_>,
@@ -163,7 +164,10 @@ impl<'a> Page<'a> {
             .first_key_value()
             .is_some_and(|(k, _)| before.is_none_or(|t| k.0 < t))
         {
-            for item in self.pending.pop_first().expect("nonempty timeline").1 {
+            let Some((_, items)) = self.pending.pop_first() else {
+                break;
+            };
+            for item in items {
                 if self.total >= self.query.offset && self.items.len() < self.query.page_size {
                     self.items.push(item);
                 }
@@ -193,7 +197,7 @@ fn report(
     let mut choices = db.prepare(
         "SELECT i.id,i.actor,i.snapshot,i.created FROM invocations i JOIN objects s ON s.digest=i.snapshot
          WHERE i.work=?1 AND i.state='accepted' AND (?2 IS NULL OR i.actor=?2)
-         AND json_type(CAST(s.bytes AS TEXT),'$.model')='text' ORDER BY i.created,i.rowid")?;
+         AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_type(CAST(s.bytes AS TEXT),'$.model') END='text' ORDER BY i.created,i.rowid")?;
     let mut rows = choices.query(params![work, persona])?;
     while let Some(row) = rows.next()? {
         let call: String = row.get(0)?;

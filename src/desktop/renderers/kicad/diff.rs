@@ -1448,11 +1448,13 @@ pub fn paint_kicad_diff_thumbnail(
 // Painter 2: Full Interactive Visual Diff Canvas (Overlay | Wipe | Blink)
 // ---------------------------------------------------------------------------
 
+type DiffGalleyFontMap = HashMap<String, Arc<egui::Galley>>;
+
 #[derive(Default)]
 struct DiffGalleyCache {
     ppp_bits: u32,
     frame_seq: u64,
-    by_font: HashMap<(u8, u32), (u64, HashMap<String, Arc<egui::Galley>>)>,
+    by_font: HashMap<(u8, u32), (u64, DiffGalleyFontMap)>,
     total_entries: usize,
 }
 
@@ -2086,10 +2088,8 @@ pub fn paint_kicad_diff_interactive(
             let gap = 7.0_f32;
             let pad_x = 8.0_f32;
             let mut content_w = gap * (chip_count.saturating_sub(1) as f32);
-            for slot in chip_galleys.iter().take(chip_count) {
-                if let Some((g, _)) = slot {
-                    content_w += g.size().x;
-                }
+            for (g, _) in chip_galleys.iter().take(chip_count).flatten() {
+                content_w += g.size().x;
             }
             let pill_w = content_w + pad_x * 2.0;
             let pill_h = 22.0_f32;
@@ -2106,17 +2106,15 @@ pub fn paint_kicad_diff_interactive(
                     StrokeKind::Inside,
                 );
                 let mut cursor_x = tr_rect.left() + pad_x;
-                for slot in chip_galleys.into_iter().take(chip_count) {
-                    if let Some((g, col)) = slot {
-                        let w = g.size().x;
-                        let h = g.size().y;
-                        painter.galley(
-                            Pos2::new(cursor_x, tr_rect.center().y - h * 0.5),
-                            g,
-                            col,
-                        );
-                        cursor_x += w + gap;
-                    }
+                for (g, col) in chip_galleys.into_iter().take(chip_count).flatten() {
+                    let w = g.size().x;
+                    let h = g.size().y;
+                    painter.galley(
+                        Pos2::new(cursor_x, tr_rect.center().y - h * 0.5),
+                        g,
+                        col,
+                    );
+                    cursor_x += w + gap;
                 }
                 push_hud(tr_rect);
             }
@@ -4306,7 +4304,7 @@ fn paint_move_arrow(
         }
         painter.line_segment([a, b], Stroke::new(1.8_f32, color));
 
-        let head = len.min(9.0).max(5.0);
+        let head = len.clamp(5.0, 9.0);
         if clip.expand(head + 2.0).contains(b) {
             let tip_back = b - dir * head;
             let left = tip_back + perp * (head * 0.45);

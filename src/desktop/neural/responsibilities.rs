@@ -1427,7 +1427,7 @@ impl App {
             board.cursor = -1;
         }
         self.busy = false;
-        self.last_poll = Instant::now() - Duration::from_secs(3);
+        self.mark_poll_stale();
     }
 }
 

@@ -18,6 +18,27 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+fn matching_peer_message_endpoint<'a>(
+    ops: impl Iterator<Item = &'a Value>,
+    parent: &Value,
+    text: &str,
+) -> Option<Value> {
+    let mut matching = ops.filter(|op| {
+        parent["kind"] == "message"
+            && op["tool"] == "peer.message"
+            && op["input"]["text"] == text
+            && (op["input"]["to"] == parent["target"]
+                || op["input"]["cc"]
+                    .as_array()
+                    .is_some_and(|cc| cc.iter().any(|recipient| recipient == &parent["target"])))
+    });
+    let op = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(json!({"kind":"operation","id":op["id"],"tool":op["tool"]}))
+}
+
 /// Recover the owner's performed operation, reviewed issue or communication
 /// that received a reply. Never infer origin from sequence, wording or names.
 /// A reported outcome is not proof of an external effect or a causal verdict.
@@ -164,19 +185,10 @@ pub(in crate::neural) fn origin(
         let endpoint = if p["kind"] == "reply" && r["reply"] == text {
             json!({"kind":"reply"})
         } else {
-            let mut matching = ops.clone().filter(|op| {
-                p["kind"] == "message"
-                    && op["tool"] == "peer.message"
-                    && op["input"]["text"] == text
-                    && op["input"]["to"] == p["target"]
-            });
-            let Some(op) = matching.next() else {
+            let Some(endpoint) = matching_peer_message_endpoint(ops.clone(), &p, text) else {
                 return Ok(None);
             };
-            if matching.next().is_some() {
-                return Ok(None);
-            }
-            json!({"kind":"operation","id":op["id"],"tool":op["tool"]})
+            endpoint
         };
         let (words_preview, words_truncated) = truncate_utf8(text, MAX_PREVIEW_BYTES);
         let mut details = json!({
@@ -286,4 +298,62 @@ pub(in crate::neural) fn origin(
 
 pub(in crate::neural) fn observed(_s: &Snapshot, _reference: &str) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_peer_message_endpoint_attributes_direct_and_cc_recipients() {
+        let ops = [json!({
+            "id": "msg1",
+            "tool": "peer.message",
+            "input": {
+                "to": "bob",
+                "cc": ["carol", "dave"],
+                "text": "Please review section 2"
+            }
+        })];
+
+        let direct_parent = json!({"kind": "message", "target": "bob"});
+        assert_eq!(
+            matching_peer_message_endpoint(ops.iter(), &direct_parent, "Please review section 2"),
+            Some(json!({"kind": "operation", "id": "msg1", "tool": "peer.message"}))
+        );
+
+        let cc_parent = json!({"kind": "message", "target": "carol"});
+        assert_eq!(
+            matching_peer_message_endpoint(ops.iter(), &cc_parent, "Please review section 2"),
+            Some(json!({"kind": "operation", "id": "msg1", "tool": "peer.message"}))
+        );
+
+        let unrelated_parent = json!({"kind": "message", "target": "eve"});
+        assert_eq!(
+            matching_peer_message_endpoint(ops.iter(), &unrelated_parent, "Please review section 2"),
+            None
+        );
+
+        // Duplicate identical ops targeting the same CC recipient remain ambiguous (None).
+        let duplicate_ops = [
+            ops[0].clone(),
+            json!({
+                "id": "msg2",
+                "tool": "peer.message",
+                "input": {
+                    "to": "frank",
+                    "cc": ["carol"],
+                    "text": "Please review section 2"
+                }
+            }),
+        ];
+        assert_eq!(
+            matching_peer_message_endpoint(
+                duplicate_ops.iter(),
+                &cc_parent,
+                "Please review section 2"
+            ),
+            None
+        );
+    }
 }

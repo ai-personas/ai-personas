@@ -40,7 +40,7 @@ fn byte_count(bytes: u64) -> String {
     let digits = bytes.to_string();
     let mut count = String::new();
     for (index, digit) in digits.bytes().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             count.push(',');
         }
         count.push(char::from(digit));
@@ -126,7 +126,7 @@ fn attachment(html: &mut String, file: &SheetFile, linked: bool) {
         html.push_str("<a href=\"Files/");
         for b in file.path.bytes() {
             if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { html.push(char::from(b)); }
-            else { write!(html, "%{b:02X}").expect("write to string"); }
+            else { let _ = write!(html, "%{b:02X}"); }
         }
         html.push_str("\">");
     }

@@ -124,8 +124,8 @@ pub fn parse(source: &str) -> ParsedDiff {
         flush_hunk(cur_file, cur_hunk);
         if let Some(mut file) = cur_file.take() {
             finalize_file(&mut file);
-            parsed.total_added += file.added;
-            parsed.total_removed += file.removed;
+            parsed.total_added = parsed.total_added.saturating_add(file.added);
+            parsed.total_removed = parsed.total_removed.saturating_add(file.removed);
             parsed.files.push(file);
         }
     };
@@ -185,7 +185,7 @@ pub fn parse(source: &str) -> ParsedDiff {
         if cur_hunk.is_some() && (rem_old > 0 || rem_new > 0) {
             if let Some(rest) = line.strip_prefix('+') {
                 let new_no = cur_new.max(1);
-                cur_new = new_no + 1;
+                cur_new = new_no.saturating_add(1);
                 rem_new = rem_new.saturating_sub(1);
                 parsed.max_new_line = parsed.max_new_line.max(new_no);
                 parsed.max_line_cols = parsed.max_line_cols.max(display_cols(rest));
@@ -198,13 +198,13 @@ pub fn parse(source: &str) -> ParsedDiff {
                     });
                 }
                 if let Some(f) = cur_file.as_mut() {
-                    f.added += 1;
+                    f.added = f.added.saturating_add(1);
                 }
                 continue;
             }
             if let Some(rest) = line.strip_prefix('-') {
                 let old_no = cur_old.max(1);
-                cur_old = old_no + 1;
+                cur_old = old_no.saturating_add(1);
                 rem_old = rem_old.saturating_sub(1);
                 parsed.max_old_line = parsed.max_old_line.max(old_no);
                 parsed.max_line_cols = parsed.max_line_cols.max(display_cols(rest));
@@ -217,7 +217,7 @@ pub fn parse(source: &str) -> ParsedDiff {
                     });
                 }
                 if let Some(f) = cur_file.as_mut() {
-                    f.removed += 1;
+                    f.removed = f.removed.saturating_add(1);
                 }
                 continue;
             }
@@ -236,8 +236,8 @@ pub fn parse(source: &str) -> ParsedDiff {
             if let Some(rest) = line.strip_prefix(' ') {
                 let old_no = cur_old.max(1);
                 let new_no = cur_new.max(1);
-                cur_old = old_no + 1;
-                cur_new = new_no + 1;
+                cur_old = old_no.saturating_add(1);
+                cur_new = new_no.saturating_add(1);
                 rem_old = rem_old.saturating_sub(1);
                 rem_new = rem_new.saturating_sub(1);
                 parsed.max_old_line = parsed.max_old_line.max(old_no);
@@ -256,8 +256,8 @@ pub fn parse(source: &str) -> ParsedDiff {
             if line.is_empty() {
                 let old_no = cur_old.max(1);
                 let new_no = cur_new.max(1);
-                cur_old = old_no + 1;
-                cur_new = new_no + 1;
+                cur_old = old_no.saturating_add(1);
+                cur_new = new_no.saturating_add(1);
                 rem_old = rem_old.saturating_sub(1);
                 rem_new = rem_new.saturating_sub(1);
                 parsed.max_old_line = parsed.max_old_line.max(old_no);
@@ -474,4 +474,24 @@ pub(super) fn display_cols(line: &str) -> usize {
         cols += if ch == '\t' { 4 } else { 1 };
     }
     cols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_handles_usize_max_hunk_line_numbers_without_overflow() {
+        let max = usize::MAX;
+        let diff = format!(
+            "--- a/test.txt\n+++ b/test.txt\n@@ -{max},3 +{max},3 @@\n ctx\n-old\n+new\n\n"
+        );
+        let parsed = parse(&diff);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        assert_eq!(parsed.max_old_line, max);
+        assert_eq!(parsed.max_new_line, max);
+        assert_eq!(parsed.total_added, 1);
+        assert_eq!(parsed.total_removed, 1);
+    }
 }

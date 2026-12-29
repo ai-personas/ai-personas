@@ -8,6 +8,7 @@ use crate::protocol::mcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,8 +22,15 @@ use url::{form_urlencoded, Url};
 
 pub const CONSULTATION_WAIT_BOUND: Duration = Duration::from_secs(20);
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_AUTH_CODE_TTL: Duration = Duration::from_secs(300);
 const OAUTH_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(3600);
+const MAX_OAUTH_CLIENTS: usize = 256;
+const MAX_OAUTH_AUTH_CODES: usize = 512;
+const MAX_OAUTH_ACCESS_TOKENS: usize = 1024;
+const MAX_OAUTH_REFRESH_TOKENS: usize = 1024;
+const ACTIVE_BROWSER_CLAIM_TTL_SECS: i64 = 7200;
 const DEFAULT_OAUTH_SCOPE: &str = "workcell:consult workcell:status";
 pub const DEFAULT_EMBEDDED_MCP_PORT: u16 = 18090;
 pub const EMBEDDED_MCP_PORT_POOL_START: u16 = 18090;
@@ -418,7 +426,6 @@ pub struct AcpBrowserEvent {
 #[derive(Clone, Debug)]
 struct ActiveBrowserClaim {
     claimant_id: String,
-    #[allow(dead_code)]
     claimed_at_unix: i64,
 }
 
@@ -525,6 +532,7 @@ static BROWSER_BRIDGE_STATES: OnceLock<Mutex<BTreeMap<PathBuf, BrowserBridgeRunt
 static BROWSER_BRIDGE_GEN: AtomicU64 = AtomicU64::new(0);
 static BROWSER_STREAM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static BROWSER_CLAIM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static BROWSER_BRIDGE_PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 pub const DEFAULT_BROWSER_CIRCUIT_BREAKER_SECS: u64 = crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS;
 pub const SEVERE_BROWSER_CIRCUIT_BREAKER_SECS: u64 = 86_400;
@@ -632,12 +640,27 @@ fn read_persisted_browser_bridge_status(canonical_root: &Path) -> Option<Browser
 }
 
 fn persist_browser_bridge_status(canonical_root: &Path, status: &BrowserBridgeStatus) {
+    let _persist_guard = BROWSER_BRIDGE_PERSIST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let agents_dir = canonical_root.join(".agents");
     if std::fs::create_dir_all(&agents_dir).is_err() {
         return;
     }
+    let mut to_write = status.clone();
+    if let Some(disk) = read_persisted_browser_bridge_status(canonical_root) {
+        // Prevent an out-of-order stale snapshot from resurrecting a breaker cleared on disk.
+        if disk.circuit_breaker_cleared_at_unix > to_write.circuit_breaker_cleared_at_unix
+            && disk.circuit_breaker_until_unix == 0
+        {
+            to_write.circuit_breaker_until_unix = 0;
+            to_write.circuit_breaker_reason = None;
+            to_write.circuit_breaker_cleared_at_unix = disk.circuit_breaker_cleared_at_unix;
+        }
+    }
     let path = browser_bridge_status_path(canonical_root);
-    let Ok(serialized) = serde_json::to_string_pretty(status) else {
+    let Ok(serialized) = serde_json::to_string_pretty(&to_write) else {
         return;
     };
     let contents = format!("{serialized}\n");
@@ -690,6 +713,11 @@ fn hydrate_browser_bridge_runtime(rt: &mut BrowserBridgeRuntime, key: &Path) {
                 rt.status.circuit_breaker_until_unix = 0;
                 rt.status.circuit_breaker_reason = None;
                 rt.status.circuit_breaker_cleared_at_unix = disk.circuit_breaker_cleared_at_unix;
+            } else if rt.status.circuit_breaker_cleared_at_unix
+                > disk.circuit_breaker_cleared_at_unix
+                && rt.status.circuit_breaker_until_unix == 0
+            {
+                // Preserve operator-cleared in-memory state against stale disk state.
             } else if disk.circuit_breaker_until_unix > rt.status.circuit_breaker_until_unix {
                 rt.status.circuit_breaker_until_unix = disk.circuit_breaker_until_unix;
                 rt.status.circuit_breaker_reason = disk.circuit_breaker_reason;
@@ -1360,12 +1388,13 @@ fn active_browser_claim_owner(workspace_root: &Path, task_id: &str) -> Option<St
         return None;
     }
     let key = canonical_workspace_key(workspace_root);
+    let now_s = crate::neural::now();
     let map = BROWSER_BRIDGE_STATES.get()?;
-    let guard = map.lock().ok()?;
-    guard
-        .get(&key)
-        .and_then(|rt| rt.active_claims.get(tid))
-        .map(|c| c.claimant_id.clone())
+    let mut guard = map.lock().ok()?;
+    let rt = guard.get_mut(&key)?;
+    rt.active_claims
+        .retain(|_, claim| now_s.saturating_sub(claim.claimed_at_unix) <= ACTIVE_BROWSER_CLAIM_TTL_SECS);
+    rt.active_claims.get(tid).map(|c| c.claimant_id.clone())
 }
 
 fn set_active_browser_claim(workspace_root: &Path, task_id: &str, claimant_id: &str) {
@@ -1569,7 +1598,7 @@ fn gateway_runtime_handle() -> Result<tokio::runtime::Handle, String> {
         .name("ai-personas-mcp-gateway".to_owned())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .enable_all()
                 .build()
             {
@@ -2065,7 +2094,9 @@ pub fn ensure_workspace_mcp_gateway(workspace_root: &Path) -> Result<WorkspaceMc
         if let Some(existing) = guard.get(&key) {
             (existing.handle.port(), existing.bootstrap_token.clone())
         } else {
-            let h = handle_opt.take().expect("gateway handle present");
+            let Some(h) = handle_opt.take() else {
+                return Err("MCP gateway handle missing during registration".to_owned());
+            };
             let p = h.port();
             guard.insert(
                 key.clone(),
@@ -2267,10 +2298,25 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn hash_oauth_secret(raw: &str) -> [u8; 32] {
+    Sha256::digest(raw.as_bytes()).into()
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[derive(Clone, Debug)]
 struct RegisteredOAuthClient {
     redirect_uris: Vec<String>,
-    client_secret: Option<String>,
+    client_secret_hash: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug)]
@@ -2292,27 +2338,117 @@ struct IssuedOAuthToken {
 #[derive(Default)]
 struct OAuthState {
     clients: BTreeMap<String, RegisteredOAuthClient>,
-    auth_codes: BTreeMap<String, PendingAuthCode>,
-    access_tokens: BTreeMap<String, IssuedOAuthToken>,
-    refresh_tokens: BTreeMap<String, IssuedOAuthToken>,
+    client_order: VecDeque<String>,
+    auth_codes: BTreeMap<[u8; 32], PendingAuthCode>,
+    auth_code_order: VecDeque<[u8; 32]>,
+    access_tokens: BTreeMap<[u8; 32], IssuedOAuthToken>,
+    access_token_order: VecDeque<[u8; 32]>,
+    refresh_tokens: BTreeMap<[u8; 32], IssuedOAuthToken>,
+    refresh_token_order: VecDeque<[u8; 32]>,
 }
 
 impl OAuthState {
     fn prune_expired(&mut self, now_ms: i64) {
         self.auth_codes.retain(|_, v| v.expires_at_ms > now_ms);
+        self.auth_code_order
+            .retain(|k| self.auth_codes.contains_key(k));
         self.access_tokens.retain(|_, v| v.expires_at_ms > now_ms);
+        self.access_token_order
+            .retain(|k| self.access_tokens.contains_key(k));
         self.refresh_tokens.retain(|_, v| v.expires_at_ms > now_ms);
+        self.refresh_token_order
+            .retain(|k| self.refresh_tokens.contains_key(k));
+    }
+
+    fn insert_client(&mut self, client_id: String, client: RegisteredOAuthClient) {
+        if !self.clients.contains_key(&client_id) {
+            while self.clients.len() >= MAX_OAUTH_CLIENTS {
+                if let Some(oldest) = self.client_order.pop_front() {
+                    self.clients.remove(&oldest);
+                } else if let Some(first_key) = self.clients.keys().next().cloned() {
+                    self.clients.remove(&first_key);
+                } else {
+                    break;
+                }
+            }
+            self.client_order.push_back(client_id.clone());
+        }
+        self.clients.insert(client_id, client);
+    }
+
+    fn insert_auth_code(&mut self, code: &str, pending: PendingAuthCode, now_ms: i64) {
+        self.prune_expired(now_ms);
+        let digest = hash_oauth_secret(code);
+        while self.auth_codes.len() >= MAX_OAUTH_AUTH_CODES {
+            if let Some(oldest) = self.auth_code_order.pop_front() {
+                self.auth_codes.remove(&oldest);
+            } else if let Some(first_key) = self.auth_codes.keys().next().copied() {
+                self.auth_codes.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        self.auth_codes.insert(digest, pending);
+        self.auth_code_order.push_back(digest);
+    }
+
+    fn take_auth_code(&mut self, code: &str, now_ms: i64) -> Option<PendingAuthCode> {
+        self.prune_expired(now_ms);
+        let digest = hash_oauth_secret(code);
+        let removed = self.auth_codes.remove(&digest)?;
+        self.auth_code_order.retain(|k| !ct_eq_bytes(k, &digest));
+        Some(removed)
+    }
+
+    fn insert_access_token(&mut self, token: &str, meta: IssuedOAuthToken, now_ms: i64) {
+        self.prune_expired(now_ms);
+        let digest = hash_oauth_secret(token);
+        while self.access_tokens.len() >= MAX_OAUTH_ACCESS_TOKENS {
+            if let Some(oldest) = self.access_token_order.pop_front() {
+                self.access_tokens.remove(&oldest);
+            } else if let Some(first_key) = self.access_tokens.keys().next().copied() {
+                self.access_tokens.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        self.access_tokens.insert(digest, meta);
+        self.access_token_order.push_back(digest);
     }
 
     fn validate_access_token(&mut self, presented: &str, now_ms: i64) -> Option<IssuedOAuthToken> {
         self.prune_expired(now_ms);
-        let mut matched = None;
-        for (tok, meta) in &self.access_tokens {
-            if ct_eq_str(tok, presented) && meta.expires_at_ms > now_ms {
-                matched = Some(meta.clone());
+        let digest = hash_oauth_secret(presented);
+        let (stored_key, meta) = self.access_tokens.get_key_value(&digest)?;
+        if ct_eq_bytes(stored_key, &digest) && meta.expires_at_ms > now_ms {
+            Some(meta.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_refresh_token(&mut self, token: &str, meta: IssuedOAuthToken, now_ms: i64) {
+        self.prune_expired(now_ms);
+        let digest = hash_oauth_secret(token);
+        while self.refresh_tokens.len() >= MAX_OAUTH_REFRESH_TOKENS {
+            if let Some(oldest) = self.refresh_token_order.pop_front() {
+                self.refresh_tokens.remove(&oldest);
+            } else if let Some(first_key) = self.refresh_tokens.keys().next().copied() {
+                self.refresh_tokens.remove(&first_key);
+            } else {
+                break;
             }
         }
-        matched
+        self.refresh_tokens.insert(digest, meta);
+        self.refresh_token_order.push_back(digest);
+    }
+
+    fn take_refresh_token(&mut self, token: &str, now_ms: i64) -> Option<IssuedOAuthToken> {
+        self.prune_expired(now_ms);
+        let digest = hash_oauth_secret(token);
+        let removed = self.refresh_tokens.remove(&digest)?;
+        self.refresh_token_order.retain(|k| !ct_eq_bytes(k, &digest));
+        Some(removed)
     }
 }
 
@@ -2340,6 +2476,7 @@ pub async fn spawn_mcp_gateway(
     let cfg = Arc::new(config);
     let oauth_state = Arc::new(Mutex::new(OAuthState::default()));
     let oauth_handle = Arc::clone(&oauth_state);
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     if local_addr.is_ipv4() {
         if let Ok(v6_listener) = TcpListener::bind(("::1", local_addr.port())).await {
@@ -2348,6 +2485,7 @@ pub async fn spawn_mcp_gateway(
                 let v6_cfg = Arc::clone(&cfg);
                 let v6_oauth = Arc::clone(&oauth_state);
                 let v6_rx = consultation_rx.clone();
+                let v6_sem = Arc::clone(&conn_sem);
                 tokio::spawn(async move {
                     loop {
                         tokio::select! {
@@ -2360,10 +2498,15 @@ pub async fn spawn_mcp_gateway(
                                 let Ok((stream, _peer)) = accept_res else {
                                     continue;
                                 };
+                                let Ok(permit) = Arc::clone(&v6_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let cfg_c = Arc::clone(&v6_cfg);
                                 let oauth_c = Arc::clone(&v6_oauth);
                                 let rx_c = v6_rx.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = handle_connection(stream, v6_addr, cfg_c, oauth_c, rx_c).await;
                                 });
                             }
@@ -2374,6 +2517,7 @@ pub async fn spawn_mcp_gateway(
         }
     }
 
+    let v4_sem = Arc::clone(&conn_sem);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -2386,11 +2530,16 @@ pub async fn spawn_mcp_gateway(
                     let Ok((stream, _peer)) = accept_res else {
                         continue;
                     };
+                    let Ok(permit) = Arc::clone(&v4_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let cfg_c = Arc::clone(&cfg);
                     let oauth_c = Arc::clone(&oauth_state);
                     let rx_c = consultation_rx.clone();
                     let bound_addr = local_addr;
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_connection(stream, bound_addr, cfg_c, oauth_c, rx_c).await;
                     });
                 }
@@ -2406,6 +2555,95 @@ pub async fn spawn_mcp_gateway(
         oauth_state: oauth_handle,
         cleaned_up: AtomicBool::new(false),
     })
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn contains_http_control_char(s: &str, allow_tab: bool) -> bool {
+    s.bytes()
+        .any(|b| (b < 0x20 && !(allow_tab && b == b'\t')) || b == 0x7f)
+}
+
+fn parse_strict_content_length(raw: &str) -> Result<usize, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid Content-Length header");
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| "invalid Content-Length header")
+}
+
+fn sanitize_mcp_protocol_version(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn sanitize_validated_origin(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(orig_raw) = raw else {
+        return Ok(None);
+    };
+    if contains_http_control_char(orig_raw, false) {
+        return Err("invalid Origin header");
+    }
+    let orig = orig_raw.trim();
+    if orig.is_empty() {
+        return Ok(None);
+    }
+    if orig.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("invalid Origin header");
+    }
+    if is_valid_chrome_extension_origin(orig) {
+        return Ok(Some(orig.to_owned()));
+    }
+    let parsed = Url::parse(orig).map_err(|_| "invalid Origin header")?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("invalid Origin header");
+    }
+    if parsed.path() != "/" || orig.ends_with('/') {
+        return Err("invalid Origin header");
+    }
+    let serialized = parsed.origin().ascii_serialization();
+    if serialized.is_empty()
+        || serialized == "null"
+        || contains_http_control_char(&serialized, false)
+    {
+        return Err("invalid Origin header");
+    }
+    Ok(Some(serialized))
 }
 
 async fn handle_connection(
@@ -2469,6 +2707,17 @@ async fn handle_connection(
     let header_text = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = header_text.split("\r\n");
     let req_line = lines.next().unwrap_or("");
+    if req_line.is_empty() || contains_http_control_char(req_line, false) {
+        write_http(
+            &mut stream,
+            400,
+            "application/json",
+            r#"{"error":"malformed HTTP request line"}"#,
+            "",
+        )
+        .await;
+        return Ok(());
+    }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
@@ -2482,27 +2731,156 @@ async fn handle_connection(
         if line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if matches!(
-                key.as_str(),
-                "host" | "origin" | "content-length" | "authorization"
-            ) && headers.contains_key(&key)
-            {
+        if line.contains('\r') || line.contains('\n') || line.contains('\0') {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"malformed HTTP header (control characters rejected)"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"malformed HTTP header"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        };
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"invalid HTTP header name"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+        if contains_http_control_char(v, true) {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"invalid HTTP header value"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+        let key = k.to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if matches!(
+            key.as_str(),
+            "host"
+                | "origin"
+                | "content-length"
+                | "authorization"
+                | "transfer-encoding"
+                | "mcp-protocol-version"
+        ) && headers.contains_key(&key)
+        {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"duplicate security-sensitive header"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+        headers.insert(key, val);
+    }
+
+    if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+        write_http(
+            &mut stream,
+            400,
+            "application/json",
+            r#"{"error":"conflicting Transfer-Encoding and Content-Length headers"}"#,
+            "",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let is_chunked = if let Some(te) = headers.get("transfer-encoding") {
+        if te.trim().eq_ignore_ascii_case("chunked") {
+            true
+        } else {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                r#"{"error":"unsupported Transfer-Encoding header"}"#,
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+    } else {
+        false
+    };
+
+    let parsed_content_len: usize = if let Some(cl_raw) = headers.get("content-length") {
+        match parse_strict_content_length(cl_raw) {
+            Ok(len) => len,
+            Err(msg) => {
                 write_http(
                     &mut stream,
                     400,
                     "application/json",
-                    r#"{"error":"duplicate security-sensitive header"}"#,
+                    &json!({"error": msg}).to_string(),
                     "",
                 )
                 .await;
                 return Ok(());
             }
-            headers.insert(key, val);
         }
-    }
+    } else {
+        0
+    };
+
+    let validated_mcp_proto = match headers.get("mcp-protocol-version") {
+        Some(raw_proto) => match sanitize_mcp_protocol_version(raw_proto) {
+            Some(clean) => Some(clean.to_owned()),
+            None => {
+                write_http(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid MCP-Protocol-Version header"}"#,
+                    "",
+                )
+                .await;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
+    let sanitized_origin = match sanitize_validated_origin(headers.get("origin").map(String::as_str)) {
+        Ok(opt) => opt,
+        Err(msg) => {
+            write_http(
+                &mut stream,
+                400,
+                "application/json",
+                &json!({"error": msg}).to_string(),
+                "",
+            )
+            .await;
+            return Ok(());
+        }
+    };
 
     let mut allowed_hosts = cfg.allowed_public_hosts.clone();
     if let Some(pub_url) = cfg.public_base_url.as_deref() {
@@ -2514,7 +2892,7 @@ async fn handle_connection(
     }
     if let Err(msg) = validate_host_and_origin(
         headers.get("host").map(String::as_str),
-        headers.get("origin").map(String::as_str),
+        sanitized_origin.as_deref(),
         &allowed_hosts,
     ) {
         write_http(
@@ -2528,11 +2906,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let validated_origin = headers
-        .get("origin")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let validated_origin = sanitized_origin.as_deref();
     let wants_pna = headers
         .get("access-control-request-private-network")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"))
@@ -2598,11 +2972,7 @@ async fn handle_connection(
         .get("expect")
         .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
     {
-        let declared_len: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if declared_len > MAX_HTTP_BODY_BYTES {
+        if parsed_content_len > MAX_HTTP_BODY_BYTES {
             write_http(
                 &mut stream,
                 413,
@@ -2613,20 +2983,15 @@ async fn handle_connection(
             .await;
             return Ok(());
         }
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
-        let _ = stream.flush().await;
+        write_all_with_timeout(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n").await;
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let body_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let body = if is_chunked {
         let mut wire = raw[(header_end + 4)..].to_vec();
         let mut decoded = Vec::new();
-        let mut pos = 0usize;
         loop {
-            while !wire[pos..].windows(2).any(|w| w == b"\r\n") {
+            while !wire.windows(2).any(|w| w == b"\r\n") {
                 let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
@@ -2641,7 +3006,8 @@ async fn handle_connection(
                     }
                 };
                 if n == 0 {
-                    break;
+                    write_http(&mut stream, 400, "application/json", r#"{"error":"truncated chunked request body"}"#, &cors_headers).await;
+                    return Ok(());
                 }
                 wire.extend_from_slice(&buf[..n]);
                 if wire.len() > MAX_HTTP_BODY_BYTES + 65536 {
@@ -2649,24 +3015,56 @@ async fn handle_connection(
                     return Ok(());
                 }
             }
-            let Some(line_rel) = wire[pos..].windows(2).position(|w| w == b"\r\n") else {
-                break;
+            let Some(line_rel) = wire.windows(2).position(|w| w == b"\r\n") else {
+                write_http(&mut stream, 400, "application/json", r#"{"error":"truncated chunked request body"}"#, &cors_headers).await;
+                return Ok(());
             };
-            let size_line = String::from_utf8_lossy(&wire[pos..pos + line_rel]);
+            let size_line = String::from_utf8_lossy(&wire[..line_rel]);
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                write_http(&mut stream, 400, "application/json", r#"{"error":"invalid chunk size"}"#, &cors_headers).await;
+                return Ok(());
+            }
             let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
                 write_http(&mut stream, 400, "application/json", r#"{"error":"invalid chunk size"}"#, &cors_headers).await;
                 return Ok(());
             };
-            pos += line_rel + 2;
+            wire.drain(..line_rel + 2);
             if chunk_len == 0 {
+                // Verify final CRLF / trailer block terminator.
+                while !wire.starts_with(b"\r\n") && !wire.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let remaining =
+                        body_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                        return Ok(());
+                    }
+                    let n = match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => return Err(format!("chunked trailer read error: {e}")),
+                        Err(_) => {
+                            write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
+                            return Ok(());
+                        }
+                    };
+                    if n == 0 {
+                        write_http(&mut stream, 400, "application/json", r#"{"error":"truncated chunked trailer"}"#, &cors_headers).await;
+                        return Ok(());
+                    }
+                    wire.extend_from_slice(&buf[..n]);
+                    if wire.len() > 16384 {
+                        write_http(&mut stream, 431, "application/json", r#"{"error":"chunked trailers too large"}"#, &cors_headers).await;
+                        return Ok(());
+                    }
+                }
                 break;
             }
             if decoded.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
                 write_http(&mut stream, 413, "application/json", r#"{"error":"payload too large"}"#, &cors_headers).await;
                 return Ok(());
             }
-            while wire.len() < pos + chunk_len + 2 {
+            let needed = chunk_len.saturating_add(2);
+            while wire.len() < needed {
                 let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     write_http(&mut stream, 408, "application/json", r#"{"error":"body read timeout"}"#, &cors_headers).await;
@@ -2681,20 +3079,25 @@ async fn handle_connection(
                     }
                 };
                 if n == 0 {
-                    break;
+                    write_http(&mut stream, 400, "application/json", r#"{"error":"truncated chunked request body"}"#, &cors_headers).await;
+                    return Ok(());
                 }
                 wire.extend_from_slice(&buf[..n]);
+                if wire.len() > MAX_HTTP_BODY_BYTES + 65536 {
+                    write_http(&mut stream, 413, "application/json", r#"{"error":"payload too large"}"#, &cors_headers).await;
+                    return Ok(());
+                }
             }
-            let avail = wire.len().saturating_sub(pos).min(chunk_len);
-            decoded.extend_from_slice(&wire[pos..pos + avail]);
-            pos = (pos + chunk_len + 2).min(wire.len());
+            if &wire[chunk_len..needed] != b"\r\n" {
+                write_http(&mut stream, 400, "application/json", r#"{"error":"malformed chunk terminator"}"#, &cors_headers).await;
+                return Ok(());
+            }
+            decoded.extend_from_slice(&wire[..chunk_len]);
+            wire.drain(..needed);
         }
         decoded
     } else {
-        let content_len: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let content_len = parsed_content_len;
         if content_len > MAX_HTTP_BODY_BYTES {
             write_http(
                 &mut stream,
@@ -2722,9 +3125,20 @@ async fn handle_connection(
                 }
             };
             if n == 0 {
-                break;
+                write_http(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    r#"{"error":"truncated request body"}"#,
+                    &cors_headers,
+                )
+                .await;
+                return Ok(());
             }
             body.extend_from_slice(&buf[..n]);
+            if body.len() > content_len + 65536 {
+                break;
+            }
         }
         body.truncate(content_len);
         body
@@ -2789,10 +3203,11 @@ async fn handle_connection(
 
     if is_workcell_path {
         let port = local_addr.port();
-        let bad_post_ct = method == "POST"
-            && headers.get("content-type").is_some_and(|ct| {
-                !ct.to_ascii_lowercase().starts_with("application/json")
-            });
+        let is_json_ct = headers.get("content-type").is_some_and(|ct| {
+            let media_type = ct.split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("application/json")
+        });
+        let bad_post_ct = method == "POST" && !is_json_ct;
         if bad_post_ct {
             write_http(
                 &mut stream,
@@ -3219,24 +3634,27 @@ async fn handle_connection(
         }
         if method == "POST" && path == "/workcell/api/complete" {
             let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            let task_id = parsed.get("task_id").and_then(Value::as_str).unwrap_or("");
-            let lease = resolve_companion_lease_token(&cfg.workspace_root, task_id, &parsed);
-            match lease.and_then(|tok| handle_complete_task_tool(&cfg.workspace_root, &tok, false, &parsed)) {
+            match handle_browser_complete(&cfg.workspace_root, &parsed) {
                 Ok(val) => {
-                    record_browser_acp_event(
-                        &cfg.workspace_root,
-                        task_id,
-                        "task_completed",
-                        parsed.get("summary").and_then(Value::as_str).map(ToOwned::to_owned),
-                        None,
-                        None,
-                        Some("personas_complete_task".to_owned()),
-                        Some("completed".to_owned()),
-                        Some(val.clone()),
-                    );
-                    write_http_no_store(&mut stream, 200, "application/json", &val.to_string(), &cors_headers).await;
+                    write_http_no_store(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &val.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
                 }
-                Err(err) => write_http_no_store(&mut stream, 400, "application/json", &json!({"error": err}).to_string(), &cors_headers).await,
+                Err(err) => {
+                    write_http_no_store(
+                        &mut stream,
+                        err.status,
+                        "application/json",
+                        &err.body.to_string(),
+                        &cors_headers,
+                    )
+                    .await;
+                }
             }
             return Ok(());
         }
@@ -3368,16 +3786,16 @@ async fn handle_connection(
         match tunnel_manager::build_dcr_response(&req_obj) {
             Ok(val) => {
                 if let Some(cid) = val.get("client_id").and_then(Value::as_str) {
-                    let secret = val
+                    let secret_hash = val
                         .get("client_secret")
                         .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
+                        .map(hash_oauth_secret);
                     if let Ok(mut g) = oauth_state.lock() {
-                        g.clients.insert(
+                        g.insert_client(
                             cid.to_owned(),
                             RegisteredOAuthClient {
                                 redirect_uris: req_obj.redirect_uris.clone(),
-                                client_secret: secret,
+                                client_secret_hash: secret_hash,
                             },
                         );
                     }
@@ -3453,6 +3871,18 @@ async fn handle_connection(
     );
 
     if method == "DELETE" && matches!(path, "/mcp" | "/mcp/" | "/") {
+        if !is_loopback_host {
+            if let Err(msg) = verify_non_loopback_mcp_bearer(&headers, &cfg, &oauth_state) {
+                write_http_unauthorized(
+                    &mut stream,
+                    &resource_metadata_url,
+                    msg,
+                    &cors_headers,
+                )
+                .await;
+                return Ok(());
+            }
+        }
         write_http_empty(&mut stream, 204, &cors_headers).await;
         return Ok(());
     }
@@ -3494,6 +3924,19 @@ async fn handle_connection(
         return Ok(());
     }
 
+    if !is_loopback_host {
+        if let Err(msg) = verify_non_loopback_mcp_bearer(&headers, &cfg, &oauth_state) {
+            write_http_unauthorized(
+                &mut stream,
+                &resource_metadata_url,
+                msg,
+                &cors_headers,
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
     let Ok(rpc) = serde_json::from_slice::<Value>(&body) else {
         write_http(
             &mut stream,
@@ -3533,23 +3976,12 @@ async fn handle_connection(
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if let Some(static_resp) = handle_static_mcp_method(&id, rpc_method, &params) {
-        if !is_loopback_host && matches!(rpc_method, "initialize" | "tools/list") {
-            if let Err(msg) = verify_non_loopback_mcp_bearer(&headers, &cfg, &oauth_state) {
-                write_http_unauthorized(
-                    &mut stream,
-                    &resource_metadata_url,
-                    msg,
-                    &cors_headers,
-                )
-                .await;
-                return Ok(());
-            }
-        }
         let mut extra = cors_headers.clone();
         if matches!(rpc_method, "initialize" | "server/discover") {
             let negotiated = static_resp
                 .pointer("/result/protocolVersion")
                 .and_then(Value::as_str)
+                .and_then(sanitize_mcp_protocol_version)
                 .unwrap_or(if rpc_method == "server/discover" {
                     MCP_VERSION_2026
                 } else {
@@ -3787,12 +4219,7 @@ async fn handle_connection(
             }),
         };
         let mut extra = cors_headers.clone();
-        if let Some(proto) = headers
-            .get("mcp-protocol-version")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 32)
-        {
+        if let Some(proto) = validated_mcp_proto.as_deref() {
             extra.push_str(&format!("MCP-Protocol-Version: {proto}\r\n"));
         }
         if let Some(sid) = incoming_session {
@@ -3898,13 +4325,14 @@ fn handle_oauth_authorize(
             .map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
         let now_ms = now_epoch_ms();
         guard.prune_expired(now_ms);
-        if let Some(client) = guard.clients.get(client_id) {
-            if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-                return Err(("invalid_request", "unregistered redirect_uri".to_owned()));
-            }
+        let Some(client) = guard.clients.get(client_id) else {
+            return Err(("unauthorized_client", "unregistered client_id".to_owned()));
+        };
+        if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+            return Err(("invalid_request", "unregistered redirect_uri".to_owned()));
         }
-        guard.auth_codes.insert(
-            code.clone(),
+        guard.insert_auth_code(
+            &code,
             PendingAuthCode {
                 client_id: client_id.clone(),
                 redirect_uri: redirect_uri.clone(),
@@ -3912,6 +4340,7 @@ fn handle_oauth_authorize(
                 scope: scope.to_owned(),
                 expires_at_ms: now_ms + OAUTH_AUTH_CODE_TTL.as_millis() as i64,
             },
+            now_ms,
         );
     }
     {
@@ -4111,20 +4540,22 @@ fn handle_oauth_token(
 
             let mut guard = oauth_state.lock().map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
             let now_ms = now_epoch_ms();
-            guard.prune_expired(now_ms);
-            let pending = guard.auth_codes.remove(code).ok_or(("invalid_grant", "unknown or expired code".to_owned()))?;
+            let pending = guard
+                .take_auth_code(code, now_ms)
+                .ok_or(("invalid_grant", "unknown or expired code".to_owned()))?;
             if pending.expires_at_ms <= now_ms
                 || !ct_eq_str(&pending.client_id, client_id)
                 || &pending.redirect_uri != redirect_uri
             {
                 return Err(("invalid_grant", "authorization code validation failed".to_owned()));
             }
-            if let Some(client) = guard.clients.get(client_id) {
-                if let Some(sec) = client.client_secret.as_deref() {
-                    let pres = params.get("client_secret").map(String::as_str).unwrap_or("");
-                    if !ct_eq_str(sec, pres) {
-                        return Err(("invalid_client", "invalid client_secret".to_owned()));
-                    }
+            let Some(client) = guard.clients.get(client_id) else {
+                return Err(("invalid_client", "unregistered client_id".to_owned()));
+            };
+            if let Some(sec_hash) = client.client_secret_hash {
+                let pres = params.get("client_secret").map(String::as_str).unwrap_or("");
+                if pres.is_empty() || !ct_eq_bytes(&sec_hash, &hash_oauth_secret(pres)) {
+                    return Err(("invalid_client", "invalid client_secret".to_owned()));
                 }
             }
             if !tunnel_manager::verify_pkce_s256(verifier, &pending.code_challenge) {
@@ -4132,21 +4563,23 @@ fn handle_oauth_token(
             }
             let access = tunnel_manager::random_oauth_token("ap_oauth", 32).map_err(|e| ("server_error", e))?;
             let refresh = tunnel_manager::random_oauth_token("ap_refresh", 32).map_err(|e| ("server_error", e))?;
-            guard.access_tokens.insert(
-                access.clone(),
+            guard.insert_access_token(
+                &access,
                 IssuedOAuthToken {
                     client_id: pending.client_id.clone(),
                     scope: pending.scope.clone(),
                     expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL.as_millis() as i64,
                 },
+                now_ms,
             );
-            guard.refresh_tokens.insert(
-                refresh.clone(),
+            guard.insert_refresh_token(
+                &refresh,
                 IssuedOAuthToken {
                     client_id: pending.client_id,
                     scope: pending.scope.clone(),
                     expires_at_ms: now_ms + (30 * 86_400_i64 * 1000),
                 },
+                now_ms,
             );
             Ok(tunnel_manager::build_token_response(
                 &access,
@@ -4159,8 +4592,9 @@ fn handle_oauth_token(
             let rt = params.get("refresh_token").filter(|s| !s.is_empty()).ok_or(("invalid_request", "missing refresh_token".to_owned()))?;
             let mut guard = oauth_state.lock().map_err(|_| ("server_error", "lock poisoned".to_owned()))?;
             let now_ms = now_epoch_ms();
-            guard.prune_expired(now_ms);
-            let prev = guard.refresh_tokens.remove(rt).ok_or(("invalid_grant", "unknown refresh_token".to_owned()))?;
+            let prev = guard
+                .take_refresh_token(rt, now_ms)
+                .ok_or(("invalid_grant", "unknown refresh_token".to_owned()))?;
             if prev.expires_at_ms <= now_ms {
                 return Err(("invalid_grant", "refresh_token expired".to_owned()));
             }
@@ -4169,31 +4603,34 @@ fn handle_oauth_token(
                     return Err(("invalid_grant", "refresh_token client_id mismatch".to_owned()));
                 }
             }
-            if let Some(client) = guard.clients.get(&prev.client_id) {
-                if let Some(sec) = client.client_secret.as_deref() {
-                    let pres = params.get("client_secret").map(String::as_str).unwrap_or("");
-                    if !ct_eq_str(sec, pres) {
-                        return Err(("invalid_client", "invalid client_secret".to_owned()));
-                    }
+            let Some(client) = guard.clients.get(&prev.client_id) else {
+                return Err(("invalid_client", "unregistered client_id".to_owned()));
+            };
+            if let Some(sec_hash) = client.client_secret_hash {
+                let pres = params.get("client_secret").map(String::as_str).unwrap_or("");
+                if pres.is_empty() || !ct_eq_bytes(&sec_hash, &hash_oauth_secret(pres)) {
+                    return Err(("invalid_client", "invalid client_secret".to_owned()));
                 }
             }
             let access = tunnel_manager::random_oauth_token("ap_oauth", 32).map_err(|e| ("server_error", e))?;
             let new_rt = tunnel_manager::random_oauth_token("ap_refresh", 32).map_err(|e| ("server_error", e))?;
-            guard.access_tokens.insert(
-                access.clone(),
+            guard.insert_access_token(
+                &access,
                 IssuedOAuthToken {
                     client_id: prev.client_id.clone(),
                     scope: prev.scope.clone(),
                     expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL.as_millis() as i64,
                 },
+                now_ms,
             );
-            guard.refresh_tokens.insert(
-                new_rt.clone(),
+            guard.insert_refresh_token(
+                &new_rt,
                 IssuedOAuthToken {
                     client_id: prev.client_id,
                     scope: prev.scope.clone(),
                     expires_at_ms: now_ms + (30 * 86_400_i64 * 1000),
                 },
+                now_ms,
             );
             Ok(tunnel_manager::build_token_response(
                 &access,
@@ -4207,7 +4644,7 @@ fn handle_oauth_token(
 }
 
 async fn handle_consult_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     lease_token: &str,
     gateway_verified: bool,
     args: &Value,
@@ -4296,7 +4733,7 @@ async fn handle_consult_tool(
 }
 
 fn handle_poll_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     bearer: &str,
     gateway_verified: bool,
     args: &Value,
@@ -4309,7 +4746,7 @@ fn handle_poll_tool(
 }
 
 fn handle_claim_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     lease_token: &str,
     gateway_verified: bool,
     args: &Value,
@@ -4336,7 +4773,7 @@ fn handle_claim_tool(
 }
 
 fn handle_report_progress_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     lease_token: &str,
     gateway_verified: bool,
     args: &Value,
@@ -4384,7 +4821,7 @@ fn handle_report_progress_tool(
 }
 
 fn handle_complete_task_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     lease_token: &str,
     gateway_verified: bool,
     args: &Value,
@@ -4411,7 +4848,13 @@ fn handle_complete_task_tool(
         .map_err(|e| e.to_string())?;
     workcell::signal_workcell_completed(&receipt.task_id);
     clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
-    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    {
+        let _stream_guard = BROWSER_STREAM_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    }
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
@@ -4447,7 +4890,7 @@ fn is_loopback_host_header(host: Option<&str>) -> bool {
 }
 
 fn format_cors_headers(origin: Option<&str>, allow_pna: bool, is_preflight: bool) -> String {
-    let Some(orig) = origin else {
+    let Some(orig) = origin.filter(|s| !s.is_empty() && !contains_http_control_char(s, false)) else {
         return String::new();
     };
     let vary = if is_preflight {
@@ -4643,6 +5086,9 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         };
         let rt = guard.entry(key.clone()).or_default();
         hydrate_browser_bridge_runtime(rt, &key);
+        rt.active_claims.retain(|_, claim| {
+            now_s.saturating_sub(claim.claimed_at_unix) <= ACTIVE_BROWSER_CLAIM_TTL_SECS
+        });
         let now_inst = std::time::Instant::now();
         rt.recently_cleared_tasks.retain(|_, cleared_at| {
             now_inst.saturating_duration_since(*cleared_at) < RECENTLY_CLEARED_TASK_RETENTION
@@ -4810,41 +5256,96 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
         None
     };
 
+    struct ActiveBrowserTaskRow {
+        task_id: String,
+        work: String,
+        actor: String,
+        invocation: String,
+        surface: String,
+        status: String,
+        brief_digest: String,
+        lease_expires_at: i64,
+        revision: i64,
+        created: i64,
+        updated: i64,
+        effective_model: Option<String>,
+        effective_model_name: Option<String>,
+        execution_surface: Option<String>,
+        execution_transport: Option<String>,
+        failover_reason: Option<String>,
+    }
+
     let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
-    let snapshot =
-        workcell::list_tasks_and_consultations(&store.db, None).map_err(|e| e.to_string())?;
     let now_s = crate::neural::now();
-    let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) else {
-        return Ok(Vec::new());
+    let has_model_cols = Store::delegated_tasks_has_model_columns(&store.db);
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&store.db);
+    let model_cols = if has_model_cols {
+        "effective_model, effective_model_name"
+    } else {
+        "NULL, NULL"
+    };
+    let exec_cols = if has_exec_cols {
+        "execution_surface, execution_transport, failover_reason"
+    } else {
+        "NULL, NULL, NULL"
+    };
+    let sql = format!(
+        "SELECT task_id, work, actor, invocation, surface, status, brief_digest,
+                lease_expires_at, revision, created, updated,
+                {model_cols}, {exec_cols}
+         FROM delegated_tasks
+         WHERE status IN ('queued', 'running', 'waiting_consultation')
+           AND (lease_expires_at = 0 OR lease_expires_at >= ?1)
+         ORDER BY created ASC, task_id ASC"
+    );
+    let active_rows: Vec<ActiveBrowserTaskRow> = {
+        let mut stmt = store.db.prepare(&sql).map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(rusqlite::params![now_s], |r| {
+                Ok(ActiveBrowserTaskRow {
+                    task_id: r.get(0)?,
+                    work: r.get(1)?,
+                    actor: r.get(2)?,
+                    invocation: r.get(3)?,
+                    surface: r.get(4)?,
+                    status: r.get(5)?,
+                    brief_digest: r.get(6)?,
+                    lease_expires_at: r.get(7)?,
+                    revision: r.get(8)?,
+                    created: r.get(9)?,
+                    updated: r.get(10)?,
+                    effective_model: r.get(11)?,
+                    effective_model_name: r.get(12)?,
+                    execution_surface: r.get(13)?,
+                    execution_transport: r.get(14)?,
+                    failover_reason: r.get(15)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
     };
 
     let max_conc = browser_max_concurrency();
     let mut running_ext_count: usize = 0;
-    let mut queued_candidates: Vec<(i64, String, &Value, web_handoff::SurfaceTarget)> = Vec::new();
+    let mut queued_candidates: Vec<(ActiveBrowserTaskRow, web_handoff::SurfaceTarget)> = Vec::new();
 
-    for task in tasks {
-        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
-        if !matches!(status, "queued" | "running" | "waiting_consultation") {
+    for row in active_rows {
+        if row.task_id.is_empty() {
             continue;
         }
-        let lease_exp = task.get("lease_expires_at").and_then(Value::as_i64).unwrap_or(0);
-        if lease_exp > 0 && now_s > lease_exp {
-            continue;
-        }
-        let orig_surface = task.get("surface").and_then(Value::as_str).unwrap_or("");
-        let exec_surface = task.get("execution_surface").and_then(Value::as_str);
-        let exec_transport = task.get("execution_transport").and_then(Value::as_str);
-        let Some((_, target)) =
-            resolve_chrome_extension_browser_target(orig_surface, exec_surface, exec_transport)
-        else {
+        let Some((_, target)) = resolve_chrome_extension_browser_target(
+            &row.surface,
+            row.execution_surface.as_deref(),
+            row.execution_transport.as_deref(),
+        ) else {
             continue;
         };
-        let tid = task.get("task_id").and_then(Value::as_str).unwrap_or("");
-        if tid.is_empty() {
-            continue;
-        }
-        if matches!(status, "running" | "waiting_consultation") {
-            if exec_transport
+        if matches!(row.status.as_str(), "running" | "waiting_consultation") {
+            if row
+                .execution_transport
+                .as_deref()
                 .map(str::trim)
                 .is_some_and(|t| t.eq_ignore_ascii_case("chrome_extension"))
             {
@@ -4852,8 +5353,7 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
             }
             continue;
         }
-        let created = task.get("created").and_then(Value::as_i64).unwrap_or(0);
-        queued_candidates.push((created, tid.to_owned(), task, target));
+        queued_candidates.push((row, target));
     }
 
     let slots_free = max_conc.saturating_sub(running_ext_count);
@@ -4862,13 +5362,13 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
     }
 
     // Oldest queued tasks first so dispatch order is FIFO within the safe concurrency bound.
-    queued_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    queued_candidates.sort_by(|a, b| a.0.created.cmp(&b.0.created).then_with(|| a.0.task_id.cmp(&b.0.task_id)));
 
     // Enforce persistent fabric.sqlite adaptive browser budget preset caps (up to the 15/hr & 75/day
     // hard ceiling) and jittered inter-task pacing, while allowing a task that was just accounted for
     // at actuation time (`record_browser_dispatch`) to be claimed immediately by the extension unless
     // an active post-completion cooldown/limit exists.
-    let oldest_tid = queued_candidates[0].1.as_str();
+    let oldest_tid = queued_candidates[0].0.task_id.as_str();
     let already_accounted_for = fabric_reg.as_ref().is_some_and(|reg| {
         let latest_tid: Option<String> = rusqlite::OptionalExtension::optional(
             reg.db.query_row(
@@ -4925,69 +5425,90 @@ fn collect_pending_browser_tasks(workspace_root: &Path) -> Result<Vec<Value>, St
     }
 
     let mut out = Vec::with_capacity(slots_free.min(queued_candidates.len()));
-    for (_, tid, task, target) in queued_candidates.into_iter().take(slots_free) {
-        let orig_surface = task
-            .get("surface")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+    for (row, target) in queued_candidates.into_iter().take(slots_free) {
+        let brief_obj: Option<Value> = rusqlite::OptionalExtension::optional(store.db.query_row(
+            "SELECT bytes FROM objects WHERE digest = ?1",
+            rusqlite::params![&row.brief_digest],
+            |r| r.get::<_, Vec<u8>>(0),
+        ))
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+
         let browser_surface = target.surface_key();
-        let actor = task.get("actor").and_then(Value::as_str).unwrap_or("persona");
         let mode = mode_for_browser_surface(
             browser_surface,
-            task.get("mode").and_then(Value::as_str),
+            brief_obj
+                .as_ref()
+                .and_then(|v| v.get("mode").and_then(Value::as_str)),
         );
-        let model = task
-            .get("effective_model")
-            .or_else(|| task.get("requested_model"))
-            .and_then(Value::as_str);
-        let brief = task.get("brief").and_then(Value::as_str).unwrap_or("");
-        let expected_output = task.get("expected_output").and_then(Value::as_str);
+        let requested_model = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let resolved_model = row.effective_model.clone().or_else(|| requested_model.clone());
+        let brief = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("brief").and_then(Value::as_str))
+            .unwrap_or("");
+        let expected_output = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("expected_output").and_then(Value::as_str));
+        let title = brief_obj.as_ref().and_then(|v| v.get("title")).cloned();
+        let parent_task_id = brief_obj
+            .as_ref()
+            .and_then(|v| v.get("parent_task_id"))
+            .cloned();
         let bootstrap = web_handoff::format_browser_acp_bootstrap_prompt(
-            &tid,
-            actor,
+            &row.task_id,
+            &row.actor,
             browser_surface,
             &mode,
-            model,
+            resolved_model.as_deref(),
             &[],
             brief,
             expected_output,
         );
-        let mut entry = task.clone();
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert(
-                "surface".to_owned(),
-                Value::String(browser_surface.to_owned()),
-            );
-            obj.insert("requested_surface".to_owned(), Value::String(orig_surface));
-            obj.insert(
-                "execution_surface".to_owned(),
-                Value::String(browser_surface.to_owned()),
-            );
-            obj.insert(
-                "execution_transport".to_owned(),
-                Value::String("chrome_extension".to_owned()),
-            );
-            obj.insert("mode".to_owned(), Value::String(mode.clone()));
-            obj.insert(
-                "target_url".to_owned(),
-                Value::String(target.url().to_owned()),
-            );
-            obj.insert(
-                "atomic_prompt".to_owned(),
-                Value::String(web_handoff::format_atomic_prompt_with_mode(
-                    &tid, &mode, model,
-                )),
-            );
-            obj.insert("acp_bootstrap_prompt".to_owned(), Value::String(bootstrap));
-        }
-        out.push(entry);
+        let atomic_prompt = web_handoff::format_atomic_prompt_with_mode(
+            &row.task_id,
+            &mode,
+            resolved_model.as_deref(),
+        );
+        out.push(json!({
+            "task_id": row.task_id,
+            "work": row.work,
+            "actor": row.actor,
+            "invocation": row.invocation,
+            "surface": browser_surface,
+            "requested_surface": row.surface,
+            "execution_surface": browser_surface,
+            "execution_transport": "chrome_extension",
+            "failover_reason": row.failover_reason,
+            "mode": mode,
+            "requested_model": requested_model,
+            "effective_model": resolved_model,
+            "effective_model_name": row.effective_model_name,
+            "model": resolved_model,
+            "title": title,
+            "parent_task_id": parent_task_id,
+            "status": row.status,
+            "lease_expires_at": row.lease_expires_at,
+            "revision": row.revision,
+            "brief_reference": format!("object:{}", row.brief_digest),
+            "brief": brief,
+            "expected_output": expected_output,
+            "created": row.created,
+            "updated": row.updated,
+            "target_url": target.url(),
+            "atomic_prompt": atomic_prompt,
+            "acp_bootstrap_prompt": bootstrap,
+        }));
     }
     Ok(out)
 }
 
 fn handle_browser_claim(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     port: u16,
     payload: &Value,
 ) -> Result<Value, BrowserApiError> {
@@ -5146,6 +5667,31 @@ fn handle_browser_claim(
                 "delegated task '{task_id}' is already running under chrome_extension"
             )));
         }
+    }
+
+    // Hard-locked Platform ToS Ceiling: max_concurrent = 1 active chrome_extension task.
+    // Enforce running_ext_count == 0 for all OTHER tasks atomically inside the Immediate tx.
+    let now_claim_s = crate::neural::now();
+    let running_ext_count: usize = if has_exec_cols {
+        tx.query_row(
+            "SELECT COUNT(*) FROM delegated_tasks
+             WHERE task_id != ?1
+               AND status IN ('running', 'waiting_consultation')
+               AND TRIM(COALESCE(execution_transport, '')) = 'chrome_extension'
+               AND (lease_expires_at = 0 OR lease_expires_at >= ?2)",
+            rusqlite::params![task_id, now_claim_s],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+        .max(0) as usize
+    } else {
+        0
+    };
+    if running_ext_count > 0 || running_ext_count >= browser_max_concurrency() {
+        return Err(BrowserApiError::conflict(format!(
+            "cannot claim delegated task '{task_id}': another chrome_extension task is already running (max_concurrency={})",
+            browser_max_concurrency()
+        )));
     }
 
     let view = workcell::claim_task_with_auth(&tx, Some(task_id), &lease, false)
@@ -5337,6 +5883,154 @@ fn handle_browser_claim(
     }))
 }
 
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().rev().nth(max_chars) {
+        Some((byte_idx, ch)) => s[byte_idx + ch.len_utf8()..].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+fn handle_browser_complete(
+    workspace_root: &Path,
+    payload: &Value,
+) -> Result<Value, BrowserApiError> {
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BrowserApiError::bad_request("missing task_id"))?;
+    let summary = payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserApiError::bad_request("missing summary"))?;
+    let artifacts: Vec<Value> = payload
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let claimant_id = payload
+        .get("claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let handoff_from_claimant_id = payload
+        .get("handoff_from_claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let lease = resolve_companion_lease_token(workspace_root, task_id, payload)
+        .map_err(BrowserApiError::bad_request)?;
+
+    let _claim_guard = BROWSER_CLAIM_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut store = Store::open_lightweight(workspace_root)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+
+    let has_exec_cols = Store::delegated_tasks_has_execution_columns(&tx);
+    let existing: Option<(String, Option<String>, String)> = if has_exec_cols {
+        rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT status, execution_transport, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+    } else {
+        rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT status, NULL, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ))
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
+    };
+    let Some((status, current_transport, stored_hash)) = existing else {
+        return Err(BrowserApiError::bad_request(format!(
+            "unknown delegated task '{task_id}'"
+        )));
+    };
+    if !ct_eq_str(&workcell::hash_lease_token(&lease), &stored_hash) {
+        return Err(BrowserApiError::bad_request("invalid lease token"));
+    }
+    if matches!(
+        status.as_str(),
+        "completed" | "failed" | "cancelled" | "uncertain"
+    ) {
+        return Err(BrowserApiError::conflict(format!(
+            "cannot complete task '{task_id}' in terminal state '{status}'"
+        )));
+    }
+    if let Some(tr) = current_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if tr != "chrome_extension" {
+            return Err(BrowserApiError::conflict(format!(
+                "cannot complete task '{task_id}': owned by transport '{tr}', not 'chrome_extension'"
+            )));
+        }
+    }
+    if claimant_id.is_some() || handoff_from_claimant_id.is_some() {
+        if let Some(owner) = active_browser_claim_owner(workspace_root, task_id) {
+            let owner_matches = claimant_id.as_deref() == Some(owner.as_str())
+                || handoff_from_claimant_id.as_deref() == Some(owner.as_str());
+            if !owner_matches {
+                let presented = claimant_id.as_deref().unwrap_or("<none>");
+                return Err(BrowserApiError::conflict(format!(
+                    "cannot complete task '{task_id}': owned by active claimant '{owner}', not '{presented}'"
+                )));
+            }
+        }
+    }
+
+    let receipt = workcell::complete_task_via_mcp_with_auth(
+        &tx,
+        task_id,
+        &lease,
+        false,
+        summary,
+        &artifacts,
+    )
+    .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    tx.commit()
+        .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    drop(_claim_guard);
+
+    workcell::signal_workcell_completed(&receipt.task_id);
+    clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
+    {
+        let _stream_guard = BROWSER_STREAM_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    }
+    crate::neural::runner::notify_workspace_wakeup(workspace_root);
+    let receipt_val =
+        serde_json::to_value(&receipt).map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
+    record_browser_acp_event(
+        workspace_root,
+        task_id,
+        "task_completed",
+        Some(summary.to_owned()),
+        None,
+        None,
+        Some("personas_complete_task".to_owned()),
+        Some("completed".to_owned()),
+        Some(receipt_val.clone()),
+    );
+    Ok(receipt_val)
+}
+
 fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value, String> {
     let task_id = payload
         .get("task_id")
@@ -5344,6 +6038,18 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing task_id".to_owned())?;
+    let claimant_id = payload
+        .get("claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let handoff_from_claimant_id = payload
+        .get("handoff_from_claimant_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let lease = resolve_companion_lease_token(workspace_root, task_id, payload)?;
 
     let model_id = payload
@@ -5385,22 +6091,52 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
 
     let store = Store::open_lightweight(workspace_root).map_err(|e| e.to_string())?;
     let has_exec_cols = Store::delegated_tasks_has_execution_columns(&store.db);
-    let row: Option<(String, Option<String>, String, String)> = if has_exec_cols {
+    struct StreamTaskMeta {
+        surface: String,
+        exec_surface: Option<String>,
+        exec_transport: Option<String>,
+        status: String,
+        stored_hash: String,
+    }
+    let row: Option<StreamTaskMeta> = if has_exec_cols {
         rusqlite::OptionalExtension::optional(store.db.query_row(
-            "SELECT surface, execution_surface, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            "SELECT surface, execution_surface, execution_transport, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
             rusqlite::params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(StreamTaskMeta {
+                    surface: r.get(0)?,
+                    exec_surface: r.get(1)?,
+                    exec_transport: r.get(2)?,
+                    status: r.get(3)?,
+                    stored_hash: r.get(4)?,
+                })
+            },
         ))
         .map_err(|e| e.to_string())?
     } else {
         rusqlite::OptionalExtension::optional(store.db.query_row(
-            "SELECT surface, NULL, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
+            "SELECT surface, NULL, NULL, status, lease_token_hash FROM delegated_tasks WHERE task_id = ?1",
             rusqlite::params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(StreamTaskMeta {
+                    surface: r.get(0)?,
+                    exec_surface: r.get(1)?,
+                    exec_transport: r.get(2)?,
+                    status: r.get(3)?,
+                    stored_hash: r.get(4)?,
+                })
+            },
         ))
         .map_err(|e| e.to_string())?
     };
-    let Some((surface, exec_surface, status, stored_hash)) = row else {
+    let Some(StreamTaskMeta {
+        surface,
+        exec_surface,
+        exec_transport,
+        status,
+        stored_hash,
+    }) = row
+    else {
         return Err(format!("unknown delegated task '{task_id}'"));
     };
     let effective_surface = exec_surface
@@ -5431,6 +6167,29 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
     }
 
     workcell::verify_active_task_lease(&store.db, task_id, &lease).map_err(|e| e.to_string())?;
+    if let Some(tr) = exec_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if tr != "chrome_extension" {
+            return Err(format!(
+                "cannot stream task '{task_id}': owned by transport '{tr}', not 'chrome_extension'"
+            ));
+        }
+    }
+    if claimant_id.is_some() || handoff_from_claimant_id.is_some() {
+        if let Some(owner) = active_browser_claim_owner(workspace_root, task_id) {
+            let owner_matches = claimant_id.as_deref() == Some(owner.as_str())
+                || handoff_from_claimant_id.as_deref() == Some(owner.as_str());
+            if !owner_matches {
+                let presented = claimant_id.as_deref().unwrap_or("<none>");
+                return Err(format!(
+                    "cannot stream task '{task_id}': owned by active claimant '{owner}', not '{presented}'"
+                ));
+            }
+        }
+    }
     workcell::renew_active_task_lease(&store.db, task_id, 600, 7200);
     touch_browser_bridge_activity_with_plan(
         workspace_root,
@@ -5456,6 +6215,48 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+
+        // Re-verify non-terminal status & transport inside BROWSER_STREAM_LOCK so a racing
+        // /complete or /fail can never have its deleted `.stream-wc-*` file resurrected.
+        let latest_state: Option<(String, Option<String>)> = if has_exec_cols {
+            rusqlite::OptionalExtension::optional(store.db.query_row(
+                "SELECT status, execution_transport FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))
+            .ok()
+            .flatten()
+        } else {
+            rusqlite::OptionalExtension::optional(store.db.query_row(
+                "SELECT status, NULL FROM delegated_tasks WHERE task_id = ?1",
+                rusqlite::params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))
+            .ok()
+            .flatten()
+        };
+        if let Some((cur_status, cur_tr)) = latest_state {
+            if matches!(
+                cur_status.as_str(),
+                "completed" | "cancelled" | "failed" | "uncertain"
+            ) {
+                return Ok(json!({
+                    "ok": true,
+                    "ignored": true,
+                    "abort": true,
+                    "cancelled": cur_status == "cancelled",
+                    "task_status": cur_status,
+                }));
+            }
+            if let Some(tr) = cur_tr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if tr != "chrome_extension" {
+                    return Err(format!(
+                        "cannot stream task '{task_id}': owned by transport '{tr}', not 'chrome_extension'"
+                    ));
+                }
+            }
+        }
+
         let prev = crate::neural::live::read_workcell(workspace_root, task_id);
         let prev_bytes = prev.as_ref().map_or(0, |p| p.stream_bytes);
         let prev_preview = prev.as_ref().and_then(|p| p.live_preview.clone());
@@ -5468,16 +6269,12 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+            .map(|s| tail_chars(s, 1800))
             .or_else(|| {
                 if !is_thought && !delta.is_empty() {
                     let mut combined = prev_preview.unwrap_or_default();
                     combined.push_str(delta);
-                    let len = combined.chars().count();
-                    if len > 1800 {
-                        combined = combined.chars().skip(len - 1800).collect();
-                    }
-                    Some(combined)
+                    Some(tail_chars(&combined, 1800))
                 } else {
                     prev_preview
                 }
@@ -5487,16 +6284,12 @@ fn handle_browser_stream(workspace_root: &Path, payload: &Value) -> Result<Value
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().rev().take(1800).collect::<String>().chars().rev().collect::<String>())
+            .map(|s| tail_chars(s, 1800))
             .or_else(|| {
                 if is_thought && !delta.is_empty() {
                     let mut combined = prev_reasoning.unwrap_or_default();
                     combined.push_str(delta);
-                    let len = combined.chars().count();
-                    if len > 1800 {
-                        combined = combined.chars().skip(len - 1800).collect();
-                    }
-                    Some(combined)
+                    Some(tail_chars(&combined, 1800))
                 } else {
                     prev_reasoning
                 }
@@ -5771,7 +6564,8 @@ fn handle_browser_fail(
                      revision = revision + 1,
                      updated = ?4
                  WHERE task_id = ?1
-                   AND status IN ('queued', 'running', 'waiting_consultation')",
+                   AND status IN ('queued', 'running', 'waiting_consultation')
+                   AND (execution_transport IS NULL OR TRIM(execution_transport) IN ('', 'chrome_extension'))",
                 rusqlite::params![task_id, &desc.id, &failover_reason, ts],
             )
             .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
@@ -5785,7 +6579,12 @@ fn handle_browser_fail(
             )
             .map_err(|e| BrowserApiError::bad_request(e.to_string()))?
         };
-        if changed > 0 {
+        if changed == 0 {
+            return Err(BrowserApiError::conflict(format!(
+                "cannot fail over task '{task_id}': already transitioned or claimed by another transport"
+            )));
+        }
+        {
             let expired_consultations = tx
                 .execute(
                     "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
@@ -5962,7 +6761,13 @@ fn handle_browser_fail(
     drop(_claim_guard);
 
     clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
-    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    {
+        let _stream_guard = BROWSER_STREAM_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    }
     let receipt_val = serde_json::to_value(&receipt)
         .map_err(|e| BrowserApiError::bad_request(e.to_string()))?;
     record_browser_acp_event(
@@ -5997,7 +6802,7 @@ fn handle_browser_fail(
 }
 
 async fn handle_browser_acp_tool(
-    workspace_root: &PathBuf,
+    workspace_root: &Path,
     payload: &Value,
     consult_rx: &mut watch::Receiver<u64>,
 ) -> Result<Value, String> {
@@ -6220,7 +7025,13 @@ fn handle_workcell_envelope_submit(workspace_root: &Path, body: &[u8]) -> Result
         .map_err(|e| e.to_string())?;
     workcell::signal_workcell_completed(&receipt.task_id);
     clear_browser_task_runtime_state(workspace_root, &receipt.task_id);
-    crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    {
+        let _stream_guard = BROWSER_STREAM_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::neural::live::remove_workcell(workspace_root, &receipt.task_id);
+    }
     crate::neural::runner::notify_workspace_wakeup(workspace_root);
     serde_json::to_value(receipt).map_err(|e| e.to_string())
 }
@@ -6436,6 +7247,14 @@ setInterval(refresh, 1500);
     )
 }
 
+async fn write_all_with_timeout(stream: &mut TcpStream, bytes: &[u8]) {
+    let _ = tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    })
+    .await;
+}
+
 async fn write_http(
     stream: &mut TcpStream,
     status: u16,
@@ -6448,8 +7267,7 @@ async fn write_http(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 async fn write_http_empty(stream: &mut TcpStream, status: u16, extra_headers: &str) {
@@ -6457,8 +7275,7 @@ async fn write_http_empty(stream: &mut TcpStream, status: u16, extra_headers: &s
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 async fn write_http_head(
@@ -6472,8 +7289,7 @@ async fn write_http_head(
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {content_length}\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 async fn write_http_no_store(
@@ -6488,16 +7304,14 @@ async fn write_http_no_store(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nPragma: no-cache\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 async fn write_http_redirect(stream: &mut TcpStream, location: &str, extra_headers: &str) {
     let resp = format!(
         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 async fn write_http_unauthorized(
@@ -6515,8 +7329,7 @@ async fn write_http_unauthorized(
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer resource_metadata=\"{resource_metadata_url}\", scope=\"{DEFAULT_OAUTH_SCOPE}\"\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
+    write_all_with_timeout(stream, resp.as_bytes()).await;
 }
 
 fn handle_workspace_list_tool(
@@ -6560,8 +7373,20 @@ fn handle_workspace_list_tool(
         }
         let target = std::fs::canonicalize(canon_root.join(p))
             .map_err(|e| format!("cannot resolve path '{sub_path}': {e}"))?;
-        if !target.starts_with(&canon_root) {
-            return Err("path escapes working directory".to_owned());
+        let rel = target
+            .strip_prefix(&canon_root)
+            .map_err(|_| "path escapes working directory".to_owned())?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            let has_hidden = rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(s) if s.to_string_lossy().starts_with('.')
+                )
+            });
+            if has_hidden || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str) {
+                return Err("path denied (outside working directory or sensitive)".to_owned());
+            }
         }
         target
     };
@@ -6608,7 +7433,7 @@ fn handle_workspace_search_tool(
         .clamp(1, 50) as usize;
     let query_low = query.to_ascii_lowercase();
     let files = workcell::list_workspace_files_bounded(&canon_root, &canon_root, 4, 250);
-    let live = crate::secret_hygiene::LiveSecretSet::default();
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(&store.db, &[]);
     let mut matches = Vec::new();
     for rel in files {
         if rel.ends_with('/') {
@@ -6741,9 +7566,8 @@ fn handle_workspace_read_tool(
         .take(limit)
         .collect::<Vec<_>>()
         .join("\n");
-    let redacted =
-        crate::secret_hygiene::redact_text(&slice, &crate::secret_hygiene::LiveSecretSet::default())
-            .text;
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(&store.db, &[]);
+    let redacted = crate::secret_hygiene::redact_text(&slice, &live).text;
     Ok(json!({
         "path": rel_str,
         "start_line": start_line,
@@ -6770,6 +7594,7 @@ fn http_reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -10912,5 +11737,672 @@ mod workspace_tools_tests {
         assert_eq!(ok_val["ok"], true);
 
         handle.shutdown();
+    }
+
+    fn raw_http_request_eof(port: u16, raw_req: &str) -> (u16, String, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        stream.write_all(raw_req.as_bytes()).expect("write req");
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (hdrs, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = hdrs
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, hdrs.to_owned(), body.to_owned())
+    }
+
+    #[test]
+    fn http_rejects_crlf_header_injection_in_origin_and_mcp_protocol_version() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tmp, state_dir, _, _) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir,
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_crlf_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. Bare LF inside Origin header (response-splitting attempt) rejected with 400 and never reflected.
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://gemini.google.com/?x=\nSet-Cookie: pwn=1\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 400, "Origin with bare LF must be rejected with 400");
+        assert!(!hdrs.contains("Set-Cookie"));
+        assert!(!hdrs.contains("Access-Control-Allow-Origin"));
+
+        // 2. Origin with path/query rejected with 400.
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://gemini.google.com/app?x=1\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 400, "Origin with path/query must be rejected with 400");
+        assert!(!hdrs.contains("Access-Control-Allow-Origin"));
+
+        // 3. Bare LF inside MCP-Protocol-Version rejected with 400 and never reflected.
+        let rpc = json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}).to_string();
+        let (st, hdrs, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-11-25\nX-Injected: pwn\r\nContent-Length: {}\r\n\r\n{rpc}",
+                rpc.len()
+            ),
+        );
+        assert_eq!(st, 400, "MCP-Protocol-Version with bare LF must be rejected with 400");
+        assert!(!hdrs.contains("X-Injected"));
+
+        // 4. Invalid characters in MCP-Protocol-Version rejected with 400.
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-11-25 bad/hdr\r\nContent-Length: {}\r\n\r\n{rpc}",
+                rpc.len()
+            ),
+        );
+        assert_eq!(st, 400, "MCP-Protocol-Version with spaces/slashes must be rejected");
+
+        // 5. Direct sanitizer checks.
+        assert!(sanitize_mcp_protocol_version("2025-11-25").is_some());
+        assert!(sanitize_mcp_protocol_version("2025-11-25\r\nEvil: 1").is_none());
+        assert!(sanitize_validated_origin(Some("https://gemini.google.com")).is_ok());
+        assert!(sanitize_validated_origin(Some("https://gemini.google.com\r\nX: 1")).is_err());
+        assert!(format_cors_headers(Some("https://gemini.google.com\nX: 1"), false, false).is_empty());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn http_rejects_request_smuggling_te_cl_duplicate_te_bad_cl_and_truncated_eof() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tmp, state_dir, _, _) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir,
+                    public_base_url: None,
+                    allowed_public_hosts: Vec::new(),
+                    bootstrap_bearer_token: Some("ap_boot_smuggle_test".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. Simultaneous Transfer-Encoding + Content-Length -> 400
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 400, "TE+CL smuggling attempt must be rejected with 400");
+
+        // 2. Duplicate Transfer-Encoding -> 400
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 400, "duplicate Transfer-Encoding must be rejected with 400");
+
+        // 3. Malformed / negative Content-Length -> 400
+        for bad_cl in ["abc", "-5", "+10", "10, 10", ""] {
+            let (st, _, _) = raw_http_request(
+                port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {bad_cl}\r\n\r\n"
+                ),
+            );
+            assert_eq!(
+                st, 400,
+                "malformed Content-Length '{bad_cl}' must be rejected with 400"
+            );
+        }
+
+        // 4. Truncated Content-Length body on EOF -> 400
+        let (st, _, _) = raw_http_request_eof(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"a\":1}}"
+            ),
+        );
+        assert_eq!(st, 400, "truncated Content-Length EOF body must be rejected with 400");
+
+        // 5. Truncated chunked body on EOF -> 400
+        let (st, _, _) = raw_http_request_eof(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\npartial"
+            ),
+        );
+        assert_eq!(st, 400, "truncated chunked EOF body must be rejected with 400");
+
+        // 6. Valid chunked request succeeds with 200
+        let ping_body = json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{}}).to_string();
+        let (st, _, body) = raw_http_request(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{ping_body}\r\n0\r\n\r\n",
+                ping_body.len()
+            ),
+        );
+        assert_eq!(st, 200, "valid chunked ping request must succeed, body: {body}");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn non_loopback_auth_unregistered_oauth_client_bounded_oauth_state_and_workcell_post_ct() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tmp, state_dir, _, _) = setup_workspace_with_active_task();
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let handle = rt
+            .block_on(spawn_mcp_gateway(
+                0,
+                McpGatewayConfig {
+                    workspace_root: state_dir,
+                    public_base_url: Some("https://secure.trycloudflare.com".to_owned()),
+                    allowed_public_hosts: vec!["secure.trycloudflare.com".to_owned()],
+                    bootstrap_bearer_token: Some("ap_boot_nonloopback_secret".to_owned()),
+                },
+            ))
+            .expect("spawn gateway");
+        let port = handle.port();
+
+        // 1. Non-loopback server/discover, resources/list, prompts/list, ping, and notifications require Bearer auth.
+        for rpc in [
+            json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"prompts/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"ping","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ] {
+            let body = rpc.to_string();
+            let (st, hdrs, _) = raw_http_request(
+                port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: secure.trycloudflare.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(st, 401, "non-loopback {rpc} without Bearer must return 401");
+            assert!(hdrs.contains("WWW-Authenticate: Bearer"));
+
+            let (st_ok, _, _) = raw_http_request(
+                port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: secure.trycloudflare.com\r\nAuthorization: Bearer ap_boot_nonloopback_secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(
+                matches!(st_ok, 200 | 202),
+                "non-loopback {rpc} WITH valid Bearer must succeed (got {st_ok})"
+            );
+        }
+
+        // 2. Non-loopback DELETE /mcp without Bearer returns 401.
+        let (st, _, _) = raw_http_request(
+            port,
+            "DELETE /mcp HTTP/1.1\r\nHost: secure.trycloudflare.com\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+
+        // 3. Unregistered OAuth client_id is rejected on /oauth/authorize.
+        let (st, _, body) = raw_http_request(
+            port,
+            "GET /oauth/authorize?response_type=code&client_id=unregistered-attacker&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge=abc123&code_challenge_method=S256 HTTP/1.1\r\nHost: secure.trycloudflare.com\r\n\r\n",
+        );
+        assert_eq!(st, 400, "unregistered client_id must be rejected: {body}");
+        assert!(body.contains("unauthorized_client"));
+
+        // 4. Missing or non-JSON Content-Type on /workcell/api/* POST is rejected with 403 (CSRF simple-request guard).
+        let hb_body = json!({"bridge_id":"csrf-test"}).to_string();
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{hb_body}",
+                hb_body.len()
+            ),
+        );
+        assert_eq!(st, 403, "missing Content-Type on /workcell/api/* POST must return 403");
+
+        let (st, _, _) = raw_http_request(
+            port,
+            &format!(
+                "POST /workcell/api/bridge/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{hb_body}",
+                hb_body.len()
+            ),
+        );
+        assert_eq!(st, 403, "text/plain Content-Type on /workcell/api/* POST must return 403");
+
+        // 5. OAuthState caps clients and tokens and stores SHA-256 hashes (not plaintext).
+        let mut oauth = OAuthState::default();
+        let now_ms = now_epoch_ms();
+        for i in 0..(MAX_OAUTH_CLIENTS + 20) {
+            oauth.insert_client(
+                format!("cid-{i}"),
+                RegisteredOAuthClient {
+                    redirect_uris: vec!["https://client.example/cb".to_owned()],
+                    client_secret_hash: None,
+                },
+            );
+        }
+        assert_eq!(oauth.clients.len(), MAX_OAUTH_CLIENTS);
+        assert!(!oauth.clients.contains_key("cid-0"), "oldest client must be evicted");
+
+        for i in 0..(MAX_OAUTH_ACCESS_TOKENS + 15) {
+            oauth.insert_access_token(
+                &format!("ap_oauth_tok_{i}"),
+                IssuedOAuthToken {
+                    client_id: "cid-last".to_owned(),
+                    scope: DEFAULT_OAUTH_SCOPE.to_owned(),
+                    expires_at_ms: now_ms + 60_000,
+                },
+                now_ms,
+            );
+        }
+        assert_eq!(oauth.access_tokens.len(), MAX_OAUTH_ACCESS_TOKENS);
+        assert!(oauth.validate_access_token("ap_oauth_tok_0", now_ms).is_none());
+        assert!(oauth
+            .validate_access_token(&format!("ap_oauth_tok_{}", MAX_OAUTH_ACCESS_TOKENS + 14), now_ms)
+            .is_some());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn handle_browser_claim_enforces_running_ext_count_zero_and_blocks_stale_tab_complete_stream() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let state_dir = tmp.path().join("state_ext_conc");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut tid1 = String::new();
+        let mut lease1 = String::new();
+        let mut tid2 = String::new();
+        let mut lease2 = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_conc" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_conc', 'w_conc', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+            let r1 = workcell::dispatch_task(
+                tx,
+                "w_conc",
+                "maya",
+                "inv_conc",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Task 1".to_owned()),
+                    brief: "First browser task".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            let r2 = workcell::dispatch_task(
+                tx,
+                "w_conc",
+                "alex",
+                "inv_conc",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Task 2".to_owned()),
+                    brief: "Second browser task".to_owned(),
+                    expected_output: None,
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: None,
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id IN (?1, ?2)",
+                rusqlite::params![&r1.task_id, &r2.task_id],
+            )?;
+            tid1 = r1.task_id;
+            lease1 = r1.lease_token;
+            tid2 = r2.task_id;
+            lease2 = r2.lease_token;
+            Ok(())
+        })
+        .expect("create store");
+
+        // 1. Claiming tid1 succeeds.
+        let c1 = handle_browser_claim(
+            &state_dir,
+            18090,
+            &json!({
+                "task_id": tid1,
+                "lease_token": lease1,
+                "claimant_id": "ext-tab-1"
+            }),
+        )
+        .expect("claiming first task should succeed");
+        assert_eq!(c1["ok"], true);
+
+        // 2. Claiming tid2 while tid1 is running under chrome_extension MUST fail (running_ext_count > 0).
+        let c2_err = handle_browser_claim(
+            &state_dir,
+            18090,
+            &json!({
+                "task_id": tid2,
+                "lease_token": lease2,
+                "claimant_id": "ext-tab-2"
+            }),
+        )
+        .expect_err("second concurrent chrome_extension claim must be rejected");
+        assert_eq!(c2_err.status, 409);
+
+        // 3. Stale claimant cannot stream or complete tid1.
+        let stale_stream = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": tid1,
+                "lease_token": lease1,
+                "claimant_id": "ext-tab-stale",
+                "delta": "hijack stream"
+            }),
+        );
+        assert!(stale_stream.is_err(), "stale claimant must be rejected on /stream");
+
+        let stale_comp = handle_browser_complete(
+            &state_dir,
+            &json!({
+                "task_id": tid1,
+                "lease_token": lease1,
+                "claimant_id": "ext-tab-stale",
+                "summary": "hijack complete"
+            }),
+        )
+        .expect_err("stale claimant must be rejected on /complete");
+        assert_eq!(stale_comp.status, 409);
+
+        // 4. Active owner completing tid1 frees the slot so tid2 can now be claimed.
+        let ok_comp = handle_browser_complete(
+            &state_dir,
+            &json!({
+                "task_id": tid1,
+                "lease_token": lease1,
+                "claimant_id": "ext-tab-1",
+                "summary": "Completed tid1 cleanly"
+            }),
+        )
+        .expect("active owner complete should succeed");
+        assert_eq!(ok_comp["status"], "completed");
+
+        let c2_ok = handle_browser_claim(
+            &state_dir,
+            18090,
+            &json!({
+                "task_id": tid2,
+                "lease_token": lease2,
+                "claimant_id": "ext-tab-2"
+            }),
+        )
+        .expect("claiming tid2 after tid1 completes should succeed");
+        assert_eq!(c2_ok["ok"], true);
+
+        // 5. Once tid2 fails over to cli_acp_failover, browser /complete and /stream are rejected.
+        let st = Store::open(&state_dir).expect("open store");
+        st.db
+            .execute(
+                "UPDATE delegated_tasks SET execution_transport='cli_acp_failover' WHERE task_id=?1",
+                rusqlite::params![&tid2],
+            )
+            .expect("simulate failover");
+        let fo_stream = handle_browser_stream(
+            &state_dir,
+            &json!({
+                "task_id": tid2,
+                "lease_token": lease2,
+                "delta": "late browser delta after failover"
+            }),
+        );
+        assert!(fo_stream.is_err(), "browser /stream must reject task owned by cli_acp_failover");
+        let fo_comp = handle_browser_complete(
+            &state_dir,
+            &json!({
+                "task_id": tid2,
+                "lease_token": lease2,
+                "summary": "late browser complete after failover"
+            }),
+        )
+        .expect_err("browser /complete must reject task owned by cli_acp_failover");
+        assert_eq!(fo_comp.status, 409);
+    }
+
+    #[test]
+    fn hydrate_browser_bridge_runtime_does_not_resurrect_operator_cleared_breaker() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let ws = tmp.path().join("ws_no_resurrect");
+        std::fs::create_dir_all(&ws).expect("ws_no_resurrect");
+        let key = canonical_workspace_key(&ws);
+
+        let now_s = crate::neural::now();
+        // Write a stale disk snapshot that still has an active breaker with cleared_at = 0.
+        let stale_disk = BrowserBridgeStatus {
+            connected: true,
+            bridge_id: Some("ext-stale".to_owned()),
+            last_heartbeat_unix: now_s - 5,
+            circuit_breaker_until_unix: now_s + 21_600,
+            circuit_breaker_reason: Some("stale unusual traffic".to_owned()),
+            circuit_breaker_cleared_at_unix: 0,
+            ..BrowserBridgeStatus::default()
+        };
+        std::fs::create_dir_all(key.join(".agents")).expect("create .agents");
+        std::fs::write(
+            browser_bridge_status_path(&key),
+            serde_json::to_string_pretty(&stale_disk).expect("serialize stale"),
+        )
+        .expect("write stale disk file");
+
+        // In-memory runtime has already observed an operator clear (cleared_at > stale disk's 0).
+        let mut rt = BrowserBridgeRuntime {
+            status: BrowserBridgeStatus {
+                connected: true,
+                bridge_id: Some("ext-live".to_owned()),
+                last_heartbeat_unix: now_s,
+                circuit_breaker_until_unix: 0,
+                circuit_breaker_reason: None,
+                circuit_breaker_cleared_at_unix: now_s,
+                ..BrowserBridgeStatus::default()
+            },
+            hydrated: true,
+            ..BrowserBridgeRuntime::default()
+        };
+
+        hydrate_browser_bridge_runtime(&mut rt, &key);
+        assert_eq!(
+            rt.status.circuit_breaker_until_unix, 0,
+            "hydrate_browser_bridge_runtime must NOT resurrect a cleared breaker from stale disk state"
+        );
+        assert!(rt.status.circuit_breaker_reason.is_none());
+        assert_eq!(rt.status.circuit_breaker_cleared_at_unix, now_s);
+    }
+
+    #[test]
+    fn collect_pending_browser_tasks_uses_active_only_query_skipping_terminal_and_expired_history() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let state_dir = tmp.path().join("state_active_only");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+
+        let mut active_tid = String::new();
+        let _store = Store::create(&state_dir, |tx| {
+            let snap_digest = crate::neural::store::put(
+                tx,
+                &json!({ "purpose": "work", "work": "w_active_q" }),
+            )?;
+            let ts = crate::neural::now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_aq', 'w_active_q', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                rusqlite::params![snap_digest, ts],
+            )?;
+
+            // Seed historical terminal rows and an expired queued row.
+            let hist_digest = crate::neural::store::put_bytes(
+                tx,
+                "application/octet-stream",
+                b"HISTORICAL_TERMINAL_BLOB",
+            )?;
+            for (idx, st_val) in ["completed", "failed", "cancelled"].iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO delegated_tasks(
+                        task_id, work, actor, invocation, outbox_id, surface, status,
+                        brief_digest, result_digest, lease_token_hash, lease_expires_at,
+                        pid, proc_start_ticks, revision, created, updated
+                     ) VALUES(?1,'w_active_q','maya','inv_aq',NULL,'gemini_web_tasks',?2,
+                              ?3,NULL,'hash',?4,NULL,NULL,1,?5,?5)",
+                    rusqlite::params![
+                        format!("wc_hist_{idx}"),
+                        st_val,
+                        &hist_digest,
+                        ts + 600,
+                        ts - 100
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO delegated_tasks(
+                    task_id, work, actor, invocation, outbox_id, surface, status,
+                    brief_digest, result_digest, lease_token_hash, lease_expires_at,
+                    pid, proc_start_ticks, revision, created, updated
+                 ) VALUES('wc_expired','w_active_q','maya','inv_aq',NULL,'gemini_web_tasks','queued',
+                          ?1,NULL,'hash',?2,NULL,NULL,1,?3,?3)",
+                rusqlite::params![&hist_digest, ts - 60, ts - 120],
+            )?;
+
+            let r_active = workcell::dispatch_task(
+                tx,
+                "w_active_q",
+                "maya",
+                "inv_aq",
+                None,
+                &workcell::WorkcellDispatchInput {
+                    surface: "gemini_web_tasks".to_owned(),
+                    title: Some("Active queued task".to_owned()),
+                    brief: "Only active queued task should be returned".to_owned(),
+                    expected_output: Some("Deliverable".to_owned()),
+                    lease_ttl_secs: Some(600),
+                    confidential_workspace: false,
+                    mode: Some("task".to_owned()),
+                    model: Some("gemini-3.1-pro".to_owned()),
+                    parent_task_id: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE delegated_tasks SET status='queued' WHERE task_id=?1",
+                rusqlite::params![&r_active.task_id],
+            )?;
+            active_tid = r_active.task_id;
+            Ok(())
+        })
+        .expect("create store");
+
+        let pending = collect_pending_browser_tasks(&state_dir).expect("collect pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["task_id"], active_tid);
+        assert_eq!(pending[0]["surface"], "gemini_web_tasks");
+        assert_eq!(pending[0]["execution_transport"], "chrome_extension");
+        assert_eq!(pending[0]["requested_model"], "gemini-3.1-pro");
+        assert!(pending[0]["acp_bootstrap_prompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("Only active queued task should be returned")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_list_blocks_symlink_to_sensitive_dir_after_canonicalization() {
+        let (tmp, state_dir, task_id, lease_token) = setup_workspace_with_active_task();
+        let workdir = tmp.path().join("project");
+        std::os::unix::fs::symlink(workdir.join(".agents"), workdir.join("safe_alias"))
+            .expect("create symlink to .agents");
+
+        let err = handle_workspace_list_tool(
+            &state_dir,
+            &lease_token,
+            false,
+            &json!({ "task_id": task_id, "path": "safe_alias" }),
+        )
+        .expect_err("symlink pointing to .agents must be rejected after canonicalization");
+        assert!(err.contains("denied") || err.contains("sensitive"));
     }
 }

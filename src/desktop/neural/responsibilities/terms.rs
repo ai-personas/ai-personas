@@ -215,6 +215,7 @@ fn entry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
     root: &Path,

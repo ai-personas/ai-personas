@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const MAX_HF_API_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 fn default_supports_tools() -> bool {
     true
 }
@@ -170,6 +172,11 @@ impl LocalModelSpec {
             .map(percent_encode_path_segment)
             .collect::<Vec<_>>()
             .join("/");
+        if is_hf_offline() {
+            return Err(
+                "HF_HUB_OFFLINE=1 is active; Hugging Face model downloads are disabled.".to_owned(),
+            );
+        }
         let base = hf_endpoint_base()?;
         let base_str = base.as_str().trim_end_matches('/');
         let url = format!("{base_str}/{encoded_repo}/resolve/main/{encoded_file}");
@@ -401,9 +408,18 @@ impl BenchmarkStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let file = opts.open(&lock_path).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 match crate::platform::try_lock_exclusive(&file) {
@@ -436,54 +452,8 @@ impl BenchmarkStore {
         // Smooth EMA toward latest observed tok/s.
         *entry = (((*entry * 0.4) + (rounded * 0.6)) * 10.0).round() / 10.0;
         if let Some(p) = Self::path() {
-            if let Some(parent) = p.parent() {
-                let _ = crate::platform::create_private_dir_all(parent);
-            }
             if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-                let pid = std::process::id();
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let tmp = p.with_file_name(format!("benchmarks.{pid}.{nanos}.tmp"));
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                }
-                if let Ok(mut file) = opts.open(&tmp) {
-                    let write_ok = file
-                        .write_all(&bytes)
-                        .and_then(|()| file.flush())
-                        .and_then(|()| file.sync_all());
-                    drop(file);
-                    if write_ok.is_ok() {
-                        if fs::rename(&tmp, &p).is_err() {
-                            #[cfg(windows)]
-                            {
-                                let _ = fs::remove_file(&p);
-                                if fs::rename(&tmp, &p).is_err() {
-                                    let _ = fs::remove_file(&tmp);
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                let _ = fs::remove_file(&tmp);
-                            }
-                        } else {
-                            #[cfg(unix)]
-                            if let Some(parent) = p.parent() {
-                                if let Ok(dir) = fs::File::open(parent) {
-                                    let _ = dir.sync_all();
-                                }
-                            }
-                        }
-                    } else {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
+                let _ = atomic_write_private_file(&p, &bytes);
             }
         }
     }
@@ -961,7 +931,7 @@ pub fn rank_models_for_hardware(
     for extra in extra_models
         .iter()
         .cloned()
-        .chain(load_cached_dynamic_gguf().into_iter())
+        .chain(load_cached_dynamic_gguf())
     {
         let id_key = extra.model_id.to_ascii_lowercase();
         let file_key = (
@@ -1321,10 +1291,12 @@ pub async fn search_huggingface_gguf(
     if !resp.status().is_success() {
         return Err(hf_http_error("Hugging Face search failed", resp.status().as_u16()));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face search body: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face search",
+    )
+    .await?;
     let items: Vec<Value> = serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face search JSON: {e}"))?;
 
@@ -1384,7 +1356,13 @@ pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpe
     if let Ok(resp) = add_hf_auth(client.get(&meta_url)).send().await {
         let status = resp.status();
         if status.is_success() {
-            if let Ok(bytes) = resp.bytes().await {
+            if let Ok(bytes) = super::read_bounded_response_bytes(
+                resp,
+                MAX_HF_API_RESPONSE_BYTES,
+                "Hugging Face metadata",
+            )
+            .await
+            {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                     if is_hf_repo_gated(&val) && !has_hf_token() {
                         return Err(format!(
@@ -1411,10 +1389,11 @@ async fn fetch_tree_entries(
     recursive: bool,
 ) -> Result<Vec<Value>, String> {
     validate_hf_repo(repo_id)?;
+    let hf_base = hf_base_url_checked()?;
     let url = if recursive {
-        format!("{}/api/models/{repo_id}/tree/main?recursive=true", hf_base_url_checked().unwrap_or_else(|_| "https://huggingface.co".to_owned()))
+        format!("{hf_base}/api/models/{repo_id}/tree/main?recursive=true")
     } else {
-        format!("{}/api/models/{repo_id}/tree/main", hf_base_url_checked().unwrap_or_else(|_| "https://huggingface.co".to_owned()))
+        format!("{hf_base}/api/models/{repo_id}/tree/main")
     };
     let resp = add_hf_auth(client.get(&url))
         .send()
@@ -1426,10 +1405,12 @@ async fn fetch_tree_entries(
             resp.status().as_u16(),
         ));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face file list: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face file list",
+    )
+    .await?;
     serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face file list JSON: {e}"))
 }
@@ -1444,11 +1425,18 @@ struct GgufCandidate {
     priority: u8,
 }
 
+struct GgufShardPart {
+    path: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+type GgufShardMap = BTreeMap<(String, u32), BTreeMap<u32, GgufShardPart>>;
+
 fn collect_gguf_candidates(files: &[Value]) -> (Vec<GgufCandidate>, bool) {
     let mut candidates = Vec::new();
     let mut has_dirs = false;
-    let mut shard_groups: BTreeMap<(String, u32), BTreeMap<u32, (String, u64, Option<String>)>> =
-        BTreeMap::new();
+    let mut shard_groups: GgufShardMap = BTreeMap::new();
 
     for f in files {
         if f["type"].as_str() == Some("directory") {
@@ -1478,7 +1466,14 @@ fn collect_gguf_candidates(files: &[Value]) -> (Vec<GgufCandidate>, bool) {
             shard_groups
                 .entry((prefix, total))
                 .or_default()
-                .insert(part, (path.to_owned(), size, sha256));
+                .insert(
+                    part,
+                    GgufShardPart {
+                        path: path.to_owned(),
+                        size,
+                        sha256,
+                    },
+                );
             continue;
         }
 
@@ -1502,27 +1497,27 @@ fn collect_gguf_candidates(files: &[Value]) -> (Vec<GgufCandidate>, bool) {
         if parts.len() != total as usize || !(1..=total).all(|p| parts.contains_key(&p)) {
             continue;
         }
-        let total_size: u64 = parts.values().map(|(_, sz, _)| *sz).sum();
+        let total_size: u64 = parts.values().map(|part| part.size).sum();
         if total_size < 100_000_000 {
             continue;
         }
-        let Some((first_file, _, first_sha)) = parts.remove(&1) else {
+        let Some(first_part) = parts.remove(&1) else {
             continue;
         };
         let mut extra_files = Vec::with_capacity((total as usize).saturating_sub(1));
         let mut extra_sha256s = Vec::with_capacity((total as usize).saturating_sub(1));
         for p in 2..=total {
-            if let Some((shard_path, _, shard_sha)) = parts.remove(&p) {
-                extra_files.push(shard_path);
-                extra_sha256s.push(shard_sha);
+            if let Some(shard) = parts.remove(&p) {
+                extra_files.push(shard.path);
+                extra_sha256s.push(shard.sha256);
             }
         }
-        let quant = infer_quant_tag(&first_file);
+        let quant = infer_quant_tag(&first_part.path);
         let priority = quant_priority(&quant);
         candidates.push(GgufCandidate {
-            file: first_file,
+            file: first_part.path,
             extra_files,
-            sha256: first_sha,
+            sha256: first_part.sha256,
             extra_sha256s,
             size: total_size,
             quant,
@@ -1778,9 +1773,8 @@ fn infer_supports_tools(repo_id: &str, chat_template: Option<&str>) -> bool {
     true
 }
 
-pub(crate) fn hf_endpoint_base() -> Result<url::Url, String> {
-    let raw = std::env::var("HF_ENDPOINT")
-        .ok()
+fn parse_hf_endpoint_base(raw_env: Option<&str>) -> Result<url::Url, String> {
+    let raw = raw_env
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://huggingface.co".to_owned());
@@ -1792,19 +1786,36 @@ pub(crate) fn hf_endpoint_base() -> Result<url::Url, String> {
             parsed.host_str(),
             Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
         );
-    if (!is_https && !is_loopback_http) || parsed.query().is_some() || parsed.fragment().is_some() {
+    if (!is_https && !is_loopback_http)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err(
-            "HF_ENDPOINT must use https:// (or http:// on loopback) without query/fragment."
+            "HF_ENDPOINT must use https:// (or http:// on loopback) without userinfo, query, or fragment."
                 .to_owned(),
         );
     }
     Ok(parsed)
 }
 
+pub(crate) fn hf_endpoint_base() -> Result<url::Url, String> {
+    let raw = std::env::var("HF_ENDPOINT").ok();
+    parse_hf_endpoint_base(raw.as_deref())
+}
+
+fn parse_hf_offline_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 pub(crate) fn is_hf_offline() -> bool {
-    std::env::var("HF_HUB_OFFLINE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    parse_hf_offline_flag(std::env::var("HF_HUB_OFFLINE").ok().as_deref())
 }
 
 fn hf_base_url_checked() -> Result<String, String> {
@@ -1815,11 +1826,41 @@ fn hf_base_url_checked() -> Result<String, String> {
 }
 
 fn hf_client() -> Result<reqwest::Client, String> {
+    if is_hf_offline() {
+        return Err(
+            "HF_HUB_OFFLINE=1 is active; live Hugging Face Hub queries are disabled.".to_owned(),
+        );
+    }
     let base = hf_endpoint_base()?;
+    let allow_loopback_http = base.scheme() == "http";
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 5 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if !target.username().is_empty() || target.password().is_some() {
+            return attempt.error("redirect URL contains userinfo");
+        }
+        let allowed = match target.scheme() {
+            "https" => true,
+            "http" if allow_loopback_http => matches!(
+                target.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            ),
+            _ => false,
+        };
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.error("blocked unsafe redirect")
+        }
+    });
     let mut builder = crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(redirect_policy)
         .user_agent("ai-personas/local-llm-v1");
-    if base.scheme() == "https" {
+    if !allow_loopback_http {
         builder = builder.https_only(true);
     }
     builder
@@ -1978,9 +2019,12 @@ pub(super) fn bytes_per_param(quant: &str) -> f64 {
         0.70
     } else if q.contains("NVFP4") {
         0.56
-    } else if q.contains("MXFP4") {
-        0.58
-    } else if q.contains("AWQ") || q.contains("GPTQ") || q.contains("W4A16") || q == "INT4" {
+    } else if q.contains("MXFP4")
+        || q.contains("AWQ")
+        || q.contains("GPTQ")
+        || q.contains("W4A16")
+        || q == "INT4"
+    {
         0.58
     } else if q.contains("Q4_K_L") || q.contains("Q4_K_XL") {
         0.64
@@ -2189,26 +2233,43 @@ fn atomic_write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         crate::platform::create_private_dir_all(parent)
             .map_err(|e| format!("Failed creating cache directory: {e}"))?;
     }
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("cache");
-    let tmp = path.with_file_name(format!("{stem}.{pid}.{nanos}.tmp"));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let mut open_out = None;
+    for _ in 0..4 {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix)
+            .map_err(|e| format!("Failed generating temp cache suffix: {e}"))?;
+        let tmp = path.with_file_name(format!(".{stem}.{}.tmp", hex::encode(suffix)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                open_out = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed opening temp cache file: {e}")),
+        }
+    }
+    let (tmp, mut file) =
+        open_out.ok_or_else(|| "Failed allocating unique temp cache file.".to_owned())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed setting cache file permissions: {e}"));
+        }
     }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed opening temp cache file: {e}"))?;
     let write_res = file
         .write_all(bytes)
         .and_then(|()| file.flush())
@@ -2263,9 +2324,10 @@ fn validate_local_model_spec(spec: &mut LocalModelSpec) -> bool {
     if spec.display_name.trim().is_empty() {
         spec.display_name = format!("{} ({})", spec.hf_repo, spec.quant);
     }
-    if !spec.active_params_b.is_finite() || spec.active_params_b <= 0.0 {
-        spec.active_params_b = spec.total_params_b;
-    } else if spec.active_params_b > spec.total_params_b {
+    if !spec.active_params_b.is_finite()
+        || spec.active_params_b <= 0.0
+        || spec.active_params_b > spec.total_params_b
+    {
         spec.active_params_b = spec.total_params_b;
     }
     if spec.context_length == 0 {
@@ -2297,9 +2359,10 @@ fn validate_safetensors_spec(spec: &mut HfSafetensorsSpec) -> bool {
     if spec.quant.trim().is_empty() {
         spec.quant = "BF16".to_owned();
     }
-    if !spec.active_params_b.is_finite() || spec.active_params_b <= 0.0 {
-        spec.active_params_b = spec.params_b;
-    } else if spec.active_params_b > spec.params_b {
+    if !spec.active_params_b.is_finite()
+        || spec.active_params_b <= 0.0
+        || spec.active_params_b > spec.params_b
+    {
         spec.active_params_b = spec.params_b;
     }
     if spec.context_length == 0 {
@@ -3167,7 +3230,13 @@ async fn fetch_hf_repo_json_file(
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face repo JSON",
+    )
+    .await
+    .ok()?;
     serde_json::from_slice::<Value>(&bytes).ok()
 }
 
@@ -3198,10 +3267,12 @@ pub async fn inspect_huggingface_safetensors_repo(
             resp.status().as_u16(),
         ));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face metadata for {repo}: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        &format!("Hugging Face metadata for {repo}"),
+    )
+    .await?;
     let val: Value = serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face metadata JSON for {repo}: {e}"))?;
 
@@ -3274,10 +3345,12 @@ pub async fn search_huggingface_safetensors(
             resp.status().as_u16(),
         ));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face search body: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face safetensors search",
+    )
+    .await?;
     let items: Vec<Value> = serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face search JSON: {e}"))?;
 
@@ -3336,10 +3409,12 @@ pub async fn discover_trending_huggingface_gguf(
             resp.status().as_u16(),
         ));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face trending GGUF body: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face trending GGUF",
+    )
+    .await?;
     let items: Vec<Value> = serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face trending GGUF JSON: {e}"))?;
 
@@ -3425,10 +3500,12 @@ async fn fetch_safetensors_api_list(
             resp.status().as_u16(),
         ));
     }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Hugging Face safetensors body: {e}"))?;
+    let raw = super::read_bounded_response_bytes(
+        resp,
+        MAX_HF_API_RESPONSE_BYTES,
+        "Hugging Face safetensors",
+    )
+    .await?;
     serde_json::from_slice(&raw)
         .map_err(|e| format!("Invalid Hugging Face safetensors JSON: {e}"))
 }
@@ -3602,5 +3679,113 @@ pub async fn discover_trending_huggingface_safetensors(
 
     persist_hf_catalog_cache(None, Some(out.clone()));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static HF_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn hf_endpoint_base_rejects_userinfo_query_fragment_and_plain_http() {
+        assert!(parse_hf_endpoint_base(None).is_ok());
+        assert!(parse_hf_endpoint_base(Some("https://hf-mirror.example.com")).is_ok());
+        assert!(parse_hf_endpoint_base(Some("http://127.0.0.1:8080")).is_ok());
+        assert!(parse_hf_endpoint_base(Some("https://user:pass@huggingface.co")).is_err());
+        assert!(parse_hf_endpoint_base(Some("https://user@huggingface.co")).is_err());
+        assert!(parse_hf_endpoint_base(Some("http://huggingface.co")).is_err());
+        assert!(parse_hf_endpoint_base(Some("https://huggingface.co?x=1")).is_err());
+        assert!(parse_hf_endpoint_base(Some("https://huggingface.co#frag")).is_err());
+    }
+
+    #[test]
+    fn hf_hub_offline_blocks_all_catalog_and_download_network_paths() {
+        let _lock = HF_ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _offline = EnvVarGuard::set("HF_HUB_OFFLINE", "1");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        assert!(is_hf_offline());
+        assert!(hf_base_url_checked().is_err());
+        assert!(hf_client().is_err());
+
+        let spec = LocalModelSpec::custom_hf(
+            None,
+            "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+            "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            "test",
+        );
+        let dl_err = spec
+            .hf_download_url_for_file(&spec.hf_file)
+            .expect_err("download URL must fail when HF_HUB_OFFLINE=1");
+        assert!(dl_err.contains("HF_HUB_OFFLINE"));
+
+        rt.block_on(async {
+            assert!(search_huggingface_gguf("qwen", 2).await.is_err());
+            assert!(inspect_huggingface_repo("unsloth/Qwen3-4B-Instruct-2507-GGUF")
+                .await
+                .is_err());
+            assert!(discover_trending_huggingface_gguf(2).await.is_err());
+            assert!(search_huggingface_safetensors("qwen", 2).await.is_err());
+            assert!(inspect_huggingface_safetensors_repo("Qwen/Qwen3-8B")
+                .await
+                .is_err());
+            assert!(discover_trending_huggingface_safetensors(2).await.is_err());
+
+            // Also ensure fetch_tree_entries strictly honors HF_HUB_OFFLINE instead of falling back.
+            let dummy_client = reqwest::Client::builder().build().expect("dummy client");
+            let tree_err = fetch_tree_entries(
+                &dummy_client,
+                "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+                false,
+            )
+            .await
+            .expect_err("fetch_tree_entries must fail when offline");
+            assert!(tree_err.contains("HF_HUB_OFFLINE"));
+        });
+    }
+
+    #[test]
+    fn parse_gguf_shard_pattern_and_offline_flag_parsing() {
+        assert!(parse_hf_offline_flag(Some("1")));
+        assert!(parse_hf_offline_flag(Some("true")));
+        assert!(parse_hf_offline_flag(Some("YES")));
+        assert!(!parse_hf_offline_flag(Some("0")));
+        assert!(!parse_hf_offline_flag(None));
+
+        assert_eq!(
+            parse_gguf_shard_pattern("Q4_K_M/model-00001-of-00003.gguf"),
+            Some(("q4_k_m/model".to_owned(), 1, 3))
+        );
+        assert_eq!(parse_gguf_shard_pattern("model-Q4_K_M.gguf"), None);
+    }
 }
 

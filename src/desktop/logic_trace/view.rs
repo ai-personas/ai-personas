@@ -1718,7 +1718,7 @@ impl View {
                         _ => 0.12_f32,
                     };
                     if seg_w >= 4.0_f32 {
-                        let bevel = (seg_w * 0.22_f32).min(5.0_f32).max(1.5_f32);
+                        let bevel = (seg_w * 0.22_f32).clamp(1.5_f32, 5.0_f32);
                         let pts = vec![
                             egui::pos2(x0, y_mid),
                             egui::pos2(x0 + bevel, y_hi),

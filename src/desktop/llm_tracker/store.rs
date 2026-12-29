@@ -17,7 +17,7 @@ use ai_personas::provider::RateLimitDiagnostic;
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -476,7 +476,7 @@ struct CachedWorkspace {
 
 enum ScanOutcome {
     Unchanged,
-    Updated(CachedWorkspace),
+    Updated(Box<CachedWorkspace>),
 }
 
 #[derive(Default)]
@@ -490,6 +490,20 @@ pub struct TelemetryCache {
 }
 
 impl TelemetryCache {
+    /// Prune non-active workspace entries and SQLite connections while the Observatory
+    /// console is closed so steady-state background RSS stays bounded to the active studio.
+    pub fn retain_only(&mut self, active: Option<&Path>) {
+        let Some(root) = active else {
+            return;
+        };
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.entries.retain(|k, _| k == &canon);
+        self.conns.retain(|k, _| k == &canon);
+        self.last_single_versions.retain(|k, _| k == &canon);
+        self.last_all_dirs.clear();
+        self.last_all_versions.clear();
+    }
+
     fn refresh_entry(&mut self, canon: &Path, stamp: FileStamp, keep_conn_open: bool) {
         let needs_check = self
             .entries
@@ -506,20 +520,26 @@ impl TelemetryCache {
         }) {
             self.conns.remove(canon);
         }
+        let mut prev = self.entries.remove(canon);
         let outcome = if keep_conn_open {
             if !self.conns.contains_key(canon) {
                 let db_path = canon.join("neural.sqlite");
                 let Ok(conn) = open_readonly_db(&db_path) else {
+                    if let Some(prev) = prev {
+                        self.entries.insert(canon.to_path_buf(), prev);
+                    }
                     return;
                 };
                 let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
                 self.conns.insert(canon.to_path_buf(), conn);
             }
             let Some(conn) = self.conns.get(canon) else {
+                if let Some(prev) = prev {
+                    self.entries.insert(canon.to_path_buf(), prev);
+                }
                 return;
             };
-            let prev = self.entries.get(canon);
-            let res = scan_workspace_incremental(conn, canon, stamp, prev);
+            let res = scan_workspace_incremental(conn, canon, stamp, prev.as_mut());
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
             res
         } else {
@@ -530,29 +550,35 @@ impl TelemetryCache {
                 None => {
                     let db_path = canon.join("neural.sqlite");
                     let Ok(conn) = open_readonly_db(&db_path) else {
+                        if let Some(prev) = prev {
+                            self.entries.insert(canon.to_path_buf(), prev);
+                        }
                         return;
                     };
                     let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
                     conn
                 }
             };
-            let prev = self.entries.get(canon);
-            let res = scan_workspace_incremental(&conn, canon, stamp, prev);
+            let res = scan_workspace_incremental(&conn, canon, stamp, prev.as_mut());
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
             res
         };
         match outcome {
             Ok(ScanOutcome::Unchanged) => {
-                if let Some(cached) = self.entries.get_mut(canon) {
+                if let Some(mut cached) = prev {
                     cached.stamp = stamp;
+                    self.entries.insert(canon.to_path_buf(), cached);
                 }
             }
             Ok(ScanOutcome::Updated(mut next)) => {
                 self.next_version = self.next_version.wrapping_add(1).max(1);
                 next.version = self.next_version;
-                self.entries.insert(canon.to_path_buf(), next);
+                self.entries.insert(canon.to_path_buf(), *next);
             }
             Err(_) => {
+                if let Some(prev) = prev {
+                    self.entries.insert(canon.to_path_buf(), prev);
+                }
                 self.conns.remove(canon);
             }
         }
@@ -982,10 +1008,9 @@ fn parse_invocation_row(
     state: String,
     created: i64,
     updated: i64,
-    receipt_bytes: Option<Vec<u8>>,
+    receipt_bytes: Option<&[u8]>,
 ) -> CallRecord {
     let rec: Value = receipt_bytes
-        .as_deref()
         .and_then(|b| serde_json::from_slice(b).ok())
         .unwrap_or(Value::Null);
 
@@ -1264,8 +1289,8 @@ fn parse_invocation_row(
             || lower_err.contains("session expired")
             || lower_err.contains("too many sessions")
             || lower_err.contains("backend unavailable"));
-    let is_rate_limit = !is_local_acp_pacing
-        && !(is_colab_disconnect && http_status != Some(429))
+    let is_rate_limit = !(is_local_acp_pacing
+        || is_colab_disconnect && http_status != Some(429))
         && (http_status == Some(429)
             || is_acp_rate_limit
             || http_diag["error_type"] == "rate_limit_error"
@@ -1386,7 +1411,7 @@ fn scan_workspace_incremental(
     conn: &Connection,
     dir: &Path,
     stamp: FileStamp,
-    prev: Option<&CachedWorkspace>,
+    prev: Option<&mut CachedWorkspace>,
 ) -> Result<ScanOutcome, String> {
     let tx = ReadTxGuard::begin(conn)
         .map_err(|e| format!("begin {}: {e}", dir.display()))?;
@@ -1394,17 +1419,6 @@ fn scan_workspace_incremental(
     let _ = tx.commit();
     outcome
 }
-
-type RawInvocationRow = (
-    i64,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    Option<Vec<u8>>,
-);
 
 struct ScannedInvocations {
     calls: Vec<Arc<CallRecord>>,
@@ -1420,17 +1434,51 @@ enum IncrementalScan {
     FallbackToFull,
 }
 
-fn extract_raw_invocation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawInvocationRow> {
-    Ok((
-        row.get::<_, i64>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, String>(4)?,
-        row.get::<_, i64>(5)?,
-        row.get::<_, i64>(6)?,
-        row.get::<_, Option<Vec<u8>>>(7)?,
-    ))
+fn parse_streamed_invocation_row(
+    row: &rusqlite::Row<'_>,
+    dir: &Path,
+    ws_name: &str,
+    heads: &WorkspaceHeads,
+) -> Result<(i64, i64, CallRecord), String> {
+    let rowid = row
+        .get::<_, i64>(0)
+        .map_err(|e| format!("read invocation rowid: {e}"))?;
+    let inv_id = row
+        .get::<_, String>(1)
+        .map_err(|e| format!("read invocation id: {e}"))?;
+    let work_id = row
+        .get::<_, String>(2)
+        .map_err(|e| format!("read invocation work: {e}"))?;
+    let actor = row
+        .get::<_, String>(3)
+        .map_err(|e| format!("read invocation actor: {e}"))?;
+    let state = row
+        .get::<_, String>(4)
+        .map_err(|e| format!("read invocation state: {e}"))?;
+    let created = row
+        .get::<_, i64>(5)
+        .map_err(|e| format!("read invocation created: {e}"))?;
+    let updated = row
+        .get::<_, i64>(6)
+        .map_err(|e| format!("read invocation updated: {e}"))?;
+    let receipt_bytes = row
+        .get_ref(7)
+        .map_err(|e| format!("read invocation receipt: {e}"))?
+        .as_bytes_or_null()
+        .map_err(|e| format!("decode invocation receipt bytes: {e}"))?;
+    let rec = parse_invocation_row(
+        dir,
+        ws_name,
+        heads,
+        inv_id,
+        work_id,
+        actor,
+        state,
+        created,
+        updated,
+        receipt_bytes,
+    );
+    Ok((rowid, updated, rec))
 }
 
 fn apply_persona_head(heads: &mut WorkspaceHeads, id: &str, body: &Value) {
@@ -1585,31 +1633,33 @@ fn apply_config_head(heads: &mut WorkspaceHeads, body: &Value) {
 
 fn scan_workspace_heads(conn: &Connection) -> Result<WorkspaceHeads, String> {
     let mut heads = WorkspaceHeads::default();
-    let raw_rows: Vec<(String, String, Vec<u8>)> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT h.kind, h.id, o.bytes
-                 FROM heads h
-                 JOIN objects o ON o.digest = h.digest
-                 WHERE h.kind IN ('work', 'persona', 'config')",
-            )
-            .map_err(|e| format!("prepare heads: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(|e| format!("query heads: {e}"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("read head row: {e}"))?;
-        rows
-    };
-
-    for (kind, id, bytes) in raw_rows {
-        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT h.kind, h.id, o.bytes
+             FROM heads h
+             JOIN objects o ON o.digest = h.digest
+             WHERE h.kind IN ('work', 'persona', 'config')",
+        )
+        .map_err(|e| format!("prepare heads: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("query heads: {e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("read head row: {e}"))?
+    {
+        let kind = row
+            .get::<_, String>(0)
+            .map_err(|e| format!("read head kind: {e}"))?;
+        let id = row
+            .get::<_, String>(1)
+            .map_err(|e| format!("read head id: {e}"))?;
+        let bytes = row
+            .get_ref(2)
+            .map_err(|e| format!("read head bytes: {e}"))?
+            .as_bytes()
+            .map_err(|e| format!("decode head bytes: {e}"))?;
+        let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
             continue;
         };
         match kind.as_str() {
@@ -1759,22 +1809,26 @@ fn scan_workspace_invocations_incremental(
     dir: &Path,
     ws_name: &str,
     heads: &WorkspaceHeads,
-    prev: &CachedWorkspace,
+    prev: &mut CachedWorkspace,
     expected_rows: usize,
 ) -> Result<IncrementalScan, String> {
-    let raw_rows: Vec<RawInvocationRow> = if prev.in_flight_ids.is_empty() {
+    let mut delta: Vec<(i64, i64, CallRecord)> = Vec::new();
+    if prev.in_flight_ids.is_empty() {
         let mut stmt = conn
             .prepare_cached(INCREMENTAL_INVOCATIONS_NO_INFLIGHT_SQL)
             .map_err(|e| format!("prepare incremental invocations: {e}"))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![prev.last_invocation_rowid, prev.last_max_updated],
-                extract_raw_invocation_row,
-            )
-            .map_err(|e| format!("query incremental invocations: {e}"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("read incremental invocation row: {e}"))?;
-        rows
+        let mut rows = stmt
+            .query(rusqlite::params![
+                prev.last_invocation_rowid,
+                prev.last_max_updated
+            ])
+            .map_err(|e| format!("query incremental invocations: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("read incremental invocation row: {e}"))?
+        {
+            delta.push(parse_streamed_invocation_row(row, dir, ws_name, heads)?);
+        }
     } else {
         let mut params: Vec<SqlValue> = Vec::with_capacity(2 + prev.in_flight_ids.len());
         params.push(SqlValue::Integer(prev.last_invocation_rowid));
@@ -1805,29 +1859,15 @@ fn scan_workspace_invocations_incremental(
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("prepare incremental invocations: {e}"))?;
-        let rows = stmt
-            .query_map(params_from_iter(params), extract_raw_invocation_row)
-            .map_err(|e| format!("query incremental invocations: {e}"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("read incremental invocation row: {e}"))?;
-        rows
-    };
-
-    let mut delta: Vec<(i64, i64, CallRecord)> = Vec::with_capacity(raw_rows.len());
-    for (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) in raw_rows {
-        let rec = parse_invocation_row(
-            dir,
-            ws_name,
-            heads,
-            inv_id,
-            work_id,
-            actor,
-            state,
-            created,
-            updated,
-            receipt_bytes,
-        );
-        delta.push((rowid, updated, rec));
+        let mut rows = stmt
+            .query(params_from_iter(params))
+            .map_err(|e| format!("query incremental invocations: {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("read incremental invocation row: {e}"))?
+        {
+            delta.push(parse_streamed_invocation_row(row, dir, ws_name, heads)?);
+        }
     }
 
     let actor_labels_changed = heads.actor_labels != prev.actor_labels;
@@ -1856,8 +1896,20 @@ fn scan_workspace_invocations_incremental(
         return Ok(IncrementalScan::Unchanged);
     }
 
+    // Verify projected row count before taking ownership of `prev.call_index` so any
+    // fallback or error leaves `prev` intact.
+    let mut new_ids: HashSet<&str> = HashSet::new();
+    for (_, _, rec) in &delta {
+        if !prev.call_index.contains_key(rec.invocation_id.as_str()) {
+            new_ids.insert(rec.invocation_id.as_str());
+        }
+    }
+    if prev.telemetry.calls.len() + new_ids.len() != expected_rows {
+        return Ok(IncrementalScan::FallbackToFull);
+    }
+
     let mut calls = prev.telemetry.calls.clone();
-    let mut call_index = prev.call_index.clone();
+    let mut call_index = std::mem::take(&mut prev.call_index);
     let mut last_invocation_rowid = prev.last_invocation_rowid;
     let mut last_max_updated = prev.last_max_updated;
     let mut delta_mutable_ids: Vec<String> = Vec::new();
@@ -1877,19 +1929,16 @@ fn scan_workspace_invocations_incremental(
         }
     }
 
-    if calls.len() != expected_rows {
-        return Ok(IncrementalScan::FallbackToFull);
-    }
-
     if meta_changed {
         refresh_call_labels_for_meta_change(&mut calls, heads, actor_labels_changed);
     }
+    let prev_in_flight = std::mem::take(&mut prev.in_flight_ids);
     let mut in_flight_ids: Vec<String> =
-        Vec::with_capacity(prev.in_flight_ids.len() + delta_mutable_ids.len());
-    for id in &prev.in_flight_ids {
-        if let Some(&idx) = call_index.get(id) {
+        Vec::with_capacity(prev_in_flight.len() + delta_mutable_ids.len());
+    for id in prev_in_flight {
+        if let Some(&idx) = call_index.get(&id) {
             if is_mutable_invocation_state(&calls[idx].state) {
-                in_flight_ids.push(id.clone());
+                in_flight_ids.push(id);
             }
         }
     }
@@ -1919,40 +1968,24 @@ fn scan_workspace_invocations_full(
     let mut last_invocation_rowid = 0_i64;
     let mut last_max_updated = 0_i64;
 
-    let raw_rows: Vec<RawInvocationRow> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
-                 FROM invocations i
-                 LEFT JOIN objects o ON o.digest = i.receipt
-                 ORDER BY i.rowid ASC",
-            )
-            .map_err(|e| format!("prepare invocations: {e}"))?;
-        let rows = stmt
-            .query_map([], extract_raw_invocation_row)
-            .map_err(|e| format!("query invocations: {e}"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("read invocation row: {e}"))?;
-        rows
-    };
-
-    calls.reserve(raw_rows.len());
-    call_index.reserve(raw_rows.len());
-    for (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) in raw_rows {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+             FROM invocations i
+             LEFT JOIN objects o ON o.digest = i.receipt
+             ORDER BY i.rowid ASC",
+        )
+        .map_err(|e| format!("prepare invocations: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("query invocations: {e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("read invocation row: {e}"))?
+    {
+        let (rowid, updated, rec) = parse_streamed_invocation_row(row, dir, ws_name, heads)?;
         last_invocation_rowid = last_invocation_rowid.max(rowid);
         last_max_updated = last_max_updated.max(updated);
-        let rec = parse_invocation_row(
-            dir,
-            ws_name,
-            heads,
-            inv_id,
-            work_id,
-            actor,
-            state,
-            created,
-            updated,
-            receipt_bytes,
-        );
         if is_mutable_invocation_state(&rec.state) {
             in_flight_ids.push(rec.invocation_id.clone());
         }
@@ -2216,7 +2249,7 @@ fn scan_workspace_in_tx(
     conn: &Connection,
     dir: &Path,
     stamp: FileStamp,
-    prev: Option<&CachedWorkspace>,
+    prev: Option<&mut CachedWorkspace>,
 ) -> Result<ScanOutcome, String> {
     let ws_name = {
         let leaf = dir.file_name().and_then(|s| s.to_str());
@@ -2234,7 +2267,7 @@ fn scan_workspace_in_tx(
     };
 
     let heads = scan_workspace_heads(conn)?;
-    let (delegated_changed, delegated) = scan_delegated_tasks_incremental(conn, prev)?;
+    let (delegated_changed, delegated) = scan_delegated_tasks_incremental(conn, prev.as_deref())?;
 
     // Attempt incremental WAL scan when cached workspace has monotonic mtime/length/rowid
     // and actor account bindings did not change.
@@ -2254,19 +2287,19 @@ fn scan_workspace_in_tx(
                     }
                     let inv = ScannedInvocations {
                         calls: prev.telemetry.calls.clone(),
-                        call_index: prev.call_index.clone(),
-                        in_flight_ids: prev.in_flight_ids.clone(),
+                        call_index: std::mem::take(&mut prev.call_index),
+                        in_flight_ids: std::mem::take(&mut prev.in_flight_ids),
                         last_invocation_rowid: prev.last_invocation_rowid,
                         last_max_updated: prev.last_max_updated,
                     };
-                    return Ok(ScanOutcome::Updated(build_cached_workspace(
+                    return Ok(ScanOutcome::Updated(Box::new(build_cached_workspace(
                         dir, ws_name, stamp, heads, inv, delegated,
-                    )));
+                    ))));
                 }
                 IncrementalScan::Updated(inv) => {
-                    return Ok(ScanOutcome::Updated(build_cached_workspace(
+                    return Ok(ScanOutcome::Updated(Box::new(build_cached_workspace(
                         dir, ws_name, stamp, heads, inv, delegated,
-                    )));
+                    ))));
                 }
                 IncrementalScan::FallbackToFull => {}
             }
@@ -2275,9 +2308,9 @@ fn scan_workspace_in_tx(
 
     // Full scan (first load or fallback after DB compaction/reset/schema or account change).
     let inv = scan_workspace_invocations_full(conn, dir, &ws_name, &heads)?;
-    Ok(ScanOutcome::Updated(build_cached_workspace(
+    Ok(ScanOutcome::Updated(Box::new(build_cached_workspace(
         dir, ws_name, stamp, heads, inv, delegated,
-    )))
+    ))))
 }
 
 // ───────────────────────────── Scopes, Filters & Metrics ─────────────────────────────
@@ -3061,8 +3094,10 @@ struct ColabSessionHint {
 /// Read non-secret metadata (`name`, `accelerator`, optional `email`) from
 /// `colab-sessions.json` with `(len, mtime)` memoization so repeated rollups do
 /// zero disk I/O and never access or store session auth tokens.
+type ColabSessionCache = Mutex<Option<(u64, u64, Option<ColabSessionHint>)>>;
+
 fn load_colab_session_hint() -> Option<ColabSessionHint> {
-    static CACHE: OnceLock<Mutex<Option<(u64, u64, Option<ColabSessionHint>)>>> = OnceLock::new();
+    static CACHE: OnceLock<ColabSessionCache> = OnceLock::new();
     let path = state_base()?.join("ai-personas/colab-cli/colab-sessions.json");
     let (len, mtime) = file_meta_stamp(&path);
     if len == 0 && mtime == 0 {
@@ -3511,6 +3546,197 @@ pub fn compute_rollup(
     )
 }
 
+/// Lightweight closed-console rollup computing ONLY the aggregates required by
+/// `TopBarSummary`, Colab CU normalization, Fabric safety alerts, and top-bar hints.
+/// Skips daily buckets, Sankey flow graphs, time series, latency histograms,
+/// breakdown tables, cloud credits, subscription ROI, and non-Colab `recent_calls`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_summary_rollup(
+    all_workspaces: &[Arc<WorkspaceTelemetry>],
+    scope: &TrackerScope,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
+    openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
+) -> TrackerRollup {
+    let now = now_unix();
+    let colab_session_hint = load_colab_session_hint();
+    let ctx = RollupContext {
+        all_workspaces,
+        scope,
+        window: TimeWindow::AllTime,
+        filter_account: None,
+        filter_day_utc: None,
+        catalog,
+        config,
+        plan_store,
+        openrouter_quotas,
+        colab_live,
+        colab_session_hint,
+        now,
+    };
+    let today_utc_start = ctx.now - (ctx.now % 86_400);
+
+    let mut billing_cache: BillingCache<'_> = HashMap::new();
+    let (or_free_today, or_daily_hit_today, saw_openrouter) =
+        scan_openrouter_free_today(&ctx, today_utc_start, &mut billing_cache);
+    let (scope_calls, scope_or_hashes, _work_open_map) = collect_scope_calls(&ctx, 0);
+    let openrouter_free = build_openrouter_free_status(
+        saw_openrouter,
+        or_free_today,
+        or_daily_hit_today,
+        &scope_or_hashes,
+        ctx.openrouter_quotas,
+    );
+
+    let (precomputed, rate_list, acct_list) =
+        precompute_scope_calls(&ctx, &scope_calls, &mut billing_cache);
+
+    let mut total = MetricBucket::default();
+    let mut by_billing: BTreeMap<BillingMode, MetricBucket> = BTreeMap::new();
+    let mut account_map: BTreeMap<String, AcctAcc> = BTreeMap::new();
+    let mut trail_state: QuotaTrailMap<'_> = BTreeMap::new();
+    let mut colab_enriched: Vec<EnrichedCall> = Vec::new();
+    let mut local_enriched: Vec<EnrichedCall> = Vec::new();
+    let mut normalized_unk_tokens = 0_u64;
+    let mut normalized_unk_cost = 0_u64;
+
+    for pc in &precomputed {
+        let c: &CallRecord = pc.call.as_ref();
+        let resolved = &rate_list[pc.rate_idx];
+        let (acct_display, safe_key_lbl) = &acct_list[pc.acct_idx];
+        let c_end = c.updated_unix.max(c.created_unix);
+
+        total.accumulate(c, pc.cost_observation, pc.breakdown);
+        by_billing
+            .entry(pc.billing)
+            .or_default()
+            .accumulate(c, pc.cost_observation, pc.breakdown);
+
+        let completed_for_usage = !c.is_live
+            && !c.is_abandoned
+            && !c.is_uncertain
+            && matches!(
+                c.state.as_str(),
+                "accepted"
+                    | "completed"
+                    | "probe_complete"
+                    | "rejected"
+                    | "probe_invalid"
+                    | "unverified_response"
+            );
+        if completed_for_usage {
+            if !c.tokens_reported {
+                normalized_unk_tokens += 1;
+            }
+            if pc.cost_observation.is_unknown() && matches!(pc.billing, BillingMode::PayPerToken) {
+                normalized_unk_cost += 1;
+            }
+        }
+
+        let quota_recent = is_quota_failure_recent(c, ctx.now, ctx.colab_live);
+        accumulate_account_row(
+            &mut account_map,
+            pc,
+            acct_display,
+            safe_key_lbl.as_deref(),
+            c_end,
+            quota_recent,
+        );
+        update_quota_trail(&mut trail_state, c, acct_display);
+
+        if matches!(
+            pc.billing,
+            BillingMode::ColabCompute | BillingMode::LocalSelfHosted
+        ) {
+            let ec = EnrichedCall {
+                raw: Arc::clone(pc.call),
+                account_display: acct_display.clone(),
+                billing_mode: pc.billing,
+                cost_observation: pc.cost_observation,
+                actual_usd: pc.effective_actual,
+                market_equiv_usd: pc.breakdown.market_equiv_usd,
+                net_cache_savings_usd: pc.breakdown.net_cache_savings_usd,
+                gross_cache_read_savings_usd: pc.breakdown.gross_cache_read_savings_usd,
+                cache_write_surcharge_usd: pc.breakdown.cache_write_surcharge_usd,
+                rate_source: resolved.source,
+            };
+            if pc.billing == BillingMode::ColabCompute {
+                colab_enriched.push(ec);
+            } else {
+                local_enriched.push(ec);
+            }
+        }
+    }
+
+    total.unreported_token_calls = normalized_unk_tokens;
+    total.unreported_cost_calls = normalized_unk_cost;
+
+    let mut accounts = finalize_account_rows(account_map, &ctx);
+    let quota_alerts = build_quota_alerts(trail_state, ctx.now, ctx.colab_live);
+
+    let colab_summary = compute_actual_colab_usage(
+        &ctx.config.colab_hosting,
+        &colab_enriched,
+        ctx.all_workspaces,
+        ctx.scope,
+        ctx.filter_account,
+        ctx.filter_day_utc,
+        ctx.plan_store,
+        ctx.colab_live,
+        ctx.colab_session_hint.as_ref(),
+    );
+    populate_per_account_colab_cu(
+        &mut accounts,
+        &colab_enriched,
+        ctx.all_workspaces,
+        &ctx.config.colab_hosting,
+        &colab_summary,
+        ctx.colab_live,
+    );
+    let local_summary = aggregate_local_hosting(&ctx.config.local_hosting, &local_enriched);
+    record_topbar_hints_if_applicable(&ctx, &total, &local_summary, &colab_summary);
+    colab_enriched.reverse();
+
+    TrackerRollup {
+        scope: ctx.scope.clone(),
+        total,
+        first_call_unix: 0,
+        last_call_unix: 0,
+        active_runtime_hours: 0.0,
+        by_billing,
+        accounts,
+        daily: Vec::new(),
+        flow: FlowGraph::default(),
+        flow_by_persona: FlowGraph::default(),
+        providers: Vec::new(),
+        models: Vec::new(),
+        tasks: Vec::new(),
+        personas: Vec::new(),
+        workspaces: Vec::new(),
+        series: Vec::new(),
+        latency_hist: LatencyHistogram::default(),
+        quota_alerts,
+        openrouter_free,
+        subscription_roi: Vec::new(),
+        cloud_summary: CloudUsageSummary::default(),
+        colab_summary,
+        local_summary,
+        recent_calls: colab_enriched,
+        delegated_tasks_total: 0,
+        delegated_tasks_active: 0,
+        delegated_by_surface: BTreeMap::new(),
+        fabric_surfaces: Vec::new(),
+        fabric_routing_strategy: None,
+        browser_plan_tier: None,
+        browser_budget_preset: None,
+        browser_budget: None,
+        enrolled_subscriptions: Vec::new(),
+        subscription_portfolio: SubscriptionPortfolioSummary::default(),
+    }
+}
+
 /// Count global OpenRouter free-tier requests today UTC regardless of scope.
 fn scan_openrouter_free_today<'a>(
     ctx: &RollupContext<'a>,
@@ -3555,15 +3781,14 @@ fn scan_openrouter_free_today<'a>(
     (or_free_today, or_daily_hit_today, saw_openrouter)
 }
 
-/// Collect scope-matched calls (before day filter so the daily strip stays visible for selection).
-fn collect_scope_calls<'a>(
-    ctx: &RollupContext<'a>,
-    cutoff: u64,
-) -> (
+type ScopeCallsResult<'a> = (
     Vec<&'a Arc<CallRecord>>,
     BTreeSet<String>,
     HashMap<(PathBuf, String), bool>,
-) {
+);
+
+/// Collect scope-matched calls (before day filter so the daily strip stays visible for selection).
+fn collect_scope_calls<'a>(ctx: &RollupContext<'a>, cutoff: u64) -> ScopeCallsResult<'a> {
     let mut scope_calls: Vec<&'a Arc<CallRecord>> = Vec::new();
     let mut scope_or_hashes: BTreeSet<String> = BTreeSet::new();
     let mut work_open_map: HashMap<(PathBuf, String), bool> = HashMap::new();
@@ -3630,32 +3855,33 @@ fn build_openrouter_free_status(
     })
 }
 
+type PrecomputedScope<'a> = (
+    Vec<PrecomputedCall<'a>>,
+    Vec<ResolvedRate>,
+    Vec<(String, Option<String>)>,
+);
+
+type AcctDisplayKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 /// Resolve billing mode, market rate, token cost, and account display ONCE per call
 /// (with per-model and per-account memoization) and share between daily buckets & rollup.
 fn precompute_scope_calls<'a>(
     ctx: &RollupContext<'a>,
     scope_calls: &[&'a Arc<CallRecord>],
     billing_cache: &mut BillingCache<'a>,
-) -> (
-    Vec<PrecomputedCall<'a>>,
-    Vec<ResolvedRate>,
-    Vec<(String, Option<String>)>,
-) {
+) -> PrecomputedScope<'a> {
     let mut rate_list: Vec<ResolvedRate> = Vec::new();
     let mut rate_map: HashMap<&'a str, usize> = HashMap::new();
     let mut acct_list: Vec<(String, Option<String>)> = Vec::new();
-    let mut acct_map: HashMap<
-        (
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a str,
-            &'a str,
-            Option<&'a str>,
-            Option<&'a str>,
-        ),
-        usize,
-    > = HashMap::new();
+    let mut acct_map: HashMap<AcctDisplayKey<'a>, usize> = HashMap::new();
     let mut precomputed: Vec<PrecomputedCall<'a>> = Vec::with_capacity(scope_calls.len());
 
     for &c in scope_calls {
@@ -4231,7 +4457,7 @@ fn finalize_account_rows(
             acc.row.models = acc.models.into_iter().collect();
             acc.row.colab_accelerators = acc.colab_accelerators.into_iter().collect();
             let mut ps: Vec<AccountPurposeRow> = acc.purposes.into_values().collect();
-            ps.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+            ps.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
             acc.row.purposes = ps;
 
             let pkind = if acc.row.billing_mode == BillingMode::ColabCompute
@@ -4352,7 +4578,7 @@ fn finalize_account_rows(
             acc.row
         })
         .collect();
-    accounts.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    accounts.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
     accounts
 }
 
@@ -4646,13 +4872,13 @@ fn aggregate_accounts_and_dimensions(
     }
 
     let mut providers: Vec<_> = provider_map.into_values().collect();
-    providers.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    providers.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
 
     let mut models: Vec<_> = model_map.into_values().collect();
-    models.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    models.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
 
     let mut tasks: Vec<_> = task_map.into_values().collect();
-    tasks.sort_by(|a, b| b.last_call_unix.cmp(&a.last_call_unix));
+    tasks.sort_by_key(|a| std::cmp::Reverse(a.last_call_unix));
 
     let mut personas: Vec<PersonaRow> = persona_map
         .into_values()
@@ -4669,10 +4895,10 @@ fn aggregate_accounts_and_dimensions(
             acc.row
         })
         .collect();
-    personas.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    personas.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
 
     let mut workspaces: Vec<_> = ws_map.into_values().collect();
-    workspaces.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    workspaces.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
 
     // Build 3-column FlowGraphs (Account -> Model -> Purpose and Account -> Model -> Persona)
     let flow = build_flow_graph(
@@ -5091,7 +5317,7 @@ pub fn merge_fabric_safety_into_rollup(
             if budget.daily_cap > 0 {
                 gem.envelope.max_requests_per_day = Some(budget.daily_cap);
             }
-            let spacing_ms = u64::from(budget.min_spacing_secs).saturating_mul(1000);
+            let spacing_ms = budget.min_spacing_secs.saturating_mul(1000);
             if spacing_ms > 0 {
                 gem.envelope.min_launch_spacing_ms = spacing_ms;
             }
@@ -6091,7 +6317,7 @@ fn compute_actual_colab_usage(
             acc.usage
         })
         .collect();
-    runtimes.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    runtimes.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
 
     let scope_has_colab_workspace = all_workspaces.iter().any(|w| {
         w.is_colab_cli_configured
@@ -6504,7 +6730,7 @@ fn aggregate_local_hosting(
             acc.usage
         })
         .collect();
-    models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    models.sort_by_key(|a| std::cmp::Reverse(a.total_tokens));
 
     LocalUsageSummary {
         calls,
@@ -6638,7 +6864,7 @@ fn build_flow_graph(
     let top_models: Vec<&ModelRow> = models.iter().take(6).collect();
     // Sort tasks by token volume for the ribbon visual so the biggest spend drivers sit on top!
     let mut tasks_by_vol: Vec<&TaskRow> = tasks.iter().collect();
-    tasks_by_vol.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    tasks_by_vol.sort_by_key(|a| std::cmp::Reverse(a.metrics.total_tokens));
     let top_tasks: Vec<&TaskRow> = tasks_by_vol.into_iter().take(6).collect();
 
     // Detect colliding purpose titles (normalized first 24 chars) so separate runs are disambiguated cleanly!
@@ -7169,7 +7395,7 @@ mod tests {
             state.to_owned(),
             ts,
             ts,
-            Some(bytes),
+            Some(&bytes),
         )
     }
 
@@ -7578,5 +7804,151 @@ mod tests {
         assert_eq!(second.account_display, "OpenCode");
         assert!(second.is_cooldown);
         assert!(!second.is_quota_exhausted);
+    }
+
+    #[test]
+    fn telemetry_cache_streams_incremental_updates_in_place_and_retains_active_only() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+
+        let seed_db = |dir: &Path, rows: &[(&str, &str, i64, Value)]| {
+            fs::create_dir_all(dir).expect("mkdir");
+            let conn = Connection::open(dir.join("neural.sqlite")).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS objects (digest TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+                 CREATE TABLE IF NOT EXISTS heads (kind TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS invocations (
+                     id TEXT PRIMARY KEY,
+                     work TEXT NOT NULL,
+                     actor TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     created INTEGER NOT NULL,
+                     updated INTEGER NOT NULL,
+                     receipt TEXT
+                 );",
+            )
+            .expect("create schema");
+            for (inv_id, state, ts, receipt) in rows {
+                let digest = format!("dig-{inv_id}-{ts}");
+                let bytes = serde_json::to_vec(receipt).expect("serialize receipt");
+                conn.execute(
+                    "INSERT OR REPLACE INTO objects (digest, bytes) VALUES (?1, ?2)",
+                    rusqlite::params![digest, bytes],
+                )
+                .expect("insert object");
+                conn.execute(
+                    "INSERT OR REPLACE INTO invocations (id, work, actor, state, created, updated, receipt)
+                     VALUES (?1, 'work-1', 'ada', ?2, ?3, ?3, ?4)",
+                    rusqlite::params![inv_id, state, ts, digest],
+                )
+                .expect("insert invocation");
+            }
+        };
+
+        let ts0 = 1_770_000_000_i64;
+        seed_db(
+            &ws_a,
+            &[
+                (
+                    "inv-1",
+                    "accepted",
+                    ts0,
+                    json!({
+                        "audit": { "transport_profile": "openai_responses_v1", "account_sha256": "acct-a" },
+                        "reported_model": "gpt-5.4-mini",
+                        "http_status": 200,
+                        "usage": { "input_tokens": 400, "output_tokens": 100 }
+                    }),
+                ),
+                (
+                    "inv-live",
+                    "dispatched",
+                    ts0 + 5,
+                    json!({
+                        "audit": { "transport_profile": "openai_responses_v1", "account_sha256": "acct-a" },
+                        "reported_model": "gpt-5.4-mini"
+                    }),
+                ),
+            ],
+        );
+        seed_db(
+            &ws_b,
+            &[(
+                "inv-b-1",
+                "accepted",
+                ts0,
+                json!({
+                    "audit": { "transport_profile": "openai_responses_v1", "account_sha256": "acct-b" },
+                    "reported_model": "gpt-5.4-mini",
+                    "http_status": 200,
+                    "usage": { "input_tokens": 200, "output_tokens": 50 }
+                }),
+            )],
+        );
+
+        let mut cache = TelemetryCache::default();
+        let first_a = cache.load_single(&ws_a, true).expect("initial load ws-a");
+        assert_eq!(first_a.calls.len(), 2);
+        let first_b = cache.load_single(&ws_b, true).expect("initial load ws-b");
+        assert_eq!(first_b.calls.len(), 1);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Complete the in-flight invocation and append a third row, advancing file length.
+        {
+            let conn = Connection::open(ws_a.join("neural.sqlite")).expect("reopen ws-a");
+            let done_rec = serde_json::to_vec(&json!({
+                "audit": { "transport_profile": "openai_responses_v1", "account_sha256": "acct-a" },
+                "reported_model": "gpt-5.4-mini",
+                "http_status": 200,
+                "usage": { "input_tokens": 500, "output_tokens": 200 }
+            }))
+            .expect("serialize done");
+            conn.execute(
+                "INSERT INTO objects (digest, bytes) VALUES ('dig-live-done', ?1)",
+                rusqlite::params![done_rec],
+            )
+            .expect("insert done obj");
+            conn.execute(
+                "UPDATE invocations SET state = 'accepted', updated = ?1, receipt = 'dig-live-done' WHERE id = 'inv-live'",
+                rusqlite::params![ts0 + 15],
+            )
+            .expect("update inv-live");
+            let third_rec = serde_json::to_vec(&json!({
+                "audit": { "transport_profile": "openai_responses_v1", "account_sha256": "acct-a" },
+                "reported_model": "gpt-5.4-mini",
+                "http_status": 200,
+                "usage": { "input_tokens": 900, "output_tokens": 300 }
+            }))
+            .expect("serialize third");
+            conn.execute(
+                "INSERT INTO objects (digest, bytes) VALUES ('dig-inv-3', ?1)",
+                rusqlite::params![third_rec],
+            )
+            .expect("insert third obj");
+            conn.execute(
+                "INSERT INTO invocations (id, work, actor, state, created, updated, receipt)
+                 VALUES ('inv-3', 'work-1', 'ada', 'accepted', ?1, ?1, 'dig-inv-3')",
+                rusqlite::params![ts0 + 25],
+            )
+            .expect("insert inv-3");
+        }
+
+        let updated_a = cache
+            .load_single(&ws_a, true)
+            .expect("incremental update ws-a");
+        let mut fresh_cache = TelemetryCache::default();
+        let fresh_a = fresh_cache
+            .load_single(&ws_a, true)
+            .expect("fresh full scan ws-a");
+        assert_eq!(updated_a.calls.len(), 3);
+        assert_eq!(updated_a.calls, fresh_a.calls);
+
+        // Pruning to ws-a drops ws-b while retaining ws-a.
+        cache.retain_only(Some(&ws_a));
+        let canon_a = fs::canonicalize(&ws_a).unwrap_or_else(|_| ws_a.clone());
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key(&canon_a));
+        assert!(cache.conns.len() <= 1);
     }
 }

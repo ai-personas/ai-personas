@@ -55,9 +55,8 @@ pub(super) struct QuickPeekEntry {
 fn truncate_snippet(text: &str) -> (String, bool) {
     let mut out = String::new();
     let mut chars = 0usize;
-    let mut lines = 0usize;
     let mut truncated = false;
-    for raw_line in text.lines() {
+    for (lines, raw_line) in text.lines().enumerate() {
         if lines >= QUICK_PEEK_MAX_LINES {
             truncated = true;
             break;
@@ -76,7 +75,6 @@ fn truncate_snippet(text: &str) -> (String, bool) {
         }
         out.push_str(raw_line);
         chars += line_chars;
-        lines += 1;
     }
     (out, truncated)
 }
@@ -117,11 +115,10 @@ fn decode_peek_text(bytes: &[u8]) -> Option<String> {
 fn truncate_markdown_snippet(text: &str) -> (String, bool) {
     let mut out = String::new();
     let mut chars = 0usize;
-    let mut lines = 0usize;
     let mut truncated = false;
     let mut open_fence: Option<char> = None;
 
-    for raw_line in text.lines() {
+    for (lines, raw_line) in text.lines().enumerate() {
         if lines >= QUICK_PEEK_MD_MAX_LINES {
             truncated = true;
             break;
@@ -151,7 +148,6 @@ fn truncate_markdown_snippet(text: &str) -> (String, bool) {
         }
         out.push_str(raw_line);
         chars += line_chars;
-        lines += 1;
     }
 
     if truncated {
@@ -268,6 +264,52 @@ fn is_non_text_peek_ext(ext: &str, media: &str) -> bool {
         || media == "application/zip"
 }
 
+fn binary_quick_peek_summary(
+    path: &str,
+    media: &str,
+    revision: Option<u64>,
+    total_bytes: Option<u64>,
+) -> QuickPeekLoaded {
+    let fmt = crate::desktop::renderers::probe_path(path, (!media.is_empty()).then_some(media));
+    let mut parts = vec![format!("Format: {} ({})", fmt.display_name, fmt.tag)];
+    if !media.is_empty() {
+        parts.push(format!("Media: {media}"));
+    }
+    if let Some(sz) = total_bytes {
+        parts.push(format!("Size: {}", format_bytes(sz)));
+    }
+    if let Some(rev) = revision {
+        parts.push(format!("Revision: v{rev}"));
+    }
+    QuickPeekLoaded {
+        body: QuickPeekBody::Binary {
+            summary: parts.join("  ·  "),
+        },
+        truncated: false,
+        total_bytes,
+    }
+}
+
+/// Pre-check non-text binary extensions / media types BEFORE opening SQLite or
+/// reading blob bytes from CAS/disk so large binaries never spike RAM or spawn I/O.
+fn quick_peek_binary_preflight(
+    path: &str,
+    media: &str,
+    revision: Option<u64>,
+    known_size: Option<u64>,
+) -> Option<QuickPeekLoaded> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if is_non_text_peek_ext(&ext, media) {
+        Some(binary_quick_peek_summary(path, media, revision, known_size))
+    } else {
+        None
+    }
+}
+
 fn load_quick_peek(
     root: &Path,
     reference: &str,
@@ -276,6 +318,10 @@ fn load_quick_peek(
     revision: Option<u64>,
     known_size: Option<u64>,
 ) -> QuickPeekLoaded {
+    if let Some(binary) = quick_peek_binary_preflight(path, media, revision, known_size) {
+        return binary;
+    }
+
     let load_raw = || -> Result<(Vec<u8>, String), String> {
         let db = data::open(root).map_err(|e| e.to_string())?;
         if let Some(digest) = reference.strip_prefix("object:") {
@@ -362,27 +408,7 @@ fn load_quick_peek(
         }
     }
 
-    let fmt = crate::desktop::renderers::probe_path(
-        path,
-        (!resolved_media.is_empty()).then_some(resolved_media.as_str()),
-    );
-    let mut parts = vec![format!("Format: {} ({})", fmt.display_name, fmt.tag)];
-    if !resolved_media.is_empty() {
-        parts.push(format!("Media: {resolved_media}"));
-    }
-    if let Some(sz) = total_bytes {
-        parts.push(format!("Size: {}", format_bytes(sz)));
-    }
-    if let Some(rev) = revision {
-        parts.push(format!("Revision: v{rev}"));
-    }
-    QuickPeekLoaded {
-        body: QuickPeekBody::Binary {
-            summary: parts.join("  ·  "),
-        },
-        truncated: false,
-        total_bytes,
-    }
+    binary_quick_peek_summary(path, &resolved_media, revision, total_bytes)
 }
 
 fn ensure_quick_peek<'a>(
@@ -435,27 +461,43 @@ fn ensure_quick_peek<'a>(
                 cache.remove(&evict_key);
             }
         }
-        let (tx, rx) = mpsc::channel();
-        let root = root.to_path_buf();
-        let reference = artifact.reference.clone();
-        let path = artifact.path.clone();
-        let media = artifact.media.clone();
-        let revision = artifact.revision;
-        let size = artifact.size;
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let loaded = load_quick_peek(&root, &reference, &path, &media, revision, size);
-            let _ = tx.send(loaded);
-            ctx.request_repaint();
-        });
-        cache.insert(
-            artifact.reference.clone(),
-            QuickPeekEntry {
-                loaded: None,
-                rx: Some(rx),
-                last_used: now_tick,
-            },
-        );
+        if let Some(binary) = quick_peek_binary_preflight(
+            &artifact.path,
+            &artifact.media,
+            artifact.revision,
+            artifact.size,
+        ) {
+            cache.insert(
+                artifact.reference.clone(),
+                QuickPeekEntry {
+                    loaded: Some(binary),
+                    rx: None,
+                    last_used: now_tick,
+                },
+            );
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let root = root.to_path_buf();
+            let reference = artifact.reference.clone();
+            let path = artifact.path.clone();
+            let media = artifact.media.clone();
+            let revision = artifact.revision;
+            let size = artifact.size;
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let loaded = load_quick_peek(&root, &reference, &path, &media, revision, size);
+                let _ = tx.send(loaded);
+                ctx.request_repaint();
+            });
+            cache.insert(
+                artifact.reference.clone(),
+                QuickPeekEntry {
+                    loaded: None,
+                    rx: Some(rx),
+                    last_used: now_tick,
+                },
+            );
+        }
     }
     cache.get(&artifact.reference)
 }
@@ -1086,5 +1128,42 @@ pub(super) fn paint_quick_peek_card(
             egui::CornerRadius::same(1),
             p.ink_on(spine_tone, p.field).gamma_multiply(0.72_f32),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_peek_non_text_ext_preflight_skips_blob_read() {
+        // Passing a nonexistent workspace root proves `load_quick_peek` returns
+        // a Binary summary BEFORE touching SQLite or CAS blob bytes.
+        let missing_root = Path::new("/nonexistent-quick-peek-workspace-root");
+        let pdf = load_quick_peek(
+            missing_root,
+            "object:sha256:deadbeef",
+            "reports/final_board.pdf",
+            "application/pdf",
+            Some(2),
+            Some(4_096),
+        );
+        match pdf.body {
+            QuickPeekBody::Binary { summary } => {
+                assert!(summary.contains("application/pdf"));
+                assert!(summary.contains("v2"));
+            }
+            _ => panic!("expected Binary preflight result without opening disk/SQLite"),
+        }
+        assert_eq!(pdf.total_bytes, Some(4_096));
+
+        assert!(quick_peek_binary_preflight("images/diagram.PNG", "", None, Some(1024)).is_some());
+        assert!(quick_peek_binary_preflight("pcb/inverter.kicad_pcb", "", None, None).is_some());
+        assert!(quick_peek_binary_preflight("blob", "video/mp4", None, Some(8192)).is_some());
+
+        // Text / markdown / code artifacts must NOT be short-circuited as binary.
+        assert!(quick_peek_binary_preflight("reports/summary.md", "text/markdown", Some(1), Some(512)).is_none());
+        assert!(quick_peek_binary_preflight("src/main.rs", "text/plain", None, Some(256)).is_none());
+        assert!(quick_peek_binary_preflight("data/metrics.json", "application/json", None, Some(128)).is_none());
     }
 }

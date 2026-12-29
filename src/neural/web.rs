@@ -136,9 +136,11 @@ pub(super) struct Body {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
+const OVERALL_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_REDIRECTS: usize = 10;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTENT_ENCODINGS: usize = 3;
+const MAX_GZIP_MEMBERS: usize = 256;
 const INLINE_FETCH_EXCERPT_BYTES: usize = 4 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const DEFAULT_FETCH_MAX_CONCURRENT: usize = 8;
@@ -185,26 +187,205 @@ impl Resolve for SafePublicDnsResolver {
     }
 }
 
-static SHARED_WEB_CLIENT: std::sync::OnceLock<std::result::Result<Client, String>> =
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EnvProxyConfig {
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    all_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+fn sanitize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else if !trimmed.contains(['/', '@']) {
+        format!("http://{trimmed}")
+    } else {
+        return None;
+    };
+    let mut parsed = url::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        parsed.set_username("").ok()?;
+        parsed.set_password(None).ok()?;
+    }
+    Some(parsed.into())
+}
+
+fn read_first_sanitized_proxy(vars: &[&str]) -> Option<String> {
+    for var in vars {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return sanitize_proxy_url(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn no_proxy_matches(no_proxy_list: &str, url: &url::Url) -> bool {
+    let Some(host_raw) = url.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let url_port = url.port_or_known_default();
+    for raw_entry in no_proxy_list.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((ipv6, tail)) => {
+                    let port = tail
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok());
+                    (ipv6, port)
+                }
+                None => continue,
+            }
+        } else if entry.matches(':').count() == 1 {
+            match entry.rsplit_once(':') {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(port) => (h, Some(port)),
+                    Err(_) => (entry, None),
+                },
+                None => (entry, None),
+            }
+        } else {
+            (entry, None)
+        };
+        if entry_port.is_some() && entry_port != url_port {
+            continue;
+        }
+        let pattern = entry_host.trim_start_matches('.').trim_end_matches('.');
+        if pattern.is_empty() {
+            continue;
+        }
+        if host.eq_ignore_ascii_case(pattern) {
+            return true;
+        }
+        if host.len() > pattern.len() {
+            let split = host.len() - pattern.len();
+            if host.as_bytes().get(split.saturating_sub(1)) == Some(&b'.')
+                && host[split..].eq_ignore_ascii_case(pattern)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl EnvProxyConfig {
+    fn from_env() -> Self {
+        let http_proxy = read_first_sanitized_proxy(&["HTTP_PROXY", "http_proxy"]);
+        let https_proxy = read_first_sanitized_proxy(&["HTTPS_PROXY", "https_proxy"]);
+        let all_proxy = read_first_sanitized_proxy(&["ALL_PROXY", "all_proxy"]);
+        let no_proxy = ["NO_PROXY", "no_proxy"]
+            .iter()
+            .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()));
+        Self {
+            http_proxy,
+            https_proxy,
+            all_proxy,
+            no_proxy,
+        }
+    }
+
+    fn proxy_for_url(&self, url: &url::Url) -> Option<&str> {
+        if self
+            .no_proxy
+            .as_deref()
+            .is_some_and(|list| no_proxy_matches(list, url))
+        {
+            return None;
+        }
+        match url.scheme() {
+            "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
+            "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
+            _ => None,
+        }
+    }
+}
+
+static ENV_PROXY_CONFIG: std::sync::OnceLock<EnvProxyConfig> = std::sync::OnceLock::new();
+
+fn env_proxy_config() -> &'static EnvProxyConfig {
+    ENV_PROXY_CONFIG.get_or_init(EnvProxyConfig::from_env)
+}
+
+static DIRECT_WEB_CLIENT: std::sync::OnceLock<std::result::Result<Client, String>> =
+    std::sync::OnceLock::new();
+static PROXY_WEB_CLIENT: std::sync::OnceLock<std::result::Result<Client, String>> =
     std::sync::OnceLock::new();
 
-fn shared_web_client() -> Result<&'static Client> {
-    let entry = SHARED_WEB_CLIENT.get_or_init(|| {
-        let builder = crate::http_fetch::client_builder_with_env_tls(Client::builder())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .retry(reqwest::retry::never())
-            .redirect(redirect::Policy::none())
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Some(Duration::from_secs(60)));
-        let builder = if crate::http_fetch::has_env_https_proxy() {
-            builder
-        } else {
-            builder.dns_resolver(Arc::new(SafePublicDnsResolver))
-        };
+fn base_web_client_builder() -> reqwest::ClientBuilder {
+    crate::http_fetch::client_builder_with_env_tls(Client::builder())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .retry(reqwest::retry::never())
+        .redirect(redirect::Policy::none())
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Some(Duration::from_secs(60)))
+        .no_proxy()
+}
+
+fn direct_web_client() -> Result<&'static Client> {
+    let entry = DIRECT_WEB_CLIENT.get_or_init(|| {
+        base_web_client_builder()
+            .dns_resolver(Arc::new(SafePublicDnsResolver))
+            .build()
+            .map_err(|e| format!("Failed to build direct web.fetch HTTP client: {e}"))
+    });
+    match entry {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(failure(msg.clone())),
+    }
+}
+
+fn proxy_web_client() -> Result<&'static Client> {
+    let entry = PROXY_WEB_CLIENT.get_or_init(|| {
+        let cfg = env_proxy_config();
+        let no_proxy = cfg
+            .no_proxy
+            .as_deref()
+            .and_then(reqwest::NoProxy::from_string);
+        let mut builder = base_web_client_builder();
+        if let Some(ref url) = cfg.http_proxy {
+            let proxy = reqwest::Proxy::http(url)
+                .map_err(|e| format!("Invalid sanitized HTTP_PROXY URL: {e}"))?
+                .no_proxy(no_proxy.clone());
+            builder = builder.proxy(proxy);
+        }
+        if let Some(ref url) = cfg.https_proxy {
+            let proxy = reqwest::Proxy::https(url)
+                .map_err(|e| format!("Invalid sanitized HTTPS_PROXY URL: {e}"))?
+                .no_proxy(no_proxy.clone());
+            builder = builder.proxy(proxy);
+        }
+        if let Some(ref url) = cfg.all_proxy {
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|e| format!("Invalid sanitized ALL_PROXY URL: {e}"))?
+                .no_proxy(no_proxy);
+            builder = builder.proxy(proxy);
+        }
         builder
             .build()
-            .map_err(|e| format!("Failed to build shared web.fetch HTTP client: {e}"))
+            .map_err(|e| format!("Failed to build proxy web.fetch HTTP client: {e}"))
     });
     match entry {
         Ok(client) => Ok(client),
@@ -221,11 +402,41 @@ fn parse_content_encodings(encoding: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
 fn inflate_raw_deflate(
     deflate_bytes: &[u8],
     expected_crc32: Option<u32>,
     uncompressed_hint: u32,
-    max_bytes: usize,
+    remaining_bytes: usize,
+    total_cap_bytes: usize,
 ) -> Result<Vec<u8>> {
     let comp_len = u32::try_from(deflate_bytes.len())
         .map_err(|_| failure("Compressed response body too large to decode"))?;
@@ -246,10 +457,10 @@ fn inflate_raw_deflate(
         match entry.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
+                if out.len().saturating_add(n) > remaining_bytes {
                     return Err(failure(format!(
                         "Decompressed response body exceeds the {} MiB retrieval cap",
-                        max_bytes / (1024 * 1024)
+                        total_cap_bytes / (1024 * 1024)
                     )));
                 }
                 out.try_reserve(n)?;
@@ -258,7 +469,8 @@ fn inflate_raw_deflate(
             Err(err)
                 if expected_crc32.is_none()
                     && err.kind() == std::io::ErrorKind::InvalidData
-                    && err.to_string() == "Invalid checksum" =>
+                    && err.to_string() == "Invalid checksum"
+                    && crc32_ieee(&out) != 0 =>
             {
                 break;
             }
@@ -270,67 +482,145 @@ fn inflate_raw_deflate(
     Ok(out)
 }
 
-fn decompress_gzip(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    if raw.len() < 18 || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8 {
+fn parse_gzip_member_header(raw: &[u8], pos: usize) -> Result<usize> {
+    if pos.saturating_add(18) > raw.len()
+        || raw[pos] != 0x1f
+        || raw[pos + 1] != 0x8b
+        || raw[pos + 2] != 8
+    {
         return Err(failure("Invalid gzip header in HTTP response"));
     }
-    let flg = raw[3];
+    let flg = raw[pos + 3];
     if (flg & 0xe0) != 0 {
         return Err(failure("Unsupported reserved gzip header flags"));
     }
-    let trailer_start = raw.len() - 8;
-    let mut pos = 10usize;
+    let max_trailer_start = raw.len() - 8;
+    let mut cursor = pos + 10;
     if (flg & 0x04) != 0 {
-        if pos + 2 > trailer_start {
+        if cursor + 2 > max_trailer_start {
             return Err(failure("Truncated gzip FEXTRA header"));
         }
-        let xlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
-        pos = pos.saturating_add(2).saturating_add(xlen);
-        if pos > trailer_start {
+        let xlen = u16::from_le_bytes([raw[cursor], raw[cursor + 1]]) as usize;
+        cursor = cursor.saturating_add(2).saturating_add(xlen);
+        if cursor > max_trailer_start {
             return Err(failure("Truncated gzip FEXTRA payload"));
         }
     }
     if (flg & 0x08) != 0 {
-        let Some(rel) = raw[pos..trailer_start].iter().position(|&b| b == 0) else {
+        let Some(rel) = raw[cursor..max_trailer_start].iter().position(|&b| b == 0) else {
             return Err(failure("Unterminated gzip FNAME header"));
         };
-        pos += rel + 1;
+        cursor += rel + 1;
     }
     if (flg & 0x10) != 0 {
-        let Some(rel) = raw[pos..trailer_start].iter().position(|&b| b == 0) else {
+        let Some(rel) = raw[cursor..max_trailer_start].iter().position(|&b| b == 0) else {
             return Err(failure("Unterminated gzip FCOMMENT header"));
         };
-        pos += rel + 1;
+        cursor += rel + 1;
     }
     if (flg & 0x02) != 0 {
-        pos += 2;
-        if pos > trailer_start {
+        if cursor + 2 > max_trailer_start {
             return Err(failure("Truncated gzip FHCRC header"));
         }
+        let expected_hcrc = u16::from_le_bytes([raw[cursor], raw[cursor + 1]]);
+        let actual_hcrc = (crc32_ieee(&raw[pos..cursor]) & 0xffff) as u16;
+        if actual_hcrc != expected_hcrc {
+            return Err(failure("Gzip header CRC16 mismatch"));
+        }
+        cursor += 2;
     }
-    let expected_crc = u32::from_le_bytes([
-        raw[trailer_start],
-        raw[trailer_start + 1],
-        raw[trailer_start + 2],
-        raw[trailer_start + 3],
-    ]);
-    let expected_isize = u32::from_le_bytes([
-        raw[trailer_start + 4],
-        raw[trailer_start + 5],
-        raw[trailer_start + 6],
-        raw[trailer_start + 7],
-    ]);
-    let out = inflate_raw_deflate(
-        &raw[pos..trailer_start],
-        Some(expected_crc),
-        expected_isize,
-        max_bytes,
-    )?;
-    if (out.len() as u32) != expected_isize {
-        return Err(failure("Gzip decompressed size mismatch"));
+    Ok(cursor)
+}
+
+fn looks_like_gzip_member_start(raw: &[u8], pos: usize) -> bool {
+    pos.saturating_add(18) <= raw.len()
+        && raw[pos] == 0x1f
+        && raw[pos + 1] == 0x8b
+        && raw[pos + 2] == 8
+        && (raw[pos + 3] & 0xe0) == 0
+}
+
+/// Multi-member RFC 1952 gzip decoder (equivalent to `MultiGzDecoder`) with a strict
+/// total decompressed byte cap and member-count cap.
+fn decompress_gzip(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut members = 0usize;
+    while pos < raw.len() {
+        members += 1;
+        if members > MAX_GZIP_MEMBERS {
+            return Err(failure(format!(
+                "HTTP gzip response exceeded maximum of {MAX_GZIP_MEMBERS} concatenated members"
+            )));
+        }
+        let deflate_start = parse_gzip_member_header(raw, pos)?;
+        let max_trailer_start = raw.len() - 8;
+        let remaining_budget = max_bytes.saturating_sub(out.len());
+        let member_out = inflate_raw_deflate(
+            &raw[deflate_start..max_trailer_start],
+            None,
+            0,
+            remaining_budget,
+            max_bytes,
+        )?;
+        let actual_crc = crc32_ieee(&member_out);
+        let actual_isize = member_out.len() as u32;
+        let mut expected_trailer = [0u8; 8];
+        expected_trailer[0..4].copy_from_slice(&actual_crc.to_le_bytes());
+        expected_trailer[4..8].copy_from_slice(&actual_isize.to_le_bytes());
+
+        // Find the earliest valid member boundary matching (CRC32, ISIZE). Checking
+        // concatenated-member boundaries before raw.len() handles identical concatenated
+        // members (e.g. gzip("x") || gzip("x")) without dropping trailing members.
+        let mut next_pos: Option<usize> = None;
+        let search_start = deflate_start.saturating_add(2);
+        if search_start <= max_trailer_start {
+            let mut scan = search_start;
+            while scan <= max_trailer_start {
+                let Some(rel) = raw[scan..]
+                    .windows(8)
+                    .position(|w| w == expected_trailer)
+                else {
+                    break;
+                };
+                let t = scan + rel;
+                let after = t + 8;
+                if after < raw.len() && looks_like_gzip_member_start(raw, after) {
+                    if inflate_raw_deflate(
+                        &raw[deflate_start..t],
+                        Some(actual_crc),
+                        actual_isize,
+                        remaining_budget,
+                        max_bytes,
+                    )
+                    .is_ok_and(|verified| verified.len() == member_out.len())
+                    {
+                        next_pos = Some(after);
+                        break;
+                    }
+                } else if after == raw.len() {
+                    next_pos = Some(raw.len());
+                    break;
+                }
+                scan = t + 1;
+            }
+        }
+
+        let Some(advance_to) = next_pos else {
+            return Err(failure("Gzip checksum or decompressed size mismatch"));
+        };
+        if out.len().saturating_add(member_out.len()) > max_bytes {
+            return Err(failure(format!(
+                "Decompressed response body exceeds the {} MiB retrieval cap",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        out.try_reserve(member_out.len())?;
+        out.extend_from_slice(&member_out);
+        pos = advance_to;
     }
     Ok(out)
 }
@@ -364,14 +654,14 @@ fn decompress_deflate(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
                 raw[trailer_start + 2],
                 raw[trailer_start + 3],
             ]);
-            match inflate_raw_deflate(&raw[2..trailer_start], None, 0, max_bytes) {
+            match inflate_raw_deflate(&raw[2..trailer_start], None, 0, max_bytes, max_bytes) {
                 Ok(out) if adler32(&out) == expected_adler => return Ok(out),
                 Err(err) if err.to_string().contains("retrieval cap") => return Err(err),
                 _ => {}
             }
         }
     }
-    inflate_raw_deflate(raw, None, 0, max_bytes)
+    inflate_raw_deflate(raw, None, 0, max_bytes, max_bytes)
 }
 
 fn decompress_zstd(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
@@ -406,36 +696,41 @@ fn decompress_zstd(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
 }
 
 enum DecodeOutcome {
-    Identity,
+    Identity(Vec<u8>),
     Decoded(Vec<u8>),
-    Unsupported,
+    Unsupported(Vec<u8>),
 }
 
 fn decode_content_encodings(
-    raw: &[u8],
+    raw: Vec<u8>,
     encodings: &[String],
     max_bytes: usize,
-) -> Result<DecodeOutcome> {
+) -> std::result::Result<DecodeOutcome, (super::Error, Vec<u8>)> {
     if encodings.is_empty() {
-        return Ok(DecodeOutcome::Identity);
+        return Ok(DecodeOutcome::Identity(raw));
     }
     if encodings.len() > MAX_CONTENT_ENCODINGS
         || !encodings
             .iter()
             .all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "zstd"))
     {
-        return Ok(DecodeOutcome::Unsupported);
+        return Ok(DecodeOutcome::Unsupported(raw));
     }
-    let mut data = raw.to_vec();
+    let mut current: Option<Vec<u8>> = None;
     for enc in encodings.iter().rev() {
-        data = match enc.as_str() {
-            "gzip" | "x-gzip" => decompress_gzip(&data, max_bytes)?,
-            "deflate" => decompress_deflate(&data, max_bytes)?,
-            "zstd" => decompress_zstd(&data, max_bytes)?,
+        let src: &[u8] = current.as_deref().unwrap_or(&raw);
+        let decoded = match enc.as_str() {
+            "gzip" | "x-gzip" => decompress_gzip(src, max_bytes),
+            "deflate" => decompress_deflate(src, max_bytes),
+            "zstd" => decompress_zstd(src, max_bytes),
             _ => unreachable!(),
         };
+        match decoded {
+            Ok(next) => current = Some(next),
+            Err(err) => return Err((err, raw)),
+        }
     }
-    Ok(DecodeOutcome::Decoded(data))
+    Ok(DecodeOutcome::Decoded(current.unwrap_or(raw)))
 }
 
 fn starts_with_tag(bytes: &[u8], pos: usize, name: &[u8]) -> bool {
@@ -592,7 +887,9 @@ fn push_preview_text(
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         if !push_preview_char(out, pending_space, ch, max_bytes) {
             return false;
         }
@@ -708,13 +1005,27 @@ where
             ))
         })?
         .map_err(|_| failure("web.fetch concurrency limiter closed"))?;
-        let client = shared_web_client()?;
+        tokio::time::timeout(OVERALL_FETCH_TIMEOUT, async {
+        let proxy_cfg = env_proxy_config();
         let mut current_url = url;
         let mut visited = std::collections::BTreeSet::new();
         visited.insert(current_url.as_str().to_owned());
         let mut final_response = None;
         for hops in 0..=MAX_REDIRECTS {
             crate::http_fetch::validate_url_host(&current_url).map_err(failure)?;
+            let routed_via_proxy = proxy_cfg.proxy_for_url(&current_url).is_some();
+            if routed_via_proxy {
+                // Close proxy-mode SSRF bypass by validating resolved destination IPs
+                // before delegating the connection to HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
+                crate::http_fetch::resolve_and_validate(&current_url)
+                    .await
+                    .map_err(failure)?;
+            }
+            let client = if routed_via_proxy {
+                proxy_web_client()?
+            } else {
+                direct_web_client()?
+            };
             receipt["request_attempted"] = json!(true);
             let resp = client
                 .get(current_url.clone())
@@ -727,10 +1038,12 @@ where
                 .header(header::USER_AGENT, DEFAULT_USER_AGENT)
                 .send()
                 .await?;
-            if let Some(peer) = resp.remote_addr() {
-                if crate::http_fetch::is_non_public_ip(peer.ip()) {
-                    return Err(failure("Blocked connection to non-public IP address"));
-                }
+            if !routed_via_proxy
+                && resp
+                    .remote_addr()
+                    .is_some_and(|peer| crate::http_fetch::is_non_public_ip(peer.ip()))
+            {
+                return Err(failure("Blocked connection to non-public IP address"));
             }
             if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = resp.headers().get(header::LOCATION) {
@@ -798,30 +1111,45 @@ where
             bytes.extend_from_slice(&chunk);
         }
         let wire_len = bytes.len();
-        let decoded = match decode_content_encodings(&bytes, &encodings, MAX_BODY_BYTES) {
-            Ok(DecodeOutcome::Identity) => true,
-            Ok(DecodeOutcome::Decoded(decompressed)) => {
-                bytes = decompressed;
-                receipt["wire_bytes"] = json!(wire_len);
-                true
-            }
-            Ok(DecodeOutcome::Unsupported) => {
-                let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
-                receipt["content_encoding_note"] = json!(format!(
-                    "Server returned unsupported Content-Encoding: {enc_label} despite Accept-Encoding: gzip, deflate, zstd; retained raw encoded bytes without decompressing, so signature inspection and inline text preview were skipped."
-                ));
-                false
-            }
-            Err(err) => {
-                if !status.is_success() && !err.to_string().contains("retrieval cap") {
+        let decoded = if encodings.is_empty() {
+            true
+        } else {
+            let encodings_owned = encodings.clone();
+            let decode_outcome = tokio::task::spawn_blocking(move || {
+                decode_content_encodings(bytes, &encodings_owned, MAX_BODY_BYTES)
+            })
+            .await
+            .map_err(|e| failure(format!("Decompression worker failed: {e}")))?;
+            match decode_outcome {
+                Ok(DecodeOutcome::Identity(orig)) => {
+                    bytes = orig;
+                    true
+                }
+                Ok(DecodeOutcome::Decoded(decompressed)) => {
+                    bytes = decompressed;
+                    receipt["wire_bytes"] = json!(wire_len);
+                    true
+                }
+                Ok(DecodeOutcome::Unsupported(orig)) => {
+                    bytes = orig;
                     let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
                     receipt["content_encoding_note"] = json!(format!(
-                        "Server returned Content-Encoding: {enc_label} on HTTP {} that could not be decompressed ({err}); retained raw bytes.",
-                        status.as_u16()
+                        "Server returned unsupported Content-Encoding: {enc_label} despite Accept-Encoding: gzip, deflate, zstd; retained raw encoded bytes without decompressing, so signature inspection and inline text preview were skipped."
                     ));
                     false
-                } else {
-                    return Err(err);
+                }
+                Err((err, orig)) => {
+                    if !status.is_success() && !err.to_string().contains("retrieval cap") {
+                        bytes = orig;
+                        let enc_label = encoding.as_deref().unwrap_or("unknown").trim();
+                        receipt["content_encoding_note"] = json!(format!(
+                            "Server returned Content-Encoding: {enc_label} on HTTP {} that could not be decompressed ({err}); retained raw bytes.",
+                            status.as_u16()
+                        ));
+                        false
+                    } else {
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -879,6 +1207,14 @@ where
         receipt["body_supplied"] = json!(inline_complete);
         receipt["lead_only_not_full_read"] = json!(lead_only_not_full_read);
         Ok::<_, super::Error>(Body { media, bytes })
+        })
+        .await
+        .map_err(|_| {
+            failure(format!(
+                "web.fetch timed out after overall limit of {}s",
+                OVERALL_FETCH_TIMEOUT.as_secs()
+            ))
+        })?
     };
     let cancellation = async {
         loop {
@@ -938,5 +1274,112 @@ mod tests {
         };
         assert_eq!(cache_key(&a), cache_key(&b));
         assert!(cache_key(&a).unwrap().starts_with("web.fetch:v1:"));
+    }
+
+    fn make_stored_gzip_member(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+        // Valid RFC 1951 stored deflate blocks (max 65535 bytes per block).
+        if payload.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        } else {
+            let chunks: Vec<&[u8]> = payload.chunks(65_535).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let is_final = u8::from(idx + 1 == chunks.len());
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                out.push(is_final);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        let crc = crc32_ieee(payload);
+        let isize_val = payload.len() as u32;
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&isize_val.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn crc32_and_multi_member_gzip_decode_with_size_cap() {
+        assert_eq!(crc32_ieee(b""), 0);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+
+        // Single member.
+        let single = make_stored_gzip_member(b"hello world");
+        assert_eq!(
+            decompress_gzip(&single, 1024).expect("single member"),
+            b"hello world"
+        );
+
+        // Concatenated distinct members.
+        let mut multi = make_stored_gzip_member(b"first part + ");
+        multi.extend_from_slice(&make_stored_gzip_member(b"second part"));
+        assert_eq!(
+            decompress_gzip(&multi, 1024).expect("multi member"),
+            b"first part + second part"
+        );
+
+        // Concatenated identical members must not lose the second member.
+        let dup_part = make_stored_gzip_member(b"repeat!");
+        let mut dup = dup_part.clone();
+        dup.extend_from_slice(&dup_part);
+        assert_eq!(
+            decompress_gzip(&dup, 1024).expect("identical multi member"),
+            b"repeat!repeat!"
+        );
+
+        // Total decompressed size cap enforced across concatenated members.
+        let err = decompress_gzip(&multi, 16)
+            .expect_err("multi-member exceeding cap must fail")
+            .to_string();
+        assert!(err.contains("retrieval cap"), "unexpected error: {err}");
+
+        // Corrupted CRC32 rejected.
+        let mut bad = single.clone();
+        let last = bad.len() - 5;
+        bad[last] ^= 0xff;
+        assert!(decompress_gzip(&bad, 1024).is_err());
+    }
+
+    #[test]
+    fn proxy_sanitization_and_routing_respects_http_https_and_no_proxy() {
+        assert_eq!(
+            sanitize_proxy_url("http://user:secret@proxy.example.com:8080/"),
+            Some("http://proxy.example.com:8080/".to_owned())
+        );
+        assert_eq!(
+            sanitize_proxy_url("proxy.example.com:3128"),
+            Some("http://proxy.example.com:3128/".to_owned())
+        );
+        assert_eq!(sanitize_proxy_url("socks5://proxy.example.com:1080"), None);
+        assert_eq!(sanitize_proxy_url("http://proxy.example.com:8080\r\nX: 1"), None);
+
+        let cfg = EnvProxyConfig {
+            http_proxy: sanitize_proxy_url("http://http-proxy.internal:8080"),
+            https_proxy: sanitize_proxy_url("http://https-proxy.internal:8443"),
+            all_proxy: None,
+            no_proxy: Some("bypass.example.com, .corp.example.org:443".to_owned()),
+        };
+        let http_url = url::Url::parse("http://public.example.net/").unwrap();
+        let https_url = url::Url::parse("https://public.example.net/").unwrap();
+        let bypassed = url::Url::parse("https://bypass.example.com/").unwrap();
+        let bypassed_sub = url::Url::parse("https://api.corp.example.org/").unwrap();
+        let not_bypassed_port = url::Url::parse("https://api.corp.example.org:8443/").unwrap();
+
+        assert_eq!(
+            cfg.proxy_for_url(&http_url),
+            Some("http://http-proxy.internal:8080/")
+        );
+        assert_eq!(
+            cfg.proxy_for_url(&https_url),
+            Some("http://https-proxy.internal:8443/")
+        );
+        assert_eq!(cfg.proxy_for_url(&bypassed), None);
+        assert_eq!(cfg.proxy_for_url(&bypassed_sub), None);
+        assert_eq!(
+            cfg.proxy_for_url(&not_bypassed_port),
+            Some("http://https-proxy.internal:8443/")
+        );
     }
 }

@@ -67,8 +67,12 @@ fn confirm_result(
 ) -> Result<()> {
     // One local operation can emit one completed result. An additional result
     // with the same operation ID makes its provenance ambiguous.
-    let mut query = db.prepare("SELECT e.seq,e.actor,e.target,e.work,e.digest FROM events e JOIN objects o ON o.digest=e.digest
-        WHERE e.invocation=?1 AND e.kind='tool_result' AND json_extract(CAST(o.bytes AS TEXT),'$.operation')=?2")?;
+    let mut query = db.prepare_cached(
+        "SELECT e.seq,e.actor,e.target,e.work,e.digest FROM events e JOIN objects o ON o.digest=e.digest
+        WHERE e.invocation=?1 AND e.kind='tool_result'
+          AND json_valid(CAST(o.bytes AS TEXT))
+          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.operation') END=?2",
+    )?;
     let mut rows = query.query(params![snapshot.invocation, operation])?;
     let row = rows
         .next()?
@@ -139,11 +143,21 @@ pub fn inspect_follow_up(
         .as_array()
         .and_then(|entries| entries.get(..=index))
         .ok_or_else(|| failure("This question revision has no follow-up at the selected index"))?;
-    let (revision, call): (i64, String) = db.query_row(
-        "SELECT v.revision,v.invocation FROM versions v JOIN objects o ON o.digest=v.digest
-         WHERE v.kind='development' AND v.id=?1 AND v.revision<=?2 AND json_array_length(CAST(o.bytes AS TEXT),'$.follow_ups')>?3
-         ORDER BY v.revision LIMIT 1", params![requested.reference.id, requested.reference.revision, i64::try_from(index)?],
-        |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let (revision, call): (i64, String) = {
+        let mut stmt = db.prepare_cached(
+            "SELECT v.revision,v.invocation FROM versions v JOIN objects o ON o.digest=v.digest
+             WHERE v.kind='development' AND v.id=?1 AND v.revision<=?2
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                   AND json_type(CAST(o.bytes AS TEXT),'$.follow_ups')='array'
+                   THEN json_array_length(CAST(o.bytes AS TEXT),'$.follow_ups') ELSE 0 END>?3
+             ORDER BY v.revision LIMIT 1",
+        )?;
+        stmt.query_row(
+            params![requested.reference.id, requested.reference.revision, i64::try_from(index)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    };
     if revision < 2 {
         return Err(failure(
             "A follow-up requires an existing adoption in the preceding question",

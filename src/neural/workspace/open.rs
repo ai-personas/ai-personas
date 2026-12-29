@@ -1,6 +1,6 @@
 //! Explicit, activity-local working sources. Only an accepted open operation
 //! reads the host. Later requests use the selected edition's immutable bytes.
-use super::{hash_file_streaming, read_file};
+use super::{hash_file_streaming, read_file, read_file_capped, stat_regular_file};
 use crate::neural::{context, failure, store, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -95,7 +95,8 @@ fn is_skipped_diagnostic_entry(name: &str, is_dir: bool) -> bool {
     if is_dir && matches!(lower.as_str(), "target" | "node_modules" | "__pycache__") {
         return true;
     }
-    lower.starts_with(".env")
+    crate::secret_hygiene::is_sensitive_workspace_filename(name)
+        || lower.starts_with(".env")
         || lower.ends_with(".key")
         || lower.ends_with(".pem")
         || lower.ends_with(".p12")
@@ -355,7 +356,7 @@ fn shallow_disk_basename_matches(
     }
 
     let mut combined = Vec::new();
-    for path in exact_matches.into_iter().chain(ci_matches.into_iter()) {
+    for path in exact_matches.into_iter().chain(ci_matches) {
         if !combined.contains(&path) {
             combined.push(path);
             if combined.len() >= max_matches {
@@ -505,7 +506,7 @@ pub(crate) fn suggest_missing_path_diagnostics(
                     tracked_prefix.push(norm_head);
                 }
             }
-            for candidate in tracked_basename.into_iter().chain(tracked_prefix.into_iter()) {
+            for candidate in tracked_basename.into_iter().chain(tracked_prefix) {
                 if suggested_disk_paths.len() >= MAX_SUGGESTED_DISK_PATHS {
                     break;
                 }
@@ -611,6 +612,7 @@ pub(crate) fn capture(
     let mut captured = std::collections::BTreeMap::new();
     let mut sources = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut running_open_bytes = 0usize;
     let mut missing_paths = Vec::new();
     let mut missing_seen = BTreeSet::new();
     for source in &input.paths {
@@ -624,16 +626,74 @@ pub(crate) fn capture(
             .and_then(|s| super::normalize_relative_path(s).ok())
             .unwrap_or_else(|| stripped.to_string_lossy().into_owned());
         if !missing_paths.is_empty() {
-            if !captured.contains_key(&display_path) && !missing_seen.contains(&display_path) {
-                if matches!(probe_disk_file(directory, name), DiskProbeResult::NotFound) {
-                    missing_seen.insert(display_path.clone());
-                    missing_paths.push(display_path);
-                }
+            if !captured.contains_key(&display_path)
+                && !missing_seen.contains(&display_path)
+                && matches!(probe_disk_file(directory, name), DiskProbeResult::NotFound)
+            {
+                missing_seen.insert(display_path.clone());
+                missing_paths.push(display_path);
             }
             continue;
         }
+        if let Some((start, end)) = range {
+            if start > end {
+                return Err(failure(format!(
+                    "No UTF-8 byte range {start}..{end} in {name:?}; previous selection retained"
+                )));
+            }
+        }
         if !captured.contains_key(&display_path) {
-            match read_file(directory, name) {
+            // Check file metadata and byte/count caps BEFORE reading full file contents into RAM.
+            let file_len = match stat_regular_file(directory, name) {
+                Ok(len) => len,
+                Err(e) if is_not_found_error(&e) => {
+                    if missing_seen.insert(display_path.clone()) {
+                        missing_paths.push(display_path);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(failure(format!(
+                        "Cannot open {name:?}: {e}; previous selection retained"
+                    )));
+                }
+            };
+            let selected_len = match range {
+                Some((start, end)) => {
+                    if (end as u64) > file_len {
+                        return Err(failure(format!(
+                            "No UTF-8 byte range {start}..{end} in {name:?}; previous selection retained"
+                        )));
+                    }
+                    end.saturating_sub(start)
+                }
+                None => {
+                    if file_len > MAX_TOTAL_OPEN_BYTES as u64 {
+                        return Err(failure(format!(
+                            "Selected workspace.open bytes ({file_len} B) exceed the {MAX_TOTAL_OPEN_BYTES} B cap; open fewer files or use explicit {{path, start, end}} UTF-8 byte ranges; previous selection retained"
+                        )));
+                    }
+                    file_len as usize
+                }
+            };
+            if sources.len() >= MAX_OPEN_FILES {
+                return Err(failure(format!(
+                    "Cannot open more than {MAX_OPEN_FILES} workspace sources; close unused files or pass fewer paths; previous selection retained"
+                )));
+            }
+            let projected_total = running_open_bytes.saturating_add(selected_len);
+            if projected_total > MAX_TOTAL_OPEN_BYTES {
+                return Err(failure(format!(
+                    "Selected workspace.open bytes ({projected_total} B) exceed the {MAX_TOTAL_OPEN_BYTES} B cap; open fewer files or use explicit {{path, start, end}} UTF-8 byte ranges; previous selection retained"
+                )));
+            }
+            let read_res = if ranged {
+                read_file(directory, name)
+            } else {
+                let remaining_cap = MAX_TOTAL_OPEN_BYTES.saturating_sub(running_open_bytes) as u64;
+                read_file_capped(directory, name, remaining_cap)
+            };
+            match read_res {
                 Ok((_, data)) => {
                     captured.insert(display_path.clone(), data);
                 }
@@ -661,6 +721,19 @@ pub(crate) fn capture(
             )));
         }
         if seen.insert((display_path.clone(), start, end, ranged)) {
+            if sources.len() >= MAX_OPEN_FILES {
+                return Err(failure(format!(
+                    "Cannot open {} workspace sources (max {MAX_OPEN_FILES}); close unused files or pass fewer paths; previous selection retained",
+                    sources.len() + 1
+                )));
+            }
+            let next_total = running_open_bytes.saturating_add(end.saturating_sub(start));
+            if next_total > MAX_TOTAL_OPEN_BYTES {
+                return Err(failure(format!(
+                    "Selected workspace.open bytes ({next_total} B) exceed the {MAX_TOTAL_OPEN_BYTES} B cap; open fewer files or use explicit {{path, start, end}} UTF-8 byte ranges; previous selection retained"
+                )));
+            }
+            running_open_bytes = next_total;
             sources.push((display_path, start, end, ranged));
         }
     }
@@ -837,8 +910,13 @@ fn missing_object_stub(db: &Connection, f: &OpenedFile, opened_sha256: &str) -> 
     Ok(stub)
 }
 
-fn read_error_stub(f: &OpenedFile, opened_sha256: &str, err: &crate::neural::Error) -> Value {
-    let live = crate::secret_hygiene::collect_live_secrets(&[]);
+fn read_error_stub(
+    db: &Connection,
+    f: &OpenedFile,
+    opened_sha256: &str,
+    err: &crate::neural::Error,
+) -> Value {
+    let live = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
     let detail = crate::secret_hygiene::redact_text(&err.to_string(), &live).text;
     let mut stub = base_stub(
         f,
@@ -970,7 +1048,7 @@ fn handle_resource_error(
         missing_object_stub(db, f, opened_sha256)
     } else {
         *read_error_count += 1;
-        Ok(read_error_stub(f, opened_sha256, &err))
+        Ok(read_error_stub(db, f, opened_sha256, &err))
     }
 }
 
@@ -1579,5 +1657,94 @@ mod tests {
             json!(true)
         );
         assert_eq!(selected_ranged_constrained[1]["text"], json!(readme));
+    }
+
+    #[test]
+    fn open_pre_read_size_and_file_count_caps_reject_oversized_unranged_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        let ws_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("create ws");
+
+        std::fs::write(ws_dir.join("small.txt"), "ok\n").expect("write small");
+        // Oversized unranged file exceeding MAX_TOTAL_OPEN_BYTES (256 KiB).
+        std::fs::write(ws_dir.join("huge.txt"), vec![b'a'; MAX_TOTAL_OPEN_BYTES + 1024])
+            .expect("write huge");
+        for i in 0..=MAX_OPEN_FILES {
+            std::fs::write(ws_dir.join(format!("f{i:02}.txt")), "hi\n").expect("write f");
+        }
+
+        let mut st = store::Store::create(&store_dir, |_| Ok(())).expect("create store");
+        capture(
+            &mut st,
+            &ws_dir,
+            "work-1",
+            "ada",
+            "inv-1",
+            "op-1",
+            Open {
+                paths: vec![Source::File("small.txt".to_owned())],
+            },
+        )
+        .expect("initial open");
+
+        // Unranged oversized file fails before reading and preserves previous selection.
+        let huge_err = capture(
+            &mut st,
+            &ws_dir,
+            "work-1",
+            "ada",
+            "inv-2",
+            "op-2",
+            Open {
+                paths: vec![Source::File("huge.txt".to_owned())],
+            },
+        )
+        .expect_err("oversized unranged file must be rejected")
+        .to_string();
+        assert!(huge_err.contains("262144 B cap"), "got: {huge_err}");
+
+        // Out-of-bounds range fails before reading.
+        let oob_err = capture(
+            &mut st,
+            &ws_dir,
+            "work-1",
+            "ada",
+            "inv-3",
+            "op-3",
+            Open {
+                paths: vec![Source::Range {
+                    path: "small.txt".to_owned(),
+                    start: 0,
+                    end: 999,
+                }],
+            },
+        )
+        .expect_err("out-of-bounds range must be rejected")
+        .to_string();
+        assert!(oob_err.contains("No UTF-8 byte range"), "got: {oob_err}");
+
+        // Too many files (> MAX_OPEN_FILES) rejected.
+        let many_paths: Vec<Source> = (0..=MAX_OPEN_FILES)
+            .map(|i| Source::File(format!("f{i:02}.txt")))
+            .collect();
+        let many_err = capture(
+            &mut st,
+            &ws_dir,
+            "work-1",
+            "ada",
+            "inv-4",
+            "op-4",
+            Open { paths: many_paths },
+        )
+        .expect_err("exceeding MAX_OPEN_FILES must be rejected")
+        .to_string();
+        assert!(many_err.contains("16"), "got: {many_err}");
+
+        // Previous selection remains intact.
+        let head = store::head(&st.db, "project_view", "work-1/ada")
+            .expect("head")
+            .expect("view exists");
+        assert_eq!(head.reference.revision, 1);
     }
 }

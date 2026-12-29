@@ -108,6 +108,10 @@ fn sniff_diagram_flavor(source: &str) -> Option<DiagramFlavor> {
 // Graph Builder Helper
 // ---------------------------------------------------------------------------
 
+pub(super) const MAX_DIAGRAM_NODES: usize = 4_096;
+pub(super) const MAX_DIAGRAM_EDGES: usize = 16_384;
+pub(super) const MAX_DIAGRAM_CLUSTERS: usize = 512;
+
 pub(super) struct GraphBuilder {
     pub(super) title: Option<String>,
     pub(super) default_dir: LayoutDir,
@@ -129,14 +133,19 @@ impl GraphBuilder {
         }
     }
 
+    pub(super) fn edges_at_limit(&self) -> bool {
+        self.edges.len() >= MAX_DIAGRAM_EDGES
+    }
+
     pub(super) fn ensure_node(
         &mut self,
         id: &str,
         label: Option<String>,
         shape: Option<NodeShape>,
         cluster: Option<usize>,
-    ) -> usize {
+    ) -> Option<usize> {
         let key = id.trim();
+        let valid_cluster = cluster.filter(|&cid| cid < self.clusters.len());
         if let Some(&idx) = self.index.get(key) {
             let node = &mut self.nodes[idx];
             if let Some(lbl) = label {
@@ -148,14 +157,17 @@ impl GraphBuilder {
                 node.shape = sh;
             }
             if node.cluster.is_none() {
-                if let Some(cid) = cluster {
+                if let Some(cid) = valid_cluster {
                     node.cluster = Some(cid);
                     if !self.clusters[cid].members.contains(&idx) {
                         self.clusters[cid].members.push(idx);
                     }
                 }
             }
-            return idx;
+            return Some(idx);
+        }
+        if self.nodes.len() >= MAX_DIAGRAM_NODES {
+            return None;
         }
         let idx = self.nodes.len();
         let final_label = label
@@ -165,25 +177,28 @@ impl GraphBuilder {
             id: key.to_owned(),
             label: final_label,
             shape: shape.unwrap_or(NodeShape::Rounded),
-            cluster,
+            cluster: valid_cluster,
             detail: None,
         });
         self.index.insert(key.to_owned(), idx);
-        if let Some(cid) = cluster {
+        if let Some(cid) = valid_cluster {
             if !self.clusters[cid].members.contains(&idx) {
                 self.clusters[cid].members.push(idx);
             }
         }
-        idx
+        Some(idx)
     }
 
-    pub(super) fn add_cluster(&mut self, label: String) -> usize {
+    pub(super) fn add_cluster(&mut self, label: String) -> Option<usize> {
+        if self.clusters.len() >= MAX_DIAGRAM_CLUSTERS {
+            return None;
+        }
         let idx = self.clusters.len();
         self.clusters.push(ClusterGroup {
             label,
             members: Vec::new(),
         });
-        idx
+        Some(idx)
     }
 
     pub(super) fn add_edge(
@@ -194,7 +209,13 @@ impl GraphBuilder {
         style: EdgeStyle,
         directed: bool,
         bidirectional: bool,
-    ) {
+    ) -> bool {
+        if self.edges.len() >= MAX_DIAGRAM_EDGES
+            || from >= self.nodes.len()
+            || to >= self.nodes.len()
+        {
+            return false;
+        }
         self.edges.push(GraphEdge {
             from,
             to,
@@ -203,6 +224,7 @@ impl GraphBuilder {
             directed,
             bidirectional,
         });
+        true
     }
 
     pub(super) fn finish(mut self) -> Result<GraphModel, String> {
@@ -239,7 +261,7 @@ impl GraphBuilder {
 pub(super) fn strip_frontmatter_only(source: &str) -> (&str, Option<String>) {
     let trimmed = source
         .trim_start_matches('\u{feff}')
-        .trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        .trim_start_matches([' ', '\t', '\r', '\n']);
     let after_open = if let Some(rest) = trimmed.strip_prefix("---") {
         let line_end = rest.find('\n').unwrap_or(rest.len());
         if rest[..line_end].trim().is_empty() && line_end < rest.len() {
@@ -294,7 +316,9 @@ pub(super) fn strip_mermaid_directives(source: &str) -> String {
     let mut i = 0usize;
     let mut in_quotes = false;
     while i < len {
-        let ch = source[i..].chars().next().unwrap();
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
         if ch == '"' {
             in_quotes = !in_quotes;
             out.push(ch);
@@ -311,7 +335,9 @@ pub(super) fn strip_mermaid_directives(source: &str) -> String {
                 if bytes[i] == b'\n' {
                     out.push('\n');
                 }
-                let c = source[i..].chars().next().unwrap();
+                let Some(c) = source[i..].chars().next() else {
+                    break;
+                };
                 i += c.len_utf8();
             }
             continue;

@@ -35,7 +35,7 @@ function ensureSafetyStatusContainer(statusText) {
   return container;
 }
 
-async function refreshPopup() {
+function refreshPopup() {
   chrome.runtime.sendMessage({ type: "AP_GET_STATUS" }, (resp) => {
     const dot = document.getElementById("dot");
     const statusText = document.getElementById("statusText");
@@ -158,9 +158,34 @@ async function refreshPopup() {
   });
 }
 
-document.getElementById("savePortBtn").addEventListener("click", () => {
-  const port = Number(document.getElementById("portInput").value);
-  chrome.runtime.sendMessage({ type: "AP_SET_PORT", port }, () => refreshPopup());
+const savePortBtn = document.getElementById("savePortBtn");
+savePortBtn.addEventListener("click", () => {
+  const statusText = document.getElementById("statusText");
+  const rawVal = String(document.getElementById("portInput").value || "").trim();
+  const port = Number(rawVal);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    if (statusText) {
+      statusText.textContent = "Invalid gateway port (must be 1–65535)";
+    }
+    return;
+  }
+  savePortBtn.disabled = true;
+  chrome.runtime.sendMessage({ type: "AP_SET_PORT", port }, (resp) => {
+    savePortBtn.disabled = false;
+    if (chrome.runtime.lastError) {
+      if (statusText) {
+        statusText.textContent = `Port save error: ${chrome.runtime.lastError.message}`;
+      }
+      return;
+    }
+    if (!resp || resp.error) {
+      if (statusText) {
+        statusText.textContent = `Port error: ${(resp && resp.error) || "failed to save port"}`;
+      }
+      return;
+    }
+    refreshPopup();
+  });
 });
 
 for (const [id, mode] of [
@@ -170,7 +195,18 @@ for (const [id, mode] of [
   ["btnNotebook", "notebook"],
 ]) {
   document.getElementById(id).addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "AP_LAUNCH_SURFACE", mode });
+    chrome.runtime.sendMessage({ type: "AP_LAUNCH_SURFACE", mode }, (resp) => {
+      const statusText = document.getElementById("statusText");
+      if (chrome.runtime.lastError) {
+        if (statusText) {
+          statusText.textContent = `Launch error: ${chrome.runtime.lastError.message}`;
+        }
+        return;
+      }
+      if (resp && resp.ok === false && resp.error && statusText) {
+        statusText.textContent = `Launch blocked: ${resp.error}`;
+      }
+    });
   });
 }
 

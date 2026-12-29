@@ -69,10 +69,7 @@ fn compute_kicad_result(
         );
     };
     let prev_str = match prev_bytes {
-        Some(bytes) => match decode_text(bytes) {
-            Some(s) => s,
-            None => String::new(),
-        },
+        Some(bytes) => decode_text(bytes).unwrap_or_default(),
         None => String::new(),
     };
 

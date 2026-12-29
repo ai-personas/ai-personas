@@ -91,7 +91,7 @@ struct PersonaWorkCountsCache {
     generation: u64,
     delta_generation: u64,
     assets_len: usize,
-    decisions_len: usize,
+    decisions_generation: u64,
     development_len: usize,
     events_len: usize,
     last_event_seq: Option<i64>,
@@ -153,7 +153,7 @@ impl App {
         let generation = self.home_index.generation;
         let delta_generation = self.delta_ledger.generation;
         let assets_len = self.snapshot.assets.len();
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let dev_records = self.records("development");
         let development_len = dev_records.len();
         let events_len = self.events.len();
@@ -178,7 +178,7 @@ impl App {
             c.generation == generation
                 && c.delta_generation == delta_generation
                 && c.assets_len == assets_len
-                && c.decisions_len == decisions_len
+                && c.decisions_generation == decisions_generation
                 && c.development_len == development_len
                 && c.events_len == events_len
                 && c.last_event_seq == last_event_seq
@@ -283,7 +283,7 @@ impl App {
             generation,
             delta_generation,
             assets_len,
-            decisions_len,
+            decisions_generation,
             development_len,
             events_len,
             last_event_seq,
@@ -632,7 +632,15 @@ impl App {
             Decisions,
         }
 
-        let chips: [(ChipKind, &str, String, String, Color32, Option<ProfileWorkAction>); 4] = [
+        type WorkSummaryChip<'a> = (
+            ChipKind,
+            &'a str,
+            String,
+            String,
+            Color32,
+            Option<ProfileWorkAction>,
+        );
+        let chips: [WorkSummaryChip<'_>; 4] = [
             (
                 ChipKind::Files,
                 "Authored files",

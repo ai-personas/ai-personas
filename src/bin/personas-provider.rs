@@ -10,7 +10,14 @@ mod cli {
     use clap::{error::ErrorKind, Parser, Subcommand, ValueEnum};
     use serde::Serialize;
     use serde_json::{json, Value};
-    use std::{collections::BTreeMap, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs::{self, OpenOptions},
+        io::{Read, Write},
+        path::{Path, PathBuf},
+    };
+
+    const MAX_SAVED_CONFIG_BYTES: usize = 32_768;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
     enum ApiKeyProvider {
@@ -212,24 +219,196 @@ mod cli {
             }
         }
     }
+    fn is_secret_header_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "api-key"
+                | "apikey"
+                | "x-auth-token"
+                | "x-access-token"
+                | "x-secret-key"
+                | "x-client-secret"
+                | "x-session-token"
+                | "x-goog-api-key"
+        ) || lower.ends_with("-api-key")
+            || lower.ends_with("-secret")
+            || lower.ends_with("-password")
+            || lower.contains("authorization")
+            || lower.contains("credential")
+    }
+
+    fn split_header_entry(item: &str) -> Option<(&str, &str)> {
+        // Split on whichever delimiter (`:` or `=`) appears first so `Name: a=b`
+        // keeps `a=b` intact in the value and `Name=http://host:80/a=b` keeps the URL intact.
+        let idx = match (item.find(':'), item.find('=')) {
+            (Some(c), Some(e)) => c.min(e),
+            (Some(c), None) => c,
+            (None, Some(e)) => e,
+            (None, None) => return None,
+        };
+        Some((&item[..idx], &item[idx + 1..]))
+    }
+
     fn parse_custom_headers(raw_headers: &[String]) -> backend::Result<BTreeMap<String, String>> {
         let mut headers = BTreeMap::new();
+        let mut seen_lower = BTreeSet::new();
         for item in raw_headers {
-            let (name, value) = item
-                .split_once('=')
-                .or_else(|| item.split_once(':'))
-                .ok_or(backend::Code::InvalidRequest)?;
+            let (name, value) =
+                split_header_entry(item).ok_or(backend::Code::InvalidRequest)?;
             let name = name.trim();
             let value = value.trim();
             if name.is_empty()
-                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || value.is_empty()
+                || !name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+                })
                 || value.chars().any(char::is_control)
+            {
+                return Err(backend::Code::InvalidRequest);
+            }
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host" | "content-length" | "transfer-encoding" | "connection"
+            ) || is_secret_header_name(name)
+                || ai_personas::secret_hygiene::env_value_contains_secret(name, value)
+                || !seen_lower.insert(lower)
             {
                 return Err(backend::Code::InvalidRequest);
             }
             headers.insert(name.to_owned(), value.to_owned());
         }
         Ok(headers)
+    }
+
+    fn write_atomic_private(out_path: &Path, bytes: &[u8]) -> backend::Result<()> {
+        if out_path.as_os_str().is_empty() {
+            return Err(backend::Code::InvalidRequest);
+        }
+        if fs::symlink_metadata(out_path)
+            .is_ok_and(|meta| ai_personas::platform::is_reparse_or_symlink(&meta) || meta.is_dir())
+        {
+            return Err(backend::Code::InvalidRequest);
+        }
+        let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent_dir) = parent {
+            ai_personas::platform::create_private_dir_all(parent_dir)
+                .map_err(|_| backend::Code::InvalidRequest)?;
+        }
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).map_err(|_| backend::Code::InvalidState)?;
+        let fname = out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or(backend::Code::InvalidRequest)?;
+        let tmp_name = format!(".{fname}.{}.tmp", hex::encode(suffix));
+        let tmp_path = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|_| backend::Code::InvalidRequest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(backend::Code::InvalidRequest);
+            }
+        }
+        let write_ok = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(backend::Code::InvalidRequest);
+        }
+        if fs::rename(&tmp_path, out_path).is_err() {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(out_path);
+                if fs::rename(&tmp_path, out_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(backend::Code::InvalidRequest);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(backend::Code::InvalidRequest);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(dir) = parent {
+            if let Ok(dir_file) = fs::File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn read_saved_config_bounded(path: &Path) -> backend::Result<Vec<u8>> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        if fs::symlink_metadata(path)
+            .is_ok_and(|meta| ai_personas::platform::is_reparse_or_symlink(&meta))
+        {
+            return Err(backend::Code::InvalidRequest);
+        }
+        let file = opts.open(path).map_err(|_| backend::Code::InvalidRequest)?;
+        let meta = file
+            .metadata()
+            .map_err(|_| backend::Code::InvalidRequest)?;
+        if !meta.is_file() || meta.len() > MAX_SAVED_CONFIG_BYTES as u64 {
+            return Err(backend::Code::InvalidRequest);
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_SAVED_CONFIG_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| backend::Code::InvalidRequest)?;
+        if bytes.len() > MAX_SAVED_CONFIG_BYTES {
+            return Err(backend::Code::InvalidRequest);
+        }
+        Ok(bytes)
+    }
+
+    struct ApiKeyConfigArgs<'a> {
+        provider: ApiKeyProvider,
+        model: &'a str,
+        effort: &'a str,
+        key_env: Option<&'a str>,
+        key_file: Option<&'a Path>,
+        endpoint: Option<&'a str>,
+        raw_headers: &'a [String],
+        out: Option<&'a Path>,
     }
 
     fn valid_env_name(name: &str) -> bool {
@@ -251,16 +430,17 @@ mod cli {
         }
     }
 
-    fn configure_api_key(
-        provider: ApiKeyProvider,
-        model: &str,
-        effort: &str,
-        key_env: Option<&str>,
-        key_file: Option<&std::path::Path>,
-        endpoint: Option<&str>,
-        raw_headers: &[String],
-        out: Option<&std::path::Path>,
-    ) -> backend::Result<DirectSettings> {
+    fn configure_api_key(args: ApiKeyConfigArgs<'_>) -> backend::Result<DirectSettings> {
+        let ApiKeyConfigArgs {
+            provider,
+            model,
+            effort,
+            key_env,
+            key_file,
+            endpoint,
+            raw_headers,
+            out,
+        } = args;
         let model = model.trim();
         let effort = effort.trim();
         if model.is_empty() || effort.is_empty() {
@@ -375,16 +555,10 @@ mod cli {
         };
 
         if let Some(out_path) = out {
-            if out_path.as_os_str().is_empty() {
-                return Err(backend::Code::InvalidRequest);
-            }
-            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent).map_err(|_| backend::Code::InvalidRequest)?;
-            }
             let mut bytes =
                 serde_json::to_vec_pretty(&settings).map_err(|_| backend::Code::InvalidState)?;
             bytes.push(b'\n');
-            std::fs::write(out_path, bytes).map_err(|_| backend::Code::InvalidRequest)?;
+            write_atomic_private(out_path, &bytes)?;
         }
 
         Ok(settings)
@@ -409,16 +583,16 @@ mod cli {
             if cli.vault.is_some() {
                 return Err(backend::Code::InvalidRequest);
             }
-            let settings = configure_api_key(
-                *provider,
+            let settings = configure_api_key(ApiKeyConfigArgs {
+                provider: *provider,
                 model,
                 effort,
-                key_env.as_deref(),
-                key_file.as_deref(),
-                endpoint.as_deref(),
-                headers,
-                out.as_deref(),
-            )?;
+                key_env: key_env.as_deref(),
+                key_file: key_file.as_deref(),
+                endpoint: endpoint.as_deref(),
+                raw_headers: headers,
+                out: out.as_deref(),
+            })?;
             return value(settings);
         }
         if let Command::AccountCodex { codex_executable, host_home, codex_home, sign_in, device_code } = &cli.command {
@@ -471,9 +645,14 @@ mod cli {
         }
         // Global Clap options cannot be required. Enforce explicit selection here,
         // before any backend or path access; help exits before calling run.
-        let vault = cli.vault.as_deref().ok_or(backend::Code::InvalidRequest)?;
+        let vault = cli
+            .vault
+            .clone()
+            .ok_or(backend::Code::InvalidRequest)?;
         // Explicit commands retain their actual evidence without another approval flag.
-        let mut host = backend::Backend::open(vault)?;
+        let mut host = tokio::task::spawn_blocking(move || backend::Backend::open(&vault))
+            .await
+            .map_err(|_| backend::Code::VaultUnavailable)??;
         match cli.command {
             Command::ConfigureCodex { .. }
             | Command::CatalogueCodex { .. }
@@ -513,11 +692,7 @@ mod cli {
                 value(host.configuration(&id, &plan_sha256)?)
             }
             Command::RenewalStatus { saved_config } => {
-                let bytes = std::fs::read(&saved_config)
-                    .map_err(|_| backend::Code::InvalidRequest)?;
-                if bytes.len() > 32_768 {
-                    return Err(backend::Code::InvalidRequest);
-                }
+                let bytes = read_saved_config_bounded(&saved_config)?;
                 let saved_value = ai_personas::files::parse_json_unique(&bytes)
                     .map_err(|_| backend::Code::InvalidRequest)?;
                 let saved: ai_personas::provider::DirectSettings =
@@ -597,6 +772,109 @@ mod cli {
                     json!({"status":"error","code":code,"automatic_retry":false})
                 );
                 1
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_custom_headers_handles_colon_with_equals_and_equals_with_colon() {
+            let parsed = parse_custom_headers(&[
+                "X-Custom: a=b=c".to_owned(),
+                "X-Routing:env=prod:v2".to_owned(),
+                "X-Url=https://example.com:8443/path?k=v".to_owned(),
+                "X-Tenant=acme".to_owned(),
+            ])
+            .expect("valid custom headers");
+            assert_eq!(parsed.get("X-Custom").map(String::as_str), Some("a=b=c"));
+            assert_eq!(
+                parsed.get("X-Routing").map(String::as_str),
+                Some("env=prod:v2")
+            );
+            assert_eq!(
+                parsed.get("X-Url").map(String::as_str),
+                Some("https://example.com:8443/path?k=v")
+            );
+            assert_eq!(parsed.get("X-Tenant").map(String::as_str), Some("acme"));
+        }
+
+        #[test]
+        fn parse_custom_headers_rejects_secret_headers_and_secret_values() {
+            for bad in [
+                "Authorization: Bearer abc123",
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                "X-Api-Key: secret-val",
+                "Cookie: session=abc",
+                "X-Custom-Secret: topsecret",
+                "X-Custom: sk-proj-Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWx",
+                "Host: evil.example",
+                "X-Empty:",
+                "Bad Name: value",
+            ] {
+                assert_eq!(
+                    parse_custom_headers(&[bad.to_owned()]).err(),
+                    Some(backend::Code::InvalidRequest),
+                    "expected rejection for header: {bad}"
+                );
+            }
+            // Duplicate headers (case-insensitive) are rejected.
+            assert_eq!(
+                parse_custom_headers(&["X-Tenant: a".to_owned(), "x-tenant: b".to_owned()]).err(),
+                Some(backend::Code::InvalidRequest)
+            );
+        }
+
+        #[test]
+        fn write_atomic_private_writes_0600_and_rejects_symlinks() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let out_path = dir.path().join("nested").join("provider.json");
+            write_atomic_private(&out_path, b"{\"ok\":true}\n").expect("atomic write");
+            assert_eq!(fs::read(&out_path).expect("read"), b"{\"ok\":true}\n");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&out_path).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+
+                let target = dir.path().join("victim.txt");
+                fs::write(&target, b"keep").expect("write victim");
+                let link = dir.path().join("link.json");
+                std::os::unix::fs::symlink(&target, &link).expect("symlink");
+                assert_eq!(
+                    write_atomic_private(&link, b"overwrite").err(),
+                    Some(backend::Code::InvalidRequest)
+                );
+                assert_eq!(fs::read(&target).expect("victim intact"), b"keep");
+            }
+        }
+
+        #[test]
+        fn read_saved_config_bounded_enforces_size_limit_and_rejects_symlinks() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let small = dir.path().join("small.json");
+            fs::write(&small, b"{}").expect("write small");
+            assert_eq!(read_saved_config_bounded(&small).expect("read small"), b"{}");
+
+            let oversized = dir.path().join("oversized.json");
+            fs::write(&oversized, vec![b'a'; MAX_SAVED_CONFIG_BYTES + 1])
+                .expect("write oversized");
+            assert_eq!(
+                read_saved_config_bounded(&oversized).err(),
+                Some(backend::Code::InvalidRequest)
+            );
+
+            #[cfg(unix)]
+            {
+                let link = dir.path().join("link.json");
+                std::os::unix::fs::symlink(&small, &link).expect("symlink");
+                assert_eq!(
+                    read_saved_config_bounded(&link).err(),
+                    Some(backend::Code::InvalidRequest)
+                );
             }
         }
     }

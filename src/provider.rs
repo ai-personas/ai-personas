@@ -320,7 +320,23 @@ pub struct CapabilityEvidence {
     pub structured_output_evidence_sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+struct RedactedCustomHeaders<'a>(&'a std::collections::BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedCustomHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            if is_sensitive_custom_header_name(&name.to_ascii_lowercase()) {
+                map.entry(name, &"[REDACTED]");
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+#[derive(Clone, Serialize)]
 pub struct DirectSettings {
     pub mode: AccessMode,
     pub model: String,
@@ -340,6 +356,22 @@ pub struct DirectSettings {
     pub acp_agent: Option<String>,
     pub credentials: CredentialReference,
     pub evidence: CapabilityEvidence,
+}
+
+impl fmt::Debug for DirectSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectSettings")
+            .field("mode", &self.mode)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("custom_headers", &RedactedCustomHeaders(&self.custom_headers))
+            .field("acp_agent", &self.acp_agent)
+            .field("credentials", &self.credentials)
+            .field("evidence", &self.evidence)
+            .finish()
+    }
 }
 impl<'de> Deserialize<'de> for DirectSettings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -463,7 +495,7 @@ impl DirectSettings {
                 }
             }
         }
-        validate_custom_headers(&self.custom_headers)?;
+        validate_custom_headers_for_mode(self.mode, &self.custom_headers)?;
         if self.evidence.mode != self.mode
             || self.evidence.model != self.model
             || self.evidence.transport_profile != self.mode.profile()
@@ -1565,9 +1597,9 @@ fn is_valid_standard_base64(bytes: &[u8]) -> bool {
 }
 
 const VALIDATED_IMAGE_CACHE_CAP: usize = 16;
-static VALIDATED_IMAGE_URL_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::VecDeque<(Arc<[u8]>, String)>>,
-> = std::sync::OnceLock::new();
+type ValidatedImageUrlCache = std::sync::Mutex<std::collections::VecDeque<(Arc<[u8]>, String)>>;
+static VALIDATED_IMAGE_URL_CACHE: std::sync::OnceLock<ValidatedImageUrlCache> =
+    std::sync::OnceLock::new();
 
 pub(super) fn lookup_validated_image_url_digest(url: &str) -> Option<String> {
     let bytes = url.as_bytes();
@@ -1863,30 +1895,47 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+const MAX_RETRY_AFTER_SECS: u64 = 365 * 86_400;
+
 fn parse_imf_fixdate_unix(raw: &str) -> Option<i64> {
-    // Example: "Wed, 21 Oct 2015 07:28:00 GMT"
+    // Example: "Wed, 21 Oct 2015 07:28:00 GMT" (also tolerates "UTC" and case variants)
     let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
     let mut parts = after_comma.split_whitespace();
     let day: u32 = parts.next()?.parse().ok()?;
-    let month: u32 = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
+    let month_str = parts.next()?;
+    let month: u32 = if month_str.eq_ignore_ascii_case("Jan") {
+        1
+    } else if month_str.eq_ignore_ascii_case("Feb") {
+        2
+    } else if month_str.eq_ignore_ascii_case("Mar") {
+        3
+    } else if month_str.eq_ignore_ascii_case("Apr") {
+        4
+    } else if month_str.eq_ignore_ascii_case("May") {
+        5
+    } else if month_str.eq_ignore_ascii_case("Jun") {
+        6
+    } else if month_str.eq_ignore_ascii_case("Jul") {
+        7
+    } else if month_str.eq_ignore_ascii_case("Aug") {
+        8
+    } else if month_str.eq_ignore_ascii_case("Sep") {
+        9
+    } else if month_str.eq_ignore_ascii_case("Oct") {
+        10
+    } else if month_str.eq_ignore_ascii_case("Nov") {
+        11
+    } else if month_str.eq_ignore_ascii_case("Dec") {
+        12
+    } else {
+        return None;
     };
     let year: i64 = parts.next()?.parse().ok()?;
     let hms = parts.next()?;
     let tz = parts.next()?;
-    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+    if parts.next().is_some()
+        || !(tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC"))
+    {
         return None;
     }
     let mut hms_parts = hms.split(':');
@@ -1908,16 +1957,96 @@ fn parse_imf_fixdate_unix(raw: &str) -> Option<i64> {
         .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
 }
 
+fn parse_rfc3339_unix(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if !(20..=64).contains(&b.len()) {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let parse_digits = |slice: &str| -> Option<u32> {
+        slice
+            .bytes()
+            .all(|ch| ch.is_ascii_digit())
+            .then(|| slice.parse().ok())
+            .flatten()
+    };
+    let year = i64::from(parse_digits(s.get(0..4)?)?);
+    let month = parse_digits(s.get(5..7)?)?;
+    let day = parse_digits(s.get(8..10)?)?;
+    let hour = parse_digits(s.get(11..13)?)?;
+    let minute = parse_digits(s.get(14..16)?)?;
+    let second = parse_digits(s.get(17..19)?)?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while b.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+    let tz = s.get(idx..)?;
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz.len() == 6 && tz.as_bytes()[3] == b':' {
+        let sign: i64 = match tz.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let tz_h = i64::from(parse_digits(tz.get(1..3)?)?);
+        let tz_m = i64::from(parse_digits(tz.get(4..6)?)?);
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)
+}
+
 fn parse_retry_after_ms_seconds(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if let Ok(ms) = trimmed.parse::<u64>() {
-        return Some(if ms == 0 { 0 } else { ms.saturating_add(999) / 1000 });
+        let secs = if ms == 0 {
+            0
+        } else {
+            ms.saturating_add(999) / 1000
+        };
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
     }
     let ms = trimmed.parse::<f64>().ok()?;
     if !ms.is_finite() || ms < 0.0 {
         return None;
     }
-    Some((ms / 1000.0).ceil().min(u64::MAX as f64) as u64)
+    let secs_f = (ms / 1000.0).ceil();
+    if !secs_f.is_finite() {
+        return Some(MAX_RETRY_AFTER_SECS);
+    }
+    Some(secs_f.min(MAX_RETRY_AFTER_SECS as f64) as u64)
 }
 
 fn parse_bounded_percent_header(
@@ -1951,14 +2080,18 @@ fn parse_bounded_u64_header(
 fn parse_retry_after_seconds(raw: &str, server_date_unix: Option<u64>) -> Option<u64> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(secs);
+        return Some(secs.min(MAX_RETRY_AFTER_SECS));
     }
     if let Ok(secs) = trimmed.parse::<f64>() {
         if secs.is_finite() && secs >= 0.0 {
-            return Some(secs.ceil().min(u64::MAX as f64) as u64);
+            let ceil_secs = secs.ceil();
+            if !ceil_secs.is_finite() {
+                return Some(MAX_RETRY_AFTER_SECS);
+            }
+            return Some(ceil_secs.min(MAX_RETRY_AFTER_SECS as f64) as u64);
         }
     }
-    let target = parse_imf_fixdate_unix(trimmed)?;
+    let target = parse_imf_fixdate_unix(trimmed).or_else(|| parse_rfc3339_unix(trimmed))?;
     let reference_now = server_date_unix
         .and_then(|ts| i64::try_from(ts).ok())
         .or_else(|| {
@@ -1967,14 +2100,15 @@ fn parse_retry_after_seconds(raw: &str, server_date_unix: Option<u64>) -> Option
                 .ok()
                 .and_then(|d| i64::try_from(d.as_secs()).ok())
         })?;
-    Some(target.saturating_sub(reference_now).max(0) as u64)
+    let delta = target.saturating_sub(reference_now).max(0) as u64;
+    Some(delta.min(MAX_RETRY_AFTER_SECS))
 }
 
 fn extract_rate_limit_headers_at(
     headers: &reqwest::header::HeaderMap,
     local_now_unix: Option<u64>,
 ) -> Option<RateLimitDiagnostic> {
-    const MAX_RESET_AFTER_SECS: u64 = 365 * 86_400;
+    const MAX_RESET_AFTER_SECS: u64 = MAX_RETRY_AFTER_SECS;
 
     let server_date = bounded_header(headers, &["date"]);
     let server_date_unix = server_date
@@ -2793,11 +2927,21 @@ pub trait HttpBody: Send {
 /// Extra per-request transport options (model routing for native Gemini,
 /// custom HTTP headers, and keyless authorization omission for `RemoteEndpoint`)
 /// kept separate from `HttpRequest` to preserve sealed callers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HttpRequestOptions {
     pub model: Option<String>,
     pub custom_headers: std::collections::BTreeMap<String, String>,
     pub omit_authorization: bool,
+}
+
+impl fmt::Debug for HttpRequestOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequestOptions")
+            .field("model", &self.model)
+            .field("custom_headers", &RedactedCustomHeaders(&self.custom_headers))
+            .field("omit_authorization", &self.omit_authorization)
+            .finish()
+    }
 }
 
 pub trait HttpTransport: Send + Sync {
@@ -2927,7 +3071,7 @@ impl ReqwestTransport {
             value.set_sensitive(true);
             Some(value)
         };
-        validate_custom_headers(&options.custom_headers)?;
+        validate_custom_headers_for_mode(request.mode, &options.custom_headers)?;
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
         let (active_client, target_url) = match request.mode {
@@ -3050,12 +3194,7 @@ impl ReqwestTransport {
             .map_err(|_| Failure::Configuration)?;
         for (name, value) in &options.custom_headers {
             let (header_name, mut header_value) = validate_custom_header(name, value)?;
-            let lower = header_name.as_str();
-            if lower.contains("auth")
-                || lower.contains("key")
-                || lower.contains("token")
-                || lower.contains("secret")
-            {
+            if is_sensitive_custom_header_name(header_name.as_str()) {
                 header_value.set_sensitive(true);
             }
             built.headers_mut().insert(header_name, header_value);
@@ -3331,10 +3470,15 @@ const MAX_RESPONSES_USER_BOUNDARIES: usize = 5;
 const MAX_OPENROUTER_BLOCK_BREAKPOINTS: usize = 3;
 
 fn extract_body_prompt_cache_key(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("prompt_cache_key")
-        .and_then(Value::as_str)
+    #[derive(Deserialize)]
+    struct PromptCacheKeyOnly<'a> {
+        #[serde(default, borrow)]
+        prompt_cache_key: Option<std::borrow::Cow<'a, str>>,
+    }
+    let parsed: PromptCacheKeyOnly<'_> = serde_json::from_slice(body).ok()?;
+    parsed
+        .prompt_cache_key
+        .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty() && k.len() <= 128 && identifier(k))
         .map(str::to_owned)
@@ -3577,6 +3721,28 @@ fn count_responses_cache_breakpoints(items: &[Value]) -> usize {
         }
     }
     count
+}
+
+fn strip_responses_cache_breakpoints(items: &mut [Value], preserve_first_dev_role: Option<&str>) {
+    let mut kept_dev = false;
+    for item in items {
+        let is_preserved_dev = !kept_dev
+            && preserve_first_dev_role
+                .is_some_and(|role| item.get("role").and_then(Value::as_str) == Some(role));
+        if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts {
+                if let Some(obj) = part.as_object_mut() {
+                    if obj.contains_key("cache_control") {
+                        if is_preserved_dev && !kept_dev {
+                            kept_dev = true;
+                        } else {
+                            obj.remove("cache_control");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// One serializer shared by dispatch and exact response-only recovery checks.
@@ -4015,7 +4181,6 @@ fn response_only_body_with_chat_extensions(
             images,
         )?);
     } else {
-        let existing_breakpoints = count_responses_cache_breakpoints(&input);
         let existing_dev = input.iter().find(|item| {
             item.get("role").and_then(Value::as_str) == Some(profile.reusable_prefix_role)
         });
@@ -4028,6 +4193,15 @@ fn response_only_body_with_chat_extensions(
             }
             _ => false,
         };
+        // Strip stale historical `cache_control` annotations so multi-turn histories
+        // never exceed Anthropic's 4-breakpoint limit (keeping at most 1 on the
+        // matching developer prefix when OpenRouter prompt caching is enabled).
+        let preserve_dev_role = (include_openrouter_cache_control
+            && profile.id == AccessMode::OpenRouterApiKey.profile()
+            && existing_dev_matches)
+            .then_some(profile.reusable_prefix_role);
+        strip_responses_cache_breakpoints(&mut input, preserve_dev_role);
+        let existing_breakpoints = count_responses_cache_breakpoints(&input);
         match (reusable_prefix_bytes, has_existing_dev) {
             (Some(boundary), true) => {
                 if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
@@ -4210,19 +4384,12 @@ struct LlamaPrefixWarmup {
     body: Vec<u8>,
 }
 
-fn llama_prefix_warmup_slot(
-    endpoint: &str,
-    cache_key: &str,
-) -> Arc<tokio::sync::Mutex<LlamaPrefixWarmupState>> {
+type WarmupSlot = Arc<tokio::sync::Mutex<LlamaPrefixWarmupState>>;
+type WarmupLockMap = std::sync::Mutex<std::collections::HashMap<(String, String), WarmupSlot>>;
+
+fn llama_prefix_warmup_slot(endpoint: &str, cache_key: &str) -> WarmupSlot {
     const MAX_ENTRIES: usize = 128;
-    static WARMUP_LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                (String, String),
-                Arc<tokio::sync::Mutex<LlamaPrefixWarmupState>>,
-            >,
-        >,
-    > = std::sync::OnceLock::new();
+    static WARMUP_LOCKS: std::sync::OnceLock<WarmupLockMap> = std::sync::OnceLock::new();
     let map = WARMUP_LOCKS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -4750,11 +4917,21 @@ impl DirectCall {
                 || (is_colab
                     && bearer.expose() == crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY)
                 || is_keyless_remote;
-            let error_secrets = if is_fallback_key {
-                [account.clone(), account.clone()]
+            let mut error_secrets: Vec<Secret> = if is_fallback_key {
+                vec![account.clone()]
             } else {
-                [bearer.clone(), account.clone()]
+                vec![bearer.clone(), account.clone()]
             };
+            for (name, value) in &settings.custom_headers {
+                let lower = name.to_ascii_lowercase();
+                let trimmed = value.trim();
+                if is_sensitive_custom_header_name(&lower) && !trimmed.is_empty() {
+                    error_secrets.push(Secret::new(trimmed.to_owned()));
+                    if trimmed != value {
+                        error_secrets.push(Secret::new(value.clone()));
+                    }
+                }
+            }
             let mut collector = messages::Stream::new(
                 settings, false, web_search, &cancellation, &audit.invocation_id,
             );
@@ -5020,7 +5197,7 @@ impl DirectCall {
 async fn read_bounded_error_body(
     slot: &mut Option<(http_error::Capture, bool)>,
     mut body: Box<dyn HttpBody>,
-    secrets: [Secret; 2],
+    secrets: Vec<Secret>,
     private_input: bool,
     deadline: tokio::time::Instant,
     propagate_read_error: bool,
@@ -5090,7 +5267,17 @@ fn validate_loopback_http_override(raw: &str) -> Result<String, Failure> {
     {
         return Err(Failure::Configuration);
     }
-    Ok(trimmed.trim_end_matches('/').to_owned())
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn is_sensitive_custom_header_name(lower_name: &str) -> bool {
+    lower_name.contains("auth")
+        || lower_name.contains("key")
+        || lower_name.contains("token")
+        || lower_name.contains("secret")
+        || lower_name.contains("cookie")
+        || lower_name.contains("pass")
+        || lower_name.contains("cred")
 }
 
 fn validate_custom_header(
@@ -5100,14 +5287,33 @@ fn validate_custom_header(
     if name.is_empty() || name != name.trim() || value.trim().is_empty() {
         return Err(Failure::Configuration);
     }
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(Failure::Configuration);
     }
     let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| Failure::Configuration)?;
     if matches!(
         header_name.as_str(),
-        "host" | "content-length" | "transfer-encoding" | "connection"
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "content-type"
+            | "content-encoding"
+            | "accept"
+            | "accept-encoding"
+            | "cookie"
+            | "authorization"
+            | "chatgpt-account-id"
     ) {
         return Err(Failure::Configuration);
     }
@@ -5116,13 +5322,25 @@ fn validate_custom_header(
     Ok((header_name, header_value))
 }
 
-fn validate_custom_headers(
+fn validate_custom_headers_for_mode(
+    mode: AccessMode,
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), Failure> {
+    let profile = mode.wire_profile();
     let mut seen = BTreeSet::new();
     for (name, value) in headers {
         let (header_name, _) = validate_custom_header(name, value)?;
-        if !seen.insert(header_name.as_str().to_owned()) {
+        let lower = header_name.as_str();
+        if lower.eq_ignore_ascii_case(profile.authorization_header)
+            || profile
+                .account_header
+                .is_some_and(|acct| lower.eq_ignore_ascii_case(acct))
+            || (mode != AccessMode::RemoteEndpoint
+                && matches!(lower, "x-api-key" | "x-goog-api-key"))
+        {
+            return Err(Failure::Configuration);
+        }
+        if !seen.insert(lower.to_owned()) {
             return Err(Failure::Configuration);
         }
     }
@@ -7017,5 +7235,250 @@ mod tests {
         let serialized = serde_json::to_value(&diag).unwrap();
         let roundtrip: RateLimitDiagnostic = serde_json::from_value(serialized).unwrap();
         assert_eq!(roundtrip, diag);
+    }
+
+    #[test]
+    fn custom_header_smuggling_rejection_and_secret_debug_redaction() {
+        // Smuggling, hop-by-hop, wire-contract, auth, and control-char headers must be rejected.
+        for (bad_k, bad_v) in [
+            ("Host", "evil.example.com"),
+            ("Content-Length", "99"),
+            ("Transfer-Encoding", "chunked"),
+            ("Connection", "keep-alive"),
+            ("Keep-Alive", "timeout=5"),
+            ("Proxy-Authorization", "Basic secret"),
+            ("Upgrade", "h2c"),
+            ("TE", "trailers"),
+            ("Trailer", "Expires"),
+            ("Content-Type", "text/plain"),
+            ("Content-Encoding", "gzip"),
+            ("Accept", "application/json"),
+            ("Accept-Encoding", "gzip"),
+            ("Cookie", "sid=1"),
+            ("Authorization", "Bearer smuggled"),
+            ("ChatGPT-Account-Id", "acct-evil"),
+            ("X-Ctrl-Tab", "val\tue"),
+            ("X-Ctrl-Null", "val\0ue"),
+            ("X-Ctrl-Del", "val\x7fue"),
+            ("X-Ctrl-Crlf", "val\r\nX-Inject: 1"),
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(bad_k.to_owned(), bad_v.to_owned());
+            assert!(
+                DirectSettings::remote_endpoint(
+                    "https://inference.example.com/v1",
+                    "qwen3-32b",
+                    "default",
+                    None,
+                    None,
+                    h,
+                )
+                .is_err(),
+                "expected smuggling header ({bad_k:?}, {bad_v:?}) to be rejected"
+            );
+        }
+
+        // Cross-mode auth smuggling: X-Api-Key / X-Goog-Api-Key rejected on cloud modes.
+        let mut x_api = BTreeMap::new();
+        x_api.insert("X-Api-Key".to_owned(), "smuggled".to_owned());
+        assert_eq!(
+            validate_custom_headers_for_mode(AccessMode::PlatformApiKey, &x_api),
+            Err(Failure::Configuration)
+        );
+        assert_eq!(
+            validate_custom_headers_for_mode(AccessMode::AnthropicApiKey, &x_api),
+            Err(Failure::Configuration)
+        );
+        let mut x_goog = BTreeMap::new();
+        x_goog.insert("X-Goog-Api-Key".to_owned(), "smuggled".to_owned());
+        assert_eq!(
+            validate_custom_headers_for_mode(AccessMode::GeminiApiKey, &x_goog),
+            Err(Failure::Configuration)
+        );
+
+        // Sensitive custom headers on RemoteEndpoint are redacted in Debug output.
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("X-Gateway-Secret".to_owned(), "gw-top-secret-42".to_owned());
+        hdrs.insert("X-Tenant-Id".to_owned(), "acme".to_owned());
+        let rem = DirectSettings::remote_endpoint(
+            "https://inference.example.com/v1",
+            "qwen3-32b",
+            "default",
+            None,
+            None,
+            hdrs.clone(),
+        )
+        .unwrap();
+        let dbg_settings = format!("{rem:?}");
+        assert!(!dbg_settings.contains("gw-top-secret-42"));
+        assert!(dbg_settings.contains("[REDACTED]"));
+        assert!(dbg_settings.contains("acme"));
+
+        let opts = HttpRequestOptions {
+            model: Some("qwen3-32b".to_owned()),
+            custom_headers: hdrs,
+            omit_authorization: true,
+        };
+        let dbg_opts = format!("{opts:?}");
+        assert!(!dbg_opts.contains("gw-top-secret-42"));
+        assert!(dbg_opts.contains("[REDACTED]"));
+        assert!(dbg_opts.contains("acme"));
+    }
+
+    #[test]
+    fn retry_after_parsing_caps_overflow_and_supports_utc_and_rfc3339() {
+        // Huge integer, huge float, huge ms, and year-9999 HTTP-date cap at MAX_RETRY_AFTER_SECS.
+        assert_eq!(
+            parse_retry_after_seconds("9999999999999", None),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            parse_retry_after_seconds("1e308", None),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            parse_retry_after_ms_seconds("99999999999999999"),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            parse_retry_after_seconds("Fri, 31 Dec 9999 23:59:59 GMT", Some(1_700_000_000)),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
+        // UTC timezone and case-insensitive month name are accepted.
+        let base_unix = parse_imf_fixdate_unix("Wed, 21 oct 2015 07:28:00 UTC").unwrap() as u64;
+        assert_eq!(base_unix, 1_445_412_480);
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 OCT 2015 07:29:15 UTC", Some(base_unix)),
+            Some(75)
+        );
+        // RFC-3339 timestamp with Z and timezone offset.
+        assert_eq!(
+            parse_retry_after_seconds("2015-10-21T07:30:00Z", Some(base_unix)),
+            Some(120)
+        );
+        assert_eq!(
+            parse_retry_after_seconds("2015-10-21T02:30:00-05:00", Some(base_unix)),
+            Some(120)
+        );
+        assert_eq!(parse_retry_after_seconds("NaN", None), None);
+        assert_eq!(parse_retry_after_seconds("-5", None), None);
+    }
+
+    #[test]
+    fn openrouter_multi_turn_history_strips_stale_cache_control_to_stay_at_most_4() {
+        let or_profile = AccessMode::OpenRouterApiKey.wire_profile();
+        let contract = "HOST_CONTRACT_PREFIX";
+        let history: InputHistory = serde_json::from_value(json!({
+            "format": "selected-responses-input-history-v1",
+            "model": "anthropic/claude-sonnet-4-5",
+            "transport_profile": or_profile.id,
+            "turns": ["inv-1", "inv-2"],
+            "items": [
+                {
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": contract, "cache_control": {"type": "ephemeral"}}]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "t1a", "cache_control": {"type": "ephemeral"}},
+                        {"type": "input_text", "text": "t1b", "cache_control": {"type": "ephemeral"}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "{\"ok\":true}", "cache_control": {"type": "ephemeral"}}]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let prompt = format!(
+            "{contract}{{\"work\":1,\"identity\":2,\"tray_3_chosen_pages\":3,\"shared_commission\":4,\"tail\":5}}"
+        );
+        let b_contract = contract.len();
+        let b1 = b_contract + 10;
+        let b2 = b1 + 13;
+        let b3 = b2 + 23;
+        let body = response_only_body_with_chat_extensions(
+            &or_profile,
+            "anthropic/claude-sonnet-4-5",
+            "medium",
+            &prompt,
+            Some(b_contract),
+            Some(b3),
+            &[b1, b2, b3],
+            None,
+            true,
+            false,
+            false,
+            None,
+            &[],
+            Some(&history),
+            &json_object_schema(),
+            None,
+        )
+        .unwrap();
+        let input = body["input"].as_array().unwrap();
+        let block_bps = count_responses_cache_breakpoints(input);
+        let top_bp = usize::from(body.get("cache_control").is_some());
+        assert_eq!(top_bp, 1);
+        assert!(
+            block_bps + top_bp <= 4,
+            "OpenRouter total breakpoints ({} + {}) exceeded 4",
+            block_bps,
+            top_bp
+        );
+        // Preserves developer prefix breakpoint while stripping stale historical user/assistant ones.
+        assert!(input[0]["content"][0].get("cache_control").is_some());
+        assert!(input[1]["content"][0].get("cache_control").is_none());
+        assert!(input[1]["content"][1].get("cache_control").is_none());
+        assert!(input[2]["content"][0].get("cache_control").is_none());
+
+        // PromptCacheKeyOnly fast extraction matches full JSON semantics.
+        assert_eq!(
+            extract_body_prompt_cache_key(br#"{"prompt_cache_key":"ai-personas-v1-abc","big":[1,2,3]}"#).as_deref(),
+            Some("ai-personas-v1-abc")
+        );
+        assert_eq!(
+            extract_body_prompt_cache_key(br#"{"prompt_cache_key":null}"#),
+            None
+        );
+        assert_eq!(
+            extract_body_prompt_cache_key(br#"{"prompt_cache_key":123}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn gemini_stream_decision_v5_live_public_reply_streaming() {
+        let cancel = Cancellation::with_public_reply("inv-live-v5");
+        let mut stream = gemini::GeminiStream::new(
+            "gemini-2.5-flash",
+            &cancel,
+            "inv-live-v5",
+            "low",
+        );
+        let chunk = format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "text": "Reasoning v5."},
+                            {"text": r#"{"version":5,"invocation":"inv-live-v5","reply":"Live DecisionV5!"}"#}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "modelVersion": "gemini-2.5-flash"
+            })
+        );
+        stream.push(chunk.as_bytes()).unwrap();
+        let (_, live_reply) = cancel.public_reply_since(0).unwrap();
+        assert_eq!(live_reply, Some(("Live DecisionV5!".to_owned(), false)));
+        let finished = stream.finish().unwrap();
+        assert!(finished.contains("Live DecisionV5!"));
     }
 }

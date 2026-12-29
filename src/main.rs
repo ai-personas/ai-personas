@@ -339,8 +339,9 @@ enum FabricCommand {
     IngestEnvelope {
         #[arg(long)]
         workspace: PathBuf,
+        /// Lease bearer token (falls back to the `AI_PERSONAS_LEASE_TOKEN` environment variable when omitted).
         #[arg(long)]
-        lease_token: String,
+        lease_token: Option<String>,
         #[arg(long)]
         envelope_json: String,
     },
@@ -405,7 +406,7 @@ enum Command {
         #[arg(long, global = true)]
         request_id: Option<String>,
         #[command(subcommand)]
-        command: ai_personas::neural::cli::Command,
+        command: Box<ai_personas::neural::cli::Command>,
     },
 }
 
@@ -2426,6 +2427,45 @@ async fn resolve_colab_start_model(
 }
 
 
+fn resolve_lease_token(cli_token: Option<String>) -> CliResult<String> {
+    resolve_lease_token_from(cli_token, std::env::var("AI_PERSONAS_LEASE_TOKEN").ok())
+}
+
+fn resolve_lease_token_from(
+    cli_token: Option<String>,
+    env_token: Option<String>,
+) -> CliResult<String> {
+    cli_token
+        .or(env_token)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing lease token: pass --lease-token or set AI_PERSONAS_LEASE_TOKEN".to_owned()
+        })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut term) = sigterm {
+                    term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn cli_wants_json(cli: &Cli) -> bool {
     matches!(
         &cli.command,
@@ -2465,9 +2505,12 @@ async fn main() {
             }
         }
         Err(error) => {
+            let live_secrets = ai_personas::secret_hygiene::collect_live_secrets(&[]);
+            let redacted_error =
+                ai_personas::secret_hygiene::redact_text(&error, &live_secrets).text;
             let payload = serde_json::json!({
                 "status": "error",
-                "error": error.to_string(),
+                "error": redacted_error,
                 "automatic_retry": false,
             });
             if json_output {
@@ -2480,26 +2523,27 @@ async fn main() {
     }
 }
 async fn run(cli: Cli) -> CliResult<()> {
-    let _signals = if matches!(
-        &cli.command,
+    let needs_signals = match &cli.command {
         Command::LocalLlm {
-                command: LocalLlmCommand::Start { .. },
-                ..
-            }
-            | Command::Colab { .. }
-            | Command::Neural {
-                command: ai_personas::neural::cli::Command::Run { .. }
-                    | ai_personas::neural::cli::Command::Init { .. }
-                    | ai_personas::neural::cli::Command::ConnectCodex(_)
-                    | ai_personas::neural::cli::Command::ConnectLocalLlm { .. }
-                    | ai_personas::neural::cli::Command::ConnectColab { .. }
-                    | ai_personas::neural::cli::Command::InstallOpenscad { .. }
-                    | ai_personas::neural::cli::Command::RenderScad { .. }
-                    | ai_personas::neural::cli::Command::InstallCommand { .. }
-                    | ai_personas::neural::cli::Command::RunCommand { .. },
-                ..
-            }
-    ) {
+            command: LocalLlmCommand::Start { .. },
+            ..
+        }
+        | Command::Colab { .. } => true,
+        Command::Neural { command, .. } => matches!(
+            command.as_ref(),
+            ai_personas::neural::cli::Command::Run { .. }
+                | ai_personas::neural::cli::Command::Init { .. }
+                | ai_personas::neural::cli::Command::ConnectCodex(_)
+                | ai_personas::neural::cli::Command::ConnectLocalLlm { .. }
+                | ai_personas::neural::cli::Command::ConnectColab { .. }
+                | ai_personas::neural::cli::Command::InstallOpenscad { .. }
+                | ai_personas::neural::cli::Command::RenderScad { .. }
+                | ai_personas::neural::cli::Command::InstallCommand { .. }
+                | ai_personas::neural::cli::Command::RunCommand { .. }
+        ),
+        _ => false,
+    };
+    let _signals = if needs_signals {
         Some(ai_personas::process_control::install().map_err(|e| e.to_string())?)
     } else {
         None
@@ -2665,9 +2709,12 @@ async fn run(cli: Cli) -> CliResult<()> {
                     if let Some(curated) = curated_match {
                         curated
                     } else if repo_part.contains('/') {
-                        let found = local_llm::inspect_huggingface_repo(sel)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let found = race_with_signal(
+                            local_llm::inspect_huggingface_repo(sel),
+                            "inspecting Hugging Face repository",
+                        )
+                        .await?
+                        .map_err(|e| e.to_string())?;
                         if found.is_empty() {
                             return Err(format!(
                                 "No single-file GGUF found in Hugging Face repo '{repo_part}'."
@@ -2872,7 +2919,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                                 p.enabled
                             );
                         }
-                        if let Some(ref rec) = discovery
+                        if let Some(rec) = discovery
                             .as_ref()
                             .and_then(|d| d.recommended_direct_wire.as_ref())
                         {
@@ -3266,8 +3313,14 @@ async fn run(cli: Cli) -> CliResult<()> {
                 actor,
                 open_browser,
             } => {
-                let target = ai_personas::neural::web_handoff::SurfaceTarget::from_surface_str(&surface)
-                    .unwrap_or(ai_personas::neural::web_handoff::SurfaceTarget::GeminiTasks);
+                let target = ai_personas::neural::web_handoff::SurfaceTarget::from_surface_str(
+                    &surface,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "unknown handoff surface '{surface}'. Supported surfaces: gemini_tasks, gemini_chat, gemini_notebook, gemini_agent, claude_web, chatgpt_web."
+                    )
+                })?;
                 let seed = ai_personas::neural::web_handoff::AtomicTicketSeed::build(
                     &task_id, &actor, target, &brief,
                 )?;
@@ -3336,7 +3389,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 } else {
                     println!("MCP 2026-07-28 gateway listening on http://127.0.0.1:{}/mcp", handle.port());
                 }
-                let _ = tokio::signal::ctrl_c().await;
+                wait_for_shutdown_signal().await;
                 handle.shutdown();
             }
             FabricCommand::Bootstrap {
@@ -3362,17 +3415,19 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 runtime.gateway.shutdown();
             }
             FabricCommand::Tasks { workspace } => {
-                let store = if workspace.join("neural.sqlite").is_file() {
-                    ai_personas::neural::store::Store::open(&workspace)
-                } else {
-                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                if !workspace.join("neural.sqlite").is_file() {
+                    return Err(format!(
+                        "Workspace {} is not initialized (missing neural.sqlite)",
+                        workspace.display()
+                    ));
                 }
-                .map_err(|e| e.to_string())?;
+                let db = ai_personas::neural::store::open_inspection(&workspace)
+                    .map_err(|e| e.to_string())?;
                 let workcell_view =
-                    ai_personas::neural::workcell::list_tasks_and_consultations(&store.db, None)
+                    ai_personas::neural::workcell::list_tasks_and_consultations(&db, None)
                         .map_err(|e| e.to_string())?;
                 let proposals =
-                    ai_personas::neural::homeostasis::list_proposals(&store.db, None)?;
+                    ai_personas::neural::homeostasis::list_proposals(&db, None)?;
                 let out = serde_json::json!({
                     "workspace": workspace,
                     "workcell": workcell_view,
@@ -3392,12 +3447,15 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 lease_token,
                 envelope_json,
             } => {
-                let mut store = if workspace.join("neural.sqlite").is_file() {
-                    ai_personas::neural::store::Store::open(&workspace)
-                } else {
-                    ai_personas::neural::store::Store::create(&workspace, |_| Ok(()))
+                if !workspace.join("neural.sqlite").is_file() {
+                    return Err(format!(
+                        "Workspace {} is not initialized (missing neural.sqlite)",
+                        workspace.display()
+                    ));
                 }
-                .map_err(|e| e.to_string())?;
+                let lease_token = resolve_lease_token(lease_token)?;
+                let mut store = ai_personas::neural::store::Store::open(&workspace)
+                    .map_err(|e| e.to_string())?;
                 let receipt = ai_personas::neural::web_handoff::ingest_inbound_envelope(
                     &mut store,
                     &envelope_json,
@@ -4276,22 +4334,29 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
         }
     }
     if let Command::Neural { command, request_id } = cli.command {
-        let root=cli.state_root.as_deref().ok_or_else(||argument("--state-root"))?;
-        let result=ai_personas::neural::cli::execute_with_request(root,cli.operator.as_deref().unwrap_or("user"),command,request_id.as_deref()).await
-            .map_err(|e| e.to_string())?;
+        let root = cli.state_root.as_deref().ok_or_else(|| argument("--state-root"))?;
+        let result = ai_personas::neural::cli::execute_with_request(
+            root,
+            cli.operator.as_deref().unwrap_or("user"),
+            *command,
+            request_id.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         return emit(&result);
     }
     match &cli.command {
         Command::Manifest => {
             let value = if let Some(root) = cli.state_root.as_deref() {
                 if root.join("neural.sqlite").is_file() {
-                    let resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                    let resolved = ai_personas::platform::canonicalize(root)
+                        .unwrap_or_else(|_| root.to_path_buf());
                     let db = ai_personas::neural::store::open_inspection(resolved.as_path())
                         .map_err(|e| e.to_string())?;
                     ai_personas::neural::manifest::build(Some(&db), Some(resolved.as_path()))
                         .map_err(|e| e.to_string())?
                 } else {
-                    let resolved = root.canonicalize().ok();
+                    let resolved = ai_personas::platform::canonicalize(root).ok();
                     ai_personas::neural::manifest::build(None, resolved.as_deref().or(Some(root)))
                         .map_err(|e| e.to_string())?
                 }
@@ -4299,7 +4364,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 ai_personas::neural::manifest::build(None, None)
                     .map_err(|e| e.to_string())?
             };
-            return emit(&value);
+            emit(&value)
         }
         Command::Character { package, appraisal, compare } => {
             use ai_personas::persona_model::{Appraisal, FeatureContract, ModelPackage};
@@ -4310,7 +4375,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
             };
             let model: ModelPackage = read_json_file(package)?;
             let appraisal: Appraisal = appraisal.as_deref()
-                .map(|path| read_json_file(path)).transpose()?.unwrap_or_default();
+                .map(read_json_file).transpose()?.unwrap_or_default();
             let inspect = |model: &ModelPackage| -> CliResult<_> {
                 let evaluation = model.evaluate(&contract, &appraisal).map_err(|e| e.to_string())?;
                 let numerical = model.numerical_digest(&contract).map_err(|e| e.to_string())?;
@@ -4333,7 +4398,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                     "numerical_change":inspected["numerical"] != comparison["numerical"],
                     "changed_outputs_on_this_appraisal":changed_outputs}));
             }
-            return emit(&inspected);
+            emit(&inspected)
         }
         Command::LocalLlm { .. } | Command::Colab { .. } | Command::Fabric { .. } | Command::ForgeVerify { .. } | Command::CanaryVerify { .. } | Command::Neural { .. } => unreachable!(),
     }
@@ -4406,5 +4471,88 @@ mod tests {
                 "Note: Chrome extension v0.2.2 is outdated (expected v{EXPECTED_BROWSER_EXTENSION_VERSION}) — reload unpacked AI-Personas Gemini ACP Bridge in chrome://extensions to clear stale MV3 Service Worker cache."
             )
         );
+    }
+
+    #[test]
+    fn cli_command_debug_assert() {
+        use clap::CommandFactory;
+        std::thread::Builder::new()
+            .name("cli-debug-assert-test".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                Cli::command().debug_assert();
+            })
+            .expect("spawn cli debug_assert thread")
+            .join()
+            .expect("cli debug_assert succeeded");
+    }
+
+    #[test]
+    fn cli_ingest_envelope_allows_omitting_lease_token_and_enforces_flag_conflicts() {
+        // Run with an 8 MiB stack matching the main OS thread (Rust's default 2 MiB test
+        // worker stack is tight for clap's unoptimized debug-mode derive of `Command`).
+        std::thread::Builder::new()
+            .name("cli-parse-test".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = Cli::try_parse_from([
+                    "ai-personas",
+                    "fabric",
+                    "ingest-envelope",
+                    "--workspace",
+                    "/tmp/example-workspace",
+                    "--envelope-json",
+                    "{}",
+                ])
+                .expect("ingest-envelope should parse without --lease-token");
+                match parsed.command {
+                    Command::Fabric {
+                        command:
+                            FabricCommand::IngestEnvelope {
+                                lease_token,
+                                envelope_json,
+                                ..
+                            },
+                        ..
+                    } => {
+                        assert_eq!(lease_token, None);
+                        assert_eq!(envelope_json, "{}");
+                    }
+                    _ => panic!("unexpected parsed command"),
+                }
+
+                assert!(Cli::try_parse_from([
+                    "ai-personas",
+                    "local-llm",
+                    "models",
+                    "--search",
+                    "qwen",
+                    "--repo",
+                    "owner/repo",
+                ])
+                .is_err());
+            })
+            .expect("spawn cli parse test thread")
+            .join()
+            .expect("cli parse test thread succeeded");
+    }
+
+    #[test]
+    fn resolve_lease_token_from_prefers_cli_and_falls_back_to_env() {
+        assert_eq!(
+            resolve_lease_token_from(
+                Some("  ap_lease_cli_123456  ".into()),
+                Some("ap_lease_env_999999".into())
+            )
+            .expect("cli token"),
+            "ap_lease_cli_123456"
+        );
+        assert_eq!(
+            resolve_lease_token_from(None, Some("  ap_lease_env_999999  ".into()))
+                .expect("env fallback"),
+            "ap_lease_env_999999"
+        );
+        assert!(resolve_lease_token_from(None, None).is_err());
+        assert!(resolve_lease_token_from(Some("   ".into()), None).is_err());
     }
 }

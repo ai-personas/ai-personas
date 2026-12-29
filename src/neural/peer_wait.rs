@@ -229,6 +229,12 @@ fn is_mutating_or_peer_visible_op(op: &Operation) -> bool {
             | "geometry.install"
             | "geometry.render"
             | "document.print_html"
+            | "document.render_pdf"
+            | "image.read"
+            | "image.render_svg"
+            | "workcell.dispatch"
+            | "workcell.answer_consultation"
+            | "workcell.cancel"
             | "compute.run"
     )
 }
@@ -591,7 +597,7 @@ impl PeerCycleCache {
                     SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
                     WHERE h.kind = 'delivery'
                       AND json_valid(CAST(o.bytes AS TEXT))
-                      AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                      AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.work') END = ?1
                 )",
             )?;
             stmt.query_row([work], |r| r.get(0))?
@@ -606,8 +612,8 @@ impl PeerCycleCache {
                         SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
                         WHERE h.kind = 'human_request'
                           AND json_valid(CAST(o.bytes AS TEXT))
-                          AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
-                          AND json_extract(CAST(o.bytes AS TEXT), '$.state') IN ('open', 'in_progress')
+                          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.work') END = ?1
+                          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.state') END IN ('open', 'in_progress')
                     ) OR EXISTS(
                         SELECT 1 FROM events e
                         WHERE e.work = ?1
@@ -668,11 +674,13 @@ impl PeerCycleCache {
                 "SELECT 'work_dissolved' FROM heads h JOIN objects o ON o.digest = h.digest
                   WHERE h.kind = 'work' AND h.id = ?1
                     AND json_valid(CAST(o.bytes AS TEXT))
-                    AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'dissolved'
+                    AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.phase') END = 'dissolved'
                  UNION ALL
                  SELECT scope FROM controls
-                  WHERE state != 'running'
-                    AND (scope IN ('global', ?2) OR scope LIKE 'persona:%')",
+                  WHERE scope IN ('global', ?2) AND state != 'running'
+                 UNION ALL
+                 SELECT scope FROM controls
+                  WHERE scope >= 'persona:' AND scope < 'persona;' AND state != 'running'",
             )?;
             let mut rows = stmt.query(params![work, work_scope])?;
             while let Some(row) = rows.next()? {
@@ -689,7 +697,7 @@ impl PeerCycleCache {
                 "SELECT h.id FROM heads h JOIN objects o ON o.digest = h.digest
                   WHERE h.kind = 'persona'
                     AND (NOT json_valid(CAST(o.bytes AS TEXT))
-                         OR COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.lifecycle'), '') != 'retired')",
+                         OR COALESCE(CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.lifecycle') END, '') != 'retired')",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -737,38 +745,44 @@ impl PeerCycleCache {
         work: &str,
         actor: &str,
     ) -> Result<bool> {
-        if self.open_cross_activity.is_none() {
-            let mut stmt = db.prepare_cached(
-                "SELECT CASE WHEN v.id = ?1 THEN '' ELSE i.actor END
-                 FROM versions v
-                 JOIN invocations i ON i.id = v.invocation
-                 JOIN heads h ON h.kind = 'work' AND h.id = v.id
-                 JOIN objects o ON o.digest = h.digest
-                 WHERE v.kind = 'work' AND v.revision = 1 AND i.state = 'accepted'
-                   AND json_valid(CAST(o.bytes AS TEXT))
-                   AND json_extract(CAST(o.bytes AS TEXT), '$.phase') = 'open'
-                   AND (v.id = ?1 OR i.work = ?1)",
-            )?;
-            let mut work_is_open_child = false;
-            let mut requesters_with_open_child = HashSet::new();
-            let mut rows = stmt.query([work])?;
-            while let Some(row) = rows.next()? {
-                let who: String = row.get(0)?;
-                if who.is_empty() {
-                    work_is_open_child = true;
-                } else {
-                    requesters_with_open_child.insert(who);
-                }
-            }
-            self.open_cross_activity = Some(OpenCrossActivity {
-                work_is_open_child,
-                requesters_with_open_child,
-            });
+        if let Some(state) = self.open_cross_activity.as_ref() {
+            return Ok(state.work_is_open_child || state.requesters_with_open_child.contains(actor));
         }
-        let state = self
-            .open_cross_activity
-            .as_ref()
-            .expect("open_cross_activity initialized above");
+        let mut stmt = db.prepare_cached(
+            "SELECT ''
+             FROM versions v
+             JOIN invocations i ON i.id = v.invocation
+             JOIN heads h ON h.kind = 'work' AND h.id = v.id
+             JOIN objects o ON o.digest = h.digest
+             WHERE v.kind = 'work' AND v.id = ?1 AND v.revision = 1
+               AND i.state = 'accepted'
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.phase') END = 'open'
+             UNION ALL
+             SELECT i.actor
+             FROM invocations i
+             JOIN versions v ON v.invocation = i.id AND v.kind = 'work' AND v.revision = 1
+             JOIN heads h ON h.kind = 'work' AND h.id = v.id
+             JOIN objects o ON o.digest = h.digest
+             WHERE i.work = ?1 AND i.state = 'accepted' AND v.id != ?1
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.phase') END = 'open'",
+        )?;
+        let mut work_is_open_child = false;
+        let mut requesters_with_open_child = HashSet::new();
+        let mut rows = stmt.query([work])?;
+        while let Some(row) = rows.next()? {
+            let who: String = row.get(0)?;
+            if who.is_empty() {
+                work_is_open_child = true;
+            } else {
+                requesters_with_open_child.insert(who);
+            }
+        }
+        let state = self.open_cross_activity.insert(OpenCrossActivity {
+            work_is_open_child,
+            requesters_with_open_child,
+        });
         Ok(state.work_is_open_child || state.requesters_with_open_child.contains(actor))
     }
 
@@ -795,6 +809,70 @@ impl PeerCycleCache {
         self.human_request_open.insert(id.to_owned(), open);
         Ok(open)
     }
+}
+
+fn has_live_workcell_for(db: &Connection, work: &str, who: &str) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM delegated_tasks
+            WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+        ) OR EXISTS(
+            SELECT 1 FROM delegated_consultations
+            WHERE work=?1 AND target_actor=?2 AND status='pending'
+        )",
+    )?;
+    let exists: i64 = stmt.query_row(params![work, who], |r| r.get(0))?;
+    Ok(exists != 0)
+}
+
+fn has_active_delegated_task(db: &Connection, work: &str, who: &str) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM delegated_tasks
+            WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
+        )",
+    )?;
+    let exists: i64 = stmt.query_row(params![work, who], |r| r.get(0))?;
+    Ok(exists != 0)
+}
+
+fn has_live_unfiltered_external_wake(
+    db: &Connection,
+    snapshot: &Snapshot,
+    ops: &[Operation],
+    who: &str,
+    cache: &mut PeerCycleCache,
+) -> Result<bool> {
+    let is_actor = who == snapshot.actor;
+    cache.ensure_work_loaded(db, &snapshot.work)?;
+    cache.ensure_human_liveness_loaded(db, &snapshot.work)?;
+    if cache.work_awaiting_human_response
+        || cache.work_has_delivery
+        || (is_actor
+            && (cache.actor_signals_user_this_turn
+                || ops_signal_user(ops)
+                || ops_include_deliver(ops)))
+    {
+        return Ok(true);
+    }
+    let actor_queues_external =
+        is_actor && ops.iter().any(|op| super::tools::is_external(&op.tool));
+    if actor_queues_external || cache.active_outbox_actors.contains(who) {
+        return Ok(true);
+    }
+    let actor_dispatches =
+        is_actor && ops.iter().any(|op| op.tool == "workcell.dispatch");
+    if actor_dispatches || has_live_workcell_for(db, &snapshot.work, who)? {
+        return Ok(true);
+    }
+    let actor_opens = is_actor
+        && ops
+            .iter()
+            .any(|op| matches!(op.tool.as_str(), "work.request" | "work.respond"));
+    if actor_opens || cache.has_open_cross_activity_request(db, &snapshot.work, who)? {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn has_live_external_wait_event(
@@ -837,21 +915,7 @@ fn has_live_external_wait_event(
         if matches!(ev.as_str(), "delegated_task_completed" | "delegated_consultation") {
             let actor_dispatches =
                 is_actor && ops.iter().any(|op| op.tool == "workcell.dispatch");
-            let has_live_workcell = db
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM delegated_tasks
-                        WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation')
-                    ) OR EXISTS(
-                        SELECT 1 FROM delegated_consultations
-                        WHERE work=?1 AND target_actor=?2 AND status='pending'
-                    )",
-                    params![snapshot.work, who],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                != 0;
-            if actor_dispatches || has_live_workcell {
+            if actor_dispatches || has_live_workcell_for(db, &snapshot.work, who)? {
                 return Ok(true);
             }
             continue;
@@ -972,6 +1036,8 @@ fn classify_peer_cycle_node(
         }
         return Ok(PeerCycleNode::Alive);
     };
+    let genuinely_unfiltered =
+        on_events.is_empty() && on_peer_settled.is_empty() && on_peer_publication.is_empty();
     if wake_at_unix.is_some()
         || cache.db_execution_keeps_peer_alive(peer, "wait")
         || store::wait_signal(db, &part)?.is_some()
@@ -984,6 +1050,8 @@ fn classify_peer_cycle_node(
             part.accepted,
         )
         || has_live_external_wait_event(db, snapshot, ops, peer, on_events, cache)?
+        || (genuinely_unfiltered
+            && has_live_unfiltered_external_wake(db, snapshot, ops, peer, cache)?)
     {
         return Ok(PeerCycleNode::Alive);
     }
@@ -1000,21 +1068,15 @@ fn classify_peer_cycle_node(
             }
         }
     }
-    if !on_events.is_empty() {
+    if !on_events.is_empty() || genuinely_unfiltered {
         for other in resolve_active_event_peers(ops, cache) {
             if other != peer {
                 deps.insert(other.clone());
             }
         }
     }
-    let genuinely_unfiltered =
-        on_events.is_empty() && on_peer_settled.is_empty() && on_peer_publication.is_empty();
     if deps.is_empty() {
-        return Ok(if genuinely_unfiltered {
-            PeerCycleNode::Alive
-        } else {
-            PeerCycleNode::BlockedDeadEnd
-        });
+        return Ok(PeerCycleNode::BlockedDeadEnd);
     }
     Ok(PeerCycleNode::Waiting {
         deps: deps.into_iter().collect(),
@@ -1244,6 +1306,8 @@ pub(super) fn validate_with_ops_context(
         }
     }
 
+    let genuinely_unfiltered =
+        on_events.is_empty() && on_peer_settled.is_empty() && on_peer_publication.is_empty();
     let has_external_wake = wake_at_unix.is_some_and(|t| is_future_wake(t, snapshot, adopt_now))
         || has_live_external_wait_event(
             db,
@@ -1253,15 +1317,16 @@ pub(super) fn validate_with_ops_context(
             on_events,
             &mut cycle_cache,
         )?
+        || (genuinely_unfiltered
+            && has_live_unfiltered_external_wake(
+                db,
+                snapshot,
+                operations,
+                &snapshot.actor,
+                &mut cycle_cache,
+            )?)
         || operations.iter().any(|op| op.tool == "workcell.dispatch")
-        || db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM delegated_tasks WHERE work=?1 AND actor=?2 AND status IN ('queued','running','waiting_consultation'))",
-                rusqlite::params![snapshot.work, snapshot.actor],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+        || has_active_delegated_task(db, &snapshot.work, &snapshot.actor)?;
 
     let mut cached_hp_arrival: Option<bool> = None;
     let mut cached_events_arrival: Option<bool> = None;
@@ -1342,7 +1407,7 @@ pub(super) fn validate_with_ops_context(
         }
     }
 
-    if !on_events.is_empty() && !has_external_wake {
+    if (!on_events.is_empty() || genuinely_unfiltered) && !has_external_wake {
         let cross_activity = operations
             .iter()
             .any(|op| matches!(op.tool.as_str(), "work.request" | "work.respond"))
@@ -1417,9 +1482,9 @@ fn matches_issue(
     let Some(reference) = notice["reference"].as_str() else {
         return Ok(false);
     };
-    if !reference
+    if reference
         .split_once(':')
-        .is_some_and(|(kind, _)| kind == watch.kind.event())
+        .is_none_or(|(kind, _)| kind != watch.kind.event())
     {
         return Ok(false);
     }
@@ -1596,6 +1661,11 @@ fn load_stop_flags_at_revision(
         .unwrap_or_else(StopFlags::initial))
 }
 
+struct WaitOriginFallback {
+    wait_rowid: Option<i64>,
+    snapshot_revs: Option<BTreeMap<String, i64>>,
+}
+
 /// Wake a peer-publication wait cleanly if any watched peer has moved to stop,
 /// departed, declined, been closed, or had its own `persona:{peer}` control paused/canceled
 /// (never triggering falsely on `global` or `work:{work}` pauses).
@@ -1621,7 +1691,7 @@ pub(super) fn publication_peer_stopped_ref(
     if watched_peers.is_empty() {
         return Ok(None);
     }
-    let mut fallback_origin: Option<(Option<i64>, Option<BTreeMap<String, i64>>)> = None;
+    let mut fallback_origin: Option<WaitOriginFallback> = None;
     for peer in watched_peers {
         let peer_id = format!("{}/{peer}", part.work);
         let Some(head) = store::head(db, "participation", &peer_id)? else {
@@ -1636,40 +1706,52 @@ pub(super) fn publication_peer_stopped_ref(
         let (basis_rev, wait_rowid) =
             if let Some(rev) = part.peer_publication_bases.get(peer).copied() {
                 (Some(rev), None)
+            } else if let Some(origin) = fallback_origin.as_ref() {
+                (
+                    origin
+                        .snapshot_revs
+                        .as_ref()
+                        .and_then(|map| map.get(peer).copied()),
+                    origin.wait_rowid,
+                )
             } else {
-                if fallback_origin.is_none() {
-                    let self_id = format!("{}/{}", part.work, part.persona);
-                    let mut origin_stmt = db.prepare_cached(
-                        "SELECT v.rowid, i.snapshot FROM versions v JOIN invocations i ON i.id = v.invocation
-                         WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
-                         ORDER BY v.revision DESC LIMIT 1",
-                    )?;
-                    let wait_origin: Option<(i64, String)> = origin_stmt
-                        .query_row(params![self_id, part.work, part.persona], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                        .optional()?;
-                    let loaded = match wait_origin {
-                        Some((rowid, digest)) => {
-                            (Some(rowid), store::snapshot_peer_revisions(db, &digest).ok())
+                let self_id = format!("{}/{}", part.work, part.persona);
+                let mut origin_stmt = db.prepare_cached(
+                    "SELECT v.rowid, i.snapshot FROM versions v JOIN invocations i ON i.id = v.invocation
+                     WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
+                     ORDER BY v.revision DESC LIMIT 1",
+                )?;
+                let wait_origin: Option<(i64, String)> = origin_stmt
+                    .query_row(params![self_id, part.work, part.persona], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?;
+                let loaded = match wait_origin {
+                    Some((rowid, digest)) => WaitOriginFallback {
+                        wait_rowid: Some(rowid),
+                        snapshot_revs: store::snapshot_peer_revisions(db, &digest).ok(),
+                    },
+                    None => {
+                        let mut rowid_stmt = db.prepare_cached(
+                            "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 ORDER BY revision DESC LIMIT 1",
+                        )?;
+                        let rowid: Option<i64> = rowid_stmt
+                            .query_row([&self_id], |r| r.get(0))
+                            .optional()?;
+                        WaitOriginFallback {
+                            wait_rowid: rowid,
+                            snapshot_revs: None,
                         }
-                        None => {
-                            let mut rowid_stmt = db.prepare_cached(
-                                "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 ORDER BY revision DESC LIMIT 1",
-                            )?;
-                            let rowid: Option<i64> = rowid_stmt
-                                .query_row([&self_id], |r| r.get(0))
-                                .optional()?;
-                            (rowid, None)
-                        }
-                    };
-                    fallback_origin = Some(loaded);
-                }
-                let (wait_rowid, snapshot_revs) = fallback_origin
-                    .as_ref()
-                    .expect("fallback_origin initialized above");
-                let basis_rev = snapshot_revs.as_ref().and_then(|map| map.get(peer).copied());
-                (basis_rev, *wait_rowid)
+                    }
+                };
+                let origin = fallback_origin.insert(loaded);
+                (
+                    origin
+                        .snapshot_revs
+                        .as_ref()
+                        .and_then(|map| map.get(peer).copied()),
+                    origin.wait_rowid,
+                )
             };
         let candidates: Vec<(i64, String)> = {
             let mut stmt = db.prepare_cached(
@@ -1740,8 +1822,9 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
         "SELECT v.revision,v.digest FROM versions v JOIN invocations i ON i.id=v.invocation
          JOIN objects o ON o.digest=v.digest WHERE v.kind='participation' AND v.id=?1 AND v.revision>?2
          AND i.work=?3 AND i.actor=?4 AND i.state='accepted'
-         AND json_extract(CAST(o.bytes AS TEXT),'$.pending_resume') IS NULL
-         AND json_extract(CAST(o.bytes AS TEXT),'$.continuation.kind') IN ('wait','stop')
+         AND json_valid(CAST(o.bytes AS TEXT))
+         AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.pending_resume') END IS NULL
+         AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.continuation.kind') END IN ('wait','stop')
          ORDER BY v.revision LIMIT 1",
     )?;
     let mut rows = Vec::new();
@@ -2661,5 +2744,159 @@ mod tests {
             .is_err(),
             "Alice-only asset.save + deliver + review must NOT falsely claim to wake Bob on result_review"
         );
+    }
+
+    #[test]
+    fn mutating_tool_classifier_includes_workcell_image_and_pdf_tools() {
+        for tool in [
+            "workcell.dispatch",
+            "workcell.answer_consultation",
+            "workcell.cancel",
+            "document.render_pdf",
+            "image.read",
+            "image.render_svg",
+        ] {
+            let op = Operation {
+                id: "op1".to_owned(),
+                tool: tool.to_owned(),
+                input: json!({}),
+            };
+            assert!(
+                is_mutating_or_peer_visible_op(&op),
+                "{tool} must be classified as mutating/peer-visible"
+            );
+        }
+        for tool in ["workcell.status", "asset.list", "tools.search", "work.outcomes"] {
+            let op = Operation {
+                id: "op1".to_owned(),
+                tool: tool.to_owned(),
+                input: json!({}),
+            };
+            assert!(
+                !is_mutating_or_peer_visible_op(&op),
+                "read-only tool {tool} must not be classified as mutating"
+            );
+        }
+    }
+
+    #[test]
+    fn unfiltered_wait_detects_mutual_and_solo_deadlocks_without_external_wake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "phase": "open", "kind": "task"}),
+                None,
+            )?;
+            for persona in ["alice", "bob"] {
+                store::write(
+                    tx,
+                    "persona",
+                    persona,
+                    0,
+                    &json!({"id": persona, "lifecycle": "active"}),
+                    None,
+                )?;
+            }
+            // Alice is in a completely unfiltered wait (on_events: [], on_peer_settled: [], on_peer_publication: []).
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                0,
+                &json!({
+                    "persona": "alice",
+                    "work": "w1",
+                    "accepted": true,
+                    "declined": false,
+                    "continuation": {
+                        "kind": "wait",
+                        "reason": "unfiltered idle",
+                        "on_events": []
+                    },
+                    "cursor": 0,
+                    "turn": 1,
+                    "context": [],
+                    "tools": [],
+                    "last_judgment": null,
+                    "last_evaluation": null
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w1/bob",
+                0,
+                &json!({
+                    "persona": "bob",
+                    "work": "w1",
+                    "accepted": true,
+                    "declined": false,
+                    "continuation": {"kind": "ready", "purpose": "working"},
+                    "cursor": 0,
+                    "turn": 1,
+                    "context": [],
+                    "tools": [],
+                    "last_judgment": null,
+                    "last_evaluation": null
+                }),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+        let bob_snap = make_test_snapshot("bob", 0);
+
+        // 1. Bob choosing an unfiltered wait while Alice is also unfiltered -> mutual deadlock rejected!
+        let err = validate_with_ops_at(db, &bob_snap, &[], &[], None, &[], &[], 1_000)
+            .expect_err("unfiltered wait must not bypass mutual deadlock detection");
+        assert!(
+            err.to_string().contains("deadlock"),
+            "expected deadlock rejection, got: {err}"
+        );
+
+        // 2. Bob choosing filtered peer_message wait while Alice is unfiltered -> ALSO rejected (Alice is not alive without external wake)!
+        let peer_only = vec!["peer_message".to_owned()];
+        assert!(
+            validate_with_ops_at(db, &bob_snap, &[], &[], None, &peer_only, &[], 1_000).is_err(),
+            "peer in unfiltered wait without human/external wake must not mask deadlock"
+        );
+
+        // 3. Bob waking Alice with peer.message makes Bob's unfiltered wait valid.
+        let wake_alice = Operation {
+            id: "m1".to_owned(),
+            tool: "peer.message".to_owned(),
+            input: json!({"to": "alice", "text": "over to you", "references": []}),
+        };
+        assert!(validate_with_ops_at(
+            db,
+            &bob_snap,
+            &[],
+            &[],
+            None,
+            &[],
+            std::slice::from_ref(&wake_alice),
+            1_000,
+        )
+        .is_ok());
+
+        // 4. Once an unanswered user reply exists, unfiltered wait becomes live and succeeds.
+        let reply_seq = store::event(
+            db,
+            "w1",
+            "alice",
+            "user",
+            "reply",
+            &json!({"text": "Need operator decision"}),
+            Some("inv-alice-1"),
+        )
+        .expect("reply event");
+        let bob_after_reply = make_test_snapshot("bob", reply_seq);
+        assert!(validate_with_ops_at(db, &bob_after_reply, &[], &[], None, &[], &[], 1_000).is_ok());
     }
 }

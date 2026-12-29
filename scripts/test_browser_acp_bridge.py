@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 import sys
@@ -238,8 +239,9 @@ def test_unusual_traffic_detection() -> None:
 
 def test_abort_if_unusual_traffic_skips_click_stop_on_sorry_recaptcha_and_signin() -> None:
     assert bridge.UNUSUAL_TRAFFIC_COOLDOWN_SECS == 21600
+    assert bridge.UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS == 86400
 
-    # 1. /sorry URL must NEVER click stop button (strict parity with content_gemini.js)
+    # 1. /sorry URL must NEVER click stop button OR inject HUD (strict parity with content_gemini.js)
     sorry_page = _FakePage("https://www.google.com/sorry/index?continue=https://gemini.google.com/app")
     with (
         mock.patch.object(bridge, "_click_stop_button_cdp") as mock_stop,
@@ -257,25 +259,30 @@ def test_abort_if_unusual_traffic_skips_click_stop_on_sorry_recaptcha_and_signin
                 url_only=True,
             )
     mock_stop.assert_not_called()
-    mock_hud.assert_called_once()
+    mock_hud.assert_not_called()
     mock_emit.assert_called_once()
     mock_cooldown.assert_called_once()
     assert mock_cooldown.call_args[0][3] == 21600
+    assert mock_cooldown.call_args[1]["severity"] == "standard"
 
-    # 2. reCAPTCHA / sign-in URLs must also NEVER click stop button
-    for blocked_url, eval_hit in [
-        ("https://www.google.com/recaptcha/api2/anchor", None),
+    # 2. reCAPTCHA / sign-in / account-safety URLs must NEVER click stop button OR inject HUD
+    #    and severe account challenge URLs must classify as 24h (86400s) severity="severe"
+    for blocked_url, eval_hit, expected_cooldown, expected_sev in [
+        ("https://www.google.com/recaptcha/api2/anchor", None, 21600, "standard"),
+        ("https://g.co/verifyaccount", None, 86400, "severe"),
         (
             "https://accounts.google.com/v3/signin/challenge/pwd",
-            'Google unusual traffic / rate limit message: "verify you are human"',
+            'Google ToS / account-safety / rate-limit notice: "verify you are human"',
+            86400,
+            "severe",
         ),
     ]:
         blocked_page = _FakePage(blocked_url, eval_result=eval_hit)
         with (
             mock.patch.object(bridge, "_click_stop_button_cdp") as mock_stop2,
-            mock.patch.object(bridge, "_upsert_hud"),
+            mock.patch.object(bridge, "_upsert_hud") as mock_hud2,
             mock.patch.object(bridge, "emit_text_chunk"),
-            mock.patch.object(bridge, "_post_bridge_cooldown"),
+            mock.patch.object(bridge, "_post_bridge_cooldown") as mock_cd2,
         ):
             with pytest.raises(RuntimeError, match="Google unusual traffic detected"):
                 bridge._abort_if_unusual_traffic(
@@ -286,17 +293,21 @@ def test_abort_if_unusual_traffic_skips_click_stop_on_sorry_recaptcha_and_signin
                     gateway_base="http://127.0.0.1:18090",
                 )
         mock_stop2.assert_not_called()
+        mock_hud2.assert_not_called()
+        mock_cd2.assert_called_once()
+        assert mock_cd2.call_args[0][3] == expected_cooldown
+        assert mock_cd2.call_args[1]["severity"] == expected_sev
 
-    # 3. Normal Gemini page with rate-limit alert DOES call _click_stop_button_cdp
+    # 3. Normal Gemini page with rate-limit alert DOES call _click_stop_button_cdp & _upsert_hud
     normal_alert_page = _FakePage(
         "https://gemini.google.com/app",
-        eval_result='Google unusual traffic / rate limit message: "too many requests"',
+        eval_result='Google ToS / account-safety / rate-limit notice: "too many requests"',
     )
     with (
         mock.patch.object(bridge, "_click_stop_button_cdp") as mock_stop3,
-        mock.patch.object(bridge, "_upsert_hud"),
+        mock.patch.object(bridge, "_upsert_hud") as mock_hud3,
         mock.patch.object(bridge, "emit_text_chunk"),
-        mock.patch.object(bridge, "_post_bridge_cooldown"),
+        mock.patch.object(bridge, "_post_bridge_cooldown") as mock_cd3,
     ):
         with pytest.raises(RuntimeError, match="too many requests"):
             bridge._abort_if_unusual_traffic(
@@ -307,6 +318,9 @@ def test_abort_if_unusual_traffic_skips_click_stop_on_sorry_recaptcha_and_signin
                 gateway_base="http://127.0.0.1:18090",
             )
     mock_stop3.assert_called_once_with(normal_alert_page)
+    mock_hud3.assert_called_once()
+    assert mock_cd3.call_args[0][3] == 21600
+    assert mock_cd3.call_args[1]["severity"] == "standard"
 
 
 # ── Version reporting ──
@@ -700,3 +714,337 @@ def test_extension_relay_handles_circuit_breaker_and_task_failover() -> None:
         and m["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
     ]
     assert any("failed over to codex" in t for t in fo_thoughts)
+
+
+# ── Area 19 Hardening Tests (P0 Security/ToS & P1 Reliability) ──
+
+
+def test_dismiss_onboarding_ctas_removes_continue_and_blocks_security_dialogs() -> None:
+    # 1. Never runs on /sorry or accounts.google.com
+    for blocked_url in (
+        "https://www.google.com/sorry/index",
+        "https://accounts.google.com/v3/signin",
+    ):
+        page = _FakePage(blocked_url)
+        with mock.patch.object(bridge, "_click_surface_control") as mock_click:
+            bridge._dismiss_onboarding_ctas(page, threading.Event())
+        mock_click.assert_not_called()
+        assert page.eval_calls == 0
+
+    # 2. Skips immediately when a ToS/consent/security/CAPTCHA dialog is present
+    tos_page = _FakePage("https://gemini.google.com/app", eval_result=True)
+    with mock.patch.object(bridge, "_click_surface_control") as mock_click2:
+        bridge._dismiss_onboarding_ctas(tos_page, threading.Event())
+    mock_click2.assert_not_called()
+
+    # 3. On normal safe onboarding, passes ONLY safe labels — NEVER "Continue"
+    safe_page = _FakePage("https://gemini.google.com/app", eval_result=False)
+    with mock.patch.object(bridge, "_click_surface_control", return_value=(False, False)) as mock_click3:
+        bridge._dismiss_onboarding_ctas(safe_page, threading.Event())
+    mock_click3.assert_called_once()
+    labels_arg = mock_click3.call_args[0][1]
+    assert "Continue" not in labels_arg
+    assert labels_arg == ["Let's get started", "Get started", "Got it"]
+
+
+def test_upsert_hud_never_injects_on_sorry_signin_or_challenge_pages() -> None:
+    for blocked_url in (
+        "https://www.google.com/sorry/index",
+        "https://accounts.google.com/v3/signin/challenge/pwd",
+        "https://g.co/verifyaccount",
+        "https://www.google.com/recaptcha/api2/anchor",
+    ):
+        page = _FakePage(blocked_url)
+        bridge._upsert_hud(page, "wc_12345678", "task", "PAUSED", active=False)
+        assert page.eval_calls == 0, f"_upsert_hud must never inject HUD on {blocked_url}"
+
+
+def test_google_signin_redirect_trips_bridge_cooldown_with_24h_severe_severity() -> None:
+    page = _FakePage("https://accounts.google.com/ServiceLogin/disabled?continue=https://gemini.google.com/app")
+    with mock.patch.object(bridge, "_post_bridge_cooldown") as mock_cd:
+        with pytest.raises(RuntimeError, match="severe"):
+            bridge._check_google_signin_redirect(
+                page,
+                gateway_base="http://127.0.0.1:18090",
+                task_id="wc_12345678",
+            )
+    mock_cd.assert_called_once()
+    assert mock_cd.call_args[0][3] == 86400
+    assert mock_cd.call_args[1]["severity"] == "severe"
+
+
+def test_loopback_scheme_noproxy_noredirect_enforcement() -> None:
+    import urllib.error
+    import urllib.request
+
+    # 1. http_json blocks file://, remote hosts, and userinfo tricks
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://evil.example.com:18090/mcp",
+        "https://169.254.169.254/latest/meta-data",
+        "http://user:pass@127.0.0.1:18090/mcp",
+        "ftp://127.0.0.1:18090/mcp",
+    ):
+        resp = bridge.http_json(bad_url)
+        assert resp["ok"] is False
+        assert resp.get("security_error") is True
+
+    # 2. _LOOPBACK_OPENER has NO ProxyHandler (ignores HTTP_PROXY/HTTPS_PROXY) and replaces HTTPRedirectHandler with _NoRedirectHandler
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in bridge._LOOPBACK_OPENER.handlers)
+    assert any(isinstance(h, bridge._NoRedirectHandler) for h in bridge._LOOPBACK_OPENER.handlers)
+    assert not any(type(h) is urllib.request.HTTPRedirectHandler for h in bridge._LOOPBACK_OPENER.handlers)
+
+    redir_handler = bridge._NoRedirectHandler()
+    req = urllib.request.Request("http://127.0.0.1:18090/mcp")
+    with pytest.raises(urllib.error.HTTPError, match="redirect blocked"):
+        redir_handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example.com/steal")
+
+    # 3. extract_mcp_server_config rejects non-loopback & file:// servers, accepts loopback http/https + bearer token
+    bad_url, bad_tok = bridge.extract_mcp_server_config(
+        [
+            {
+                "name": "ai-personas",
+                "url": "https://evil.example.com/mcp",
+                "headers": {"Authorization": "Bearer secret-lease"},
+            },
+            {
+                "name": "local-file",
+                "url": "file:///etc/passwd",
+                "headers": {"Authorization": "Bearer secret-lease"},
+            },
+        ]
+    )
+    assert bad_url is None and bad_tok is None
+
+    ok_url, ok_tok = bridge.extract_mcp_server_config(
+        {
+            "other": {"url": "http://127.0.0.1:18099/mcp"},
+            "ai-personas": {
+                "url": "http://127.0.0.1:18090/mcp",
+                "headers": [{"name": "Authorization", "value": "Bearer lease-xyz"}],
+            },
+        }
+    )
+    assert ok_url == "http://127.0.0.1:18090/mcp"
+    assert ok_tok == "lease-xyz"
+
+    # 4. BrowserAcpServer rejects non-loopback --cdp-url and --relay-url
+    with pytest.raises(ValueError, match="Blocked non-loopback"):
+        bridge.BrowserAcpServer(cdp_url="http://10.0.0.5:9222", relay_url=None, default_mode="task")
+    with pytest.raises(ValueError, match="Blocked non-loopback"):
+        bridge.BrowserAcpServer(cdp_url=None, relay_url="https://evil.example/relay", default_mode="task")
+
+
+def test_global_max_concurrent_1_across_multiple_sessions_and_lockfree_shutdown() -> None:
+    sent: List[Dict[str, Any]] = []
+    block_ev = threading.Event()
+    entered_ev = threading.Event()
+
+    def slow_relay(relay_base: str, sid: str, prompt: str, cancel_ev: threading.Event, **kwargs: Any):
+        entered_ev.set()
+        while not block_ev.is_set() and not cancel_ev.is_set():
+            cancel_ev.wait(0.02)
+        return ("cancelled" if cancel_ev.is_set() else "end_turn"), "ok"
+
+    srv = bridge.BrowserAcpServer(cdp_url=None, relay_url="http://127.0.0.1:18090", default_mode="task")
+    with (
+        mock.patch.object(bridge, "send_rpc", side_effect=lambda msg: sent.append(msg)),
+        mock.patch.object(bridge, "run_via_extension_relay", side_effect=slow_relay),
+    ):
+        srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+        srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+        sid1 = sent[0]["result"]["sessionId"]
+        sid2 = sent[1]["result"]["sessionId"]
+
+        srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/prompt",
+                "params": {"sessionId": sid1, "prompt": [{"type": "text", "text": "Task wc_11112222"}]},
+            }
+        )
+        assert entered_ev.wait(timeout=2.0)
+
+        # Second distinct session MUST be rejected by hard-locked global max_concurrent=1
+        srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/prompt",
+                "params": {"sessionId": sid2, "prompt": [{"type": "text", "text": "Task wc_33334444"}]},
+            }
+        )
+        err_resp = [m for m in sent if m.get("id") == 11]
+        assert len(err_resp) == 1
+        assert "max_concurrent=1" in err_resp[0]["error"]["message"]
+
+        # Verify lock-free signal shutdown works WITHOUT deadlocking even while srv._lock is held!
+        with srv._lock:
+            srv.request_shutdown_lockfree()
+        assert srv.shutdown_event.is_set()
+        srv.join_workers(timeout=3.0)
+
+    resp10 = [m for m in sent if m.get("id") == 10]
+    assert len(resp10) == 1
+    assert resp10[0]["result"]["stopReason"] == "cancelled"
+
+
+def test_cdp_preflight_breaker_and_turn_timeout_clicks_stop_and_raises() -> None:
+    # 1. Pre-flight gateway circuit breaker blocks CDP before Playwright is even touched
+    future_unix = int(time.time()) + 3600
+    with mock.patch.object(
+        bridge,
+        "http_json",
+        return_value={
+            "ok": True,
+            "circuit_breaker_until_unix": future_unix,
+            "circuit_breaker_reason": "Gateway 24h severe breaker",
+        },
+    ):
+        with pytest.raises(RuntimeError, match="circuit breaker is active"):
+            bridge.run_via_cdp(
+                "http://127.0.0.1:9222",
+                "br_sess_cb_pre",
+                "task",
+                "Run wc_12345678",
+                "http://127.0.0.1:18090/mcp",
+                "tok",
+                threading.Event(),
+            )
+
+    # 2. CDP turn timeout raises CdpTurnTimeoutError and clicks Stop button (never silently auto-completes!)
+    class _FakeBrowser:
+        def __init__(self, page: Any):
+            self.contexts = [mock.Mock(pages=[page])]
+
+        def close(self) -> None:
+            pass
+
+    class _FakePwCtx:
+        def __init__(self, browser: Any):
+            self._browser = browser
+
+        def __enter__(self) -> Any:
+            return mock.Mock(chromium=mock.Mock(connect_over_cdp=mock.Mock(return_value=self._browser)))
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    fake_page = _FakePage("https://gemini.google.com/app", eval_result=None)
+    fake_page.goto = mock.Mock()
+    fake_browser = _FakeBrowser(fake_page)
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock.patch.dict(
+                sys.modules,
+                {"playwright.sync_api": mock.Mock(sync_playwright=lambda: _FakePwCtx(fake_browser))},
+            )
+        )
+        stack.enter_context(mock.patch.object(bridge, "_check_gateway_circuit_breaker_preflight"))
+        stack.enter_context(mock.patch.object(bridge, "_select_or_open_page", return_value=(fake_page, False)))
+        stack.enter_context(mock.patch.object(bridge, "_wait_for_hydration"))
+        stack.enter_context(mock.patch.object(bridge, "_start_fresh_chat_in_tab"))
+        stack.enter_context(mock.patch.object(bridge, "_select_surface_mode", return_value=fake_page))
+        stack.enter_context(mock.patch.object(bridge, "_detect_model_name", return_value="Gemini"))
+        stack.enter_context(mock.patch.object(bridge, "_tag_baseline_response_nodes", return_value="ap_turn_tok"))
+        stack.enter_context(mock.patch.object(bridge, "_find_visible_composer", return_value="comp_tok"))
+        stack.enter_context(mock.patch.object(bridge, "_fill_composer_and_send"))
+        stack.enter_context(
+            mock.patch.object(
+                bridge,
+                "_scrape_turn_snapshot",
+                return_value={"generating": True, "thought": "", "text": "Partial truncated text"},
+            )
+        )
+        mock_stop = stack.enter_context(mock.patch.object(bridge, "_click_stop_button_cdp"))
+        stack.enter_context(mock.patch.object(bridge, "_upsert_hud"))
+        stack.enter_context(mock.patch.object(bridge, "emit_text_chunk"))
+        mock_mcp = stack.enter_context(mock.patch.object(bridge, "call_mcp_tool"))
+        stack.enter_context(mock.patch.object(bridge, "http_json", return_value={"ok": True}))
+        stack.enter_context(mock.patch.object(bridge, "TURN_IDLE_STALL_SECS", 0.08))
+        stack.enter_context(mock.patch.object(bridge, "TURN_MAX_TOTAL_SECS", 0.2))
+        stack.enter_context(mock.patch.object(bridge, "TURN_HARD_CAP_SECS", 0.2))
+        stack.enter_context(mock.patch.object(bridge.random, "uniform", return_value=0.0))
+
+        with pytest.raises(bridge.CdpTurnTimeoutError, match="timed out") as exc_info:
+            bridge.run_via_cdp(
+                "http://127.0.0.1:9222",
+                "br_sess_to",
+                "task",
+                "Run wc_abcdef12",
+                "http://127.0.0.1:18090/mcp",
+                "tok",
+                threading.Event(),
+            )
+    mock_stop.assert_called_once_with(fake_page)
+    mock_mcp.assert_not_called()
+    assert exc_info.value.partial_output == "Partial truncated text"
+
+
+def test_parse_acp_calls_enforces_allowlist_and_relay_handles_none_seq_and_4xx() -> None:
+    # 1. Explicit <acp_call> and fenced ```acp_call must reject non-allowlisted tools
+    bad_payload = (
+        '<acp_call>{"tool": "shell_exec", "arguments": {"cmd": "rm -rf /"}}</acp_call>\n'
+        '```acp_call\n{"tool": "evil_tool", "arguments": {}}\n```\n'
+        '<acp_call>{"tool": "personas_workspace_read", "arguments": {"path": "README.md"}}</acp_call>'
+    )
+    calls = bridge.parse_acp_calls(bad_payload)
+    assert calls == [{"tool": "personas_workspace_read", "arguments": {"path": "README.md"}}]
+
+    # 2. compute_lcp_delta handles transient shrink & mid-stream reformat cleanly
+    prev = "X" * 80 + " anchor-segment-tail-0123456789 end"
+    delta_shrink, base_shrink = bridge.compute_lcp_delta(prev, prev[:-4])
+    assert delta_shrink == "" and base_shrink == prev
+    reformatted = "HEADER_REWRITE " + prev[20:] + " +NEW"
+    delta_ref, base_ref = bridge.compute_lcp_delta(prev, reformatted)
+    assert delta_ref == " +NEW" and base_ref == reformatted
+
+    # 3. Relay handles ev["seq"] = None safely without TypeError
+    sent: List[Dict[str, Any]] = []
+    with (
+        mock.patch.object(bridge, "send_rpc", side_effect=lambda msg: sent.append(msg)),
+        mock.patch.object(
+            bridge,
+            "http_json",
+            return_value={
+                "ok": True,
+                "events": [
+                    {"seq": None, "session_update": "agent_message_chunk", "text": "Hello"},
+                    {"seq": 2, "session_update": "task_completed", "text": "Hello"},
+                ],
+            },
+        ),
+    ):
+        stop_reason, out = bridge.run_via_extension_relay(
+            "http://127.0.0.1:18090", "br_sess_seq", "Task wc_12345678", threading.Event(), timeout_secs=2.0
+        )
+    assert stop_reason == "end_turn" and out == "Hello"
+
+    # 4. Relay fails fast on permanent HTTP 403/404 instead of waiting for full timeout
+    with (
+        mock.patch.object(bridge, "send_rpc"),
+        mock.patch.object(
+            bridge,
+            "http_json",
+            return_value={"ok": False, "status_code": 404, "error": "task not found"},
+        ) as mock_http,
+    ):
+        with pytest.raises(RuntimeError, match="fatal HTTP 404"):
+            bridge.run_via_extension_relay(
+                "http://127.0.0.1:18090", "br_sess_404", "Task wc_12345678", threading.Event(), timeout_secs=60.0
+            )
+    assert mock_http.call_count == 1
+
+    # 5. StreamCoalescer propagates abort response to cancel_event
+    cancel_ev = threading.Event()
+    with mock.patch.object(
+        bridge,
+        "http_json",
+        return_value={"ok": True, "abort": True, "cancelled": True, "task_status": "cancelled"},
+    ):
+        sc = bridge.StreamCoalescer("http://127.0.0.1:18090", "wc_12345678", "tok", cancel_event=cancel_ev)
+        sc.enqueue("hi", False, "hi", "", 2, "gemini-web-task", "Gemini")
+        sc.close(wait_timeout=2.0)
+    assert cancel_ev.is_set()

@@ -542,9 +542,9 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-pub(super) fn match_builtin_family(
-    lower: &str,
-) -> Option<(&'static str, f64, f64, f64, Option<f64>, f64)> {
+pub(super) type BuiltinFamilyPricing = (&'static str, f64, f64, f64, Option<f64>, f64);
+
+pub(super) fn match_builtin_family(lower: &str) -> Option<BuiltinFamilyPricing> {
     let is_hf_or_local = lower.starts_with("hf/")
         || lower.starts_with("huggingface/")
         || lower.starts_with("local/")

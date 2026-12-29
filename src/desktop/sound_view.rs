@@ -172,7 +172,7 @@ impl Wave {
         let inv_channels = 1.0_f32 / channels as f32;
 
         let mut record = |i: usize, raw_v: f32| -> Result<(), String> {
-            if i % 16384 == 0 && cancel.is_cancelled() {
+            if i.is_multiple_of(16384) && cancel.is_cancelled() {
                 return Err("Preview cancelled.".to_owned());
             }
             let v = if raw_v.is_finite() {
@@ -486,7 +486,7 @@ impl Wave {
             )
         } else {
             let final_buckets = WAVE_BUCKETS.min(frame_idx as usize).max(1);
-            let actual_used = used_buckets.max(1).min(PYRAMID_CAP);
+            let actual_used = used_buckets.clamp(1, PYRAMID_CAP);
             if actual_used <= final_buckets {
                 let peaks: Vec<Vec<(f32, f32)>> = raw_peaks
                     .into_iter()
@@ -694,8 +694,7 @@ impl Wave {
 
     fn cached_waveform_meshes(
         &self,
-        u0: f32,
-        u1: f32,
+        (u0, u1): (f32, f32),
         plot: Rect,
         lane_h: f32,
         channel_hues: &[Color32],
@@ -801,8 +800,7 @@ impl Wave {
                 let mut lo = 0.0_f32;
                 let mut hi = 0.0_f32;
                 let mut r_sq = 0.0_f32;
-                for b in b0..b1 {
-                    let (p_lo, p_hi) = peaks[b];
+                for (b, &(p_lo, p_hi)) in peaks.iter().enumerate().take(b1).skip(b0) {
                     lo = lo.min(p_lo);
                     hi = hi.max(p_hi);
                     if let Some(&rv) = rms_buckets.get(b) {
@@ -1596,7 +1594,7 @@ impl Wave {
 
         // Paint cached batched peak silhouette + translucent RMS inner envelope (2 draw calls total)
         let (peak_mesh, rms_mesh) =
-            self.cached_waveform_meshes(u0, u1, plot, lane_h, &channel_hues, p, dark);
+            self.cached_waveform_meshes((u0, u1), plot, lane_h, &channel_hues, p, dark);
         if !peak_mesh.is_empty() {
             painter.add(egui::Shape::mesh(peak_mesh));
         }
@@ -1783,12 +1781,12 @@ impl Score {
                         }
                         score.tempo_changes += 1;
                     }
-                    TrackEventKind::Meta(MetaMessage::TimeSignature(num, den_pow, _, _)) => {
-                        if !saw_time_sig {
-                            let den = 1u8.checked_shl(u32::from(den_pow)).unwrap_or(4).max(1);
-                            score.time_sig = (num.max(1), den);
-                            saw_time_sig = true;
-                        }
+                    TrackEventKind::Meta(MetaMessage::TimeSignature(num, den_pow, _, _))
+                        if !saw_time_sig =>
+                    {
+                        let den = 1u8.checked_shl(u32::from(den_pow)).unwrap_or(4).max(1);
+                        score.time_sig = (num.max(1), den);
+                        saw_time_sig = true;
                     }
                     TrackEventKind::Midi { channel, message } => match message {
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
@@ -2351,8 +2349,8 @@ impl Score {
         ui.add_space(6.0_f32);
         let any_filtered = state.solo.is_some() || state.muted.iter().any(|&m| m);
         ui.horizontal_wrapped(|ui| {
-            if any_filtered {
-                if ui
+            if any_filtered
+                && ui
                     .add(
                         egui::Button::new(
                             design::medium("Show all", theme::SMALL_TEXT)
@@ -2362,11 +2360,10 @@ impl Score {
                     )
                     .on_hover_text("Clear all track mute and solo filters")
                     .clicked()
-                {
-                    state.solo = None;
-                    for m in &mut state.muted {
-                        *m = false;
-                    }
+            {
+                state.solo = None;
+                for m in &mut state.muted {
+                    *m = false;
                 }
             }
             for (index, track) in self.tracks.iter().enumerate() {
@@ -2520,12 +2517,14 @@ fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
+type LogSpectrumResult = (Vec<SpectrumBin>, f32, f32, Option<(f32, f32)>);
+
 fn compute_log_spectrum(
     windows: &[Vec<f32>],
     win_lens: &[usize],
     sample_rate: u32,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<SpectrumBin>, f32, f32, Option<(f32, f32)>), String> {
+) -> Result<LogSpectrumResult, String> {
     if sample_rate < 40 || windows.is_empty() {
         return Ok((Vec::new(), 20.0_f32, 20_000.0_f32, None));
     }
@@ -2617,8 +2616,8 @@ fn compute_log_spectrum(
 
         let mag = if k_lo <= k_hi {
             let mut m = 0.0_f32;
-            for k in k_lo..=k_hi {
-                m = m.max(linear_mag[k]);
+            for &val in &linear_mag[k_lo..=k_hi] {
+                m = m.max(val);
             }
             m
         } else {
@@ -2756,7 +2755,7 @@ fn format_u64(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

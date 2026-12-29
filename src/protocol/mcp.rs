@@ -278,9 +278,11 @@ pub fn mcp_tool_catalog() -> Value {
     ])
 }
 
-/// Return `true` for JSON-RPC 2.0 notifications (absent `"id"` field) or client JSON-RPC responses.
+/// Return `true` for JSON-RPC 2.0 notifications (absent `"id"` member per §4.1)
+/// or client JSON-RPC responses. Requests carrying `"id": null` are NOT notifications
+/// and must still receive a response.
 pub fn is_jsonrpc_notification(rpc: &Value) -> bool {
-    let has_id = rpc.get("id").is_some_and(|v| !v.is_null());
+    let has_id = rpc.get("id").is_some();
     let has_method = rpc.get("method").and_then(Value::as_str).is_some();
     if !has_id && has_method {
         return true;
@@ -373,8 +375,8 @@ pub fn handle_static_mcp_method(id: &Value, method: &str, params: &Value) -> Opt
     }
 }
 
-/// Transport C (`ap-envelope/v1`) compact signed handoff envelope for warm OS browser workflows
-/// (non-US/Workspace Gemini accounts, ChatGPT Plus web, or tunnel-free machines).
+/// Transport C (`ap-envelope/v1`) compact integrity-checked (SHA-256) handoff envelope for warm OS
+/// browser workflows (non-US/Workspace Gemini accounts, ChatGPT Plus web, or tunnel-free machines).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApEnvelopeV1 {
     pub schema: String,
@@ -386,22 +388,34 @@ pub struct ApEnvelopeV1 {
 }
 
 impl ApEnvelopeV1 {
+    fn has_disallowed_header_chars(field: &str) -> bool {
+        field.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0'))
+    }
+
     pub fn issue(task_id: &str, actor: &str, direction: &str, body: &str) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(task_id.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(actor.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(direction.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(body.as_bytes());
+        let sha256 = if Self::has_disallowed_header_chars(task_id)
+            || Self::has_disallowed_header_chars(actor)
+            || Self::has_disallowed_header_chars(direction)
+        {
+            String::new()
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(task_id.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(actor.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(direction.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(body.as_bytes());
+            hex::encode(hasher.finalize())
+        };
         Self {
             schema: "ap-envelope/v1".to_owned(),
             task_id: task_id.to_owned(),
             actor: actor.to_owned(),
             direction: direction.to_owned(),
             body: body.to_owned(),
-            sha256: hex::encode(hasher.finalize()),
+            sha256,
         }
     }
 
@@ -409,8 +423,14 @@ impl ApEnvelopeV1 {
         if self.schema != "ap-envelope/v1" {
             return false;
         }
+        if Self::has_disallowed_header_chars(&self.task_id)
+            || Self::has_disallowed_header_chars(&self.actor)
+            || Self::has_disallowed_header_chars(&self.direction)
+        {
+            return false;
+        }
         let expected = Self::issue(&self.task_id, &self.actor, &self.direction, &self.body);
-        self.sha256 == expected.sha256
+        !expected.sha256.is_empty() && self.sha256 == expected.sha256
     }
 }
 
@@ -565,5 +585,110 @@ mod static_mcp_method_tests {
         let prompts = handle_static_mcp_method(&json!(7), "prompts/list", &json!({}))
             .expect("prompts/list should succeed");
         assert_eq!(prompts["result"]["prompts"], json!([]));
+    }
+
+    #[test]
+    fn jsonrpc_notification_distinguishes_absent_id_from_null_id_and_client_responses() {
+        // Notification (omits "id" per JSON-RPC 2.0 §4.1) -> true.
+        assert!(is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })));
+        // Request with explicit `"id": null` is NOT a notification -> false.
+        assert!(!is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "ping"
+        })));
+        // Normal requests with integer or string ids -> false.
+        assert!(!is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+        })));
+        assert!(!is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "tools/list"
+        })));
+        // Client JSON-RPC responses (no method, has result or error) -> true.
+        assert!(is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {}
+        })));
+        assert!(is_jsonrpc_notification(&json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        })));
+    }
+
+    #[test]
+    fn ap_envelope_v1_rejects_tampering_and_newline_smuggling() {
+        let valid = ApEnvelopeV1::issue("task-42", "alice", "outbound", "line1\nline2");
+        assert!(valid.verify());
+        assert_eq!(valid.sha256.len(), 64);
+
+        // Tampering any field breaks verification.
+        let mut bad_body = valid.clone();
+        bad_body.body.push('!');
+        assert!(!bad_body.verify());
+
+        let mut bad_schema = valid.clone();
+        bad_schema.schema = "ap-envelope/v2".to_owned();
+        assert!(!bad_schema.verify());
+
+        // Cross-field newline smuggling reusing `valid.sha256` MUST fail `verify()`.
+        let forged = ApEnvelopeV1 {
+            schema: valid.schema.clone(),
+            task_id: "task-42\nalice".to_owned(),
+            actor: "outbound".to_owned(),
+            direction: "line1".to_owned(),
+            body: "line2".to_owned(),
+            sha256: valid.sha256.clone(),
+        };
+        assert!(!forged.verify());
+
+        // Issuing with `\n`, `\r`, or `\0` in header fields refuses to mint a verifiable digest.
+        for (tid, act, dir) in [
+            ("task-42\nalice", "outbound", "line1"),
+            ("task-42", "alice\r", "outbound"),
+            ("task-42", "alice", "outbound\0"),
+            ("task-42", "alice\noutbound", "in"),
+        ] {
+            let smuggled = ApEnvelopeV1::issue(tid, act, dir, "body");
+            assert!(smuggled.sha256.is_empty());
+            assert!(!smuggled.verify());
+        }
+    }
+
+    #[test]
+    fn validate_host_and_origin_blocks_dns_rebinding_malformed_host_and_spoofed_origin() {
+        assert!(validate_host_and_origin(Some("[::1]:18090"), None, &[]).is_ok());
+        assert!(validate_host_and_origin(Some("localhost:18090"), None, &[]).is_ok());
+        assert!(validate_host_and_origin(None, None, &[]).is_err());
+        assert!(validate_host_and_origin(Some("127.0.0.1:notaport"), None, &[]).is_err());
+        assert!(validate_host_and_origin(Some("evil.example.com"), None, &[]).is_err());
+        assert!(validate_host_and_origin(
+            Some("127.0.0.1:18090"),
+            Some("https://evil.example.com"),
+            &[],
+        )
+        .is_err());
+        assert!(validate_host_and_origin(
+            Some("127.0.0.1:18090"),
+            Some("http://gemini.google.com"),
+            &[],
+        )
+        .is_err());
+        let valid_ext = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(validate_host_and_origin(Some("127.0.0.1:18090"), Some(valid_ext), &[]).is_ok());
+        assert!(validate_host_and_origin(
+            Some("public.example.com"),
+            Some(valid_ext),
+            &["public.example.com".to_owned()],
+        )
+        .is_err());
     }
 }

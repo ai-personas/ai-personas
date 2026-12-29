@@ -89,28 +89,40 @@ pub(super) fn inspect(
     let mut query = db.prepare_cached(if is_broadcast {
         "SELECT e.seq, e.invocation, o.ordinal, o.operation, o.result, o.id, e.actor
          FROM events e JOIN objects n ON n.digest=e.digest
-         JOIN outbox o ON o.id=json_extract(CAST(n.bytes AS TEXT),'$.effect')
+         JOIN outbox o ON json_valid(CAST(n.bytes AS TEXT))
+           AND o.id=CASE WHEN json_valid(CAST(n.bytes AS TEXT)) THEN json_extract(CAST(n.bytes AS TEXT),'$.effect') END
          JOIN invocations i ON i.id=o.invocation AND i.work=o.work AND i.actor=o.actor
          JOIN objects r ON r.digest=o.result
          WHERE e.work=?1 AND e.target=e.actor AND e.kind='tool_result' AND e.seq>?2
            AND e.invocation=o.invocation AND e.work=o.work AND e.actor=o.actor
            AND i.rowid>=?3 AND i.state='accepted' AND o.state='completed'
-           AND json_extract(CAST(n.bytes AS TEXT),'$.tool')='command.local'
-           AND EXISTS (SELECT 1 FROM json_each(CAST(r.bytes AS TEXT),'$.result.files_supplied') f
-                       WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?4)))
+           AND json_valid(CAST(n.bytes AS TEXT))
+           AND CASE WHEN json_valid(CAST(n.bytes AS TEXT)) THEN json_extract(CAST(n.bytes AS TEXT),'$.tool') END='command.local'
+           AND json_valid(CAST(r.bytes AS TEXT))
+           AND EXISTS (SELECT 1 FROM json_each(
+               CASE WHEN json_valid(CAST(r.bytes AS TEXT))
+                 AND json_type(CAST(r.bytes AS TEXT),'$.result.files_supplied') IN ('array','object')
+                 THEN json_extract(CAST(r.bytes AS TEXT),'$.result.files_supplied') ELSE '{}' END
+           ) f WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?4)))
          ORDER BY e.seq"
     } else {
         "SELECT e.seq, e.invocation, o.ordinal, o.operation, o.result, o.id, e.actor
          FROM events e JOIN objects n ON n.digest=e.digest
-         JOIN outbox o ON o.id=json_extract(CAST(n.bytes AS TEXT),'$.effect')
+         JOIN outbox o ON json_valid(CAST(n.bytes AS TEXT))
+           AND o.id=CASE WHEN json_valid(CAST(n.bytes AS TEXT)) THEN json_extract(CAST(n.bytes AS TEXT),'$.effect') END
          JOIN invocations i ON i.id=o.invocation AND i.work=o.work AND i.actor=o.actor
          JOIN objects r ON r.digest=o.result
          WHERE e.work=?1 AND e.actor=?2 AND e.target=e.actor AND e.kind='tool_result' AND e.seq>?3
            AND e.invocation=o.invocation AND e.work=o.work AND e.actor=o.actor
            AND i.rowid>=?4 AND i.state='accepted' AND o.state='completed'
-           AND json_extract(CAST(n.bytes AS TEXT),'$.tool')='command.local'
-           AND EXISTS (SELECT 1 FROM json_each(CAST(r.bytes AS TEXT),'$.result.files_supplied') f
-                       WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?5)))
+           AND json_valid(CAST(n.bytes AS TEXT))
+           AND CASE WHEN json_valid(CAST(n.bytes AS TEXT)) THEN json_extract(CAST(n.bytes AS TEXT),'$.tool') END='command.local'
+           AND json_valid(CAST(r.bytes AS TEXT))
+           AND EXISTS (SELECT 1 FROM json_each(
+               CASE WHEN json_valid(CAST(r.bytes AS TEXT))
+                 AND json_type(CAST(r.bytes AS TEXT),'$.result.files_supplied') IN ('array','object')
+                 THEN json_extract(CAST(r.bytes AS TEXT),'$.result.files_supplied') ELSE '{}' END
+           ) f WHERE json_extract(f.value,'$.object') IN (SELECT value FROM json_each(?5)))
          ORDER BY e.seq"
     })?;
     let refs_json = serde_json::to_string(refs)?;
@@ -161,9 +173,15 @@ pub(super) fn inspect(
             let snap = &choice.accepted.snapshot;
             let event = Event::get(db, seq)?.ok_or_else(|| failure("Missing command event"))?;
             let observed: Value = store::object(db, &result)?;
-            let count: i64 = db.query_row("SELECT count(*) FROM events e JOIN objects n ON e.digest=n.digest
-                WHERE e.invocation=?1 AND e.kind='tool_result' AND json_extract(CAST(n.bytes AS TEXT),'$.operation')=?2",
-                params![call, op.id], |r| r.get(0))?;
+            let count: i64 = {
+                let mut count_stmt = db.prepare_cached(
+                    "SELECT count(*) FROM events e JOIN objects n ON e.digest=n.digest
+                     WHERE e.invocation=?1 AND e.kind='tool_result'
+                       AND json_valid(CAST(n.bytes AS TEXT))
+                       AND CASE WHEN json_valid(CAST(n.bytes AS TEXT)) THEN json_extract(CAST(n.bytes AS TEXT),'$.operation') END=?2",
+                )?;
+                count_stmt.query_row(params![call, op.id], |r| r.get(0))?
+            };
             // Only direct file-map references on the actual command. Matching a
             // reissued ZIP, a receiving slip or a later alias does not establish this route.
             if count != 1

@@ -21,10 +21,28 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+    path::PathBuf,
+};
 
 const INDIGO_CONSENSUS: Color32 = Color32::from_rgb(142, 152, 232);
 const MAX_OUTCOME_ROWS: usize = 6;
+
+struct WorkCardHeightCache {
+    root: PathBuf,
+    records_generation: u64,
+    width_px: i32,
+    heights: HashMap<String, (u64, f32)>,
+}
+
+thread_local! {
+    static WORK_CARD_HEIGHT_CACHE: RefCell<Option<WorkCardHeightCache>> =
+        const { RefCell::new(None) };
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_works_column<'a>(
@@ -113,6 +131,7 @@ pub(super) fn paint_works_column<'a>(
         .id_salt("stage-works")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let scroll_clip_rect = ui.clip_rect();
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(COL_INSET_X as i8, 0))
                 .show(ui, |ui| {
@@ -124,24 +143,99 @@ pub(super) fn paint_works_column<'a>(
                     ui.spacing_mut().item_spacing.y =
                         if stacked_works { 9.0_f32 } else { 12.0_f32 };
                     for &work in works {
-                        let card_rect = paint_work_card(
-                            ui,
-                            view,
-                            work,
-                            card_w,
-                            col_rect,
-                            stacked_works,
-                            active_lit,
-                            has_focus,
-                            hovered_node,
-                            time,
-                            focus,
-                            actions,
-                            next_hovered,
-                            outcome_anchors,
-                            p,
-                            dark,
-                        );
+                        let work_live = work.is_open()
+                            && work.members.iter().any(|m| {
+                                view.model
+                                    .persona_in_work(m, &work.id)
+                                    .is_some_and(|person| person.state.is_live())
+                            });
+                        let mut hasher = DefaultHasher::new();
+                        stacked_works.hash(&mut hasher);
+                        work.is_social().hash(&mut hasher);
+                        work.is_open().hash(&mut hasher);
+                        work_live.hash(&mut hasher);
+                        work.members.len().hash(&mut hasher);
+                        work.invited_members.len().hash(&mut hasher);
+                        work.declined_members.len().hash(&mut hasher);
+                        work.outcomes.len().hash(&mut hasher);
+                        work.deliveries.len().hash(&mut hasher);
+                        work.agreements.len().hash(&mut hasher);
+                        work.delegated_tasks.len().hash(&mut hasher);
+                        work.open_requests.hash(&mut hasher);
+                        work.social_exchange_count.hash(&mut hasher);
+                        work.latest_social_exchange.is_some().hash(&mut hasher);
+                        matches!(focus, Focus::Work(id) if id == &work.id).hash(&mut hasher);
+                        let layout_sig = hasher.finish();
+
+                        let cached_h = WORK_CARD_HEIGHT_CACHE.with(|cell| {
+                            let borrow = cell.borrow();
+                            let cache = borrow.as_ref()?;
+                            if cache.root != view.root
+                                || cache.records_generation != view.model.records_generation
+                                || cache.width_px != width_px
+                            {
+                                return None;
+                            }
+                            cache.heights.get(work.id.as_str()).and_then(|&(sig, h)| {
+                                (sig == layout_sig && h.is_finite() && h > 0.0_f32).then_some(h)
+                            })
+                        });
+                        let culled_rect = cached_h.and_then(|h| {
+                            let pr = Rect::from_min_size(ui.cursor().min, vec2(card_w, h));
+                            (!pr.intersects(scroll_clip_rect.expand(48.0_f32)))
+                                .then(|| ui.allocate_space(pr.size()).1)
+                        });
+                        let card_rect = match culled_rect {
+                            Some(r) => r,
+                            None => {
+                                let r = paint_work_card(
+                                    ui,
+                                    view,
+                                    work,
+                                    card_w,
+                                    col_rect,
+                                    stacked_works,
+                                    active_lit,
+                                    has_focus,
+                                    hovered_node,
+                                    time,
+                                    focus,
+                                    actions,
+                                    next_hovered,
+                                    outcome_anchors,
+                                    p,
+                                    dark,
+                                );
+                                if r.height().is_finite() && r.height() > 0.0_f32 {
+                                    WORK_CARD_HEIGHT_CACHE.with(|cell| {
+                                        let mut slot = cell.borrow_mut();
+                                        let reset = slot.as_ref().is_none_or(|c| {
+                                            c.root != view.root
+                                                || c.records_generation
+                                                    != view.model.records_generation
+                                                || c.width_px != width_px
+                                        });
+                                        if reset {
+                                            *slot = Some(WorkCardHeightCache {
+                                                root: view.root.to_path_buf(),
+                                                records_generation: view.model.records_generation,
+                                                width_px,
+                                                heights: HashMap::new(),
+                                            });
+                                        }
+                                        if let Some(cache) = slot.as_mut() {
+                                            if cache.heights.len() >= 256 {
+                                                cache.heights.clear();
+                                            }
+                                            cache
+                                                .heights
+                                                .insert(work.id.clone(), (layout_sig, r.height()));
+                                        }
+                                    });
+                                }
+                                r
+                            }
+                        };
                         if card_rect.intersects(col_rect) {
                             let vis_top = card_rect.top().max(col_rect.top());
                             let vis_bottom = card_rect.bottom().min(col_rect.bottom());
@@ -1381,6 +1475,9 @@ fn paint_octagonal_atelier_table<'a>(
             let c1 = src.lerp(center, 0.58_f32);
             let c2 = dst.lerp(center, 0.58_f32);
             let ctrl = [src, c1, c2, dst];
+            if !ctrl.iter().all(|pt| pt.is_finite()) {
+                continue;
+            }
             let src_col = p.ink(view.color(src_id));
             let dst_col = p.ink(view.color(dst_id));
             let chord_col = src_col.lerp_to_gamma(dst_col, 0.5_f32);
@@ -1438,6 +1535,9 @@ fn paint_octagonal_atelier_table<'a>(
         let c1 = src.lerp(center, 0.58_f32);
         let c2 = dst.lerp(center, 0.58_f32);
         let ctrl = [src, c1, c2, dst];
+        if !ctrl.iter().all(|pt| pt.is_finite()) {
+            continue;
+        }
         let src_col = p.ink(view.color(src_id));
         let dst_col = p.ink(view.color(dst_id));
         let chord_col = src_col.lerp_to_gamma(dst_col, 0.5_f32);

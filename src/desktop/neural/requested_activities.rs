@@ -8,6 +8,8 @@ pub(super) enum Action {
     OpenWork(String),
 }
 
+type RequestedActivitiesReport = Result<(Value, Option<Value>), String>;
+
 #[derive(Default)]
 pub(super) struct Window {
     work: Option<String>,
@@ -15,8 +17,8 @@ pub(super) struct Window {
     list_offset: usize,
     exchange_offset: usize,
     cursor: i64,
-    reader: Option<mpsc::Receiver<Result<(Value, Option<Value>), String>>>,
-    report: Option<Result<(Value, Option<Value>), String>>,
+    reader: Option<mpsc::Receiver<RequestedActivitiesReport>>,
+    report: Option<RequestedActivitiesReport>,
 }
 
 const PAGE: usize = 6;

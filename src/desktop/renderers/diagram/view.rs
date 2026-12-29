@@ -42,9 +42,11 @@ impl DiagramRenderer {
 
 const INLINE_DIAGRAM_LRU_CAP: usize = 32;
 
+type InlineDiagramEntry = ((u64, usize), Option<Arc<PreparedDiagram>>);
+
 #[derive(Clone, Default)]
 struct InlineDiagramLru {
-    entries: std::collections::VecDeque<((u64, usize), Option<Arc<PreparedDiagram>>)>,
+    entries: std::collections::VecDeque<InlineDiagramEntry>,
 }
 
 fn hash_inline_diagram(lang: &str, source: &str) -> u64 {
@@ -634,7 +636,7 @@ impl RenderedView for DiagramView {
         if let Some(target_idx) = self.pending_focus_item.take() {
             if let Some(world_pt) = self.item_world_center(target_idx) {
                 self.fit_mode = false;
-                scale = scale.max(fit_scale).max(0.85_f32).min(MAX_ZOOM);
+                scale = scale.max(fit_scale).clamp(0.85_f32, MAX_ZOOM);
                 self.pan = (bounds.center() - world_pt) * scale;
                 needs_hud_sync = true;
             }
@@ -2011,8 +2013,10 @@ fn paint_pie_model(
 
         // Clean sector border dividers
         if pie.slices.len() > 1 {
-            painter.line_segment([c, arc_pts[0]], divider_stroke);
-            painter.line_segment([c, *arc_pts.last().unwrap()], divider_stroke);
+            if let (Some(&first), Some(&last)) = (arc_pts.first(), arc_pts.last()) {
+                painter.line_segment([c, first], divider_stroke);
+                painter.line_segment([c, last], divider_stroke);
+            }
         }
         if is_sel || is_hit {
             let ring_col = if is_sel { p.accent } else { p.amber };

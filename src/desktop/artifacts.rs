@@ -51,7 +51,7 @@ struct MagicGuardedRenderer {
 }
 
 impl MagicGuardedRenderer {
-    fn new(
+    fn wrap(
         inner: Arc<dyn renderers::FileRenderer>,
         allowed_magic_formats: &'static [&'static str],
     ) -> Arc<dyn renderers::FileRenderer> {
@@ -92,27 +92,27 @@ impl renderers::FileRenderer for MagicGuardedRenderer {
 
 pub(crate) fn register_native_viewers(reg: &mut renderers::RendererRegistry) {
     sound::register_pcm_wave_builder();
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         database::sqlite_renderer(),
         &["sqlite"],
     ));
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         sound::wav_renderer(),
         &["wav"],
     ));
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         sound::midi_renderer(),
         &["mid", "midi"],
     ));
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         stitch::embroidery_renderer(),
         &["dst"],
     ));
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         sequence::animation_renderer(),
         &["gif", "webp", "png", "apng"],
     ));
-    reg.register(MagicGuardedRenderer::new(
+    reg.register(MagicGuardedRenderer::wrap(
         mesh::mesh_renderer(),
         &["stl", "obj", "glb", "gltf", "3mf"],
     ));
@@ -304,7 +304,7 @@ enum Body {
     UploadedImage(String),
     Animation(sequence::Sequence),
     Text(String, bool),
-    Html(super::html_view::Document),
+    Html(Box<super::html_view::Document>),
     Parameters(serde_json::Value, String, Vec<data_view::Dataset>),
     Table(Vec<Vec<String>>, String),
     Mesh(Arc<mesh::Mesh>),
@@ -314,10 +314,10 @@ enum Body {
     Bytes(byte_view::Page),
     Book(office::Book),
     Database(database::Page),
-    Wave(sound::Wave),
-    Score(sound::Score),
+    Wave(Box<sound::Wave>),
+    Score(Box<sound::Score>),
     Logic(logic_trace::Trace),
-    Stitches(stitch::Plan),
+    Stitches(Box<stitch::Plan>),
     Registry(Box<dyn RenderedView>),
 }
 struct Decoded {
@@ -325,14 +325,46 @@ struct Decoded {
     note: String,
     meta: Option<FileMeta>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BytePageTarget {
     Primary,
     AltHex,
     AltSource,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestLane {
+    Scan,
+    Primary,
+    AltRegistry,
+    AltSource,
+    AltHex,
+    BytePage(BytePageTarget),
+}
+struct CoalescingQueue<K, V> {
+    items: std::collections::VecDeque<(K, V)>,
+}
+impl<K: PartialEq, V> CoalescingQueue<K, V> {
+    fn new() -> Self {
+        Self {
+            items: std::collections::VecDeque::new(),
+        }
+    }
+    fn push(&mut self, key: K, value: V) {
+        if let Some((_, slot)) = self.items.iter_mut().find(|(k, _)| *k == key) {
+            *slot = value;
+        } else {
+            self.items.push_back((key, value));
+        }
+    }
+    fn pop(&mut self) -> Option<V> {
+        self.items.pop_front().map(|(_, v)| v)
+    }
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
 enum Request {
-    Scan(u64, PathBuf, bool),
+    Scan(u64, PathBuf, bool, Arc<native_preview::Cancellation>),
     Load(u64, Source, Arc<native_preview::Cancellation>),
     AltRegistry(u64, Source, String, Arc<native_preview::Cancellation>),
     AltSource(u64, Source, Arc<native_preview::Cancellation>),
@@ -345,6 +377,18 @@ enum Request {
         usize,
         Arc<native_preview::Cancellation>,
     ),
+}
+impl Request {
+    fn lane(&self) -> RequestLane {
+        match self {
+            Self::Scan(..) => RequestLane::Scan,
+            Self::Load(..) | Self::Database(..) | Self::NativePage(..) => RequestLane::Primary,
+            Self::AltRegistry(..) => RequestLane::AltRegistry,
+            Self::AltSource(..) => RequestLane::AltSource,
+            Self::AltHex(..) => RequestLane::AltHex,
+            Self::BytePage(_, _, _, target) => RequestLane::BytePage(*target),
+        }
+    }
 }
 enum Response {
     Catalog(u64, Result<Catalog, String>, Vec<PathBuf>),
@@ -368,12 +412,14 @@ enum ExternalEvent {
 pub struct Viewer {
     instance_id: u64,
     ctx: egui::Context,
-    tx: mpsc::Sender<Request>,
+    tx: Option<mpsc::Sender<Request>>,
     rx: mpsc::Receiver<Response>,
+    worker: Option<std::thread::JoinHandle<()>>,
     serial: u64,
     alt_serial: u64,
     cancel: Arc<native_preview::Cancellation>,
     alt_cancel: Arc<native_preview::Cancellation>,
+    scan_cancel: Arc<native_preview::Cancellation>,
     native_page: usize,
     page_jump: String,
     orientation: Orientation,
@@ -459,70 +505,94 @@ pub struct Viewer {
 }
 impl Viewer {
     pub fn new(ctx: &egui::Context, gl: Option<&Arc<glow::Context>>) -> Self {
-        let (tx, requests) = mpsc::channel();
+        let (tx, requests) = mpsc::channel::<Request>();
         let (external_tx, external_rx) = mpsc::channel();
         let (responses, rx) = mpsc::channel();
         let worker_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            while let Ok(mut request) = requests.recv() {
-                // Only the latest queued selection needs decoding. Running
-                // work can finish, but its generation cannot replace a newer view.
-                while let Ok(next) = requests.try_recv() {
-                    request = next;
-                }
-                let response = match request {
-                    Request::Scan(id, root, hidden) => {
-                        let cat = loader::scan(&root, hidden);
-                        let dirs = if cat.is_ok() {
-                            scan_subdirs(&root, hidden)
-                        } else {
-                            Vec::new()
+        let worker = std::thread::Builder::new()
+            .name("studio-artifact-worker".into())
+            .spawn(move || {
+                let mut pending: CoalescingQueue<RequestLane, Request> = CoalescingQueue::new();
+                loop {
+                    if pending.is_empty() {
+                        let Ok(first) = requests.recv() else {
+                            break;
                         };
-                        Response::Catalog(id, cat, dirs)
+                        pending.push(first.lane(), first);
                     }
-                    Request::Load(id, source, cancel) => {
-                        Response::Preview(id, loader::decode(&source, &cancel))
+                    let mut disconnected = false;
+                    loop {
+                        match requests.try_recv() {
+                            Ok(next) => pending.push(next.lane(), next),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
                     }
-                    Request::AltRegistry(id, source, renderer_id, cancel) => {
-                        let res = loader::render_registry(&source, &renderer_id, &cancel);
-                        Response::AltRegistry(id, renderer_id, res)
+                    if disconnected {
+                        break;
                     }
-                    Request::AltSource(id, source, cancel) => {
-                        Response::AltSource(id, loader::source_text(&source, &cancel))
+                    let Some(request) = pending.pop() else {
+                        continue;
+                    };
+                    let response = match request {
+                        Request::Scan(id, root, hidden, cancel) => {
+                            let cat = loader::scan_cancellable(&root, hidden, &cancel);
+                            let dirs = if cat.is_ok() && !cancel.is_cancelled() {
+                                scan_subdirs(&root, hidden, &cancel)
+                            } else {
+                                Vec::new()
+                            };
+                            Response::Catalog(id, cat, dirs)
+                        }
+                        Request::Load(id, source, cancel) => {
+                            Response::Preview(id, loader::decode(&source, &cancel))
+                        }
+                        Request::AltRegistry(id, source, renderer_id, cancel) => {
+                            let res = loader::render_registry(&source, &renderer_id, &cancel);
+                            Response::AltRegistry(id, renderer_id, res)
+                        }
+                        Request::AltSource(id, source, cancel) => {
+                            Response::AltSource(id, loader::source_text(&source, &cancel))
+                        }
+                        Request::AltHex(id, source, cancel) => {
+                            Response::AltHex(id, loader::raw(&source, &cancel))
+                        }
+                        Request::Database(id, db, table, page) => Response::Preview(
+                            id,
+                            database::Page::read(db, table, page).map(|page| Decoded {
+                                body: Body::Database(page),
+                                note: String::new(),
+                                meta: None,
+                            }),
+                        ),
+                        Request::BytePage(id, file, page, target) => {
+                            Response::BytePage(id, target, byte_view::Page::read(file, page))
+                        }
+                        Request::NativePage(id, document, page, cancel) => {
+                            Response::NativePage(id, native_preview::page(&document, page, &cancel))
+                        }
+                    };
+                    if responses.send(response).is_err() {
+                        break;
                     }
-                    Request::AltHex(id, source, cancel) => {
-                        Response::AltHex(id, loader::raw(&source, &cancel))
-                    }
-                    Request::Database(id, db, table, page) => Response::Preview(
-                        id,
-                        database::Page::read(db, table, page).map(|page| Decoded {
-                            body: Body::Database(page),
-                            note: String::new(),
-                            meta: None,
-                        }),
-                    ),
-                    Request::BytePage(id, file, page, target) => {
-                        Response::BytePage(id, target, byte_view::Page::read(file, page))
-                    }
-                    Request::NativePage(id, document, page, cancel) => {
-                        Response::NativePage(id, native_preview::page(&document, page, &cancel))
-                    }
-                };
-                if responses.send(response).is_err() {
-                    break;
+                    worker_ctx.request_repaint();
                 }
-                worker_ctx.request_repaint();
-            }
-        });
+            })
+            .ok();
         Self {
             instance_id: NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed),
             ctx: ctx.clone(),
-            tx,
+            tx: worker.is_some().then_some(tx),
             rx,
+            worker,
             serial: 0,
             alt_serial: 0,
             cancel: Arc::new(native_preview::Cancellation::default()),
             alt_cancel: Arc::new(native_preview::Cancellation::default()),
+            scan_cancel: Arc::new(native_preview::Cancellation::default()),
             native_page: 0,
             page_jump: String::new(),
             orientation: Orientation::Original,
@@ -614,13 +684,26 @@ impl Viewer {
             external_error: None,
         }
     }
+    fn send_request(&self, request: Request) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+    }
+    fn shutdown_worker(&mut self) {
+        self.cancel.cancel();
+        self.alt_cancel.cancel();
+        self.scan_cancel.cancel();
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
     fn mesh_mut(&mut self) -> &mut mesh::Viewport {
         self.model
             .get_or_insert_with(|| mesh::Viewport::new(self.gl.as_ref()))
     }
     pub fn destroy(&mut self) {
-        self.cancel.cancel();
-        self.alt_cancel.cancel();
+        self.shutdown_worker();
         if let Some(model) = &mut self.model {
             model.destroy();
         }
@@ -1439,11 +1522,7 @@ impl Viewer {
                 })
         };
         self.source = Some(source.clone());
-        if self
-            .tx
-            .send(Request::Load(self.serial, source, self.cancel.clone()))
-            .is_err()
-        {
+        if !self.send_request(Request::Load(self.serial, source, self.cancel.clone())) {
             self.loading = false;
             self.load_started = None;
             self.loading_converter = None;
@@ -1499,15 +1578,11 @@ impl Viewer {
                     if let Some(source) = self.source.clone() {
                         self.alt_loading = true;
                         self.alt_started = Some(Instant::now());
-                        if self
-                            .tx
-                            .send(Request::AltSource(
-                                self.alt_serial,
-                                source,
-                                self.alt_cancel.clone(),
-                            ))
-                            .is_err()
-                        {
+                        if !self.send_request(Request::AltSource(
+                            self.alt_serial,
+                            source,
+                            self.alt_cancel.clone(),
+                        )) {
                             self.alt_loading = false;
                             self.alt_started = None;
                             self.alt_error = Some("The file reader is unavailable.".into());
@@ -1528,15 +1603,11 @@ impl Viewer {
                     if let Some(source) = self.source.clone() {
                         self.alt_loading = true;
                         self.alt_started = Some(Instant::now());
-                        if self
-                            .tx
-                            .send(Request::AltHex(
-                                self.alt_serial,
-                                source,
-                                self.alt_cancel.clone(),
-                            ))
-                            .is_err()
-                        {
+                        if !self.send_request(Request::AltHex(
+                            self.alt_serial,
+                            source,
+                            self.alt_cancel.clone(),
+                        )) {
                             self.alt_loading = false;
                             self.alt_started = None;
                             self.alt_error = Some("The file reader is unavailable.".into());
@@ -1554,16 +1625,12 @@ impl Viewer {
                     if let Some(source) = self.source.clone() {
                         self.alt_loading = true;
                         self.alt_started = Some(Instant::now());
-                        if self
-                            .tx
-                            .send(Request::AltRegistry(
-                                self.alt_serial,
-                                source,
-                                id.clone(),
-                                self.alt_cancel.clone(),
-                            ))
-                            .is_err()
-                        {
+                        if !self.send_request(Request::AltRegistry(
+                            self.alt_serial,
+                            source,
+                            id.clone(),
+                            self.alt_cancel.clone(),
+                        )) {
                             self.alt_loading = false;
                             self.alt_started = None;
                             self.alt_error = Some("The preview worker is unavailable.".into());
@@ -1590,16 +1657,12 @@ impl Viewer {
         self.native_info.clear();
         self.image_zoom = 1.0_f32;
         self.image_pan = egui::Vec2::ZERO;
-        if self
-            .tx
-            .send(Request::NativePage(
-                self.serial,
-                document,
-                page,
-                self.cancel.clone(),
-            ))
-            .is_err()
-        {
+        if !self.send_request(Request::NativePage(
+            self.serial,
+            document,
+            page,
+            self.cancel.clone(),
+        )) {
             self.loading = false;
             self.load_started = None;
             self.loading_converter = None;
@@ -1608,6 +1671,8 @@ impl Viewer {
         }
     }
     fn scan(&mut self, root: &Path) {
+        self.scan_cancel.cancel();
+        self.scan_cancel = Arc::new(native_preview::Cancellation::default());
         self.serial += 1;
         self.loading = true;
         self.load_started = Some(Instant::now());
@@ -1625,8 +1690,13 @@ impl Viewer {
         self.trail.clear();
         self.details = None;
         self.reset_preview();
-        let request = Request::Scan(self.serial, root.into(), self.show_hidden);
-        if self.tx.send(request).is_err() {
+        let request = Request::Scan(
+            self.serial,
+            root.into(),
+            self.show_hidden,
+            self.scan_cancel.clone(),
+        );
+        if !self.send_request(request) {
             self.loading = false;
             self.load_started = None;
             self.error =
@@ -4184,20 +4254,16 @@ impl Viewer {
             if let Some((file, index, target)) = deferred_alt_byte_page {
                 if target == BytePageTarget::Primary {
                     self.serial += 1;
-                    self.loading = self
-                        .tx
-                        .send(Request::BytePage(self.serial, file, index, target))
-                        .is_ok();
+                    self.loading =
+                        self.send_request(Request::BytePage(self.serial, file, index, target));
                     self.load_started = self.loading.then(Instant::now);
                     if !self.loading {
                         self.error = Some("The file reader is unavailable.".into());
                     }
                 } else {
                     self.alt_serial += 1;
-                    self.alt_loading = self
-                        .tx
-                        .send(Request::BytePage(self.alt_serial, file, index, target))
-                        .is_ok();
+                    self.alt_loading =
+                        self.send_request(Request::BytePage(self.alt_serial, file, index, target));
                     self.alt_started = self.alt_loading.then(Instant::now);
                     if !self.alt_loading {
                         self.alt_error = Some("The file reader is unavailable.".into());
@@ -5629,10 +5695,7 @@ impl Viewer {
             self.serial += 1;
             self.table = data_view::TableView::with_header(Some(true));
             self.last_dispatched_find.clear();
-            self.loading = self
-                .tx
-                .send(Request::Database(self.serial, db, table, index))
-                .is_ok();
+            self.loading = self.send_request(Request::Database(self.serial, db, table, index));
             self.load_started = self.loading.then(Instant::now);
             if !self.loading {
                 self.error = Some("The database reader is unavailable.".into());
@@ -5640,15 +5703,12 @@ impl Viewer {
         }
         if let Some((file, index)) = deferred_byte_page {
             self.serial += 1;
-            self.loading = self
-                .tx
-                .send(Request::BytePage(
-                    self.serial,
-                    file,
-                    index,
-                    BytePageTarget::Primary,
-                ))
-                .is_ok();
+            self.loading = self.send_request(Request::BytePage(
+                self.serial,
+                file,
+                index,
+                BytePageTarget::Primary,
+            ));
             self.load_started = self.loading.then(Instant::now);
             if !self.loading {
                 self.error = Some("The file reader is unavailable.".into());
@@ -6820,14 +6880,12 @@ fn image_preview_mat(
         let est_w = ui
             .data(|d| d.get_temp::<f32>(hud_w_id))
             .filter(|w| w.is_finite() && *w > 60.0_f32)
-            .unwrap_or_else(|| {
-                if show_dims {
-                    380.0_f32
-                } else if show_mats {
-                    300.0_f32
-                } else {
-                    180.0_f32
-                }
+            .unwrap_or(if show_dims {
+                380.0_f32
+            } else if show_mats {
+                300.0_f32
+            } else {
+                180.0_f32
             });
         let safe = renderers::shell::hud_safe_zones(ui.ctx());
         let right_guard = if safe.bottom_right_width > 0.0_f32 {
@@ -6964,8 +7022,7 @@ fn image_preview_mat(
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        self.alt_cancel.cancel();
+        self.shutdown_worker();
     }
 }
 fn extension(path: &Path) -> String {
@@ -7098,17 +7155,29 @@ fn size_label(size: u64) -> String {
     super::fmt::format_bytes(size)
 }
 
-fn scan_subdirs(root: &Path, show_hidden: bool) -> Vec<PathBuf> {
+fn scan_subdirs(
+    root: &Path,
+    show_hidden: bool,
+    cancel: &native_preview::Cancellation,
+) -> Vec<PathBuf> {
+    const MAX_SCAN_DEPTH: usize = 32;
+    const MAX_SCAN_DIRS: usize = 25_000;
     let Ok(root) = std::fs::canonicalize(root) else {
         return Vec::new();
     };
     let mut dirs = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.clone(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_cancelled() || dirs.len() >= MAX_SCAN_DIRS {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if cancel.is_cancelled() || dirs.len() >= MAX_SCAN_DIRS {
+                break;
+            }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !show_hidden
@@ -7127,7 +7196,9 @@ fn scan_subdirs(root: &Path, show_hidden: bool) -> Vec<PathBuf> {
                         dirs.push(rel.to_path_buf());
                     }
                 }
-                stack.push(path);
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((path, depth + 1));
+                }
             }
         }
     }
@@ -7171,10 +7242,38 @@ fn format_u64(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalescing_queue_preserves_distinct_request_lanes_and_coalesces_duplicates() {
+        let mut q: CoalescingQueue<RequestLane, &str> = CoalescingQueue::new();
+        q.push(RequestLane::Scan, "scan-1");
+        q.push(RequestLane::Primary, "load-1");
+        q.push(RequestLane::Scan, "scan-2");
+        q.push(RequestLane::AltHex, "hex-1");
+        q.push(RequestLane::Primary, "load-2");
+        q.push(RequestLane::AltSource, "src-1");
+        q.push(RequestLane::BytePage(BytePageTarget::Primary), "bp-prim-1");
+        q.push(RequestLane::BytePage(BytePageTarget::AltHex), "bp-hex-1");
+        q.push(RequestLane::BytePage(BytePageTarget::Primary), "bp-prim-2");
+
+        let mut drained = Vec::new();
+        while let Some(item) = q.pop() {
+            drained.push(item);
+        }
+        assert_eq!(
+            drained,
+            vec!["scan-2", "load-2", "hex-1", "src-1", "bp-prim-2", "bp-hex-1"]
+        );
+    }
 }

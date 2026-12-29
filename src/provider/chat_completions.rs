@@ -115,14 +115,54 @@ fn push_message_respecting_alternation(
         && msg["role"] == "user"
         && messages.last().is_some_and(|prev| prev["role"] == "user")
     {
-        if let (Some(prev_text), Some(next_text)) = (
-            messages.last().and_then(|m| m["content"].as_str()),
-            msg["content"].as_str(),
-        ) {
-            let merged = format!("{prev_text}\n\n{next_text}");
-            if let Some(last) = messages.last_mut() {
+        if let Some(last) = messages.last_mut() {
+            if let (Some(prev_text), Some(next_text)) = (
+                last.get("content").and_then(Value::as_str),
+                msg.get("content").and_then(Value::as_str),
+            ) {
+                let merged = if prev_text.is_empty() {
+                    next_text.to_owned()
+                } else if next_text.is_empty() {
+                    prev_text.to_owned()
+                } else {
+                    format!("{prev_text}\n\n{next_text}")
+                };
                 last["content"] = Value::String(merged);
                 return;
+            }
+            let prev_is_mergeable = matches!(
+                last.get("content"),
+                Some(Value::Array(_) | Value::String(_))
+            );
+            let next_is_mergeable = matches!(
+                msg.get("content"),
+                Some(Value::Array(_) | Value::String(_))
+            );
+            if prev_is_mergeable && next_is_mergeable {
+                let mut new_parts = match msg.get("content") {
+                    Some(Value::Array(arr)) => arr.clone(),
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        vec![json!({"type": "text", "text": s})]
+                    }
+                    _ => Vec::new(),
+                };
+                match last.get_mut("content") {
+                    Some(Value::Array(existing)) => {
+                        existing.append(&mut new_parts);
+                        return;
+                    }
+                    Some(Value::String(existing_text)) => {
+                        let mut combined = Vec::with_capacity(1 + new_parts.len());
+                        if !existing_text.is_empty() {
+                            combined
+                                .push(json!({"type": "text", "text": existing_text.clone()}));
+                        }
+                        combined.append(&mut new_parts);
+                        last["content"] = Value::Array(combined);
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -310,21 +350,19 @@ const TIMESTAMP_BOUND_SENTINEL_PREFIX: &str = "89173425010000";
 const MAX_NORMALIZED_TS_BOUNDS: usize = 16;
 const SCHEMA_CACHE_CAP: usize = 16;
 
-fn sanitized_schema_cache(
-) -> &'static std::sync::Mutex<std::collections::VecDeque<(Value, Value)>> {
-    static SANITIZED_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(Value, Value)>>,
-    > = std::sync::OnceLock::new();
+type SanitizedSchemaCache = std::sync::Mutex<std::collections::VecDeque<(Value, Value)>>;
+type OrderedSchemaCache = std::sync::Mutex<std::collections::VecDeque<(Value, Arc<[u8]>)>>;
+
+fn sanitized_schema_cache() -> &'static SanitizedSchemaCache {
+    static SANITIZED_CACHE: std::sync::OnceLock<SanitizedSchemaCache> = std::sync::OnceLock::new();
     SANITIZED_CACHE.get_or_init(|| {
         std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
     })
 }
 
-fn ordered_schema_cache(
-) -> &'static std::sync::Mutex<std::collections::VecDeque<(Value, Arc<[u8]>)>> {
-    static ORDERED_SCHEMA_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(Value, Arc<[u8]>)>>,
-    > = std::sync::OnceLock::new();
+fn ordered_schema_cache() -> &'static OrderedSchemaCache {
+    static ORDERED_SCHEMA_CACHE: std::sync::OnceLock<OrderedSchemaCache> =
+        std::sync::OnceLock::new();
     ORDERED_SCHEMA_CACHE.get_or_init(|| {
         std::sync::Mutex::new(std::collections::VecDeque::with_capacity(SCHEMA_CACHE_CAP))
     })
@@ -750,9 +788,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let max_start = haystack.len() - needle.len();
     let mut idx = 0;
     while idx <= max_start {
-        let Some(off) = haystack[idx..=max_start].iter().position(|&b| b == first) else {
-            return None;
-        };
+        let off = haystack[idx..=max_start].iter().position(|&b| b == first)?;
         let pos = idx + off;
         if second.is_none_or(|b1| haystack[pos + 1] == b1) && haystack[pos..].starts_with(needle) {
             return Some(pos);
@@ -1867,6 +1903,7 @@ pub(super) struct ChatCompletions {
     events: u64,
     substantive_events: u64,
     keepalive_bumps: u64,
+    last_prompt_progress_processed: Option<u64>,
     content: String,
     json_tail_offset: Option<usize>,
     reasoning: String,
@@ -1908,6 +1945,7 @@ impl ChatCompletions {
             events: 0,
             substantive_events: 0,
             keepalive_bumps: 0,
+            last_prompt_progress_processed: None,
             content: String::with_capacity(4096),
             json_tail_offset: None,
             reasoning: String::new(),
@@ -1949,6 +1987,7 @@ impl ChatCompletions {
     }
 
     fn reported_model_mismatch(&mut self) -> Failure {
+        self.public_reply = None;
         self.cancellation.clear_live_preview();
         self.diagnostic = Some(
             StreamDiagnostic::new("event", Some(self.events), "reported_model_mismatch")
@@ -1986,6 +2025,7 @@ impl ChatCompletions {
     }
 
     fn limit(&mut self, stage: &'static str, field: &'static str) -> Failure {
+        self.public_reply = None;
         self.cancellation.clear_live_preview();
         self.diagnostic = Some(
             StreamDiagnostic::new(stage, Some(self.events.saturating_add(1)), "resource_limit")
@@ -1995,18 +2035,35 @@ impl ChatCompletions {
     }
 
     fn protocol(&mut self, stage: &'static str, rule: &'static str) -> Failure {
+        self.public_reply = None;
         self.cancellation.clear_live_preview();
         self.diagnostic = Some(StreamDiagnostic::new(stage, Some(self.events), rule));
         Failure::Protocol
     }
 
     fn refusal(&mut self) -> Failure {
+        self.public_reply = None;
         self.cancellation.clear_live_preview();
         self.diagnostic = Some(
             StreamDiagnostic::new("event", Some(self.events), "remote_refusal")
                 .with_field("refusal"),
         );
         Failure::RemoteFailure
+    }
+
+    fn observe_prompt_progress(&mut self, processed: Option<u64>) -> bool {
+        let Some(processed) = processed else {
+            return false;
+        };
+        if self
+            .last_prompt_progress_processed
+            .is_none_or(|prev| processed > prev)
+        {
+            self.last_prompt_progress_processed = Some(processed);
+            true
+        } else {
+            false
+        }
     }
 
     fn map_frame_error(&mut self, err: sse_frame::SseFrameError) -> Failure {
@@ -2143,7 +2200,9 @@ impl ChatCompletions {
             None
         };
         if let (Some(pub_reply), Some(off)) = (&mut self.public_reply, off) {
-            pub_reply.observe_item_buffered(0, &self.content[off..], false);
+            if let Some(tail) = self.content.get(off..) {
+                pub_reply.observe_item_buffered(0, tail, false);
+            }
         }
     }
 
@@ -2172,8 +2231,9 @@ impl ChatCompletions {
         }
         if let Some(off) = self.json_tail_offset {
             self.flush_final_reasoning_preview();
-            self.live_preview
-                .observe_json(&self.cancellation, &self.content[off..]);
+            if let Some(tail) = self.content.get(off..) {
+                self.live_preview.observe_json(&self.cancellation, tail);
+            }
         } else if let Some(think_tail) =
             super::public_reply::streaming_inline_think_tail(&self.content)
         {
@@ -2212,6 +2272,10 @@ impl ChatCompletions {
             if let Some(slot) = fast.id_slot {
                 self.observed_id_slot = Some(slot);
             }
+            let mut made_progress = fast
+                .prompt_progress
+                .as_ref()
+                .is_some_and(|pp| self.observe_prompt_progress(pp.processed));
             let _ = (
                 fast.object,
                 fast.created,
@@ -2219,7 +2283,6 @@ impl ChatCompletions {
                 fast.obfuscation,
                 fast.system_fingerprint,
                 fast.service_tier,
-                fast.prompt_progress,
                 fast.usage,
                 fast.prompt_logprobs,
                 fast.kv_transfer_params,
@@ -2245,7 +2308,6 @@ impl ChatCompletions {
                 choice.delta.tool_calls,
                 choice.delta.annotations,
             );
-            let mut made_progress = false;
             if let Some(piece) = choice
                 .delta
                 .reasoning_content
@@ -2286,6 +2348,8 @@ impl ChatCompletions {
         }
 
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            self.public_reply = None;
+            self.cancellation.clear_live_preview();
             self.remote_error_event = Some(raw_data.as_bytes().to_vec());
             let classified = classify_chat_error(err, self.is_colab());
             self.diagnostic = Some(
@@ -2312,7 +2376,11 @@ impl ChatCompletions {
             }
         }
 
-        let mut made_progress = false;
+        let mut made_progress = v
+            .get("prompt_progress")
+            .and_then(|pp| pp.get("processed"))
+            .and_then(Value::as_u64)
+            .is_some_and(|processed| self.observe_prompt_progress(Some(processed)));
 
         if let Some(choices) = v["choices"].as_array() {
             if let Some(choice) = choices.first() {
@@ -2447,6 +2515,8 @@ impl ChatCompletions {
                 return Err(self.protocol("stream_eof", "eof_unfinished_or_uncompleted"));
             }
             Some("length") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new("stream_eof", Some(self.events), "finish_reason_length")
                         .with_field("finish_reason")
@@ -2455,6 +2525,8 @@ impl ChatCompletions {
                 return Err(Failure::RemoteFailure);
             }
             Some("content_filter") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "stream_eof",
@@ -2467,6 +2539,8 @@ impl ChatCompletions {
                 return Err(Failure::RemoteFailure);
             }
             Some(_) => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "stream_eof",
@@ -2483,6 +2557,7 @@ impl ChatCompletions {
         if normalized.is_empty() {
             return Err(self.protocol("stream_eof", "empty_local_response"));
         }
+        self.flush_final_reasoning_preview();
         if let Some(pub_reply) = &mut self.public_reply {
             pub_reply.terminal(&normalized);
         }
@@ -2568,5 +2643,111 @@ impl ChatCompletions {
                 (!self.reasoning.is_empty()).then_some(self.reasoning.as_str()),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_alternation_merges_multimodal_consecutive_user_messages() {
+        // String + multimodal Array -> promoted to single Array user message.
+        let mut msgs = vec![json!({"role": "user", "content": "prior prompt"})];
+        push_message_respecting_alternation(
+            &mut msgs,
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe image"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}}
+                ]
+            }),
+            true,
+        );
+        assert_eq!(msgs.len(), 1);
+        let parts = msgs[0]["content"].as_array().expect("promoted array");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["text"], "prior prompt");
+        assert_eq!(parts[1]["text"], "describe image");
+        assert_eq!(parts[2]["type"], "image_url");
+
+        // Multimodal Array + String -> appended text block.
+        push_message_respecting_alternation(
+            &mut msgs,
+            json!({"role": "user", "content": "follow up"}),
+            true,
+        );
+        assert_eq!(msgs.len(), 1);
+        let parts = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3]["text"], "follow up");
+
+        // Multimodal Array + Array -> concatenated parts.
+        push_message_respecting_alternation(
+            &mut msgs,
+            json!({
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB", "detail": "low"}}]
+            }),
+            true,
+        );
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["content"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn prompt_progress_advances_substantive_progress_only_when_monotonic() {
+        let cancel = Cancellation::with_public_reply("inv-pp");
+        let mut chat = ChatCompletions::new("qwen3-8b", &cancel, "inv-pp", "default");
+
+        // FastChunk path with choices: [1] and prompt_progress.
+        let chunk1 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": "cmpl-1",
+                "model": "qwen3-8b",
+                "prompt_progress": {"total": 4096, "cache": 0, "processed": 512, "time_ms": 120.0},
+                "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
+            })
+        );
+        chat.push(chunk1.as_bytes()).unwrap();
+        assert_eq!(chat.substantive_progress(), 1);
+
+        // Stalled duplicate processed value must NOT bump substantive_progress.
+        chat.push(chunk1.as_bytes()).unwrap();
+        assert_eq!(chat.substantive_progress(), 1);
+
+        // Slow Value path (empty choices) with strictly greater processed DOES bump.
+        let chunk2 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": "cmpl-1",
+                "model": "qwen3-8b",
+                "prompt_progress": {"total": 4096, "cache": 0, "processed": 2048, "time_ms": 480.0},
+                "choices": []
+            })
+        );
+        chat.push(chunk2.as_bytes()).unwrap();
+        assert_eq!(chat.substantive_progress(), 2);
+
+        // DecisionV5 live public_reply streaming through ChatCompletions.
+        let chunk3 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": "cmpl-1",
+                "model": "qwen3-8b",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": r#"{"version":5,"invocation":"inv-pp","reply":"Ready!"}"#},
+                    "finish_reason": "stop"
+                }]
+            })
+        );
+        chat.push(chunk3.as_bytes()).unwrap();
+        let (_, live) = cancel.public_reply_since(0).expect("live reply");
+        assert_eq!(live, Some(("Ready!".to_owned(), false)));
+        let finished = chat.finish().unwrap();
+        assert!(finished.contains("Ready!"));
     }
 }

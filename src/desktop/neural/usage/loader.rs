@@ -180,13 +180,45 @@ fn query_private_provider_output(db: &Connection) -> Result<Value, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StorageBreakdownStamp {
-    data_version: i64,
+    schema_version: i64,
+    object_count: i64,
+    object_max_rowid: i64,
     page_count: i64,
     free_pages: i64,
     sqlite_len: u64,
     sqlite_mtime: u64,
     wal_len: u64,
     wal_mtime: u64,
+}
+
+fn capture_storage_breakdown_stamp(db: &Connection, root: &Path) -> StorageBreakdownStamp {
+    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+    let free_pages: i64 = db
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let schema_version: i64 = db
+        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    let (object_count, object_max_rowid): (i64, i64) = db
+        .query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM objects",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    let (sqlite_len, sqlite_mtime) = file_len_mtime(&root.join("neural.sqlite"));
+    let (wal_len, wal_mtime) = file_len_mtime(&root.join("neural.sqlite-wal"));
+    StorageBreakdownStamp {
+        schema_version,
+        object_count,
+        object_max_rowid,
+        page_count,
+        free_pages,
+        sqlite_len,
+        sqlite_mtime,
+        wal_len,
+        wal_mtime,
+    }
 }
 
 #[derive(Clone)]
@@ -220,24 +252,9 @@ pub(super) fn load_storage_2phase(
     let (files, known_bytes, unknown_files) = collect_workspace_files(root)?;
     let private_output = query_private_provider_output(db)?;
     let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(0);
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
-    let free_pages: i64 = db
-        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-        .unwrap_or(0);
-    let data_version: i64 = db
-        .query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap_or(0);
-    let (sqlite_len, sqlite_mtime) = file_len_mtime(&root.join("neural.sqlite"));
-    let (wal_len, wal_mtime) = file_len_mtime(&root.join("neural.sqlite-wal"));
-    let breakdown_stamp = StorageBreakdownStamp {
-        data_version,
-        page_count,
-        free_pages,
-        sqlite_len,
-        sqlite_mtime,
-        wal_len,
-        wal_mtime,
-    };
+    let breakdown_stamp = capture_storage_breakdown_stamp(db, root);
+    let page_count = breakdown_stamp.page_count;
+    let free_pages = breakdown_stamp.free_pages;
     let observed_at = now_unix_secs();
 
     let mut report = json!({
@@ -262,7 +279,7 @@ pub(super) fn load_storage_2phase(
         ]
     });
 
-    // Fast path: reuse SQLite-aggregated storage breakdown when `data_version` & file stamps match.
+    // Fast path: reuse SQLite-aggregated storage breakdown when schema/object & file stamps match.
     let cache = STORAGE_BREAKDOWN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached_breakdown = cache.lock().ok().and_then(|guard| {
         guard
@@ -584,11 +601,10 @@ fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
     totals
 }
 
+type ReasoningReceiptKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
 fn build_reasoning_receipts(calls: &[CallData], include_pending: bool) -> Vec<Value> {
-    let mut groups: BTreeMap<
-        (&str, Option<&str>, Option<&str>, Option<&str>),
-        (usize, &CallData),
-    > = BTreeMap::new();
+    let mut groups: BTreeMap<ReasoningReceiptKey<'_>, (usize, &CallData)> = BTreeMap::new();
     for call in calls.iter().filter(|c| {
         c.state == "accepted"
             && c.receipt_problem.is_none()
@@ -1236,8 +1252,8 @@ pub(super) fn load_activity_2phase(
             && c.receipt_problem.is_none()
     });
     if has_provider_failed {
-        let mut notices: HashMap<usize, Vec<(Option<String>, Option<String>, Option<String>)>> =
-            HashMap::new();
+        type FailureNoticeRow = (Option<String>, Option<String>, Option<String>);
+        let mut notices: HashMap<usize, Vec<FailureNoticeRow>> = HashMap::new();
         let mut stmt = db
             .prepare(
                 "SELECT e.invocation, e.target, \
@@ -2171,4 +2187,87 @@ pub(super) fn load_activity_2phase(
         ctx.request_repaint();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_breakdown_stamp_detects_object_and_schema_changes_across_fresh_connections() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let db_path = dir.path().join("neural.sqlite");
+        {
+            let writer = Connection::open(&db_path).expect("open sqlite writer");
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE objects (digest TEXT PRIMARY KEY, bytes BLOB);",
+                )
+                .expect("init schema");
+            writer
+                .execute(
+                    "INSERT INTO objects(digest, bytes) VALUES ('d1', X'0102')",
+                    [],
+                )
+                .expect("insert object 1");
+        }
+
+        // Two brand-new read connections on an unchanged DB produce identical stamps.
+        let r1 = Connection::open(&db_path).expect("open reader 1");
+        let r2 = Connection::open(&db_path).expect("open reader 2");
+        let s1 = capture_storage_breakdown_stamp(&r1, dir.path());
+        let s2 = capture_storage_breakdown_stamp(&r2, dir.path());
+        assert_eq!(s1, s2);
+        assert_eq!(s1.object_count, 1);
+        assert_eq!(s1.object_max_rowid, 1);
+
+        // Inserting a second object must change the stamp on a fresh connection even if
+        // file length/mtime granularity is unchanged (e.g. same-second WAL commit).
+        {
+            let writer = Connection::open(&db_path).expect("reopen writer");
+            writer
+                .execute(
+                    "INSERT INTO objects(digest, bytes) VALUES ('d2', X'0304')",
+                    [],
+                )
+                .expect("insert object 2");
+        }
+        let r3 = Connection::open(&db_path).expect("open reader 3");
+        let s3 = capture_storage_breakdown_stamp(&r3, dir.path());
+        assert_ne!(s1, s3);
+        assert_eq!(s3.object_count, 2);
+        assert_eq!(s3.object_max_rowid, 2);
+
+        // Replacing an object (keeping object_count identical!) still bumps object_max_rowid.
+        {
+            let writer = Connection::open(&db_path).expect("reopen writer 2");
+            writer
+                .execute("DELETE FROM objects WHERE digest = 'd1'", [])
+                .expect("delete object 1");
+            writer
+                .execute(
+                    "INSERT INTO objects(digest, bytes) VALUES ('d3', X'0506')",
+                    [],
+                )
+                .expect("insert object 3");
+        }
+        let r4 = Connection::open(&db_path).expect("open reader 4");
+        let s4 = capture_storage_breakdown_stamp(&r4, dir.path());
+        assert_eq!(s4.object_count, s3.object_count);
+        assert_ne!(s3, s4);
+        assert!(s4.object_max_rowid > s3.object_max_rowid);
+
+        // Schema alteration bumps schema_version.
+        {
+            let writer = Connection::open(&db_path).expect("reopen writer 3");
+            writer
+                .execute("CREATE TABLE extra_check (id INTEGER PRIMARY KEY)", [])
+                .expect("alter schema");
+        }
+        let r5 = Connection::open(&db_path).expect("open reader 5");
+        let s5 = capture_storage_breakdown_stamp(&r5, dir.path());
+        assert_ne!(s4.schema_version, s5.schema_version);
+        assert_ne!(s4, s5);
+    }
 }

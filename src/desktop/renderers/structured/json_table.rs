@@ -11,6 +11,9 @@ use crate::desktop::{data_view, theme};
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeSet;
 
+const MAX_GEOJSON_COLS: usize = 256;
+const MAX_GEOJSON_CELLS: usize = 500_000;
+
 pub struct JsonTableRenderer {
     descriptor: RendererDescriptor,
 }
@@ -80,16 +83,33 @@ impl FileRenderer for JsonTableRenderer {
                         && f.get("properties").is_some()
                 })
             {
+                let max_prop_cols = MAX_GEOJSON_COLS.saturating_sub(2);
                 let mut prop_keys: BTreeSet<String> = BTreeSet::new();
+                let mut cols_truncated = false;
                 for f in features {
                     if let Some(props) = f.get("properties").and_then(|v| v.as_object()) {
-                        prop_keys.extend(props.keys().cloned());
+                        for k in props.keys() {
+                            if prop_keys.contains(k) {
+                                continue;
+                            }
+                            if prop_keys.len() < max_prop_cols {
+                                prop_keys.insert(k.clone());
+                            } else {
+                                cols_truncated = true;
+                            }
+                        }
                     }
                 }
+                let shown_cols = 2 + prop_keys.len();
+                let max_rows = (MAX_GEOJSON_CELLS / shown_cols.max(1))
+                    .max(1)
+                    .min(features.len());
+                let rows_truncated = max_rows < features.len();
                 let mut header = vec!["id".to_owned(), "geometry".to_owned()];
                 header.extend(prop_keys.iter().cloned());
-                let mut rows = vec![header];
-                for (idx, f) in features.iter().enumerate() {
+                let mut rows = Vec::with_capacity(max_rows + 1);
+                rows.push(header);
+                for (idx, f) in features.iter().take(max_rows).enumerate() {
                     let id_str = f
                         .get("id")
                         .map(json_scalar_cell)
@@ -101,7 +121,7 @@ impl FileRenderer for JsonTableRenderer {
                         .unwrap_or("—")
                         .to_owned();
                     let props = f.get("properties").and_then(|v| v.as_object());
-                    let mut row = Vec::with_capacity(2 + prop_keys.len());
+                    let mut row = Vec::with_capacity(shown_cols);
                     row.push(id_str);
                     row.push(geom_str);
                     for k in &prop_keys {
@@ -113,30 +133,34 @@ impl FileRenderer for JsonTableRenderer {
                     }
                     rows.push(row);
                 }
+                let truncation = (cols_truncated || rows_truncated).then_some(
+                    data_view::DatasetTruncation {
+                        cols_truncated,
+                        rows_truncated,
+                        shown_rows: max_rows,
+                        total_rows: features.len(),
+                        shown_cols,
+                        total_cols: None,
+                    },
+                );
                 datasets.push(data_view::Dataset {
                     pointer: "/features (properties)".to_owned(),
                     rows,
                     header: Some(true),
-                    truncation: None,
+                    truncation,
                 });
             }
         }
 
         let discovered = data_view::json_datasets(&value);
-        // Prioritize root array of objects and top-level array-of-objects fields first.
+        // Prioritize root array of objects and top-level array-of-objects fields first,
+        // moving datasets without deep-cloning their row matrices.
         let is_top_level_ptr = |ptr: &str| ptr.is_empty() || ptr.matches('/').count() == 1;
-        for ds in discovered
-            .iter()
-            .filter(|d| is_top_level_ptr(&d.pointer))
-            .chain(discovered.iter().filter(|d| !is_top_level_ptr(&d.pointer)))
-        {
-            datasets.push(data_view::Dataset {
-                pointer: ds.pointer.clone(),
-                rows: ds.rows.clone(),
-                header: ds.header,
-                truncation: ds.truncation.clone(),
-            });
-        }
+        let (top_level, nested): (Vec<_>, Vec<_>) = discovered
+            .into_iter()
+            .partition(|d| is_top_level_ptr(&d.pointer));
+        datasets.extend(top_level);
+        datasets.extend(nested);
 
         if datasets.is_empty() {
             return Err("JSON document contains no array of objects or tabular dataset.".into());

@@ -108,7 +108,7 @@ impl KindStats {
         }
     }
 
-    pub(super) fn to_json(&self) -> Value {
+    pub(super) fn to_json(self) -> Value {
         json!({
             "calls": self.count,
             "prompt_bytes": self.prompt_bytes.report(),

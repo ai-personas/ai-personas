@@ -13,7 +13,8 @@ use super::{
         compact_bytes, delta_is_visual, match_delivery_revision, revision_format_badge,
         revision_headline,
     },
-    edges, lit_opacity, stage_hover_text, tooltips_allowed, DeliveryFilter, DeliveryListCache,
+    edges, lit_opacity, stage_hover_text, stage_hover_text_lazy, tooltips_allowed, DeliveryFilter,
+    DeliveryListCache,
     LitSet, StageDeltaView, State, COL_INSET_X,
 };
 use crate::desktop::{
@@ -299,11 +300,10 @@ fn paint_delivery_filters(
                         allow_tooltips,
                         p,
                         dark,
-                    ) {
-                        if state.delivery_filter != kind {
-                            state.delivery_filter = kind;
-                            changed = true;
-                        }
+                    ) && state.delivery_filter != kind
+                    {
+                        state.delivery_filter = kind;
+                        changed = true;
                     }
                 }
             });
@@ -1064,10 +1064,11 @@ fn paint_delivery_card(
         if summary_clip.is_positive() {
             let summary_line = if !d.supported_use.trim().is_empty() {
                 Some(document::excerpt(&d.supported_use, 150))
-            } else if let Some(rem) = d.remaining.first().filter(|r| !r.trim().is_empty()) {
-                Some(format!("Remaining: {}", clip(rem, 110)))
             } else {
-                None
+                d.remaining
+                    .first()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|rem| format!("Remaining: {}", clip(rem, 110)))
             };
             if let Some(summary_txt) = summary_line.filter(|s| !s.is_empty()) {
                 let sum_galley = WidgetText::from(
@@ -1860,17 +1861,19 @@ fn paint_live_composing_table_card<'a>(
             .rect_filled(spine_rect, CornerRadius::same(1), spine_col.gamma_multiply(spine_alpha));
     }
 
-    let resp = stage_hover_text(
+    let resp = stage_hover_text_lazy(
         frame_resp
             .response
             .interact(Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand),
         allow_tooltips,
-        format!(
-            "{} {tooltip_verb} “{}”\nClick to focus persona",
-            speaker.label,
-            clip(&work.title, 48)
-        ),
+        || {
+            format!(
+                "{} {tooltip_verb} “{}”\nClick to focus persona",
+                speaker.label,
+                clip(&work.title, 48)
+            )
+        },
     );
     if resp.hovered() {
         *next_hovered = Some(Node::Persona(speaker.id.clone()));
@@ -2682,22 +2685,23 @@ fn paint_social_exchange_card<'a>(
         ui.painter()
             .rect_filled(spine_rect, CornerRadius::same(1), spine_col);
 
-        let tip = if entry.created > 0 {
-            format!(
-                "{} · {}\nClick to inspect full exchange",
-                model.label(&entry.actor),
-                clock(entry.created)
-            )
-        } else {
-            "Click to inspect full exchange".to_owned()
-        };
-        let resp = stage_hover_text(
+        let resp = stage_hover_text_lazy(
             frame_resp
                 .response
                 .interact(Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand),
             allow_tooltips,
-            tip,
+            || {
+                if entry.created > 0 {
+                    format!(
+                        "{} · {}\nClick to inspect full exchange",
+                        model.label(&entry.actor),
+                        clock(entry.created)
+                    )
+                } else {
+                    "Click to inspect full exchange".to_owned()
+                }
+            },
         );
         if resp.hovered() {
             if actor_is_persona {
@@ -2979,9 +2983,7 @@ fn paint_empty_deliveries_workspace_drafts(
                     p.text,
                 );
 
-                let resp = stage_hover_text(
-                    resp,
-                    allow_tooltips,
+                let resp = stage_hover_text_lazy(resp, allow_tooltips, || {
                     format!(
                         "{} · {}\nBy {author_name}\nClick to inspect file & diffs on Stage",
                         rev.current.path,
@@ -2990,8 +2992,8 @@ fn paint_empty_deliveries_workspace_drafts(
                         } else {
                             rev.rev_badge()
                         }
-                    ),
-                );
+                    )
+                });
                 if resp.clicked() {
                     delta_view.open_revision(rev.id, None, true);
                 }

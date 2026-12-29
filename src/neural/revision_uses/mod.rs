@@ -162,7 +162,9 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     let contextual_basis = crate::neural::tray::SQL_SNAP_CONTEXTUAL_BASIS;
     let scope = format!(
         "FROM invocations i JOIN objects s ON i.snapshot=s.digest WHERE i.state='accepted' AND i.actor=?1
-        AND json_extract(CAST(s.bytes AS TEXT),'$.model')=?2 AND (?3 IS NULL OR (CAST(s.bytes AS TEXT)->'$.epoch')=?3)
+        AND json_valid(CAST(s.bytes AS TEXT))
+        AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT),'$.model') END=?2
+        AND (?3 IS NULL OR CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN (CAST(s.bytes AS TEXT)->'$.epoch') END=?3)
         AND (?4 IS NULL OR i.work=?4) AND (?5 IS NULL OR {contextual_basis}=?5)"
     );
     let count: i64 = db.query_row(

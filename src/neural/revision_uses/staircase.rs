@@ -860,7 +860,7 @@ fn snapshot_uses_evolving_resources(snapshot: &context::Snapshot) -> bool {
 
 fn call_ran_evolving_tool(db: &Connection, call: &str) -> Result<bool> {
     let mut stmt = db.prepare_cached(
-        "SELECT json_extract(CAST(o.bytes AS TEXT), '$.tool')
+        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.tool') END
          FROM events e
          JOIN objects o ON o.digest = e.digest
          WHERE e.invocation = ?1 AND e.kind = 'tool_result'",
@@ -914,15 +914,16 @@ fn prior_provider_identities(
         if epoch > 1 {
             let prior_epoch = i64::try_from(epoch - 1)
                 .map_err(|_| failure("Prior character epoch is out of range"))?;
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT i.receipt
                  FROM invocations i
                  JOIN objects s ON i.snapshot = s.digest
                  WHERE i.state = 'accepted'
                    AND i.actor = ?1
                    AND i.receipt IS NOT NULL
-                   AND json_extract(CAST(s.bytes AS TEXT), '$.model') = ?2
-                   AND json_extract(CAST(s.bytes AS TEXT), '$.epoch') = ?3",
+                   AND json_valid(CAST(s.bytes AS TEXT))
+                   AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT), '$.model') END = ?2
+                   AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT), '$.epoch') END = ?3",
             )?;
             let mut rows = stmt.query(params![target.owner, before_digest, prior_epoch])?;
             while let Some(row) = rows.next()? {
@@ -1060,18 +1061,21 @@ fn detect_rollback(
 
     if let Some(epoch) = target.epoch {
         if let Some(next_epoch) = epoch.checked_add(1).and_then(|e| i64::try_from(e).ok()) {
-            let next_switch: Option<(i64, String)> = db
-                .query_row(
+            let next_switch: Option<(i64, String)> = {
+                let mut stmt = db.prepare_cached(
                     "SELECT e.seq, e.digest
                      FROM events e
                      JOIN objects o ON o.digest = e.digest
                      WHERE e.actor = ?1 AND e.target = ?1 AND e.kind = 'model_changed'
-                       AND json_extract(CAST(o.bytes AS TEXT), '$.epoch') = ?2
+                       AND json_valid(CAST(o.bytes AS TEXT))
+                       AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.epoch') END = ?2
                      ORDER BY e.seq ASC LIMIT 1",
-                    params![target.owner, next_epoch],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+                )?;
+                stmt.query_row(params![target.owner, next_epoch], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+            };
             if let Some((seq, digest)) = next_switch {
                 let body: Value = store::object(db, &digest)?;
                 let expected_model = body["choice"]["expected_model"]
@@ -1128,6 +1132,206 @@ fn record_cited_package_reviews(body: &Value, delivery_handle: &str, out: &mut B
     }
 }
 
+struct EpochInvocationRow {
+    call: String,
+    work: String,
+    snapshot_digest: String,
+    receipt: Option<String>,
+    response: Option<String>,
+}
+
+#[derive(Default)]
+struct IndependentReviewCounts {
+    supported: usize,
+    concern: usize,
+    inconclusive: usize,
+}
+
+type MemberSet = BTreeSet<(String, String)>;
+
+fn is_independent_rung_5_review(
+    db: &Connection,
+    review_body: &Value,
+    delivery_owner: &str,
+    delivery_body: &Value,
+) -> bool {
+    if !store::is_independent_package_review(review_body, Some(delivery_owner)) {
+        return false;
+    }
+    if review_body["author_kind"].as_str() == Some("operator") {
+        return true;
+    }
+    let Some(author) = review_body["author"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(artifacts) = delivery_body["artifacts"].as_array() {
+        for item in artifacts {
+            let Some(asset_ref) = item.as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Ok(asset) = store::exact(db, asset_ref) {
+                if asset.reference.kind == "asset"
+                    && asset.body["last_content_author"].as_str() == Some(author)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn count_independent_reviews_for_deliveries(
+    db: &Connection,
+    owner: &str,
+    epoch_deliveries: &BTreeMap<String, (String, Value)>,
+    cited_package_reviews: &BTreeSet<(String, String)>,
+) -> Result<IndependentReviewCounts> {
+    let mut counts = IndependentReviewCounts::default();
+    if epoch_deliveries.is_empty() {
+        return Ok(counts);
+    }
+    let mut seen_reviews = BTreeSet::new();
+    let mut cached_delivery_members: BTreeMap<String, Option<MemberSet>> = BTreeMap::new();
+    let mut record_verdict = |review_handle: String, body: &Value| {
+        if !seen_reviews.insert(review_handle) {
+            return;
+        }
+        match body["verdict"].as_str() {
+            Some("supported") => counts.supported += 1,
+            Some("concern") => counts.concern += 1,
+            Some("inconclusive") => counts.inconclusive += 1,
+            _ => {}
+        }
+    };
+
+    for review in store::list(db, "package_review")? {
+        let Some(delivery_ref) = review.body["subject"]["delivery"].as_str() else {
+            continue;
+        };
+        let Some((del_work, del_body)) = epoch_deliveries.get(delivery_ref) else {
+            continue;
+        };
+        if !del_work.is_empty()
+            && review.body["work"]
+                .as_str()
+                .is_some_and(|w| w != del_work.as_str())
+        {
+            continue;
+        }
+        let expected_members = cached_delivery_members
+            .entry(delivery_ref.to_owned())
+            .or_insert_with(|| store::delivery_member_set(db, del_body));
+        if let Some(expected) = expected_members.as_ref() {
+            if store::review_member_set(&review.body).as_ref() != Some(expected) {
+                continue;
+            }
+        }
+        if !is_independent_rung_5_review(db, &review.body, owner, del_body) {
+            continue;
+        }
+        record_verdict(review.reference.handle(), &review.body);
+    }
+
+    for (del_handle, rev_ref) in cited_package_reviews {
+        let Some((del_work, del_body)) = epoch_deliveries.get(del_handle) else {
+            continue;
+        };
+        let Ok(review) = store::exact(db, rev_ref) else {
+            continue;
+        };
+        if review.reference.kind != "package_review" || review.reference.handle() != *rev_ref {
+            continue;
+        }
+        if !del_work.is_empty()
+            && review.body["work"]
+                .as_str()
+                .is_some_and(|w| w != del_work.as_str())
+        {
+            continue;
+        }
+        let expected_members = cached_delivery_members
+            .entry(del_handle.clone())
+            .or_insert_with(|| store::delivery_member_set(db, del_body));
+        let Some(expected) = expected_members.as_ref() else {
+            continue;
+        };
+        if store::review_member_set(&review.body).as_ref() != Some(expected) {
+            continue;
+        }
+        if !is_independent_rung_5_review(db, &review.body, owner, del_body) {
+            continue;
+        }
+        record_verdict(review.reference.handle(), &review.body);
+    }
+
+    Ok(counts)
+}
+
+fn is_post_switch_handle(
+    db: &Connection,
+    item: &str,
+    verified_epoch_calls: &BTreeSet<String>,
+    model_changed_seq: Option<i64>,
+    switch_call_rowid: Option<i64>,
+    switch_version_rowid: Option<i64>,
+) -> Result<bool> {
+    if let Some(seq) = event_seq(item) {
+        return Ok(model_changed_seq.is_some_and(|sw| seq > sw));
+    }
+    if let Some(call) = item
+        .strip_prefix("experience:")
+        .and_then(|s| s.strip_suffix("@1"))
+    {
+        if verified_epoch_calls.contains(call) {
+            return Ok(true);
+        }
+        if let Some(sw_row) = switch_call_rowid {
+            let mut stmt = db.prepare_cached("SELECT rowid FROM invocations WHERE id=?1")?;
+            return Ok(stmt
+                .query_row([call], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some_and(|r| r > sw_row));
+        }
+        return Ok(false);
+    }
+    let Some((kind, rest)) = item.split_once(':') else {
+        return Ok(false);
+    };
+    let Some((id, rev_str)) = rest.rsplit_once('@') else {
+        return Ok(false);
+    };
+    let Ok(rev) = rev_str.parse::<i64>() else {
+        return Ok(false);
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT rowid, invocation FROM versions WHERE kind=?1 AND id=?2 AND revision=?3",
+    )?;
+    let row: Option<(i64, Option<String>)> = stmt
+        .query_row(params![kind, id, rev], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((ver_rowid, ver_inv)) = row else {
+        return Ok(false);
+    };
+    if ver_inv
+        .as_deref()
+        .is_some_and(|c| verified_epoch_calls.contains(c))
+    {
+        return Ok(true);
+    }
+    if let Some(sw_ver_row) = switch_version_rowid {
+        return Ok(ver_rowid > sw_ver_row);
+    }
+    if let (Some(sw_row), Some(call)) = (switch_call_rowid, ver_inv.as_deref()) {
+        let mut inv_stmt = db.prepare_cached("SELECT rowid FROM invocations WHERE id=?1")?;
+        return Ok(inv_stmt
+            .query_row([call], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some_and(|r| r > sw_row));
+    }
+    Ok(false)
+}
+
 pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<StaircaseReport> {
     let target = resolve_target(db, who, &query.reference)?;
     let contract = FeatureContract::standard();
@@ -1181,23 +1385,37 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
     if let Some(epoch_num) = target.epoch {
         let epoch_i64 =
             i64::try_from(epoch_num).map_err(|_| failure("Recorded epoch is out of range"))?;
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT i.id, i.work, i.snapshot, i.receipt, i.response
              FROM invocations i
              JOIN objects s ON i.snapshot = s.digest
              WHERE i.state = 'accepted'
                AND i.actor = ?1
-               AND json_extract(CAST(s.bytes AS TEXT), '$.model') = ?2
-               AND json_extract(CAST(s.bytes AS TEXT), '$.epoch') = ?3
+               AND json_valid(CAST(s.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT), '$.model') END = ?2
+               AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT), '$.epoch') END = ?3
              ORDER BY i.rowid ASC",
         )?;
-        let rows: Vec<(String, String, String, Option<String>, Option<String>)> = stmt
+        let rows: Vec<EpochInvocationRow> = stmt
             .query_map(params![target.owner, target.after_digest, epoch_i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok(EpochInvocationRow {
+                    call: r.get(0)?,
+                    work: r.get(1)?,
+                    snapshot_digest: r.get(2)?,
+                    receipt: r.get(3)?,
+                    response: r.get(4)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        for (call, work, snapshot_digest, receipt_opt, response_opt) in rows {
+        for EpochInvocationRow {
+            call,
+            work,
+            snapshot_digest,
+            receipt: receipt_opt,
+            response: response_opt,
+        } in rows
+        {
             accepted_turns_in_epoch += 1;
             let (Some(receipt), Some(response)) = (receipt_opt, response_opt) else {
                 unverified_turns += 1;
@@ -1622,8 +1840,23 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
 
     let target_dev_id = target.development.as_deref().and_then(development_id);
     let switch_call_rowid: Option<i64> = if let Some(call) = target.switch_invocation.as_deref() {
-        db.query_row("SELECT rowid FROM invocations WHERE id=?1", [call], |r| r.get(0))
+        let mut stmt = db.prepare_cached("SELECT rowid FROM invocations WHERE id=?1")?;
+        stmt.query_row([call], |r| r.get(0)).optional()?
+    } else {
+        None
+    };
+    let switch_version_rowid: Option<i64> = if let Some(call) = target.switch_invocation.as_deref() {
+        let mut stmt = db.prepare_cached(
+            "SELECT MAX(rowid) FROM versions WHERE kind='persona' AND id=?1 AND invocation=?2",
+        )?;
+        stmt.query_row(params![target.owner, call], |r| r.get::<_, Option<i64>>(0))
             .optional()?
+            .flatten()
+    } else if target.epoch == Some(1) {
+        let mut stmt = db.prepare_cached(
+            "SELECT rowid FROM versions WHERE kind='persona' AND id=?1 AND revision=1",
+        )?;
+        stmt.query_row([&target.owner], |r| r.get(0)).optional()?
     } else {
         None
     };
@@ -1723,27 +1956,14 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
         .flatten()
         {
             for item in source.iter().filter_map(Value::as_str) {
-                let is_post_switch = if let Some(seq) = event_seq(item) {
-                    model_changed_seq.is_none_or(|sw| seq > sw)
-                } else if let Some(call) = item
-                    .strip_prefix("experience:")
-                    .and_then(|s| s.strip_suffix("@1"))
-                {
-                    if verified_epoch_calls.contains(call) {
-                        true
-                    } else if let Some(sw_row) = switch_call_rowid {
-                        db.query_row("SELECT rowid FROM invocations WHERE id=?1", [call], |r| {
-                            r.get::<_, i64>(0)
-                        })
-                        .optional()?
-                        .is_some_and(|r| r > sw_row)
-                    } else {
-                        true
-                    }
-                } else {
-                    true
-                };
-                if is_post_switch {
+                if is_post_switch_handle(
+                    db,
+                    item,
+                    &verified_epoch_calls,
+                    model_changed_seq,
+                    switch_call_rowid,
+                    switch_version_rowid,
+                )? {
                     contrary_evidence_handles.insert(item.to_owned());
                 }
             }
@@ -1760,10 +1980,10 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
     }
 
     // Post-adoption deliveries, operator acceptances, and independent package reviews
-    let mut epoch_deliveries: BTreeMap<String, String> = BTreeMap::new();
+    let mut epoch_deliveries: BTreeMap<String, (String, Value)> = BTreeMap::new();
     let mut cited_package_reviews: BTreeSet<(String, String)> = BTreeSet::new();
     if target.adopted && !verified_epoch_calls.is_empty() {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT id, revision, digest, invocation
              FROM versions
              WHERE kind = 'delivery' AND invocation IS NOT NULL
@@ -1788,7 +2008,7 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
             if !del_work.is_empty() {
                 work_stats.entry(del_work.clone()).or_default().deliveries_total += 1;
             }
-            epoch_deliveries.insert(del_handle, del_work);
+            epoch_deliveries.insert(del_handle, (del_work, del_body));
         }
     }
 
@@ -1797,7 +2017,7 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
     let mut deliveries_rejected = 0usize;
     if !epoch_deliveries.is_empty() {
         let operator_reviews = store::delivery_reviews(db)?;
-        for (del_handle, del_work) in &epoch_deliveries {
+        for (del_handle, (del_work, _)) in &epoch_deliveries {
             if let Some(review) = operator_reviews.get(del_handle) {
                 if review["accepted"] == true {
                     deliveries_accepted += 1;
@@ -1814,42 +2034,16 @@ pub fn evaluate(db: &Connection, who: Option<&str>, query: &Query) -> Result<Sta
         }
     }
 
-    let mut independent_reviews_supported = 0usize;
-    let mut independent_reviews_concern = 0usize;
-    let mut independent_reviews_inconclusive = 0usize;
-    if !epoch_deliveries.is_empty() {
-        let mut seen_reviews = BTreeSet::new();
-        let mut record_independent_review = |review_handle: String, body: &Value| {
-            let self_authored = body["author_kind"].as_str() == Some("persona")
-                && body["author"].as_str() == Some(target.owner.as_str());
-            let not_independent = body["reviewer_independent"].as_bool() == Some(false);
-            if self_authored || not_independent || !seen_reviews.insert(review_handle) {
-                return;
-            }
-            match body["verdict"].as_str() {
-                Some("supported") => independent_reviews_supported += 1,
-                Some("concern") => independent_reviews_concern += 1,
-                Some("inconclusive") => independent_reviews_inconclusive += 1,
-                _ => {}
-            }
-        };
-
-        for review in store::list(db, "package_review")? {
-            let Some(delivery_ref) = review.body["subject"]["delivery"].as_str() else {
-                continue;
-            };
-            if epoch_deliveries.contains_key(delivery_ref) {
-                record_independent_review(review.reference.handle(), &review.body);
-            }
-        }
-        for (_, rev_ref) in cited_package_reviews {
-            if let Ok(review) = store::exact(db, &rev_ref) {
-                if review.reference.kind == "package_review" {
-                    record_independent_review(review.reference.handle(), &review.body);
-                }
-            }
-        }
-    }
+    let IndependentReviewCounts {
+        supported: independent_reviews_supported,
+        concern: independent_reviews_concern,
+        inconclusive: independent_reviews_inconclusive,
+    } = count_independent_reviews_for_deliveries(
+        db,
+        &target.owner,
+        &epoch_deliveries,
+        &cited_package_reviews,
+    )?;
 
     let confound_cell = if !target.initial_birth && rung_1.weight_digest_changed == Some(true) {
         if evolving_resources_used {
@@ -2287,4 +2481,247 @@ fn compute_verdict(
             rung_1.status, rung_2.status, rung_3.status, rung_4.status, rung_5.status, rung_6.status
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rung_5_rejects_self_reviews_content_author_reviews_and_mismatched_member_sets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        let blob_v1 = store::put(db, &json!({"content": "v1"})).expect("blob v1");
+        let blob_v2 = store::put(db, &json!({"content": "v2"})).expect("blob v2");
+        store::write(
+            db,
+            "asset",
+            "a-1",
+            0,
+            &json!({
+                "work": "w1",
+                "path": "report.md",
+                "blob": blob_v1,
+                "last_content_author": "bob"
+            }),
+            Some("inv-bob-1"),
+        )
+        .expect("asset v1");
+        store::write(
+            db,
+            "asset",
+            "a-1",
+            1,
+            &json!({
+                "work": "w1",
+                "path": "report.md",
+                "blob": blob_v2,
+                "last_content_author": "bob"
+            }),
+            Some("inv-bob-2"),
+        )
+        .expect("asset v2");
+
+        // 1. Self-review by delivery owner ("alice") with omitted author_kind (previously bypassed).
+        store::write(
+            db,
+            "package_review",
+            "rev-owner-self",
+            0,
+            &json!({
+                "reference": "package_review:rev-owner-self@1",
+                "work": "w1",
+                "author": "alice",
+                "subject": {
+                    "delivery": "delivery:d-1@1",
+                    "members": {
+                        "report.md": {
+                            "reference": "asset:a-1@2",
+                            "content": format!("object:{blob_v2}"),
+                            "content_author": "bob"
+                        }
+                    }
+                },
+                "verdict": "supported"
+            }),
+            Some("inv-alice-rev"),
+        )
+        .expect("owner self-review");
+
+        // 2. Self-review by artifact content_author ("bob"), even without content_author in review JSON.
+        store::write(
+            db,
+            "package_review",
+            "rev-author-self",
+            0,
+            &json!({
+                "reference": "package_review:rev-author-self@1",
+                "work": "w1",
+                "author": "bob",
+                "author_kind": "persona",
+                "subject": {
+                    "delivery": "delivery:d-1@1",
+                    "members": {
+                        "report.md": {
+                            "reference": "asset:a-1@2",
+                            "content": format!("object:{blob_v2}")
+                        }
+                    }
+                },
+                "verdict": "supported"
+            }),
+            Some("inv-bob-rev"),
+        )
+        .expect("author self-review");
+
+        // 3. Cited pre-issue review targeting stale asset:a-1@1 instead of delivered asset:a-1@2.
+        store::write(
+            db,
+            "package_review",
+            "rev-stale-cited",
+            0,
+            &json!({
+                "reference": "package_review:rev-stale-cited@1",
+                "work": "w1",
+                "author": "carol",
+                "author_kind": "persona",
+                "reviewer_independent": true,
+                "subject": {
+                    "delivery": null,
+                    "members": {
+                        "report.md": {
+                            "reference": "asset:a-1@1",
+                            "content": format!("object:{blob_v1}"),
+                            "content_author": "bob"
+                        }
+                    }
+                },
+                "verdict": "supported"
+            }),
+            Some("inv-carol-stale"),
+        )
+        .expect("stale cited review");
+
+        let del_body = json!({
+            "work": "w1",
+            "owner": "alice",
+            "artifacts": ["asset:a-1@2"],
+            "reviews": ["package_review:rev-stale-cited@1"]
+        });
+        let mut epoch_deliveries = BTreeMap::new();
+        epoch_deliveries.insert("delivery:d-1@1".to_owned(), ("w1".to_owned(), del_body.clone()));
+        let mut cited = BTreeSet::new();
+        record_cited_package_reviews(&del_body, "delivery:d-1@1", &mut cited);
+
+        let counts = count_independent_reviews_for_deliveries(db, "alice", &epoch_deliveries, &cited)
+            .expect("count reviews");
+        assert_eq!(
+            counts.supported, 0,
+            "owner self-review, content-author self-review, and stale cited review must all be rejected"
+        );
+
+        // 4. Genuine independent cited pre-issue review matching exact delivered member set succeeds.
+        store::write(
+            db,
+            "package_review",
+            "rev-valid-cited",
+            0,
+            &json!({
+                "reference": "package_review:rev-valid-cited@1",
+                "work": "w1",
+                "author": "carol",
+                "author_kind": "persona",
+                "reviewer_independent": true,
+                "subject": {
+                    "delivery": null,
+                    "members": {
+                        "report.md": {
+                            "reference": "asset:a-1@2",
+                            "content": format!("object:{blob_v2}"),
+                            "content_author": "bob"
+                        }
+                    }
+                },
+                "verdict": "supported"
+            }),
+            Some("inv-carol-valid"),
+        )
+        .expect("valid cited review");
+
+        let del_body_with_valid = json!({
+            "work": "w1",
+            "owner": "alice",
+            "artifacts": ["asset:a-1@2"],
+            "reviews": [
+                "package_review:rev-stale-cited@1",
+                "package_review:rev-valid-cited@1"
+            ]
+        });
+        epoch_deliveries.insert(
+            "delivery:d-1@1".to_owned(),
+            ("w1".to_owned(), del_body_with_valid.clone()),
+        );
+        cited.clear();
+        record_cited_package_reviews(&del_body_with_valid, "delivery:d-1@1", &mut cited);
+
+        let counts = count_independent_reviews_for_deliveries(db, "alice", &epoch_deliveries, &cited)
+            .expect("count reviews with valid");
+        assert_eq!(counts.supported, 1);
+    }
+
+    #[test]
+    fn contrary_evidence_excludes_pre_switch_non_experience_handles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        // Pre-switch asset written before persona epoch switch.
+        store::write(db, "asset", "old-a", 0, &json!({"path": "old.md"}), None).expect("old asset");
+        store::write(
+            db,
+            "persona",
+            "alice",
+            0,
+            &json!({"id": "alice", "epoch": 2}),
+            Some("inv-switch"),
+        )
+        .expect("persona switch");
+        let sw_ver_rowid: i64 = db
+            .query_row(
+                "SELECT MAX(rowid) FROM versions WHERE kind='persona' AND id='alice'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sw ver rowid");
+        // Post-switch asset written after persona epoch switch.
+        store::write(db, "asset", "new-a", 0, &json!({"path": "new.md"}), None).expect("new asset");
+
+        let empty_calls = BTreeSet::new();
+        assert!(
+            !is_post_switch_handle(db, "asset:old-a@1", &empty_calls, Some(5), None, Some(sw_ver_rowid))
+                .expect("pre-switch asset"),
+            "pre-switch asset handle must not count as post-switch contrary evidence"
+        );
+        assert!(
+            is_post_switch_handle(db, "asset:new-a@1", &empty_calls, Some(5), None, Some(sw_ver_rowid))
+                .expect("post-switch asset"),
+            "post-switch asset handle must count as post-switch contrary evidence"
+        );
+        assert!(
+            !is_post_switch_handle(db, "unresolvable:handle", &empty_calls, Some(5), None, Some(sw_ver_rowid))
+                .expect("unknown handle"),
+            "unresolvable handle must not default to post-switch contrary evidence"
+        );
+    }
 }

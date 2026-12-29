@@ -1,6 +1,6 @@
 //! Markdown and Jupyter Notebook structural delta engines.
 
-use super::code::{diff_lines_structured, extract_symbol_from_line, fnv1a64};
+use super::code::{diff_lines_structured, extract_symbol_from_line};
 use super::structured::compute_json_result;
 use super::super::{
     DefaultInspectMode, DeltaResult, DeltaVisual, DocumentDeltaData, SectionChangeKind,
@@ -309,6 +309,112 @@ fn compute_markdown_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
     )
 }
 
+struct StreamFnv1a64(u64);
+
+impl StreamFnv1a64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_byte(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_bytes(&(n as u64).to_le_bytes());
+    }
+
+    fn write_value_slice(&mut self, slice: &[Value]) {
+        enum Frame<'a> {
+            Val(&'a Value),
+            Key(&'a str),
+            End(u8),
+        }
+        self.write_byte(b'[');
+        self.write_usize(slice.len());
+        let mut stack: Vec<Frame<'_>> = Vec::with_capacity(slice.len().min(64));
+        for v in slice.iter().rev() {
+            stack.push(Frame::Val(v));
+        }
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::End(tag) => self.write_byte(tag),
+                Frame::Key(k) => {
+                    self.write_byte(b'K');
+                    self.write_usize(k.len());
+                    self.write_bytes(k.as_bytes());
+                }
+                Frame::Val(v) => match v {
+                    Value::Null => self.write_byte(b'N'),
+                    Value::Bool(b) => {
+                        self.write_byte(if *b { b'T' } else { b'F' });
+                    }
+                    Value::Number(n) => {
+                        self.write_byte(b'D');
+                        if let Some(i) = n.as_i64() {
+                            self.write_byte(b'i');
+                            self.write_bytes(&i.to_le_bytes());
+                        } else if let Some(u) = n.as_u64() {
+                            self.write_byte(b'u');
+                            self.write_bytes(&u.to_le_bytes());
+                        } else if let Some(f) = n.as_f64() {
+                            self.write_byte(b'f');
+                            self.write_bytes(&f.to_bits().to_le_bytes());
+                        } else {
+                            let s = n.to_string();
+                            self.write_usize(s.len());
+                            self.write_bytes(s.as_bytes());
+                        }
+                    }
+                    Value::String(s) => {
+                        self.write_byte(b'S');
+                        self.write_usize(s.len());
+                        self.write_bytes(s.as_bytes());
+                    }
+                    Value::Array(arr) => {
+                        self.write_byte(b'[');
+                        self.write_usize(arr.len());
+                        stack.push(Frame::End(b']'));
+                        for item in arr.iter().rev() {
+                            stack.push(Frame::Val(item));
+                        }
+                    }
+                    Value::Object(map) => {
+                        self.write_byte(b'{');
+                        self.write_usize(map.len());
+                        stack.push(Frame::End(b'}'));
+                        for (k, val) in map.iter().rev() {
+                            stack.push(Frame::Val(val));
+                            stack.push(Frame::Key(k.as_str()));
+                        }
+                    }
+                },
+            }
+        }
+        self.write_byte(b']');
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn hash_json_value_slice(slice: &[Value]) -> u64 {
+    let mut h = StreamFnv1a64::new();
+    h.write_value_slice(slice);
+    h.finish()
+}
+
 struct NotebookCellInfo {
     id: Option<String>,
     cell_type: String,
@@ -352,9 +458,7 @@ fn parse_notebook_cells(bytes: &[u8]) -> Result<Vec<NotebookCellInfo>, String> {
         };
         let outputs_arr = cell.get("outputs").and_then(Value::as_array);
         let outputs_count = outputs_arr.map(Vec::len).unwrap_or(0);
-        let outputs_hash = outputs_arr
-            .map(|a| fnv1a64(Value::Array(a.clone()).to_string().as_bytes()))
-            .unwrap_or(0);
+        let outputs_hash = outputs_arr.map(|a| hash_json_value_slice(a)).unwrap_or(0);
 
         let first_line = source
             .lines()
@@ -615,4 +719,20 @@ fn compute_notebook_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
             ),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_json_value_slice_is_deterministic_and_sensitive() {
+        let a = vec![serde_json::json!({"text": ["hello\n"], "count": 1})];
+        let b = vec![serde_json::json!({"text": ["hello\n"], "count": 1})];
+        let c = vec![serde_json::json!({"text": ["hello\n"], "count": 2})];
+        let d = vec![serde_json::json!({"text": ["hello\n"], "count": "1"})];
+        assert_eq!(hash_json_value_slice(&a), hash_json_value_slice(&b));
+        assert_ne!(hash_json_value_slice(&a), hash_json_value_slice(&c));
+        assert_ne!(hash_json_value_slice(&a), hash_json_value_slice(&d));
+    }
 }

@@ -662,9 +662,8 @@ fn kicad_kiface_available(kiface: KiCadKiface) -> Result<(), String> {
     };
     let ld_path = kicad_ld_library_path(&exe);
     let cache_key = (exe.clone(), ld_path, kiface);
-    static CACHE: OnceLock<
-        Mutex<HashMap<(PathBuf, Option<OsString>, KiCadKiface), Result<(), String>>>,
-    > = OnceLock::new();
+    type KifaceCacheMap = HashMap<(PathBuf, Option<OsString>, KiCadKiface), Result<(), String>>;
+    static CACHE: OnceLock<Mutex<KifaceCacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(cached) = guard.get(&cache_key) {
@@ -1988,12 +1987,12 @@ pub(super) fn page(
         }
         _ => loader::decode(&Source::File(path), cancel)?,
     };
-    let supported = match (&document.pages, &decoded.body) {
-        (Pages::Derived(_, DerivedKind::Mesh), Body::Mesh(_)) => true,
-        (Pages::Derived(_, DerivedKind::Json), Body::Parameters(..)) => true,
-        (_, Body::Image(..)) => true,
-        _ => false,
-    };
+    let supported = matches!(
+        (&document.pages, &decoded.body),
+        (Pages::Derived(_, DerivedKind::Mesh), Body::Mesh(_))
+            | (Pages::Derived(_, DerivedKind::Json), Body::Parameters(..))
+            | (_, Body::Image(..))
+    );
     if !supported {
         return Err("Compatible renderer returned an unsupported representation.".into());
     }

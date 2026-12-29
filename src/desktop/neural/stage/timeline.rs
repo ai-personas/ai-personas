@@ -16,7 +16,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
@@ -153,12 +153,11 @@ struct CacheKey {
 
 impl CacheKey {
     #[allow(clippy::too_many_arguments)]
-    fn matches_rows(
+    fn matches_base(
         &self,
         timeline_generation: u64,
         timeline_len: usize,
         scope_work: Option<&str>,
-        filter: KindFilter,
         quiet: bool,
         follow_focus: bool,
         focus_node: Option<&Node>,
@@ -166,7 +165,6 @@ impl CacheKey {
         self.timeline_generation == timeline_generation
             && self.timeline_len == timeline_len
             && self.scope_work.as_deref() == scope_work
-            && self.filter == filter
             && self.quiet == quiet
             && self.follow_focus == follow_focus
             && self.focus_node.as_ref() == focus_node
@@ -179,6 +177,9 @@ struct ExpandedCache {
     scoped_total: usize,
     raw_count: usize,
     truncated: bool,
+    /// Filter-independent collapsed rows so switching `KindFilter` tabs avoids
+    /// re-scanning `model.timeline` and re-running `collapse_timeline_rows`.
+    all_collapsed: Vec<TimelineRow>,
     rows: Vec<TimelineRow>,
     row_bucket: Vec<u16>,
     t_min: i64,
@@ -237,6 +238,9 @@ impl HeaderStatsCacheKey {
 
 struct HeaderStatsCache {
     key: HeaderStatsCacheKey,
+    /// Snapshot of the timeline used to compute these stats, enabling O(Δ)
+    /// rolling-window eviction accounting once `TIMELINE_MAX_ENTRIES` is reached.
+    timeline: Option<Arc<Timeline>>,
     event_count: usize,
     error_count: usize,
     raw_count: usize,
@@ -264,6 +268,10 @@ pub(crate) struct State {
     /// Cached `(event_count, error_count)` for the Live Dock header tab readout so
     /// non-`RawLog` tabs never rescan `model.timeline` on 30 Hz stream ticks.
     header_stats_cache: Option<HeaderStatsCache>,
+    /// Cached width of `"00:00:00"` keyed by `theme::galley_epoch`.
+    cached_time_col_w: Option<(u64, f32)>,
+    #[cfg(test)]
+    rolling_fast_path_hits: usize,
 }
 
 fn norm_actor_target(target: &str) -> &str {
@@ -445,7 +453,7 @@ fn collect_scoped_collapsed_rows(
     let mut raw: Vec<usize> = Vec::with_capacity(model.timeline.len().min(raw_cap));
     let mut truncated = false;
     for (idx, e) in model.timeline.iter().enumerate().rev() {
-        if !scope_work.is_none_or(|w| e.work == w) {
+        if scope_work.is_some_and(|w| e.work != w) {
             continue;
         }
         if !quiet && e.is_quiet() {
@@ -491,16 +499,42 @@ impl State {
         let timeline_generation = model.timeline_generation;
         let timeline_len = model.timeline.len();
         if let Some(cache) = self.cache.as_mut() {
-            if cache.key.matches_rows(
+            if cache.key.matches_base(
                 timeline_generation,
                 timeline_len,
                 scope_work,
-                self.filter,
                 self.quiet,
                 self.follow_focus,
                 focus_node,
             ) {
-                if cache.key.bucket_count != bucket_count {
+                if cache.key.filter != self.filter {
+                    cache.key.filter = self.filter;
+                    cache.key.bucket_count = bucket_count;
+                    let mut rows: Vec<TimelineRow> = Vec::with_capacity(cache.all_collapsed.len());
+                    let mut t_min = i64::MAX;
+                    let mut t_max = i64::MIN;
+                    for row_item in &cache.all_collapsed {
+                        let Some(e) = model.timeline.get(row_item.timeline_idx) else {
+                            continue;
+                        };
+                        if self.filter.matches_entry(e) {
+                            t_min = t_min.min(e.created);
+                            t_max = t_max.max(e.created);
+                            rows.push(row_item.clone());
+                        }
+                    }
+                    if rows.is_empty() {
+                        t_min = 0;
+                        t_max = 0;
+                    }
+                    let (buckets, row_bucket) =
+                        build_adaptive_buckets(&model.timeline, &rows, bucket_count);
+                    cache.rows = rows;
+                    cache.t_min = t_min;
+                    cache.t_max = t_max;
+                    cache.buckets = buckets;
+                    cache.row_bucket = row_bucket;
+                } else if cache.key.bucket_count != bucket_count {
                     cache.key.bucket_count = bucket_count;
                     let (buckets, row_bucket) =
                         build_adaptive_buckets(&model.timeline, &cache.rows, bucket_count);
@@ -523,7 +557,7 @@ impl State {
         let mut rows: Vec<TimelineRow> = Vec::with_capacity(all_collapsed.len());
         let mut t_min = i64::MAX;
         let mut t_max = i64::MIN;
-        for row_item in all_collapsed {
+        for row_item in &all_collapsed {
             let Some(e) = model.timeline.get(row_item.timeline_idx) else {
                 continue;
             };
@@ -531,7 +565,7 @@ impl State {
             if self.filter.matches_entry(e) {
                 t_min = t_min.min(e.created);
                 t_max = t_max.max(e.created);
-                rows.push(row_item);
+                rows.push(row_item.clone());
             }
         }
         if rows.is_empty() {
@@ -555,6 +589,7 @@ impl State {
             scoped_total,
             raw_count,
             truncated,
+            all_collapsed,
             rows,
             row_bucket,
             t_min,
@@ -706,17 +741,17 @@ fn is_error_pause_control(e: &Entry) -> bool {
     if e.kind != "control_changed" || e.actor != "runtime" {
         return false;
     }
-    let check = |s: &str| {
-        let low = s.to_ascii_lowercase();
-        low.contains("pause")
-            || low.contains("cancel")
-            || low.contains("fail")
-            || low.contains("error")
-            || low.contains("exception")
-            || low.contains("rejected")
-            || low.contains("traceback")
-            || low.contains("quota")
-    };
+    const NEEDLES: [&str; 8] = [
+        "pause",
+        "cancel",
+        "fail",
+        "error",
+        "exception",
+        "rejected",
+        "traceback",
+        "quota",
+    ];
+    let check = |s: &str| NEEDLES.iter().any(|needle| contains_ascii_ci(s, needle));
     check(&e.summary) || check(&e.full_text)
 }
 
@@ -797,6 +832,7 @@ fn raw_log_header_stats_for_model(
                         follow_focus: state.follow_focus,
                         focus_node: focus_node.cloned(),
                     },
+                    timeline: Some(Arc::clone(&model.timeline)),
                     event_count,
                     error_count,
                     raw_count: cache.raw_count,
@@ -821,68 +857,162 @@ fn raw_log_header_stats_for_model(
             return (cached.event_count, cached.error_count);
         }
 
-        // Incremental O(Δ) fast-path for append-only timeline bumps: inspect only
-        // the newly appended tail instead of re-scanning and re-collapsing all 1,000+ rows.
+        // Incremental O(Δ) fast-path for both append-only updates and steady-state
+        // rolling-window eviction at `TIMELINE_MAX_ENTRIES = 2_000`: inspect only
+        // evicted head entries and newly appended tail entries.
         let prev_len = cached.key.timeline_len;
         let delivery_focus_safe = !state.follow_focus
             || !matches!(focus_node, Some(Node::Delivery(_)))
             || timeline_generation == cached.key.timeline_generation.wrapping_add(1);
-        let append_only = cached.key.matches_scope(
+        let scope_matches = cached.key.matches_scope(
             scope_work,
             state.quiet,
             state.follow_focus,
             focus_node,
-        ) && delivery_focus_safe
-            && timeline_len > prev_len
-            && (prev_len == 0
-                || (first_event_seq == cached.key.first_event_seq
-                    && model.timeline.get(prev_len - 1).map(|e| e.seq)
-                        == cached.key.last_event_seq));
-        if append_only {
+        );
+        let rolling_window: Option<(usize, usize)> = if scope_matches && delivery_focus_safe {
+            if prev_len == 0 {
+                (timeline_len > 0).then_some((0, 0))
+            } else {
+                match (
+                    cached.timeline.as_deref(),
+                    cached.key.first_event_seq,
+                    cached.key.last_event_seq,
+                    first_event_seq,
+                    last_event_seq,
+                ) {
+                    (
+                        Some(prev_tl),
+                        Some(prev_first),
+                        Some(prev_last),
+                        Some(cur_first),
+                        Some(cur_last),
+                    ) if cur_first >= prev_first && cur_last > prev_last => model
+                        .timeline
+                        .binary_search_by_seq(prev_last)
+                        .ok()
+                        .and_then(|prev_last_pos| {
+                            let kept = prev_last_pos + 1;
+                            let evicted = prev_len.checked_sub(kept)?;
+                            (prev_tl.get(evicted).map(|e| e.seq) == Some(cur_first))
+                                .then_some((evicted, kept))
+                        }),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((evicted, tail_start)) = rolling_window {
             let raw_cap = MAX_ROWS.saturating_add(256);
+            let mut removed_events = 0usize;
+            let mut removed_errors = 0usize;
             let mut added_events = 0usize;
             let mut added_errors = 0usize;
             let mut saw_collapsible = false;
-            for idx in prev_len..timeline_len {
-                let Some(e) = model.timeline.get(idx) else {
+
+            if evicted > 0 {
+                if let Some(prev_tl) = cached.timeline.as_deref() {
+                    for idx in 0..evicted {
+                        let Some(e) = prev_tl.get(idx) else {
+                            saw_collapsible = true;
+                            break;
+                        };
+                        if scope_work.is_some_and(|w| e.work != w) {
+                            continue;
+                        }
+                        if !state.quiet && e.is_quiet() {
+                            continue;
+                        }
+                        if state.follow_focus && !focus_node.is_none_or(|n| e.touches(n)) {
+                            continue;
+                        }
+                        if is_collapsible_header_entry(e) {
+                            saw_collapsible = true;
+                            break;
+                        }
+                        removed_events += 1;
+                        if is_error_entry(e) {
+                            removed_errors += 1;
+                        }
+                    }
+                } else {
                     saw_collapsible = true;
-                    break;
-                };
-                if !scope_work.is_none_or(|w| e.work == w) {
-                    continue;
-                }
-                if !state.quiet && e.is_quiet() {
-                    continue;
-                }
-                if state.follow_focus && !focus_node.is_none_or(|n| e.touches(n)) {
-                    continue;
-                }
-                if is_collapsible_header_entry(e) {
-                    saw_collapsible = true;
-                    break;
-                }
-                added_events += 1;
-                if is_error_entry(e) {
-                    added_errors += 1;
                 }
             }
-            let can_apply_delta = if added_events == 0 && !saw_collapsible {
-                true
-            } else {
-                !saw_collapsible
-                    && !cached.truncated
-                    && cached.event_count.saturating_add(added_events) <= MAX_ROWS
-                    && cached.raw_count.saturating_add(added_events) <= raw_cap
-            };
-            if can_apply_delta {
-                cached.event_count += added_events;
-                cached.error_count += added_errors;
-                cached.raw_count += added_events;
+
+            if !saw_collapsible {
+                for idx in tail_start..timeline_len {
+                    let Some(e) = model.timeline.get(idx) else {
+                        saw_collapsible = true;
+                        break;
+                    };
+                    if scope_work.is_some_and(|w| e.work != w) {
+                        continue;
+                    }
+                    if !state.quiet && e.is_quiet() {
+                        continue;
+                    }
+                    if state.follow_focus && !focus_node.is_none_or(|n| e.touches(n)) {
+                        continue;
+                    }
+                    if is_collapsible_header_entry(e) {
+                        saw_collapsible = true;
+                        break;
+                    }
+                    added_events += 1;
+                    if is_error_entry(e) {
+                        added_errors += 1;
+                    }
+                }
+            }
+
+            let unchanged_in_scope =
+                evicted == 0 && removed_events == 0 && added_events == 0 && !saw_collapsible;
+            if unchanged_in_scope {
                 cached.key.timeline_generation = timeline_generation;
                 cached.key.timeline_len = timeline_len;
                 cached.key.first_event_seq = first_event_seq;
                 cached.key.last_event_seq = last_event_seq;
-                return (cached.event_count, cached.error_count);
+                cached.timeline = Some(Arc::clone(&model.timeline));
+                let out = (cached.event_count, cached.error_count);
+                #[cfg(test)]
+                {
+                    state.rolling_fast_path_hits += 1;
+                }
+                return out;
+            }
+            if !saw_collapsible && !cached.truncated {
+                let next_events = cached
+                    .event_count
+                    .checked_sub(removed_events)
+                    .and_then(|v| v.checked_add(added_events));
+                let next_errors = cached
+                    .error_count
+                    .checked_sub(removed_errors)
+                    .and_then(|v| v.checked_add(added_errors));
+                let next_raw = cached
+                    .raw_count
+                    .checked_sub(removed_events)
+                    .and_then(|v| v.checked_add(added_events));
+                match (next_events, next_errors, next_raw) {
+                    (Some(ne), Some(nerr), Some(nr)) if ne <= MAX_ROWS && nr <= raw_cap => {
+                        cached.event_count = ne;
+                        cached.error_count = nerr;
+                        cached.raw_count = nr;
+                        cached.key.timeline_generation = timeline_generation;
+                        cached.key.timeline_len = timeline_len;
+                        cached.key.first_event_seq = first_event_seq;
+                        cached.key.last_event_seq = last_event_seq;
+                        cached.timeline = Some(Arc::clone(&model.timeline));
+                        #[cfg(test)]
+                        {
+                            state.rolling_fast_path_hits += 1;
+                        }
+                        return (ne, nerr);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -916,6 +1046,7 @@ fn raw_log_header_stats_for_model(
             follow_focus: state.follow_focus,
             focus_node: focus_node.cloned(),
         },
+        timeline: Some(Arc::clone(&model.timeline)),
         event_count,
         error_count: errors,
         raw_count,
@@ -974,6 +1105,9 @@ fn format_event_time(created: i64, now_unix: i64, latest_ts: i64) -> String {
 
 fn live_scoped_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
     let model = view.model;
+    if model.pulse.live == 0 && model.pulse.calls == 0 && model.pulse.tools == 0 {
+        return Vec::new();
+    }
     let mut live: Vec<&PersonaNow> = match view.scope_work {
         Some(wid) => {
             let member_ids: BTreeSet<&str> = model
@@ -1229,6 +1363,25 @@ fn show_expanded_body(
     let mut clicked_event_seq: Option<i64> = None;
     let mut scrubbed_event_seq: Option<i64> = None;
     let now_unix = stream::frame_unix_secs(ui.ctx());
+    let galley_epoch = theme::galley_epoch(ui.ctx());
+    let time_col_w = match state.cached_time_col_w {
+        Some((epoch, w)) if epoch == galley_epoch => w,
+        _ => {
+            let w = ui
+                .painter()
+                .layout_no_wrap(
+                    "00:00:00".to_owned(),
+                    FontId::monospace(10.0_f32),
+                    p.muted,
+                )
+                .size()
+                .x
+                .ceil()
+                .max(TIMESTAMP_COL_WIDTH);
+            state.cached_time_col_w = Some((galley_epoch, w));
+            w
+        }
+    };
     if let Some(cache) = state.cache.as_ref() {
         ui.add_space(4.0_f32);
         let scrubbed_now = scrubber(
@@ -1316,17 +1469,6 @@ fn show_expanded_body(
                 .map(|idx| (idx.saturating_sub(2) as f32) * (ROW_HEIGHT + ROW_SPACING));
             let show_work = view.scope_work.is_none() && model.works.len() > 1;
             let latest_ts = cache.t_max;
-            let time_col_w = ui
-                .painter()
-                .layout_no_wrap(
-                    "00:00:00".to_owned(),
-                    FontId::monospace(10.0_f32),
-                    p.muted,
-                )
-                .size()
-                .x
-                .ceil()
-                .max(TIMESTAMP_COL_WIDTH);
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = ROW_SPACING;
                 ui.style_mut().interaction.selectable_labels = false;
@@ -1584,7 +1726,7 @@ fn extract_json_str_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     (!val.is_empty()).then_some(val)
 }
 
-fn extract_workcell_task_id<'a>(e: &'a Entry) -> Option<&'a str> {
+fn extract_workcell_task_id(e: &Entry) -> Option<&str> {
     if let Some(tid) = e.actor.strip_prefix("workcell:").map(str::trim) {
         if !tid.is_empty() {
             return Some(tid);
@@ -1907,7 +2049,7 @@ fn build_adaptive_buckets(
     }
     let max_breaks = (n_buckets / 6).min(6);
     if break_candidates.len() > max_breaks {
-        break_candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        break_candidates.sort_by_key(|&(_, dt)| std::cmp::Reverse(dt));
         break_candidates.truncate(max_breaks);
     }
     break_candidates.sort_by_key(|(idx, _)| *idx);
@@ -2246,8 +2388,9 @@ fn scrubber(
                         .gamma_multiply(if dark { 0.085_f32 } else { 0.065_f32 });
                     let vp_stroke = p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.48_f32 });
                     let mut seg_start: Option<usize> = None;
-                    for b_idx in b_min..=b_max {
-                        let is_gap = buckets[b_idx].is_gap_break;
+                    for (offset, bucket) in buckets[b_min..=b_max].iter().enumerate() {
+                        let b_idx = b_min + offset;
+                        let is_gap = bucket.is_gap_break;
                         if !is_gap && seg_start.is_none() {
                             seg_start = Some(b_idx);
                         }
@@ -3416,5 +3559,123 @@ mod tests {
             full_header_stats(&m4, Some("w1"), &state)
         );
         assert_eq!(raw_log_header_stats_for_model(&m4, Some("w1"), &mut state), (5, 2));
+    }
+
+    #[test]
+    fn header_stats_cache_rolling_window_accurate_past_2000_cap() {
+        let mut builder = Builder::default();
+        let streams = BTreeMap::new();
+        let mut initial_events = Vec::with_capacity(2_000);
+        for seq in 1..=2_000_i64 {
+            let work = if seq.unsigned_abs().is_multiple_of(3) {
+                "w2"
+            } else {
+                "w1"
+            };
+            let (kind, body) = if seq <= 3 || seq == 1_999 {
+                ("decision_rejected", json!({ "reason": "bad move" }))
+            } else if seq == 6 {
+                ("runner_failure", json!({ "error": "quota" }))
+            } else {
+                ("message", json!({ "text": format!("msg {seq}") }))
+            };
+            initial_events.push(json!({
+                "event": seq,
+                "created": 1_700_000_000 + seq,
+                "kind": kind,
+                "work": work,
+                "actor": "ada",
+                "target": "solis",
+                "body": body
+            }));
+        }
+        let snap0 = Snapshot {
+            events: initial_events,
+            ..Default::default()
+        };
+        let m0 = builder.build(Some(&snap0), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(m0.timeline.len(), 2_000);
+
+        let mut state = State::default();
+        let stats0 = raw_log_header_stats_for_model(&m0, None, &mut state);
+        assert_eq!(stats0, full_header_stats(&m0, None, &state));
+        assert_eq!(stats0, (2_000, 5));
+        assert_eq!(state.rolling_fast_path_hits, 0);
+
+        // Roll forward by 5 non-collapsible events: evicts seqs 1..=5 (3 errors + 2 normal)
+        // and appends seqs 2001..=2005 (2 errors + 3 normal). Must hit O(Δ) rolling fast path!
+        let snap1 = Snapshot {
+            events: (2_001..=2_005_i64)
+                .map(|seq| {
+                    let (kind, body) = if seq <= 2_002 {
+                        ("decision_rejected", json!({ "reason": "tail err" }))
+                    } else {
+                        ("message", json!({ "text": format!("tail {seq}") }))
+                    };
+                    json!({
+                        "event": seq,
+                        "created": 1_700_000_000 + seq,
+                        "kind": kind,
+                        "work": "w1",
+                        "actor": "ada",
+                        "target": "solis",
+                        "body": body
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let m1 = builder.build(Some(&snap1), &RunnerObservation::Unobserved, &streams);
+        assert_eq!(m1.timeline.len(), 2_000);
+        assert_eq!(m1.timeline.first().map(|e| e.seq), Some(6));
+        assert_eq!(m1.timeline.last().map(|e| e.seq), Some(2_005));
+
+        let stats1 = raw_log_header_stats_for_model(&m1, None, &mut state);
+        assert_eq!(stats1, full_header_stats(&m1, None, &state));
+        assert_eq!(stats1, (2_000, 4));
+        assert_eq!(state.rolling_fast_path_hits, 1);
+
+        // Roll forward by 1 event, evicting collapsible seq 6 (`runner_failure`):
+        // must safely fall back to full scan and stay exact.
+        let snap2 = Snapshot {
+            events: vec![json!({
+                "event": 2_006,
+                "created": 1_700_002_006,
+                "kind": "message",
+                "work": "w1",
+                "actor": "ada",
+                "target": "solis",
+                "body": { "text": "evict collapsible" }
+            })],
+            ..Default::default()
+        };
+        let m2 = builder.build(Some(&snap2), &RunnerObservation::Unobserved, &streams);
+        let stats2 = raw_log_header_stats_for_model(&m2, None, &mut state);
+        assert_eq!(stats2, full_header_stats(&m2, None, &state));
+        assert_eq!(stats2, (2_000, 3));
+        assert_eq!(state.rolling_fast_path_hits, 1);
+
+        // Work-scoped rolling update past 2,000 cap also hits O(Δ) fast path accurately.
+        let mut scoped_state = State::default();
+        assert_eq!(
+            raw_log_header_stats_for_model(&m2, Some("w1"), &mut scoped_state),
+            full_header_stats(&m2, Some("w1"), &scoped_state)
+        );
+        let snap3 = Snapshot {
+            events: vec![json!({
+                "event": 2_007,
+                "created": 1_700_002_007,
+                "kind": "decision_rejected",
+                "work": "w1",
+                "actor": "ada",
+                "target": "solis",
+                "body": { "reason": "scoped err" }
+            })],
+            ..Default::default()
+        };
+        let m3 = builder.build(Some(&snap3), &RunnerObservation::Unobserved, &streams);
+        let scoped_stats = raw_log_header_stats_for_model(&m3, Some("w1"), &mut scoped_state);
+        assert_eq!(scoped_stats, full_header_stats(&m3, Some("w1"), &scoped_state));
+        assert_eq!(scoped_state.rolling_fast_path_hits, 1);
     }
 }

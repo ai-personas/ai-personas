@@ -2,7 +2,8 @@
 //! rows for the right Focus drawer.
 use super::{
     compact_action_button, count_label, delivery_verdict, drawer_message_markdown,
-    drawer_scroll_body, editorial_card, hairline_divider, heading, humanize_token, mono_badge,
+    drawer_scroll_body_resettable, editorial_card, hairline_divider, heading, humanize_token,
+    mono_badge,
     non_empty, persona_chip, quick_peek::paint_quick_peek_card, request_bottom_panel_convergence,
     secondary_link, section,
     section_with_meta, status_pill, timeline_section_if_any, work_chip, State, CORAL, TEAL,
@@ -60,7 +61,8 @@ pub(super) fn delivery(
     // Reset transient inline return state & smart-default quick-peek when switching deliveries:
     // keep peek collapsed by default when >= 3 artifacts on shorter viewports (<760px) so
     // all files and summary stay visible immediately above the fold.
-    if state.return_delivery != reference {
+    let switched_delivery = state.return_delivery != reference;
+    if switched_delivery {
         state.return_delivery = reference.to_owned();
         state.return_open = false;
         state.return_note.clear();
@@ -144,7 +146,7 @@ pub(super) fn delivery(
     } else {
         56.0_f32
     };
-    let action_panel = egui::TopBottomPanel::bottom(egui::Id::new(("drawer-delivery-actions", reference)))
+    let action_panel = egui::TopBottomPanel::bottom("drawer-delivery-actions")
         .resizable(false)
         .default_height(est_bar_h)
         .show_separator_line(false)
@@ -239,7 +241,7 @@ pub(super) fn delivery(
 
             if state.return_open && inline_review_allowed {
                 ui.add_space(6.0_f32);
-                let edit_id = ui.make_persistent_id(("delivery-return-note", reference));
+                let edit_id = ui.make_persistent_id("delivery-return-note");
                 let has_focus = ui.memory(|m| m.has_focus(edit_id));
                 let shortcut =
                     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -296,7 +298,13 @@ pub(super) fn delivery(
         avail_before_bar,
     );
 
-    drawer_scroll_body(ui, ("stage-drawer-delivery", reference), 4, 16, |ui| {
+    drawer_scroll_body_resettable(
+        ui,
+        "stage-drawer-delivery",
+        4,
+        16,
+        switched_delivery,
+        |ui| {
     // Row 1: Verdict + Owner + right-aligned `v{rev} · N files` (no stranded `for`!)
     let rev_tag = d
         .reference

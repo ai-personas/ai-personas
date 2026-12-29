@@ -441,18 +441,27 @@ pub(super) fn report(db: &Connection, e: &Event) -> Result<Value> {
     // Admission order, not wall time. Don't miss a consuming write merely
     // because its alleged writer has a missing or substituted snapshot.
     let sql = format!(
-        "SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
+        "WITH target_invocations AS (
+          SELECT rowid, id, state, snapshot, response, receipt
+          FROM invocations
+          WHERE id = ?6
+          UNION
+          SELECT rowid, id, state, snapshot, response, receipt
+          FROM invocations
+          WHERE work = ?1 AND actor = ?2 AND state NOT GLOB 'probe_*'
+        )
+        SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
         CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN CASE
           WHEN json_extract(CAST(s.bytes AS TEXT),'$.purpose')='isolated_character_assessment' THEN 0
           WHEN json_type(CAST(s.bytes AS TEXT),'$.participation_revision')='integer' THEN
             json_extract(CAST(s.bytes AS TEXT),'$.participation_revision') BETWEEN ?3 AND ?4 OR
             coalesce({}=?5,0)
-        END END FROM invocations i LEFT JOIN objects s ON s.digest=i.snapshot
+        END END FROM target_invocations i LEFT JOIN objects s ON s.digest=i.snapshot
         LEFT JOIN versions v ON v.kind='provider_completion' AND v.id=i.id AND v.revision=1 AND v.invocation=i.id
-        WHERE i.id=?6 OR (i.work=?1 AND i.actor=?2 AND i.state NOT GLOB 'probe_*') ORDER BY i.rowid",
+        ORDER BY i.rowid",
         tray::SQL_SNAP_PENDING_RESUME_EVENT,
     );
-    let mut q = db.prepare(&sql)?;
+    let mut q = db.prepare_cached(&sql)?;
     let mut rows = q.query(params![
         e.work,
         e.target,

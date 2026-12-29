@@ -42,7 +42,7 @@ pub(super) fn observe(
     } else {
         // A listener can attach to already-running work. Reconstruct the actual
         // suffix once; subsequent inputs extend or reset the recorded observation.
-        let mut q = db.prepare("SELECT response,snapshot FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT -1 OFFSET 1")?;
+        let mut q = db.prepare_cached("SELECT response,snapshot FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted' AND response IS NOT NULL ORDER BY rowid DESC LIMIT -1 OFFSET 1")?;
         let mut rows = q.query(params![work, actor])?;
         while let Some(row) = rows.next()? {
             let r: String = row.get(0)?;

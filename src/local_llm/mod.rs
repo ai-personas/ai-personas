@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod hardware;
 pub mod runtime;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -130,4 +131,75 @@ pub fn models_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| data_dir().map(|d| d.join("models")))
+}
+
+/// Collect chunks from a byte stream up to `max_bytes`, failing cleanly before OOM.
+pub(crate) async fn collect_bounded_chunks<S, B, E>(
+    mut stream: S,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, String>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| format!("Failed reading {context} body: {e}"))?;
+        let slice = chunk.as_ref();
+        if out.len().saturating_add(slice.len()) > max_bytes {
+            return Err(format!(
+                "{context} response exceeded size limit ({max_bytes} bytes)."
+            ));
+        }
+        out.extend_from_slice(slice);
+    }
+    Ok(out)
+}
+
+/// Read a `reqwest::Response` body up to `max_bytes`, rejecting oversized `Content-Length`
+/// headers upfront and capping streamed chunks to prevent OOM.
+pub(crate) async fn read_bounded_response_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length().filter(|&l| l > max_bytes as u64) {
+        return Err(format!(
+            "{context} response too large ({len} bytes > limit {max_bytes} bytes)."
+        ));
+    }
+    collect_bounded_chunks(resp.bytes_stream(), max_bytes, context).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collect_bounded_chunks_accepts_up_to_limit_and_rejects_overflow() {
+        let ok_stream = futures_util::stream::iter(vec![
+            Ok::<&[u8], &str>(b"hello "),
+            Ok::<&[u8], &str>(b"world"),
+        ]);
+        let bytes = collect_bounded_chunks(ok_stream, 11, "test")
+            .await
+            .expect("exact limit succeeds");
+        assert_eq!(bytes, b"hello world");
+
+        let over_stream = futures_util::stream::iter(vec![
+            Ok::<&[u8], &str>(b"hello "),
+            Ok::<&[u8], &str>(b"world!"),
+        ]);
+        let err = collect_bounded_chunks(over_stream, 11, "test")
+            .await
+            .expect_err("overflow must fail");
+        assert!(err.contains("exceeded size limit"));
+
+        let single_over = futures_util::stream::iter(vec![Ok::<Vec<u8>, &str>(vec![b'x'; 64])]);
+        assert!(collect_bounded_chunks(single_over, 32, "test")
+            .await
+            .is_err());
+    }
 }

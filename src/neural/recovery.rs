@@ -6,7 +6,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -14,6 +17,19 @@ use std::{
 /// Across BACKOFF_SECONDS (&[5, 10, 20, 40, 60, 120, 300]), 12 consecutive
 /// recovery attempts span ~35-40 minutes before pausing for operator attention.
 pub const MAX_CONSECUTIVE_RECOVERY_ATTEMPTS: u64 = 12;
+
+/// Cap pure local ACP pacing/spacing waits (which do not pollute `consecutive_failures`).
+const MAX_CONSECUTIVE_LOCAL_ACP_PACING_ATTEMPTS: u64 = 64;
+
+const BACKWARD_DEADLINE_MAX_ENTRIES: usize = 1024;
+const BACKWARD_DEADLINE_MAX_MONO_WAIT_SECS: u64 = 86_400 * 365 * 10;
+const BACKWARD_DEADLINE_EXPIRED_GRACE: Duration = Duration::from_secs(60);
+
+type BackwardDeadlineKey = (String, String, i64);
+type BackwardDeadlineMap = BTreeMap<BackwardDeadlineKey, Instant>;
+
+static BACKWARD_DEADLINES: OnceLock<Mutex<BackwardDeadlineMap>> = OnceLock::new();
+static ACTIVE_BACKWARD_DEADLINES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduleOutcome {
@@ -413,45 +429,76 @@ fn clamp_backward_clock_deadline(
     delay_seconds: i64,
     current_unix: i64,
 ) -> i64 {
-    static DEADLINES: OnceLock<Mutex<BTreeMap<(String, String, i64), Instant>>> = OnceLock::new();
-    const MAX_ENTRIES: usize = 1024;
-    const MAX_MONO_WAIT_SECS: u64 = 86_400 * 365 * 10;
+    clamp_backward_clock_deadline_at(
+        db,
+        invocation_key,
+        stored_not_before,
+        delay_seconds,
+        current_unix,
+        Instant::now(),
+    )
+}
 
+fn clamp_backward_clock_deadline_at(
+    db: &Connection,
+    invocation_key: &str,
+    stored_not_before: i64,
+    delay_seconds: i64,
+    current_unix: i64,
+    now_mono: Instant,
+) -> i64 {
     let max_wait = delay_seconds.max(0);
-    if stored_not_before.saturating_sub(current_unix) <= max_wait && DEADLINES.get().is_none() {
+    if stored_not_before.saturating_sub(current_unix) <= max_wait
+        && ACTIVE_BACKWARD_DEADLINES.load(Ordering::Acquire) == 0
+    {
         return stored_not_before;
     }
-    let now_mono = Instant::now();
-    let key = (
-        db.path()
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("mem:{:p}", db)),
-        invocation_key.to_owned(),
-        stored_not_before,
-    );
-    let mut map = DEADLINES
+    let db_id = db
+        .path()
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            // SAFETY: `db.handle()` returns the underlying sqlite3 handle pointer for this
+            // live `&Connection`; we only format its address as a stable key so moving
+            // `Store` across threads does not invalidate in-memory DB entries.
+            format!("mem:{:p}", unsafe { db.handle() })
+        });
+    let mut map = BACKWARD_DEADLINES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    // Lazily prune entries that are wall-clock expired for this DB or past the
+    // monotonic expiry grace window so stale entries never grow unbounded.
+    map.retain(|(entry_db, _, entry_not_before), d| {
+        let wall_expired = *entry_db == db_id && *entry_not_before <= current_unix;
+        let mono_stale = now_mono.saturating_duration_since(*d) >= BACKWARD_DEADLINE_EXPIRED_GRACE;
+        !wall_expired && !mono_stale
+    });
+    let key = (db_id, invocation_key.to_owned(), stored_not_before);
     let deadline = if let Some(&existing) = map.get(&key) {
         existing
     } else if stored_not_before.saturating_sub(current_unix) > max_wait {
-        if map.len() >= MAX_ENTRIES {
+        while map.len() >= BACKWARD_DEADLINE_MAX_ENTRIES {
             if let Some(oldest) = map.iter().min_by_key(|(_, &d)| d).map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
+            } else {
+                break;
             }
         }
         let d = now_mono
             .checked_add(Duration::from_secs(
-                u64::try_from(max_wait).unwrap_or(0).min(MAX_MONO_WAIT_SECS),
+                u64::try_from(max_wait)
+                    .unwrap_or(0)
+                    .min(BACKWARD_DEADLINE_MAX_MONO_WAIT_SECS),
             ))
             .unwrap_or(now_mono);
         map.insert(key, d);
         d
     } else {
+        ACTIVE_BACKWARD_DEADLINES.store(map.len(), Ordering::Release);
         return stored_not_before;
     };
+    ACTIVE_BACKWARD_DEADLINES.store(map.len(), Ordering::Release);
     let rem = deadline.saturating_duration_since(now_mono);
     let rem_secs = i64::try_from(
         rem.as_secs()
@@ -608,7 +655,8 @@ pub(in crate::neural) fn pending_for_work(
 /// an explicit resume/user message/amendment/acceptance targeting `actor` or `*`
 /// in `work`, a non-runtime `control_changed` to `running` targeting `actor`
 /// or `*` in `work` (or global `work = ''`), or a newer persona/workspace
-/// provider configuration change.
+/// provider configuration change (excluding automatic `runtime_elastic_router`
+/// rebinds so proactive elastic routing never resets rejection/recovery limits).
 pub(in crate::neural) fn operator_reset_seq(
     db: &Connection,
     work: &str,
@@ -643,6 +691,7 @@ pub(in crate::neural) fn operator_reset_seq(
            WHERE kind = 'configuration_changed'
              AND work IN (?1, '')
              AND target IN (?2, '*')
+             AND actor != 'runtime_elastic_router'
              AND invocation IS NULL
            UNION ALL
            SELECT COALESCE(MAX(seq), 0) AS seq
@@ -885,7 +934,7 @@ pub fn schedule(
             None => None,
         }
     };
-    let failures = previous
+    let prev_consecutive_failures = previous
         .as_ref()
         .map(|value| {
             value["consecutive_failures"]
@@ -893,9 +942,11 @@ pub fn schedule(
                 .ok_or_else(|| failure("invalid retained inference recovery count"))
         })
         .transpose()?
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| failure("inference recovery count overflow"))?;
+        .unwrap_or(0);
+    let prev_local_acp_pacing_attempts = previous
+        .as_ref()
+        .and_then(|value| value["local_acp_pacing_attempts"].as_u64())
+        .unwrap_or(0);
     let is_pure_local_acp_pacing = matches!(
         crate::provider::acp::classify_local_acp_pacing_backoff(
             receipt.http_status,
@@ -903,18 +954,40 @@ pub fn schedule(
         ),
         crate::provider::acp::SyntheticAcp429BackoffDisposition::SuppressFriction
     );
-    let max_attempts = if is_pure_local_acp_pacing {
-        64u64
+    let (failures, local_acp_pacing_attempts, max_attempts) = if is_pure_local_acp_pacing {
+        let pacing_attempts = prev_local_acp_pacing_attempts
+            .checked_add(1)
+            .ok_or_else(|| failure("local ACP pacing attempt count overflow"))?;
+        if pacing_attempts > MAX_CONSECUTIVE_LOCAL_ACP_PACING_ATTEMPTS {
+            return Ok(ScheduleOutcome::Exhausted {
+                consecutive_failures: pacing_attempts,
+                max_attempts: MAX_CONSECUTIVE_LOCAL_ACP_PACING_ATTEMPTS,
+                cause,
+            });
+        }
+        (
+            prev_consecutive_failures,
+            pacing_attempts,
+            MAX_CONSECUTIVE_LOCAL_ACP_PACING_ATTEMPTS,
+        )
     } else {
-        MAX_CONSECUTIVE_RECOVERY_ATTEMPTS
+        let next_failures = prev_consecutive_failures
+            .checked_add(1)
+            .ok_or_else(|| failure("inference recovery count overflow"))?;
+        if next_failures > MAX_CONSECUTIVE_RECOVERY_ATTEMPTS {
+            return Ok(ScheduleOutcome::Exhausted {
+                consecutive_failures: next_failures,
+                max_attempts: MAX_CONSECUTIVE_RECOVERY_ATTEMPTS,
+                cause,
+            });
+        }
+        (next_failures, 0, MAX_CONSECUTIVE_RECOVERY_ATTEMPTS)
     };
-    if failures > max_attempts {
-        return Ok(ScheduleOutcome::Exhausted {
-            consecutive_failures: failures,
-            max_attempts,
-            cause,
-        });
-    }
+    let jitter_attempt = if is_pure_local_acp_pacing {
+        local_acp_pacing_attempts
+    } else {
+        failures
+    };
     // Space attempts during sustained outages without hammering storage or
     // providers; the interval saturates at 300s and caps at `max_attempts`
     // before pausing for operator attention. When ACP supplies an exact
@@ -922,7 +995,7 @@ pub fn schedule(
     // per-persona stagger instead of a generic exponential delay or 3600s cap.
     // Scheduling remains subject to all controls and explicit stops.
     const BACKOFF_SECONDS: &[i64] = &[5, 10, 20, 40, 60, 120, 300];
-    let idx = usize::try_from(failures - 1)
+    let idx = usize::try_from(failures.saturating_sub(1))
         .unwrap_or(BACKOFF_SECONDS.len() - 1)
         .min(BACKOFF_SECONDS.len() - 1);
     let current_unix = now();
@@ -934,7 +1007,8 @@ pub fn schedule(
             BACKOFF_SECONDS[idx]
         };
         let max_stagger = if base_wait < 30 { 15 } else { 30 };
-        let stagger = deterministic_persona_stagger_secs(actor, invocation, failures, max_stagger);
+        let stagger =
+            deterministic_persona_stagger_secs(actor, invocation, jitter_attempt, max_stagger);
         (
             base_wait.saturating_add(stagger),
             Some((target_unix, stagger)),
@@ -960,7 +1034,7 @@ pub fn schedule(
         };
         let base_delay = BACKOFF_SECONDS[idx].max(server_retry_after.unwrap_or(0));
         (
-            apply_deterministic_jitter(base_delay, actor, invocation, failures),
+            apply_deterministic_jitter(base_delay, actor, invocation, jitter_attempt),
             None,
         )
     };
@@ -983,6 +1057,12 @@ pub fn schedule(
         "remote_effects_and_charges_may_remain": receipt.remote_effects_and_charges_may_remain,
         "meaning": "A transport or temporary service failure left no complete decision and adopted no state or operations. Fresh inference may be scheduled after this time using current state and selected context. All controls, explicit stops and current authority still apply. This does not establish remote termination or zero charges."
     });
+    if let (true, Some(obj)) = (is_pure_local_acp_pacing, payload.as_object_mut()) {
+        obj.insert(
+            "local_acp_pacing_attempts".to_owned(),
+            json!(local_acp_pacing_attempts),
+        );
+    }
     if let (Some((target_unix, stagger)), Some(obj)) = (acp_exact_meta, payload.as_object_mut()) {
         obj.insert("earliest_retry_unix".to_owned(), json!(target_unix));
         obj.insert("stagger_seconds".to_owned(), json!(stagger));
@@ -1250,7 +1330,7 @@ mod tests {
                 "stagger out of 1..=30 for {actor}: {stagger}"
             );
             assert!(
-                not_before >= target_1800 + 1 && not_before <= target_1800 + 30,
+                not_before > target_1800 && not_before <= target_1800 + 30,
                 "not_before={not_before} outside [target+1, target+30] for {actor}"
             );
             offsets.insert(not_before - target_1800);
@@ -1288,7 +1368,8 @@ mod tests {
                 "pure local ACP pacing attempt #{attempt} must remain Scheduled"
             );
             let rec = scheduled(db, &inv).expect("scheduled").expect("event");
-            assert_eq!(rec["consecutive_failures"].as_u64(), Some(attempt));
+            assert_eq!(rec["consecutive_failures"].as_u64(), Some(0));
+            assert_eq!(rec["local_acp_pacing_attempts"].as_u64(), Some(attempt));
             assert_eq!(rec["max_consecutive_failures"].as_u64(), Some(64));
             if attempt == 8 {
                 let not_before = rec["not_before_unix"].as_i64().expect("not_before_unix");
@@ -1340,11 +1421,11 @@ mod tests {
             .as_i64()
             .expect("daily delay_seconds");
         assert!(
-            daily_not_before >= target_daily + 1 && daily_not_before <= target_daily + 30,
+            daily_not_before > target_daily && daily_not_before <= target_daily + 30,
             "daily rollover must not be truncated to 3600s: not_before={daily_not_before}, target={target_daily}"
         );
         assert!(
-            daily_delay > 3_600 && daily_delay >= 14_350,
+            daily_delay >= 14_350,
             "daily delay must not be truncated to 3600s, got {daily_delay}"
         );
         assert_eq!(daily_rec["local_acp_pacing"].as_bool(), Some(false));
@@ -1524,5 +1605,258 @@ mod tests {
             receipt.stream_diagnostic = Some(sd_billing);
         }
         assert!(is_hard_quota_provider_error(&billing_err));
+    }
+
+    #[test]
+    fn runtime_elastic_router_config_change_does_not_reset_operator_reset_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "phase": "open"}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+        let actor = "elastic-actor";
+
+        assert_eq!(operator_reset_seq(db, "w1", actor).expect("initial reset"), 0);
+
+        // First real upstream 429 failure sets consecutive_failures = 1.
+        let inv1 = "inv-elastic-1";
+        let rcpt1 = insert_failed_invocation(db, actor, inv1);
+        let err1 = test_acp_429_error(
+            inv1,
+            Some(10),
+            Some(json!({
+                "wire": "acp_stdio",
+                "attempts": [{ "agent": "gemini_cli", "status": "rate_limited", "http_status": 429 }]
+            })),
+        );
+        assert_eq!(
+            schedule(db, "w1", actor, inv1, &rcpt1, &err1, false).expect("schedule 1"),
+            ScheduleOutcome::Scheduled
+        );
+        assert_eq!(
+            scheduled(db, inv1).expect("rec 1").expect("event")["consecutive_failures"].as_u64(),
+            Some(1)
+        );
+
+        // Proactive runtime_elastic_router configuration_changed must NOT bump operator_reset_seq.
+        let elastic_seq = store::event(
+            db,
+            "w1",
+            "runtime_elastic_router",
+            actor,
+            "configuration_changed",
+            &json!({"operator": "runtime_elastic_router", "reason": "elastic_rebind:balanced_elastic_spread"}),
+            None,
+        )
+        .expect("emit elastic rebind");
+        assert_eq!(
+            operator_reset_seq(db, "w1", actor).expect("reset after elastic"),
+            0,
+            "runtime_elastic_router configuration_changed (seq={elastic_seq}) must not bump operator_reset_seq"
+        );
+
+        // Next failure continues incrementing consecutive_failures (2, not reset to 1).
+        let inv2 = "inv-elastic-2";
+        let rcpt2 = insert_failed_invocation(db, actor, inv2);
+        let err2 = test_acp_429_error(
+            inv2,
+            Some(10),
+            Some(json!({
+                "wire": "acp_stdio",
+                "attempts": [{ "agent": "gemini_cli", "status": "rate_limited", "http_status": 429 }]
+            })),
+        );
+        assert_eq!(
+            schedule(db, "w1", actor, inv2, &rcpt2, &err2, false).expect("schedule 2"),
+            ScheduleOutcome::Scheduled
+        );
+        assert_eq!(
+            scheduled(db, inv2).expect("rec 2").expect("event")["consecutive_failures"].as_u64(),
+            Some(2)
+        );
+
+        // Genuine human operator configuration_changed DOES bump operator_reset_seq and reset count.
+        let human_seq = store::event(
+            db,
+            "w1",
+            "operator",
+            actor,
+            "configuration_changed",
+            &json!({"operator": "operator", "reason": "manual_model_switch"}),
+            None,
+        )
+        .expect("emit human config change");
+        assert_eq!(
+            operator_reset_seq(db, "w1", actor).expect("reset after operator"),
+            human_seq
+        );
+
+        let inv3 = "inv-elastic-3";
+        let rcpt3 = insert_failed_invocation(db, actor, inv3);
+        let err3 = test_acp_429_error(
+            inv3,
+            Some(10),
+            Some(json!({
+                "wire": "acp_stdio",
+                "attempts": [{ "agent": "gemini_cli", "status": "rate_limited", "http_status": 429 }]
+            })),
+        );
+        assert_eq!(
+            schedule(db, "w1", actor, inv3, &rcpt3, &err3, false).expect("schedule 3"),
+            ScheduleOutcome::Scheduled
+        );
+        assert_eq!(
+            scheduled(db, inv3).expect("rec 3").expect("event")["consecutive_failures"].as_u64(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn local_acp_pacing_does_not_increment_consecutive_failures_before_real_transient_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "phase": "open"}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+        let actor = "mixed-pacing-actor";
+
+        // 13 pure local ACP pacing waits (> MAX_CONSECUTIVE_RECOVERY_ATTEMPTS = 12) must leave
+        // consecutive_failures at 0 and track local_acp_pacing_attempts separately.
+        for attempt in 1..=13u64 {
+            let inv = format!("inv-local-pace-{attempt}");
+            let rcpt = insert_failed_invocation(db, actor, &inv);
+            let target = now() + 10;
+            let err = test_acp_429_error(
+                &inv,
+                Some(10),
+                Some(json!({
+                    "wire": "acp_stdio",
+                    "earliest_retry_unix": target,
+                    "excluded": [
+                        { "agent": "opencode", "reason": "velocity_capped", "window": "minute", "retry_after_unix": target }
+                    ]
+                })),
+            );
+            assert_eq!(
+                schedule(db, "w1", actor, &inv, &rcpt, &err, false).expect("schedule pacing"),
+                ScheduleOutcome::Scheduled
+            );
+            let rec = scheduled(db, &inv).expect("scheduled").expect("event");
+            assert_eq!(rec["consecutive_failures"].as_u64(), Some(0));
+            assert_eq!(rec["local_acp_pacing_attempts"].as_u64(), Some(attempt));
+        }
+
+        // First genuine transient HTTP 503 after 13 local pacing waits must schedule a 5s retry
+        // with consecutive_failures = 1 (NOT exhaust immediately and NOT jump to 300s backoff).
+        let inv_real = "inv-real-503";
+        let rcpt_real = insert_failed_invocation(db, actor, inv_real);
+        let mut real_503 = test_acp_429_error(inv_real, None, None);
+        if let ProviderError::Attempt { receipt, .. } = &mut real_503 {
+            receipt.http_status = Some(503);
+        }
+        assert_eq!(
+            schedule(db, "w1", actor, inv_real, &rcpt_real, &real_503, false)
+                .expect("schedule real 503"),
+            ScheduleOutcome::Scheduled
+        );
+        let rec_real = scheduled(db, inv_real).expect("scheduled").expect("event");
+        assert_eq!(rec_real["consecutive_failures"].as_u64(), Some(1));
+        assert_eq!(
+            rec_real["max_consecutive_failures"].as_u64(),
+            Some(MAX_CONSECUTIVE_RECOVERY_ATTEMPTS)
+        );
+        let delay = rec_real["delay_seconds"].as_i64().expect("delay_seconds");
+        assert!(
+            (5..=6).contains(&delay),
+            "first real transient failure after local pacing must use 5s (+0..20% jitter) backoff, got {delay}"
+        );
+    }
+
+    #[test]
+    fn clamp_backward_clock_deadline_anchors_and_prunes_stale_entries() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        let base_mono = Instant::now();
+        let stored_not_before = 2_000_i64;
+        let delay_seconds = 60_i64;
+
+        // Backward wall-clock jump: stored_not_before (2000) - current_unix (1000) = 1000 > 60.
+        let clamped_0 = clamp_backward_clock_deadline_at(
+            &db,
+            "inv-clock-prune",
+            stored_not_before,
+            delay_seconds,
+            1_000,
+            base_mono,
+        );
+        assert_eq!(clamped_0, 1_060);
+
+        // 25s monotonic elapsed with wall clock still backward -> remaining wait shrinks to 35s.
+        let clamped_25 = clamp_backward_clock_deadline_at(
+            &db,
+            "inv-clock-prune",
+            stored_not_before,
+            delay_seconds,
+            1_025,
+            base_mono + Duration::from_secs(25),
+        );
+        assert_eq!(clamped_25, 1_060);
+
+        // Monotonic deadline expired (60s elapsed) -> stays expired on repeated reads within grace.
+        let expired_60 = clamp_backward_clock_deadline_at(
+            &db,
+            "inv-clock-prune",
+            stored_not_before,
+            delay_seconds,
+            1_060,
+            base_mono + Duration::from_secs(60),
+        );
+        assert_eq!(expired_60, 1_060);
+        let expired_61 = clamp_backward_clock_deadline_at(
+            &db,
+            "inv-clock-prune",
+            stored_not_before,
+            delay_seconds,
+            1_061,
+            base_mono + Duration::from_secs(61),
+        );
+        assert_eq!(expired_61, 1_061);
+
+        // Once wall clock catches up past stored_not_before, entry is pruned for this DB.
+        let caught_up = clamp_backward_clock_deadline_at(
+            &db,
+            "inv-clock-prune",
+            stored_not_before,
+            delay_seconds,
+            stored_not_before + 5,
+            base_mono + Duration::from_secs(62),
+        );
+        assert_eq!(caught_up, stored_not_before);
+        let db_id = format!("mem:{:p}", unsafe { db.handle() });
+        let map = BACKWARD_DEADLINES
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !map.contains_key(&(db_id, "inv-clock-prune".to_owned(), stored_not_before)),
+            "wall-clock expired entry must be pruned from BACKWARD_DEADLINES"
+        );
     }
 }

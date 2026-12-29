@@ -8,13 +8,12 @@ use ai_personas::{
     neural::protocol::{Persona, PersonaOrigin},
     persona_model::{Appraisal, FeatureContract, FeatureValue, ModelPackage},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 
 pub(super) use super::super::radar::standard_contract;
@@ -85,28 +84,7 @@ pub(super) struct LoadedAtlasModels {
 }
 
 pub(super) fn open_atlas_db(root: &Path) -> Result<Connection, String> {
-    let db = Connection::open_with_flags(
-        root.join("neural.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| e.to_string())?;
-    db.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; BEGIN DEFERRED;",
-    )
-    .map_err(|e| e.to_string())?;
-    let format: String = db
-        .query_row(
-            "SELECT value FROM metadata WHERE key='format'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if format != "neural-runtime-v3" {
-        return Err("Unsupported workspace format".into());
-    }
-    Ok(db)
+    super::super::data::open(root).map_err(|e| e.to_string())
 }
 
 fn decode_verified_bytes(digest: &str, bytes: Option<Vec<u8>>) -> Result<Vec<u8>, String> {

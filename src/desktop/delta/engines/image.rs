@@ -11,6 +11,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 const CAP_IMAGE: u64 = 32 * 1024 * 1024;
+const CAP_SVG_BYTES: usize = 8 * 1024 * 1024;
 const IMAGE_MAX_PIXELS: u64 = 64 * 1024 * 1024;
 const IMAGE_MAX_DIM: u32 = 8192;
 const IMAGE_MAX_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
@@ -87,12 +88,16 @@ fn svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
 }
 
 fn decode_svg_thumb(bytes: &[u8]) -> Result<([usize; 2], ColorImage), String> {
+    if bytes.len() > CAP_SVG_BYTES {
+        return Err("SVG exceeds 8 MiB delta preview limit".to_owned());
+    }
     let mut options = resvg::usvg::Options {
         font_family: "Inter Variable".into(),
         fontdb: Arc::clone(svg_fontdb()),
         ..Default::default()
     };
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
 
     let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
     let size = tree.size();
@@ -104,7 +109,7 @@ fn decode_svg_thumb(bytes: &[u8]) -> Result<([usize; 2], ColorImage), String> {
     let scale = if max_side > IMAGE_THUMB_MAX_DIM as f32 {
         IMAGE_THUMB_MAX_DIM as f32 / max_side
     } else {
-        (IMAGE_THUMB_MAX_DIM as f32 / max_side).min(2.0).max(1.0)
+        (IMAGE_THUMB_MAX_DIM as f32 / max_side).clamp(1.0, 2.0)
     };
     let target_w = (src_w * scale)
         .round()
@@ -152,6 +157,9 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
     };
 
     if let Ok((w, h)) = make_reader().into_dimensions() {
+        if w == 0 || h == 0 {
+            return Err("Image has zero dimensions".to_owned());
+        }
         if w > IMAGE_MAX_DIM || h > IMAGE_MAX_DIM {
             return Err(format!(
                 "Image {w}\u{00d7}{h} exceeds {IMAGE_MAX_DIM}px safety limit"
@@ -167,8 +175,11 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
         .decode()
         .map_err(|e| format!("Image decode failed: {e}"))?;
 
-    let orig_w = decoded.width().max(1);
-    let orig_h = decoded.height().max(1);
+    let orig_w = decoded.width();
+    let orig_h = decoded.height();
+    if orig_w == 0 || orig_h == 0 {
+        return Err("Image has zero dimensions".to_owned());
+    }
     if orig_w > IMAGE_MAX_DIM || orig_h > IMAGE_MAX_DIM {
         return Err(format!(
             "Image {orig_w}\u{00d7}{orig_h} exceeds {IMAGE_MAX_DIM}px safety limit"
@@ -190,6 +201,9 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
         decoded
     };
     let rgba = resized.to_rgba8();
+    if rgba.width() == 0 || rgba.height() == 0 {
+        return Err("Resized image has zero dimensions".to_owned());
+    }
     let img = ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
@@ -198,22 +212,31 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
 }
 
 fn resample_color_image(src: &ColorImage, target_w: usize, target_h: usize) -> ColorImage {
-    let sw = src.size[0].max(1);
-    let sh = src.size[1].max(1);
-    if sw == target_w && sh == target_h {
+    let tw = target_w.max(1);
+    let th = target_h.max(1);
+    let sw = src.size[0];
+    let sh = src.size[1];
+    if sw == 0 || sh == 0 || src.pixels.len() != sw.saturating_mul(sh) {
+        return ColorImage {
+            size: [tw, th],
+            source_size: eframe::egui::vec2(tw as f32, th as f32),
+            pixels: vec![Color32::TRANSPARENT; tw.saturating_mul(th)],
+        };
+    }
+    if sw == tw && sh == th {
         return src.clone();
     }
-    let mut pixels = Vec::with_capacity(target_w.saturating_mul(target_h));
-    let scale_x = sw as f32 / target_w as f32;
-    let scale_y = sh as f32 / target_h as f32;
+    let mut pixels = Vec::with_capacity(tw.saturating_mul(th));
+    let scale_x = sw as f32 / tw as f32;
+    let scale_y = sh as f32 / th as f32;
 
-    for ty in 0..target_h {
+    for ty in 0..th {
         let fy = ((ty as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = fy - y0 as f32;
 
-        for tx in 0..target_w {
+        for tx in 0..tw {
             let fx = ((tx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(sw - 1);
@@ -240,8 +263,8 @@ fn resample_color_image(src: &ColorImage, target_w: usize, target_h: usize) -> C
     }
 
     ColorImage {
-        size: [target_w, target_h],
-        source_size: eframe::egui::vec2(target_w as f32, target_h as f32),
+        size: [tw, th],
+        source_size: eframe::egui::vec2(tw as f32, th as f32),
         pixels,
     }
 }
@@ -250,17 +273,25 @@ fn compute_pixel_heatmap(
     before: &ColorImage,
     after: &ColorImage,
 ) -> (ColorImage, ColorImage, f32, Option<[f32; 4]>) {
-    let w = after.size[0].max(1);
-    let h = after.size[1].max(1);
+    let w = after.size[0];
+    let h = after.size[1];
+    let total = w.saturating_mul(h);
+    if w == 0 || h == 0 || after.pixels.len() != total {
+        let empty = ColorImage {
+            size: [1, 1],
+            source_size: eframe::egui::vec2(1.0, 1.0),
+            pixels: vec![Color32::TRANSPARENT],
+        };
+        return (empty.clone(), empty, 0.0, None);
+    }
     let aligned_before;
-    let before_ref = if before.size == after.size {
+    let before_ref = if before.size == after.size && before.pixels.len() == total {
         before
     } else {
         aligned_before = resample_color_image(before, w, h);
         &aligned_before
     };
 
-    let total = w.saturating_mul(h);
     let mut dark_pixels = Vec::with_capacity(total);
     let mut light_pixels = Vec::with_capacity(total);
     let mut changed_count: usize = 0;
@@ -512,4 +543,41 @@ fn compute_image_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
             preview,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_dim_images_do_not_panic_in_resample_or_heatmap() {
+        let empty = ColorImage {
+            size: [0, 0],
+            source_size: eframe::egui::Vec2::ZERO,
+            pixels: Vec::new(),
+        };
+        let one = ColorImage {
+            size: [1, 1],
+            source_size: eframe::egui::vec2(1.0, 1.0),
+            pixels: vec![Color32::WHITE],
+        };
+        let resampled = resample_color_image(&empty, 4, 4);
+        assert_eq!(resampled.size, [4, 4]);
+        assert_eq!(resampled.pixels.len(), 16);
+
+        let (d, l, pct, bbox) = compute_pixel_heatmap(&empty, &empty);
+        assert_eq!(d.size, [1, 1]);
+        assert_eq!(l.size, [1, 1]);
+        assert_eq!(pct, 0.0);
+        assert!(bbox.is_none());
+
+        let (d2, _, _, _) = compute_pixel_heatmap(&empty, &one);
+        assert_eq!(d2.size, [1, 1]);
+    }
+
+    #[test]
+    fn decode_svg_thumb_rejects_oversized_svg() {
+        let oversized = vec![b'a'; CAP_SVG_BYTES + 1];
+        assert!(decode_svg_thumb(&oversized).is_err());
+    }
 }

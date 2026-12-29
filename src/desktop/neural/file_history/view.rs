@@ -93,11 +93,16 @@ fn image_diff_async_state_id() -> egui::Id {
     egui::Id::new("file-history-image-diff-async-v1")
 }
 
+type PixelDiffReadyEntry = (
+    ImageDiffJobKey,
+    Result<(egui::ColorImage, PixelDiffMetrics), String>,
+);
+
 #[derive(Default)]
 struct PixelDiffAsyncInner {
     desired: Option<ImageDiffJobKey>,
     in_flight: HashSet<ImageDiffJobKey>,
-    ready: Option<(ImageDiffJobKey, Result<(egui::ColorImage, PixelDiffMetrics), String>)>,
+    ready: Option<PixelDiffReadyEntry>,
 }
 
 #[derive(Clone, Default)]

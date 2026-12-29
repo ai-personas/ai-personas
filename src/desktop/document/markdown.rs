@@ -885,13 +885,13 @@ fn find_ci_tag(haystack: &str, needle_ascii: &str) -> Option<usize> {
     }
     let mut i = 0_usize;
     while i + nb.len() <= hb.len() {
-        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-            if matches!(
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+            && matches!(
                 hb.get(i + nb.len()).copied(),
                 Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-            ) {
-                return Some(i);
-            }
+            )
+        {
+            return Some(i);
         }
         i += 1;
     }
@@ -904,8 +904,12 @@ fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
     let len = bytes.len();
     let mut i = 0_usize;
     while i < len {
+        let iter_start = i;
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
         }
         let name_start = i;
         while i < len
@@ -925,7 +929,7 @@ fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
             while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i >= len {
+            if i >= len || bytes[i] == b'>' {
                 None
             } else if bytes[i] == b'"' || bytes[i] == b'\'' {
                 let q = bytes[i];
@@ -950,8 +954,11 @@ fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
         } else {
             None
         };
-        if attr_name.eq_ignore_ascii_case(nb) {
+        if !attr_name.is_empty() && attr_name.eq_ignore_ascii_case(nb) {
             return val_slice.map(decode_basic_html_entities);
+        }
+        if i <= iter_start {
+            i += 1;
         }
     }
     None
@@ -963,8 +970,12 @@ fn has_html_bool_attr(attrs: &str, name: &str) -> bool {
     let len = bytes.len();
     let mut i = 0_usize;
     while i < len {
+        let iter_start = i;
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
         }
         let name_start = i;
         while i < len
@@ -984,26 +995,53 @@ fn has_html_bool_attr(attrs: &str, name: &str) -> bool {
             while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                while i < len && bytes[i] != q {
+            if i < len && bytes[i] != b'>' {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let q = bytes[i];
                     i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
-            } else {
-                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                    i += 1;
+                    while i < len && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                } else {
+                    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
                 }
             }
         }
-        if attr_name.eq_ignore_ascii_case(nb) {
+        if !attr_name.is_empty() && attr_name.eq_ignore_ascii_case(nb) {
             return true;
+        }
+        if i <= iter_start {
+            i += 1;
         }
     }
     false
+}
+
+/// Extract all non-empty `src` attribute values from `<img ...>` tags inside an
+/// HTML fragment (case-insensitive) for local image cache invalidation.
+pub(super) fn extract_html_img_srcs(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = find_ci_tag(rest, "<img") {
+        let tail = &rest[pos..];
+        let Some(end) = find_tag_end(tail) else {
+            break;
+        };
+        let attrs = &tail[4..end];
+        if let Some(src) = extract_html_attr(attrs, "src") {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    out
 }
 
 fn strip_html_tags_to_text(html: &str) -> String {
@@ -2136,9 +2174,10 @@ fn render_markdown_inner(
                         _ => {}
                     }
                 }
-                Event::Start(Tag::Heading { level, .. })
-                    if matches!(level, HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3) =>
-                {
+                Event::Start(Tag::Heading {
+                    level: HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3,
+                    ..
+                }) => {
                     h13_ordinal += 1;
                 }
                 _ => {}
@@ -3318,7 +3357,7 @@ fn render_markdown_inner(
 
             let code_bg = options
                 .inline_code_bg
-                .unwrap_or_else(|| if dark { p.plinth } else { p.header });
+                .unwrap_or(if dark { p.plinth } else { p.header });
             let (background, color, expand_bg) = if eff_kbd {
                 let kbd_bg = if dark {
                     p.hover.lerp_to_gamma(p.border, 0.35_f32)
@@ -3511,10 +3550,10 @@ fn render_markdown_inner(
                 }
                 ui.add_space(4.0_f32 * scale);
             }
-            Event::End(TagEnd::Paragraph) => {
-                if flush(ui, &mut para, quote, details_depth, &mut hit_active_in_para) {
-                    ui.add_space(3.0_f32 * scale);
-                }
+            Event::End(TagEnd::Paragraph)
+                if flush(ui, &mut para, quote, details_depth, &mut hit_active_in_para) =>
+            {
+                ui.add_space(3.0_f32 * scale);
             }
             Event::End(TagEnd::Item) => {
                 let flushed = flush(ui, &mut para, quote, details_depth, &mut hit_active_in_para);
@@ -4300,4 +4339,27 @@ fn render_markdown_inner(
             match_count: match_counter,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_attr_scanners_terminate_on_malformed_gt_and_equals() {
+        assert_eq!(extract_html_attr("> src=\"a.png\"", "src"), None);
+        assert_eq!(extract_html_attr("foo=1> src=\"a.png\"", "src"), None);
+        assert_eq!(extract_html_attr("= > src=\"a.png\"", "src"), None);
+        assert_eq!(
+            extract_html_attr("alt=\"hi\" src=\"chart.png\" > extra", "src").as_deref(),
+            Some("chart.png")
+        );
+        assert!(!has_html_bool_attr("> open", "open"));
+        assert!(!has_html_bool_attr("a=b> open", "open"));
+        assert!(has_html_bool_attr("class=note open>", "open"));
+        assert_eq!(
+            extract_html_img_srcs("<p><IMG src=\"fig1.png\"><img src='fig2.svg' /></p>"),
+            vec!["fig1.png".to_owned(), "fig2.svg".to_owned()]
+        );
+    }
 }

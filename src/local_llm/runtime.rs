@@ -33,6 +33,10 @@ pub const DEFAULT_LOCAL_LLM_PORT: u16 = 18080;
 pub const PINNED_LLAMA_CPP_TAG: &str = "b13638";
 pub const DEFAULT_FALLBACK_LOCAL_API_KEY: &str = "local-llm";
 pub const LOCAL_LLM_API_KEY_ENV: &str = "PERSONAS_LOCAL_LLM_API_KEY";
+const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GITHUB_RELEASES_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LOG_TAIL_READ_BYTES: u64 = 64 * 1024;
+const MAX_PORT_WAIT_ATTEMPTS: usize = 20;
 
 static RUNTIME_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PROBED_ENGINE_CACHE: OnceLock<Mutex<HashMap<String, LocalServingEngine>>> = OnceLock::new();
@@ -323,13 +327,29 @@ pub fn is_llama_cpp_endpoint(endpoint_url: Option<&str>) -> bool {
     detected_local_engine(endpoint_url) == LocalServingEngine::LlamaServer
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ResolvedLocalApiKey {
     Managed(String),
     EnvOverride(String),
     UnauthenticatedDefault,
     ManagedKeyUnavailable,
     InvalidEnvKey,
+}
+
+impl std::fmt::Debug for ResolvedLocalApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Managed(_) => f.write_str("ResolvedLocalApiKey::Managed([REDACTED])"),
+            Self::EnvOverride(_) => f.write_str("ResolvedLocalApiKey::EnvOverride([REDACTED])"),
+            Self::UnauthenticatedDefault => {
+                f.write_str("ResolvedLocalApiKey::UnauthenticatedDefault")
+            }
+            Self::ManagedKeyUnavailable => {
+                f.write_str("ResolvedLocalApiKey::ManagedKeyUnavailable")
+            }
+            Self::InvalidEnvKey => f.write_str("ResolvedLocalApiKey::InvalidEnvKey"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -975,18 +995,29 @@ pub fn stop_if_owned_by_pid(pid: u32) {
     }
 }
 
+fn build_probe_http_client(pooled: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(2));
+    if pooled {
+        builder = builder
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Some(Duration::from_secs(30)));
+    } else {
+        builder = builder.pool_max_idle_per_host(0);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed initializing probe HTTP client: {e}"))
+}
+
 fn probe_http_client() -> Result<&'static reqwest::Client, String> {
     if let Some(client) = PROBE_HTTP_CLIENT.get() {
         return Ok(client);
     }
-    let built = reqwest::Client::builder()
-        .no_proxy()
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(2))
-        .pool_max_idle_per_host(4)
-        .pool_idle_timeout(Some(Duration::from_secs(30)))
-        .build()
-        .map_err(|e| format!("Failed initializing shared probe HTTP client: {e}"))?;
+    let built = build_probe_http_client(true)?;
     let _ = PROBE_HTTP_CLIENT.set(built);
     PROBE_HTTP_CLIENT
         .get()
@@ -995,6 +1026,33 @@ fn probe_http_client() -> Result<&'static reqwest::Client, String> {
 
 /// Query `/health` and `/v1/models` on a loopback endpoint.
 pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
+    let Ok(client) = probe_http_client() else {
+        let base = normalize_loopback_endpoint_base(endpoint_base)
+            .unwrap_or_else(|_| endpoint_base.trim().to_owned());
+        let saved = load_live_server_state();
+        let managed = saved
+            .as_ref()
+            .is_some_and(|s| endpoint_matches_managed(s, &base));
+        return LocalServerStatus {
+            healthy: false,
+            managed,
+            endpoint_base: base,
+            active_model: saved
+                .as_ref()
+                .filter(|_| managed)
+                .map(|s| s.model_id.clone()),
+            served_models: Vec::new(),
+            state: if managed { saved } else { None },
+            detail: "HTTP client unavailable".into(),
+        };
+    };
+    probe_server_with_client(endpoint_base, client).await
+}
+
+async fn probe_server_with_client(
+    endpoint_base: &str,
+    client: &reqwest::Client,
+) -> LocalServerStatus {
     let base = match normalize_loopback_endpoint_base(endpoint_base) {
         Ok(b) => b,
         Err(detail) => {
@@ -1024,21 +1082,6 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     let bearer_token = match &resolved_key {
         ResolvedLocalApiKey::Managed(k) | ResolvedLocalApiKey::EnvOverride(k) => Some(k.as_str()),
         _ => None,
-    };
-
-    let Ok(client) = probe_http_client() else {
-        return LocalServerStatus {
-            healthy: false,
-            managed,
-            endpoint_base: base,
-            active_model: saved
-                .as_ref()
-                .filter(|_| managed)
-                .map(|s| s.model_id.clone()),
-            served_models: Vec::new(),
-            state: if managed { saved } else { None },
-            detail: "HTTP client unavailable".into(),
-        };
     };
 
     let mut header_engine: Option<LocalServingEngine> = None;
@@ -1090,7 +1133,13 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
             if header_engine.is_none() {
                 header_engine = classify_engine_from_headers(resp.headers());
             }
-            if let Ok(bytes) = resp.bytes().await {
+            if let Ok(bytes) = super::read_bounded_response_bytes(
+                resp,
+                MAX_PROBE_RESPONSE_BYTES,
+                "/v1/models",
+            )
+            .await
+            {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                     models_engine = classify_engine_from_models_json(&val);
                     if let Some(arr) = val["data"].as_array() {
@@ -1212,7 +1261,22 @@ pub fn probe_server_blocking(endpoint_base: &str) -> LocalServerStatus {
         .enable_all()
         .build()
     {
-        Ok(rt) => rt.block_on(probe_server(&base)),
+        Ok(rt) => rt.block_on(async {
+            // Use a non-pooled local client bound to this throwaway runtime so
+            // dropping the runtime never tears down Hyper drivers in PROBE_HTTP_CLIENT.
+            let Ok(client) = build_probe_http_client(false) else {
+                return LocalServerStatus {
+                    healthy: false,
+                    managed: false,
+                    endpoint_base: base.clone(),
+                    active_model: None,
+                    served_models: Vec::new(),
+                    state: None,
+                    detail: "HTTP client unavailable".into(),
+                };
+            };
+            probe_server_with_client(&base, &client).await
+        }),
         Err(_) => LocalServerStatus {
             healthy: false,
             managed: false,
@@ -1766,6 +1830,39 @@ fn cleanup_stale_extract_dirs(bin_root: &Path) {
     }
 }
 
+fn validate_extracted_tree_no_escape(extract_dir: &Path) -> Result<(), String> {
+    let canonical_root = crate::platform::canonicalize(extract_dir)
+        .map_err(|e| format!("Failed resolving extract dir {}: {e}", extract_dir.display()))?;
+    let mut stack = vec![extract_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading extracted dir {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                format!("Failed inspecting extracted entry {}: {e}", path.display())
+            })?;
+            if crate::platform::is_reparse_or_symlink(&meta) {
+                let resolved = crate::platform::canonicalize(&path).map_err(|_| {
+                    format!(
+                        "Refusing archive with dangling or unsafe symlink {}",
+                        path.display()
+                    )
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "Refusing archive with out-of-tree symlink {}",
+                        path.display()
+                    ));
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_archive(archive_path: &Path, asset_name: &str, extract_dir: &Path) -> Result<(), String> {
     let _ = fs::remove_dir_all(extract_dir);
     fs::create_dir_all(extract_dir).map_err(|e| format!("Failed creating extract dir: {e}"))?;
@@ -1779,7 +1876,7 @@ fn extract_archive(archive_path: &Path, asset_name: &str, extract_dir: &Path) ->
         let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(120))
             .ok_or_else(|| "Failed executing tar (or extraction timed out).".to_owned())?;
         if out.status.success() {
-            Ok(())
+            validate_extracted_tree_no_escape(extract_dir)
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             if stderr.is_empty() {
@@ -1908,6 +2005,8 @@ async fn resolve_latest_llama_cpp_tag(want_gpu: bool) -> String {
     }
     let min_build = parse_llama_build_number(PINNED_LLAMA_CPP_TAG).unwrap_or(0);
     let Ok(client) = crate::http_fetch::client_builder_with_env_tls(reqwest::Client::builder())
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(3))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(10))
         .build()
@@ -1925,7 +2024,13 @@ async fn resolve_latest_llama_cpp_tag(want_gpu: bool) -> String {
         Ok(r) if r.status().is_success() => r,
         _ => return PINNED_LLAMA_CPP_TAG.to_owned(),
     };
-    let Ok(raw) = resp.bytes().await else {
+    let Ok(raw) = super::read_bounded_response_bytes(
+        resp,
+        MAX_GITHUB_RELEASES_BYTES,
+        "GitHub releases",
+    )
+    .await
+    else {
         return PINNED_LLAMA_CPP_TAG.to_owned();
     };
     let Ok(Value::Array(releases)) = serde_json::from_slice::<Value>(&raw) else {
@@ -2264,9 +2369,13 @@ async fn ensure_llama_server_locked(
 
         let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
         let target_dir = bin_root.join("current");
-        let _ = fs::remove_dir_all(&target_dir);
-        fs::rename(&lib_dir, &target_dir)
-            .map_err(|e| format!("Failed installing llama.cpp runtime: {e}"))?;
+        if let Err(err) = replace_directory_safely(&lib_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&extract_dir);
+            if let Some(fallback) = existing_usable_fallback {
+                return Ok(fallback);
+            }
+            return Err(err);
+        }
         let _ = fs::remove_dir_all(&extract_dir);
         save_install_meta(
             &target_dir,
@@ -2287,6 +2396,43 @@ async fn ensure_llama_server_locked(
     Err(format!(
         "Could not install a working llama-server binary: {last_err}"
     ))
+}
+
+fn replace_directory_safely(src_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    let target_name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Invalid target directory path {}", target_dir.display()))?;
+    let mut suffix = [0u8; 6];
+    getrandom::fill(&mut suffix)
+        .map_err(|e| format!("Failed generating backup directory suffix: {e}"))?;
+    let backup_dir =
+        target_dir.with_file_name(format!("{target_name}.bak.{}", hex::encode(suffix)));
+
+    let moved_existing = if target_dir.exists() {
+        fs::rename(target_dir, &backup_dir).map_err(|e| {
+            format!(
+                "Failed staging existing runtime directory {}: {e}",
+                target_dir.display()
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = fs::rename(src_dir, target_dir) {
+        if moved_existing {
+            let _ = fs::rename(&backup_dir, target_dir);
+        }
+        return Err(format!("Failed installing llama.cpp runtime: {err}"));
+    }
+
+    if moved_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
 }
 
 fn locate_binary_in_dir(root: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
@@ -2930,14 +3076,23 @@ async fn stream_response_to_part(
     }
 
     let mut file = if resume_offset > 0 {
-        let mut f = OpenOptions::new()
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
             .open(part)
             .map_err(|e| format!("Failed opening partial file: {e}"))?;
-        let actual_len = f
+        let meta = f
             .metadata()
-            .map_err(|e| format!("Failed reading partial file metadata: {e}"))?
-            .len();
+            .map_err(|e| format!("Failed reading partial file metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("Refusing non-regular partial file for {label}."));
+        }
+        let actual_len = meta.len();
         if actual_len != resume_offset {
             return Err(format!(
                 "Partial download offset mismatch for {label} ({actual_len} != {resume_offset}); retry download."
@@ -2947,7 +3102,28 @@ async fn stream_response_to_part(
             .map_err(|e| format!("Failed seeking partial file: {e}"))?;
         f
     } else {
-        File::create(part).map_err(|e| format!("Failed creating partial file: {e}"))?
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let f = opts
+            .open(part)
+            .map_err(|e| format!("Failed creating partial file: {e}"))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("Failed inspecting partial file: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("Refusing non-regular partial file for {label}."));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f
     };
 
     let mut downloaded = resume_offset;
@@ -3062,11 +3238,25 @@ impl CrossProcessLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = opts
             .open(&lock_path)
             .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed inspecting local-llm lock file: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing non-regular local-llm lock file {}.",
+                lock_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         Ok(Some((lock_path, file)))
     }
 
@@ -3948,6 +4138,11 @@ pub async fn ensure_model_running(
         let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
     }
 
+    // Fail fast on port conflicts before probing GPU/--help or running the GPU/CPU fallback ladder.
+    wait_for_port_available(port, cancel.as_ref())
+        .await
+        .map_err(PortWaitError::into_message)?;
+
     let est = hw.estimate_spec(spec);
 
     let (runtime_has_gpu, probed_devs) = if hw.has_gpu() {
@@ -4004,6 +4199,9 @@ pub async fn ensure_model_running(
                 });
             }
             let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
+            if let Err(port_err) = wait_for_port_available(port, cancel.as_ref()).await {
+                return Err(port_err.into_message());
+            }
         }
 
         match launch_llama_server(
@@ -4023,10 +4221,10 @@ pub async fn ensure_model_running(
         {
             Ok(state) => return Ok(state),
             Err(err) => {
-                last_err = err;
-                if is_cancelled() {
-                    return Err(last_err);
+                if is_cancelled() || is_port_conflict_error(&err) {
+                    return Err(err);
                 }
+                last_err = err;
             }
         }
     }
@@ -4034,30 +4232,52 @@ pub async fn ensure_model_running(
     Err(last_err)
 }
 
+enum PortWaitError {
+    Conflict(String),
+    Cancelled(String),
+}
+
+impl PortWaitError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Conflict(msg) | Self::Cancelled(msg) => msg,
+        }
+    }
+}
+
+fn is_port_conflict_error(err: &str) -> bool {
+    err.contains("is already in use by another process")
+}
+
 async fn wait_for_port_available(
     port: u16,
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<(), String> {
+) -> Result<(), PortWaitError> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    for attempt in 0..MAX_PORT_WAIT_ATTEMPTS {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("Cancelled starting local LLM server.".into());
+            return Err(PortWaitError::Cancelled(
+                "Cancelled starting local LLM server.".into(),
+            ));
         }
         match TcpListener::bind(("127.0.0.1", port)) {
             Ok(listener) => {
                 drop(listener);
                 return Ok(());
             }
-            Err(_) if Instant::now() < deadline => {
+            Err(_) if attempt + 1 < MAX_PORT_WAIT_ATTEMPTS && Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(e) => {
-                return Err(format!(
+                return Err(PortWaitError::Conflict(format!(
                     "Port 127.0.0.1:{port} is already in use by another process ({e}). Stop the conflicting process or choose a different Local LLM port."
-                ));
+                )));
             }
         }
     }
+    Err(PortWaitError::Conflict(format!(
+        "Port 127.0.0.1:{port} is already in use by another process. Stop the conflicting process or choose a different Local LLM port."
+    )))
 }
 
 fn open_server_log(log_path: &Path, append_log: bool, banner: Option<&str>) -> Result<File, String> {
@@ -4074,11 +4294,25 @@ fn open_server_log(log_path: &Path, append_log: bool, banner: Option<&str>) -> R
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts
         .open(log_path)
         .map_err(|e| format!("Failed opening server log {}: {e}", log_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting server log {}: {e}", log_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Refusing non-regular server log file {}.",
+            log_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     if let Some(line) = banner {
         let _ = writeln!(file, "\n=== {line} ===");
     }
@@ -4233,7 +4467,9 @@ async fn launch_llama_server(
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<ManagedServerState, String> {
-    wait_for_port_available(port, cancel.as_ref()).await?;
+    wait_for_port_available(port, cancel.as_ref())
+        .await
+        .map_err(PortWaitError::into_message)?;
 
     let log_path = server_log_path().ok_or("Could not resolve local-llm log path.")?;
     let banner = if append_log {
@@ -4573,7 +4809,13 @@ async fn launch_llama_server(
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await {
+                if let Ok(bytes) = super::read_bounded_response_bytes(
+                    resp,
+                    MAX_PROBE_RESPONSE_BYTES,
+                    "/v1/models",
+                )
+                .await
+                {
                     if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                         if let Some(arr) = val["data"].as_array() {
                             if arr
@@ -4677,15 +4919,177 @@ async fn launch_llama_server(
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> String {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = opts.open(path) else {
         return "(no log output)".into();
     };
-    let lines: Vec<&str> = raw.lines().collect();
+    let Ok(meta) = file.metadata() else {
+        return "(no log output)".into();
+    };
+    if !meta.is_file() {
+        return "(no log output)".into();
+    }
+    let seek_pos = meta.len().saturating_sub(MAX_LOG_TAIL_READ_BYTES);
+    if seek_pos > 0 && file.seek(SeekFrom::Start(seek_pos)).is_err() {
+        return "(no log output)".into();
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_LOG_TAIL_READ_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return "(no log output)".into();
+    }
+    let lossy = String::from_utf8_lossy(&buf);
+    // Drop the leading partial line when we seeked into the middle of a large log.
+    let slice = if seek_pos > 0 {
+        lossy
+            .find('\n')
+            .map(|idx| &lossy[idx + 1..])
+            .unwrap_or(lossy.as_ref())
+    } else {
+        lossy.as_ref()
+    };
+    let lines: Vec<&str> = slice.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     let tail = lines[start..].join("\n");
     let managed_key = load_server_key();
     let extra: Vec<&str> = managed_key.as_deref().into_iter().collect();
     let live = crate::secret_hygiene::collect_live_secrets(&extra);
     crate::secret_hygiene::redact_text(&tail, &live).text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn resolved_local_api_key_debug_redacts_secrets() {
+        let managed = ResolvedLocalApiKey::Managed("local-secret-managed-key-123".to_owned());
+        let env_key = ResolvedLocalApiKey::EnvOverride("local-secret-env-key-456".to_owned());
+        let managed_dbg = format!("{managed:?}");
+        let env_dbg = format!("{env_key:?}");
+
+        assert!(!managed_dbg.contains("local-secret-managed-key-123"));
+        assert!(managed_dbg.contains("[REDACTED]"));
+        assert!(!env_dbg.contains("local-secret-env-key-456"));
+        assert!(env_dbg.contains("[REDACTED]"));
+        assert_eq!(
+            format!("{:?}", ResolvedLocalApiKey::UnauthenticatedDefault),
+            "ResolvedLocalApiKey::UnauthenticatedDefault"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_server_does_not_follow_http_redirects() {
+        let redirect_target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind target");
+        let target_port = redirect_target.local_addr().expect("target addr").port();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = Arc::clone(&target_hit);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_target.accept().await {
+                target_hit_clone.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"data":[{"id":"redirected-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind probe mock");
+        let port = server.local_addr().expect("mock addr").port();
+        let mock_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = server.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let status = probe_server(&format!("http://127.0.0.1:{port}/v1")).await;
+        assert!(!status.healthy, "redirecting endpoint must not be treated as healthy");
+        assert!(status.served_models.is_empty());
+        assert!(
+            !target_hit.load(Ordering::Acquire),
+            "probe_http_client must not follow 302 redirects"
+        );
+        mock_task.abort();
+        target_task.abort();
+    }
+
+    #[test]
+    fn replace_directory_safely_replaces_and_restores_backup_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("current");
+        fs::create_dir_all(&current).expect("create current");
+        fs::write(current.join("marker.txt"), b"v1").expect("write v1");
+
+        // Failure case: nonexistent src_dir must restore existing `current`.
+        let missing_src = dir.path().join("does-not-exist");
+        assert!(replace_directory_safely(&missing_src, &current).is_err());
+        assert_eq!(
+            fs::read(current.join("marker.txt")).expect("existing restored"),
+            b"v1"
+        );
+
+        // Success case: swaps atomically and removes backup.
+        let next = dir.path().join("next");
+        fs::create_dir_all(&next).expect("create next");
+        fs::write(next.join("marker.txt"), b"v2").expect("write v2");
+        replace_directory_safely(&next, &current).expect("safe replace");
+        assert_eq!(fs::read(current.join("marker.txt")).expect("v2 active"), b"v2");
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn read_log_tail_caps_large_file_and_returns_final_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("llama-server.log");
+        let mut content = String::new();
+        for i in 0..5000 {
+            content.push_str(&format!("line-{i:05}-padding-0123456789abcdef\n"));
+        }
+        assert!(content.len() as u64 > MAX_LOG_TAIL_READ_BYTES * 2);
+        fs::write(&log, &content).expect("write large log");
+
+        let tail = read_log_tail(&log, 5);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("line-04995"));
+        assert!(lines[4].starts_with("line-04999"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_port_available_reports_conflict_when_occupied() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("occupy port");
+        let port = occupied.local_addr().expect("addr").port();
+        let err = wait_for_port_available(port, None)
+            .await
+            .expect_err("occupied port must fail");
+        let msg = err.into_message();
+        assert!(is_port_conflict_error(&msg));
+        drop(occupied);
+    }
 }
 

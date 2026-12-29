@@ -34,6 +34,8 @@ const INLINE_MD_GALLEY_MAX_INPUT_BYTES: usize = 32_768;
 const INLINE_MD_GALLEY_MAX_ENTRIES: usize = 24;
 const INLINE_MD_GALLEY_MAX_BYTES: usize = 3 * 1024 * 1024;
 const STREAMING_GALLEY_SLOT_CAP: usize = 24;
+const FIT_DOCKED_PROSE_MAX_ENTRIES: usize = 48;
+const FIT_DOCKED_PROSE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 struct Fnv64(u64);
 
@@ -278,8 +280,11 @@ thread_local! {
             STREAMING_GALLEY_SLOT_CAP,
             INLINE_MD_GALLEY_MAX_BYTES,
         ));
-    static FIT_DOCKED_PROSE_CACHE: RefCell<BoundedFifoCache<(Arc<egui::text::LayoutJob>, f32)>> =
-        RefCell::new(BoundedFifoCache::new(PROSE_CACHE_CAP));
+    static FIT_DOCKED_PROSE_CACHE: RefCell<ByteBudgetLruGalleyCache> =
+        RefCell::new(ByteBudgetLruGalleyCache::new(
+            FIT_DOCKED_PROSE_MAX_ENTRIES,
+            FIT_DOCKED_PROSE_MAX_BYTES,
+        ));
 }
 
 fn sync_galley_cache_env(epoch: u64, atlas_size: [usize; 2]) {
@@ -289,6 +294,7 @@ fn sync_galley_cache_env(epoch: u64, atlas_size: [usize; 2]) {
             cell.set(env);
             INLINE_MD_GALLEY_CACHE.with(|c| c.borrow_mut().clear());
             STREAMING_GALLEY_SLOT_CACHE.with(|c| c.borrow_mut().clear());
+            FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().clear());
         }
     });
 }
@@ -302,17 +308,33 @@ pub(in crate::desktop::neural::stage) enum ProseBaseStyle {
     EditorialItalic,
 }
 
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// Sanitize live voice/preview strings for studio presentation:
 /// strips raw `[Turn N · <id>]` tags, `Tools: <rpc> · ` prefixes (converting them
 /// into a clean human cognitive badge hint), and noisy `Thinking:` / `Working:` / `Note:`
 /// tracker prefixes while leaving raw payloads untouched in `Raw Log`.
-pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(raw: &str) -> (Option<String>, String) {
+///
+/// Returns `Cow::Borrowed` on the common clean fast path (zero heap allocation).
+pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(
+    raw: &str,
+) -> (Option<Cow<'static, str>>, Cow<'_, str>) {
     let mut s = raw
         .trim_matches('\u{feff}')
         .trim_start_matches(['\r', '\n'])
         .trim();
     if s.is_empty() {
-        return (None, String::new());
+        return (None, Cow::Borrowed(""));
     }
 
     // Strip leading `[Turn N ...]` tags (e.g. `[Turn 4 · inv-abc123] `)
@@ -325,7 +347,7 @@ pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(raw: &str) ->
         }
     }
 
-    let mut hint: Option<String> = None;
+    let mut hint: Option<Cow<'static, str>> = None;
 
     // Strip `Tools: <tool_name> · <body>` or `Tool: <tool_name> · <body>`
     if let Some(after_tools) = s
@@ -348,23 +370,23 @@ pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(raw: &str) ->
             .next()
             .unwrap_or(tool_part)
             .trim();
-        let badge = match first_tool {
-            "peer.message" => "Messaging peer".to_owned(),
+        let badge: Cow<'static, str> = match first_tool {
+            "peer.message" => Cow::Borrowed("Messaging peer"),
             "peer.respond" => {
-                if body_part.to_ascii_lowercase().contains("declin") {
-                    "Declining invitation".to_owned()
+                if contains_ascii_case_insensitive(body_part, "declin") {
+                    Cow::Borrowed("Declining invitation")
                 } else {
-                    "Accepting invitation".to_owned()
+                    Cow::Borrowed("Accepting invitation")
                 }
             }
-            "peer.invite" => "Inviting peer".to_owned(),
-            "persona.initialize" => "Forging E1 compass".to_owned(),
-            "asset.save" => "Saving artifact".to_owned(),
-            "asset.read" => "Reading artifact".to_owned(),
-            "result.deliver" => "Delivering".to_owned(),
-            "result.review" => "Reviewing".to_owned(),
-            other if !other.is_empty() => super::human_tool_verb_active(other, false),
-            _ => "Working".to_owned(),
+            "peer.invite" => Cow::Borrowed("Inviting peer"),
+            "persona.initialize" => Cow::Borrowed("Forging E1 compass"),
+            "asset.save" => Cow::Borrowed("Saving artifact"),
+            "asset.read" => Cow::Borrowed("Reading artifact"),
+            "result.deliver" => Cow::Borrowed("Delivering"),
+            "result.review" => Cow::Borrowed("Reviewing"),
+            other if !other.is_empty() => Cow::Owned(super::human_tool_verb_active(other, false)),
+            _ => Cow::Borrowed("Working"),
         };
         hint = Some(badge);
         s = body_part;
@@ -398,9 +420,9 @@ pub(in crate::desktop::neural::stage) fn sanitize_live_voice_prose(raw: &str) ->
             }
         }
         out.push_str(&s[cur..]);
-        out.trim().to_owned()
+        Cow::Owned(out.trim().to_owned())
     } else {
-        s.trim().to_owned()
+        Cow::Borrowed(s.trim())
     };
 
     (hint, cleaned)
@@ -443,6 +465,185 @@ pub(super) fn paint_top_scroll_fade(ui: &Ui, viewport: Rect, bg: Color32, max_fa
     });
 }
 
+enum ProseHtmlKind<'a> {
+    Drop,
+    LineBreak,
+    Rule,
+    Literal(&'a str),
+}
+
+fn is_known_inline_html_tag(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "a" | "abbr"
+            | "address"
+            | "article"
+            | "aside"
+            | "audio"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "canvas"
+            | "caption"
+            | "center"
+            | "cite"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "data"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "font"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "i"
+            | "iframe"
+            | "img"
+            | "input"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "mark"
+            | "meta"
+            | "meter"
+            | "nav"
+            | "noscript"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "output"
+            | "p"
+            | "picture"
+            | "pre"
+            | "progress"
+            | "q"
+            | "rp"
+            | "rt"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "script"
+            | "section"
+            | "select"
+            | "small"
+            | "source"
+            | "span"
+            | "strike"
+            | "strong"
+            | "style"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "time"
+            | "title"
+            | "tr"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+            | "video"
+            | "wbr"
+    )
+}
+
+fn classify_prose_html(raw: &str) -> ProseHtmlKind<'_> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ProseHtmlKind::Drop;
+    }
+    if trimmed.starts_with("<!--") || trimmed.starts_with("<!") || trimmed.starts_with("<?") {
+        return ProseHtmlKind::Drop;
+    }
+    if !(trimmed.starts_with('<') && trimmed.ends_with('>')) {
+        return ProseHtmlKind::Literal(raw);
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let (is_closing, rest) = if let Some(after) = inner.strip_prefix('/') {
+        (true, after.trim_start())
+    } else {
+        (false, inner)
+    };
+    let name_end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if name_end == 0 || name_end > 16 {
+        return ProseHtmlKind::Literal(raw);
+    }
+    let raw_name = &rest[..name_end];
+    if !raw_name.as_bytes()[0].is_ascii_alphabetic() {
+        return ProseHtmlKind::Literal(raw);
+    }
+    let attrs_raw = &rest[name_end..];
+    if !attrs_raw.is_empty()
+        && !attrs_raw.starts_with(|c: char| c.is_ascii_whitespace() || c == '/')
+    {
+        return ProseHtmlKind::Literal(raw);
+    }
+    let self_closing = !is_closing && attrs_raw.trim_end().ends_with('/');
+    let mut lower_buf = [0_u8; 16];
+    for (dst, &src) in lower_buf.iter_mut().zip(raw_name.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&lower_buf[..name_end]).unwrap_or("");
+    if !is_known_inline_html_tag(lower) {
+        return ProseHtmlKind::Literal(raw);
+    }
+    // Preserve uppercase single-letter type parameters like `<S>`, `<B>`, `<I>`, `<P>`, `<U>`, `<A>`, `<Q>`
+    // when written without attributes in prose (e.g. `Box<S>`, `Arc<A>`, `Pin<P>`).
+    if raw_name.len() == 1
+        && raw_name.as_bytes()[0].is_ascii_uppercase()
+        && !is_closing
+        && !self_closing
+        && attrs_raw.trim().is_empty()
+    {
+        return ProseHtmlKind::Literal(raw);
+    }
+    match lower {
+        "br" if !is_closing => ProseHtmlKind::LineBreak,
+        "hr" if !is_closing => ProseHtmlKind::Rule,
+        _ => ProseHtmlKind::Drop,
+    }
+}
+
 fn plain_markdown_inline(text: &str) -> Arc<str> {
     if text.is_empty() {
         return Arc::from("");
@@ -472,6 +673,11 @@ fn plain_markdown_inline(text: &str) -> Arc<str> {
             | MdEvent::Code(t)
             | MdEvent::InlineMath(t)
             | MdEvent::DisplayMath(t) => plain.push_str(&t),
+            MdEvent::InlineHtml(t) | MdEvent::Html(t) => match classify_prose_html(&t) {
+                ProseHtmlKind::Literal(lit) => plain.push_str(lit),
+                ProseHtmlKind::LineBreak | ProseHtmlKind::Rule => plain.push(' '),
+                ProseHtmlKind::Drop => {}
+            },
             MdEvent::SoftBreak
             | MdEvent::HardBreak
             | MdEvent::Rule
@@ -518,6 +724,7 @@ fn build_inline_markdown_layout_job(
     let mut heading_depth = 0usize;
     let mut quote_depth = 0usize;
     let mut in_code_block = false;
+    let mut code_block_buf = String::new();
     let mut in_metadata = false;
     let mut need_break = false;
     let mut list_item_open = false;
@@ -535,6 +742,108 @@ fn build_inline_markdown_layout_job(
                 },
             );
         }
+    };
+
+    let flush_code_block = |job: &mut egui::text::LayoutJob,
+                            buf: &mut String,
+                            need_break: &mut bool,
+                            list_item_open: bool| {
+        let trimmed = buf.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            if *need_break && !list_item_open {
+                push_break(job, "\n");
+                *need_break = false;
+            }
+            let normalized: Cow<'_, str> = if trimmed.contains('\r') {
+                Cow::Owned(trimmed.replace("\r\n", "\n").replace('\r', "\n"))
+            } else {
+                Cow::Borrowed(trimmed)
+            };
+            job.append(
+                normalized.as_ref(),
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::monospace((size - 0.9_f32).max(9.5_f32)),
+                    color: code_fg,
+                    background: code_bg,
+                    ..Default::default()
+                },
+            );
+        }
+        buf.clear();
+    };
+
+    let append_prose_span = |job: &mut egui::text::LayoutJob,
+                             slice: &str,
+                             need_break: &mut bool,
+                             list_item_open: bool,
+                             strong_depth: usize,
+                             emph_depth: usize,
+                             strike_depth: usize,
+                             heading_depth: usize,
+                             quote_depth: usize| {
+        if slice.is_empty() {
+            return;
+        }
+        if *need_break && !list_item_open {
+            push_break(job, "\n");
+            *need_break = false;
+        }
+        let is_bold = strong_depth > 0 || heading_depth > 0;
+        let is_ital = emph_depth > 0 || quote_depth > 0;
+        let (font_id, color) = if is_bold {
+            (
+                FontId::new(
+                    if heading_depth > 0 {
+                        size + 0.4_f32
+                    } else {
+                        size
+                    },
+                    theme::font_semibold(),
+                ),
+                if heading_depth > 0 {
+                    heading_fg
+                } else {
+                    base_color
+                },
+            )
+        } else if base_style == ProseBaseStyle::EditorialItalic {
+            (
+                design::display_italic_font_for(slice, size),
+                if quote_depth > 0 {
+                    muted_fg
+                } else {
+                    base_color
+                },
+            )
+        } else if is_ital {
+            (
+                FontId::new(size, theme::font_italic()),
+                if quote_depth > 0 {
+                    muted_fg
+                } else {
+                    base_color
+                },
+            )
+        } else {
+            (FontId::proportional(size), base_color)
+        };
+        job.append(
+            slice,
+            0.0_f32,
+            egui::TextFormat {
+                font_id,
+                color,
+                background: Color32::TRANSPARENT,
+                italics: is_bold && (is_ital || base_style == ProseBaseStyle::EditorialItalic),
+                strikethrough: if strike_depth > 0 {
+                    Stroke::new(1.0_f32, muted_fg)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            },
+        );
     };
 
     for event in MdParser::new_ext(text, opts) {
@@ -577,17 +886,17 @@ fn build_inline_markdown_layout_job(
                     push_break(&mut job, "\n");
                     need_break = false;
                 }
+                code_block_buf.clear();
                 in_code_block = true;
             }
             MdEvent::End(MdTagEnd::CodeBlock) => {
+                flush_code_block(&mut job, &mut code_block_buf, &mut need_break, list_item_open);
                 in_code_block = false;
                 need_break = true;
             }
-            MdEvent::Start(MdTag::Paragraph) => {
-                if need_break {
-                    push_break(&mut job, "\n");
-                    need_break = false;
-                }
+            MdEvent::Start(MdTag::Paragraph) if need_break => {
+                push_break(&mut job, "\n");
+                need_break = false;
             }
             MdEvent::End(MdTagEnd::Paragraph) => {
                 need_break = true;
@@ -636,18 +945,16 @@ fn build_inline_markdown_layout_job(
             MdEvent::End(MdTagEnd::TableHead | MdTagEnd::TableRow) => {
                 need_break = true;
             }
-            MdEvent::SoftBreak => {
-                if !job.text.is_empty() && !job.text.ends_with([' ', '\n']) {
-                    job.append(
-                        " ",
-                        0.0_f32,
-                        egui::TextFormat {
-                            font_id: base_break_font.clone(),
-                            color: base_color,
-                            ..Default::default()
-                        },
-                    );
-                }
+            MdEvent::SoftBreak if !job.text.is_empty() && !job.text.ends_with([' ', '\n']) => {
+                job.append(
+                    " ",
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: base_break_font.clone(),
+                        color: base_color,
+                        ..Default::default()
+                    },
+                );
             }
             MdEvent::HardBreak | MdEvent::Rule => {
                 push_break(&mut job, "\n");
@@ -669,87 +976,65 @@ fn build_inline_markdown_layout_job(
                     },
                 );
             }
+            MdEvent::InlineHtml(raw_html) => match classify_prose_html(&raw_html) {
+                ProseHtmlKind::Drop => {}
+                ProseHtmlKind::LineBreak | ProseHtmlKind::Rule => push_break(&mut job, "\n"),
+                ProseHtmlKind::Literal(lit) => append_prose_span(
+                    &mut job,
+                    lit,
+                    &mut need_break,
+                    list_item_open,
+                    strong_depth,
+                    emph_depth,
+                    strike_depth,
+                    heading_depth,
+                    quote_depth,
+                ),
+            },
+            MdEvent::Html(raw_html) => match classify_prose_html(&raw_html) {
+                ProseHtmlKind::Drop => {}
+                ProseHtmlKind::LineBreak | ProseHtmlKind::Rule => push_break(&mut job, "\n"),
+                ProseHtmlKind::Literal(lit) => {
+                    let clean = lit.trim_end_matches(['\r', '\n']);
+                    append_prose_span(
+                        &mut job,
+                        clean,
+                        &mut need_break,
+                        list_item_open,
+                        strong_depth,
+                        emph_depth,
+                        strike_depth,
+                        heading_depth,
+                        quote_depth,
+                    );
+                    if lit.ends_with('\n') {
+                        need_break = true;
+                    }
+                }
+            },
             MdEvent::Text(chunk) => {
-                let slice = if in_code_block {
-                    chunk.trim_end_matches('\n')
-                } else {
-                    chunk.as_ref()
-                };
-                if slice.is_empty() {
+                if in_code_block {
+                    code_block_buf.push_str(&chunk);
                     continue;
                 }
-                if need_break && !list_item_open {
-                    push_break(&mut job, "\n");
-                    need_break = false;
-                }
-                let is_bold = strong_depth > 0 || heading_depth > 0;
-                let is_ital = emph_depth > 0 || quote_depth > 0;
-                let (font_id, color, background) = if in_code_block {
-                    (
-                        FontId::monospace((size - 0.9_f32).max(9.5_f32)),
-                        code_fg,
-                        code_bg,
-                    )
-                } else if is_bold {
-                    (
-                        FontId::new(
-                            if heading_depth > 0 {
-                                size + 0.4_f32
-                            } else {
-                                size
-                            },
-                            theme::font_semibold(),
-                        ),
-                        if heading_depth > 0 {
-                            heading_fg
-                        } else {
-                            base_color
-                        },
-                        Color32::TRANSPARENT,
-                    )
-                } else if base_style == ProseBaseStyle::EditorialItalic {
-                    (
-                        design::display_italic_font_for(slice, size),
-                        if quote_depth > 0 {
-                            muted_fg
-                        } else {
-                            base_color
-                        },
-                        Color32::TRANSPARENT,
-                    )
-                } else if is_ital {
-                    (
-                        FontId::new(size, theme::font_italic()),
-                        if quote_depth > 0 {
-                            muted_fg
-                        } else {
-                            base_color
-                        },
-                        Color32::TRANSPARENT,
-                    )
-                } else {
-                    (FontId::proportional(size), base_color, Color32::TRANSPARENT)
-                };
-                job.append(
-                    slice,
-                    0.0_f32,
-                    egui::TextFormat {
-                        font_id,
-                        color,
-                        background,
-                        italics: is_bold
-                            && (is_ital || base_style == ProseBaseStyle::EditorialItalic),
-                        strikethrough: if strike_depth > 0 {
-                            Stroke::new(1.0_f32, muted_fg)
-                        } else {
-                            Stroke::NONE
-                        },
-                        ..Default::default()
-                    },
+                append_prose_span(
+                    &mut job,
+                    chunk.as_ref(),
+                    &mut need_break,
+                    list_item_open,
+                    strong_depth,
+                    emph_depth,
+                    strike_depth,
+                    heading_depth,
+                    quote_depth,
                 );
             }
             _ => {}
         }
+    }
+
+    if in_code_block && !code_block_buf.is_empty() {
+        flush_code_block(&mut job, &mut code_block_buf, &mut need_break, list_item_open);
     }
 
     job
@@ -1044,11 +1329,16 @@ fn floor_utf8_char_boundary(s: &str, max_bytes: usize) -> usize {
     i
 }
 
-/// Build a wrapped `LayoutJob` bounded strictly to at most `max_rows` lines and
-/// `max_height` pixels, truncating cleanly on a word boundary with `…` whenever
-/// the text exceeds the budget so glyphs are never sliced mid-word or vertically.
+/// Build a cached wrapped `Arc<egui::Galley>` bounded strictly to at most
+/// `max_rows` lines and `max_height` pixels, truncating cleanly on a word
+/// boundary with `…` whenever the text exceeds the budget so glyphs are never
+/// sliced mid-word or vertically.
+///
+/// Backed by `FIT_DOCKED_PROSE_CACHE` synchronized with `theme::galley_epoch`
+/// and font atlas size; when `definitely_overflows`, hashes only the consumed
+/// 4,096-byte prefix so appending streaming chunks never thrashes the cache.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fit_docked_prose_job(
+pub(super) fn fit_docked_prose_galley(
     ui: &Ui,
     raw_text: &str,
     font_size: f32,
@@ -1059,27 +1349,42 @@ pub(super) fn fit_docked_prose_job(
     max_height: f32,
     p: theme::Palette,
     dark: bool,
-) -> (Arc<egui::text::LayoutJob>, f32) {
+) -> Arc<egui::Galley> {
     let max_rows = max_rows.max(1);
     let eff_w = wrap_w.max(1.0_f32);
     let wrap_w_bucket = eff_w.floor().max(1.0_f32) as u32;
     let bucketed_w = wrap_w_bucket as f32;
     let max_h_bucket = max_height.max(0.0_f32).floor() as u32;
     let bucketed_max_h = max_h_bucket as f32;
-    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let epoch = theme::galley_epoch(ui.ctx());
+    let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
+    sync_galley_cache_env(epoch, atlas_size);
+
     let code_bg = if dark { p.plinth } else { p.header };
     let code_fg = p.ink_on(p.accent, code_bg);
     let muted_fg = p.muted_subtle();
     let heading_fg = p.ink_on(text_color, surface_bg);
 
+    let trimmed = raw_text.trim();
+    let definitely_overflows = max_rows <= 6 && trimmed.len() > 2_400;
+    let consumed_overflow_prefix = if definitely_overflows {
+        &trimmed[..floor_utf8_char_boundary(trimmed, 4_096)]
+    } else {
+        ""
+    };
+
     let cache_key = {
         let mut h = Fnv64::new();
-        if raw_text.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
+        h.write_u8(0); // mode 0: inline markdown prose
+        if definitely_overflows {
+            h.write_u8(2);
+            h.write_str(consumed_overflow_prefix);
+        } else if trimmed.len() <= PROSE_CACHE_MAX_INPUT_BYTES {
             h.write_u8(0);
-            h.write_str(raw_text);
+            h.write_str(trimmed);
         } else {
-            let bytes = raw_text.as_bytes();
-            let head_len = bytes.len().min(2_048);
+            let bytes = trimmed.as_bytes();
+            let head_len = bytes.len().min(4_096);
             let tail_start = bytes.len().saturating_sub(512);
             h.write_u8(1);
             h.write_u64(bytes.len() as u64);
@@ -1090,7 +1395,9 @@ pub(super) fn fit_docked_prose_job(
         h.write_u64(max_rows as u64);
         h.write_u32(max_h_bucket);
         h.write_u32(font_size.to_bits());
-        h.write_u32(ppp_bits);
+        h.write_u64(epoch);
+        h.write_u64(atlas_size[0] as u64);
+        h.write_u64(atlas_size[1] as u64);
         h.write_u8(u8::from(dark));
         h.write_color(text_color);
         h.write_color(surface_bg);
@@ -1100,22 +1407,21 @@ pub(super) fn fit_docked_prose_job(
         h.write_color(heading_fg);
         h.finish()
     };
-    if let Some(hit) = FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow().get(cache_key)) {
+    if let Some(hit) = FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().get(cache_key)) {
         return hit;
     }
 
-    let repaired = repair_midword_truncation(raw_text);
-    let definitely_overflows = max_rows <= 6 && repaired.len() > 2_400;
-    let full_fit = if !definitely_overflows {
+    let full_fit: Option<Arc<egui::Galley>> = if !definitely_overflows {
+        let repaired = repair_midword_truncation(trimmed);
         let mut full_job =
             (*inline_markdown_layout_job(&repaired, font_size, text_color, surface_bg, p, dark))
                 .clone();
         full_job.wrap.max_width = bucketed_w;
-        let full_galley = ui.painter().layout_job(full_job.clone());
+        let full_galley = ui.ctx().fonts_mut(|f| f.layout_job(full_job));
         if full_galley.rows.len() <= max_rows
             && full_galley.size().y <= bucketed_max_h + 0.5_f32
         {
-            Some((Arc::new(full_job), full_galley.size().y))
+            Some(full_galley)
         } else {
             None
         }
@@ -1123,17 +1429,33 @@ pub(super) fn fit_docked_prose_job(
         None
     };
 
-    let fitted: (Arc<egui::text::LayoutJob>, f32) = if let Some(fit) = full_fit {
+    let fitted: Arc<egui::Galley> = if let Some(fit) = full_fit {
         fit
     } else {
         // Strip inline Markdown before word-boundary truncation so we never leave
         // unbalanced emphasis/code markers, then binary-search the longest prefix + "…".
-        let excerpt_src = if repaired.len() > 4_096 {
-            &repaired[..floor_utf8_char_boundary(&repaired, 4_096)]
+        let excerpt_src: Cow<'_, str> = if definitely_overflows {
+            if trimmed.len() <= 4_096 {
+                repair_midword_truncation(consumed_overflow_prefix)
+            } else {
+                Cow::Borrowed(consumed_overflow_prefix)
+            }
         } else {
-            repaired.as_ref()
+            let repaired = repair_midword_truncation(trimmed);
+            if repaired.len() > 4_096 {
+                let cut = floor_utf8_char_boundary(&repaired, 4_096);
+                match repaired {
+                    Cow::Borrowed(b) => Cow::Borrowed(&b[..cut]),
+                    Cow::Owned(mut o) => {
+                        o.truncate(cut);
+                        Cow::Owned(o)
+                    }
+                }
+            } else {
+                repaired
+            }
         };
-        let plain = document::excerpt(excerpt_src, 1024);
+        let plain = document::excerpt(excerpt_src.as_ref(), 1024);
         let words: Vec<&str> = plain.split_whitespace().collect();
         let make_plain_job = |text: String, clamp_rows: bool| {
             let mut job = egui::text::LayoutJob::simple(
@@ -1148,7 +1470,7 @@ pub(super) fn fit_docked_prose_job(
             job
         };
 
-        let mut found: Option<(egui::text::LayoutJob, f32)> = None;
+        let mut found: Option<Arc<egui::Galley>> = None;
         if words.len() > 1 {
             let mut lo = 1usize;
             let mut hi = words.len();
@@ -1158,19 +1480,19 @@ pub(super) fn fit_docked_prose_job(
                     plain.clone()
                 } else {
                     let joined = words[..mid].join(" ");
-                    let trimmed = joined.trim_end_matches([
+                    let trimmed_join = joined.trim_end_matches([
                         '…', ',', ';', ':', '.', '—', '–', '-', '(', '[', '"', '\'', ' ',
                     ]);
-                    if trimmed.is_empty() {
+                    if trimmed_join.is_empty() {
                         format!("{}…", joined.trim_end())
                     } else {
-                        format!("{trimmed}…")
+                        format!("{trimmed_join}…")
                     }
                 };
                 let job = make_plain_job(candidate, false);
-                let galley = ui.painter().layout_job(job.clone());
+                let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
                 if galley.rows.len() <= max_rows && galley.size().y <= bucketed_max_h + 0.5_f32 {
-                    found = Some((job, galley.size().y));
+                    found = Some(galley);
                     lo = mid + 1;
                 } else {
                     hi = mid.saturating_sub(1);
@@ -1179,18 +1501,106 @@ pub(super) fn fit_docked_prose_job(
         }
 
         match found {
-            Some((best, h)) => (Arc::new(best), h),
+            Some(best) => best,
             None => {
                 let job = make_plain_job(plain, true);
-                let h = ui.painter().layout_job(job.clone()).size().y;
-                (Arc::new(job), h)
+                ui.ctx().fonts_mut(|f| f.layout_job(job))
             }
         }
     };
 
-    FIT_DOCKED_PROSE_CACHE
-        .with(|c| c.borrow_mut().insert(cache_key, (Arc::clone(&fitted.0), fitted.1)));
+    FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().insert(cache_key, Arc::clone(&fitted)));
     fitted
+}
+
+/// Build a cached italic typographic quote `Arc<egui::Galley>` (`“...”`) bounded
+/// to `max_height` pixels on word boundaries, backed by `FIT_DOCKED_PROSE_CACHE`
+/// so resting Mind Card stance quotes avoid per-frame binary-search font shaping.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fit_docked_quote_galley(
+    ui: &Ui,
+    raw_quote: &str,
+    font_size: f32,
+    quote_color: Color32,
+    wrap_w: f32,
+    max_height: f32,
+    max_excerpt_chars: usize,
+) -> Option<Arc<egui::Galley>> {
+    let trimmed = raw_quote.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wrap_w_bucket = wrap_w.max(1.0_f32).floor() as u32;
+    let bucketed_w = wrap_w_bucket as f32;
+    let max_h_bucket = max_height.max(0.0_f32).floor() as u32;
+    let bucketed_max_h = max_h_bucket as f32;
+    let epoch = theme::galley_epoch(ui.ctx());
+    let atlas_size = ui.ctx().fonts_mut(|f| f.font_image_size());
+    sync_galley_cache_env(epoch, atlas_size);
+
+    let prefix = &trimmed[..floor_utf8_char_boundary(trimmed, 4_096)];
+    let cache_key = {
+        let mut h = Fnv64::new();
+        h.write_u8(1); // mode 1: italic quoted stance
+        h.write_str(prefix);
+        h.write_u32(wrap_w_bucket);
+        h.write_u32(max_h_bucket);
+        h.write_u64(max_excerpt_chars as u64);
+        h.write_u32(font_size.to_bits());
+        h.write_u64(epoch);
+        h.write_u64(atlas_size[0] as u64);
+        h.write_u64(atlas_size[1] as u64);
+        h.write_color(quote_color);
+        h.finish()
+    };
+    if let Some(hit) = FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().get(cache_key)) {
+        return Some(hit);
+    }
+
+    let clean_quote = document::excerpt(prefix, max_excerpt_chars);
+    if clean_quote.is_empty() {
+        return None;
+    }
+    let font_id = FontId::new(font_size, theme::font_italic());
+    let shape_quote = |text: String| -> Arc<egui::Galley> {
+        let job = egui::text::LayoutJob::simple(text, font_id.clone(), quote_color, bucketed_w);
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
+    };
+
+    let full_g = shape_quote(format!("“{clean_quote}”"));
+    let fitted = if full_g.size().y <= bucketed_max_h + 0.5_f32 {
+        full_g
+    } else {
+        let words: Vec<&str> = clean_quote.split_whitespace().collect();
+        let mut best: Option<Arc<egui::Galley>> = None;
+        if words.len() > 1 {
+            let mut lo = 1usize;
+            let mut hi = words.len() - 1;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let joined = words[..mid].join(" ");
+                let trimmed_join = joined.trim_end_matches([
+                    '…', ',', ';', ':', '.', '—', '–', '-', '(', '[', '"', '\'', ' ',
+                ]);
+                let cand = if trimmed_join.is_empty() {
+                    format!("“{}…”", joined.trim_end())
+                } else {
+                    format!("“{trimmed_join}…”")
+                };
+                let g = shape_quote(cand);
+                if g.size().y <= bucketed_max_h + 0.5_f32 {
+                    best = Some(g);
+                    lo = mid + 1;
+                } else {
+                    hi = mid.saturating_sub(1);
+                }
+            }
+        }
+        best.unwrap_or(full_g)
+    };
+
+    FIT_DOCKED_PROSE_CACHE.with(|c| c.borrow_mut().insert(cache_key, Arc::clone(&fitted)));
+    Some(fitted)
 }
 
 // ---------------------------------------------------------------------------
@@ -1823,7 +2233,7 @@ fn paint_streaming_draft_well_labeled(
     let display_text = if clean_body.is_empty() {
         text.trim_end()
     } else {
-        clean_body.as_str()
+        clean_body.as_ref()
     };
 
     egui::Frame::new()
@@ -2020,11 +2430,11 @@ pub(super) fn live_tail_one_line(text: &str, max_chars: usize) -> String {
     let (voice_hint, clean_body) = sanitize_live_voice_prose(text);
     let effective = if clean_body.is_empty() {
         match voice_hint {
-            Some(h) => return h,
+            Some(h) => return h.into_owned(),
             None => text.trim_end(),
         }
     } else {
-        clean_body.as_str()
+        clean_body.as_ref()
     };
     let trimmed = effective.trim_end();
     let tail_bytes = max_chars.saturating_mul(6).max(512);
@@ -2215,7 +2625,75 @@ mod tests {
     }
 
     #[test]
-    fn fit_docked_prose_job_caches_inputs_larger_than_8kib() {
+    fn sanitize_live_voice_prose_borrows_clean_input_zero_alloc() {
+        let (hint, body) = sanitize_live_voice_prose("  Clean streaming prose without tags.  ");
+        assert!(hint.is_none());
+        assert!(matches!(body, Cow::Borrowed("Clean streaming prose without tags.")));
+
+        let (hint, body) =
+            sanitize_live_voice_prose("[Turn 4 · inv-1] Thinking: Considering options.");
+        assert!(hint.is_none());
+        assert!(matches!(body, Cow::Borrowed("Considering options.")));
+
+        let (hint, body) = sanitize_live_voice_prose("Tools: peer.message · Ready to hand off.");
+        assert!(matches!(hint, Some(Cow::Borrowed("Messaging peer"))));
+        assert!(matches!(body, Cow::Borrowed("Ready to hand off.")));
+
+        let (hint, body) =
+            sanitize_live_voice_prose("Tools: peer.respond · DECLINING due to scope.");
+        assert!(matches!(hint, Some(Cow::Borrowed("Declining invitation"))));
+        assert!(matches!(body, Cow::Borrowed("DECLINING due to scope.")));
+
+        // Embedded `[Turn N]` mid-body strips cleanly via the owned path.
+        let (hint, body) = sanitize_live_voice_prose("Alpha [Turn 2 · x] beta");
+        assert!(hint.is_none());
+        assert!(matches!(body, Cow::Owned(_)));
+        assert_eq!(body.as_ref(), "Alpha beta");
+    }
+
+    #[test]
+    fn inline_markdown_preserves_fenced_code_newlines_and_non_html_generics() {
+        let p = theme::Palette::new(true);
+        let md = "Use Option<String>, Vec<T>, Box<S>, and <path> with <b>real html</b>:<br>next\n\n```rust\nlet a = 1;\nlet b = 2;\n\nlet c = a + b;\n```\nDone.";
+        let job = build_inline_markdown_layout_job(
+            md,
+            12.0_f32,
+            ProseBaseStyle::Upright,
+            p.text,
+            p.panel,
+            p,
+            true,
+        );
+        assert!(
+            job.text.contains("Option<String>"),
+            "non-HTML generic <String> must be preserved: {:?}",
+            job.text
+        );
+        assert!(
+            job.text.contains("Vec<T>") && job.text.contains("Box<S>") && job.text.contains("<path>"),
+            "generics and placeholders must be preserved: {:?}",
+            job.text
+        );
+        assert!(
+            !job.text.contains("<b>") && !job.text.contains("</b>"),
+            "known inline HTML tags should be stripped: {:?}",
+            job.text
+        );
+        assert!(
+            job.text.contains("let a = 1;\nlet b = 2;\n\nlet c = a + b;"),
+            "fenced code block interior newlines must be preserved: {:?}",
+            job.text
+        );
+
+        let plain = plain_markdown_inline("Return Result<Vec<Item>, Err> from <endpoint>");
+        assert!(
+            plain.contains("Result<Vec<Item>, Err>") && plain.contains("<endpoint>"),
+            "plain_markdown_inline must preserve non-HTML generics: {plain:?}"
+        );
+    }
+
+    #[test]
+    fn fit_docked_prose_galley_caches_large_prefix_and_invalidates_on_epoch() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let p = theme::Palette::new(true);
@@ -2224,47 +2702,138 @@ mod tests {
         let chunk = "Cross-disciplinary audit — verifying bounded prose layout across streaming turns… ";
         let large_a = chunk.repeat(260);
         assert!(large_a.len() > PROSE_CACHE_MAX_INPUT_BYTES);
-        let mut large_b = large_a.clone();
-        large_b.push_str(" tail-delta");
+        let mut large_tail_appended = large_a.clone();
+        large_tail_appended.push_str(" streaming-tail-delta");
+
+        // Mutate inside the visible consumed prefix window so both cache key and rendered
+        // galley text differ cleanly (egui's own font galley cache deduplicates identical text).
+        let mut large_prefix_mutated = large_a.clone();
+        if let Some(idx) = large_prefix_mutated[..200].find("audit") {
+            large_prefix_mutated.replace_range(idx..idx + 5, "check");
+        }
 
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))),
             ..Default::default()
         };
 
-        let mut hit1: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
-        let mut hit2: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
-        let mut hit3: Option<(Arc<egui::text::LayoutJob>, f32)> = None;
+        let mut g1: Option<Arc<egui::Galley>> = None;
+        let mut g2: Option<Arc<egui::Galley>> = None;
+        let mut g_tail: Option<Arc<egui::Galley>> = None;
+        let mut g_mid: Option<Arc<egui::Galley>> = None;
+        let mut g_quote1: Option<Arc<egui::Galley>> = None;
+        let mut g_quote2: Option<Arc<egui::Galley>> = None;
 
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                g1 = Some(fit_docked_prose_galley(
+                    ui,
+                    &large_a,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+                g2 = Some(fit_docked_prose_galley(
+                    ui,
+                    &large_a,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+                g_tail = Some(fit_docked_prose_galley(
+                    ui,
+                    &large_tail_appended,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+                g_mid = Some(fit_docked_prose_galley(
+                    ui,
+                    &large_prefix_mutated,
+                    11.8_f32,
+                    p.text,
+                    p.panel,
+                    280.0_f32,
+                    4,
+                    64.0_f32,
+                    p,
+                    true,
+                ));
+
+                let quote = "Precision matters more than speed when reviewing distributed verification claims across every milestone.";
+                g_quote1 = fit_docked_quote_galley(
+                    ui,
+                    quote,
+                    theme::BODY_TEXT,
+                    p.muted,
+                    220.0_f32,
+                    36.0_f32,
+                    220,
+                );
+                g_quote2 = fit_docked_quote_galley(
+                    ui,
+                    quote,
+                    theme::BODY_TEXT,
+                    p.muted,
+                    220.0_f32,
+                    36.0_f32,
+                    220,
+                );
+            });
+        });
+
+        let g1 = g1.expect("first large fit galley computed");
+        let g2 = g2.expect("second large fit galley hit cache");
+        let g_tail = g_tail.expect("tail-appended fit galley hit prefix cache");
+        let g_mid = g_mid.expect("mutated prefix fit galley computed");
+
+        assert!(
+            Arc::ptr_eq(&g1, &g2),
+            "repeated calls must hit FIT_DOCKED_PROSE_CACHE"
+        );
+        assert!(
+            Arc::ptr_eq(&g1, &g_tail),
+            "appending beyond consumed 4,096-byte prefix on definitely_overflows must stay cached"
+        );
+        assert!(
+            !Arc::ptr_eq(&g1, &g_mid),
+            "mutating inside the consumed 4,096-byte prefix must produce a distinct galley"
+        );
+        assert!(g1.size().y <= 64.5_f32);
+        assert!(!g1.job.text.is_empty() && g1.job.text.len() <= 1_200);
+
+        let q1 = g_quote1.expect("first docked quote galley built");
+        let q2 = g_quote2.expect("second docked quote galley cached");
+        assert!(
+            Arc::ptr_eq(&q1, &q2),
+            "docked stance quote must hit FIT_DOCKED_PROSE_CACHE"
+        );
+        assert!(q1.job.text.starts_with('“') && q1.job.text.ends_with('”'));
+        assert!(q1.size().y <= 36.5_f32);
+
+        // Changing zoom factor bumps `theme::galley_epoch` and invalidates `FIT_DOCKED_PROSE_CACHE`.
+        ctx.set_zoom_factor(1.25_f32);
+        let mut g_after_zoom: Option<Arc<egui::Galley>> = None;
         let _ = ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                hit1 = Some(fit_docked_prose_job(
+                g_after_zoom = Some(fit_docked_prose_galley(
                     ui,
                     &large_a,
-                    11.8_f32,
-                    p.text,
-                    p.panel,
-                    280.0_f32,
-                    4,
-                    64.0_f32,
-                    p,
-                    true,
-                ));
-                hit2 = Some(fit_docked_prose_job(
-                    ui,
-                    &large_a,
-                    11.8_f32,
-                    p.text,
-                    p.panel,
-                    280.0_f32,
-                    4,
-                    64.0_f32,
-                    p,
-                    true,
-                ));
-                hit3 = Some(fit_docked_prose_job(
-                    ui,
-                    &large_b,
                     11.8_f32,
                     p.text,
                     p.panel,
@@ -2276,21 +2845,10 @@ mod tests {
                 ));
             });
         });
-
-        let (j1, h1) = hit1.expect("first large fit computed");
-        let (j2, h2) = hit2.expect("second large fit hit cache");
-        let (j3, _) = hit3.expect("mutated tail fit computed");
-
+        let g_after_zoom = g_after_zoom.expect("post-zoom galley built");
         assert!(
-            Arc::ptr_eq(&j1, &j2),
-            "inputs > 8 KiB must hit FIT_DOCKED_PROSE_CACHE on repeated frames"
-        );
-        assert!((h1 - h2).abs() < f32::EPSILON);
-        assert!(h1 <= 64.5_f32);
-        assert!(!j1.text.is_empty() && j1.text.len() <= 1_200);
-        assert!(
-            !Arc::ptr_eq(&j1, &j3),
-            "distinct length/tail > 8 KiB inputs must produce distinct cache keys"
+            !Arc::ptr_eq(&g1, &g_after_zoom),
+            "galley_epoch change must invalidate FIT_DOCKED_PROSE_CACHE"
         );
     }
 }

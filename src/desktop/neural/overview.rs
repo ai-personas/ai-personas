@@ -1759,16 +1759,16 @@ impl App {
                                 hover,
                             );
                         }
-                    } else if accepted_without_checks {
-                        if widgets::operator_accepted_stamp(
+                    } else if accepted_without_checks
+                        && widgets::operator_accepted_stamp(
                             ui,
                             "ACCEPTED",
                             theme::BLUE,
                             true,
                             "Operator accepted this edition.\nNo receiving checks recorded.\nClick to inspect delivery checks & reviews.",
-                        ) {
-                            open_delivery = true;
-                        }
+                        )
+                    {
+                        open_delivery = true;
                     }
                     let owner = s(b, "owner");
                     if !owner.is_empty() {

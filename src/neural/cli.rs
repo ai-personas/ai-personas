@@ -44,6 +44,7 @@ pub enum SeedOriginArg {
     ImportedCompass,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
@@ -1007,8 +1008,63 @@ struct Seed {
     #[serde(default)]
     effort: Option<String>,
 }
+const MAX_CLI_INPUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err(failure(format!(
+                "Choose a regular file for {label}: {}",
+                path.display()
+            )));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(failure(format!(
+            "Choose a regular file for {label}: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(failure(format!(
+            "{label} '{}' exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        )));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(failure(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn parse_unique_json_arg<T: serde::de::DeserializeOwned>(raw: &str, flag: &str) -> Result<T> {
+    let value = crate::files::parse_json_unique(raw.as_bytes())
+        .map_err(|e| failure(format!("{flag} JSON: {e}")))?;
+    Ok(serde_json::from_value(value)?)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let value = crate::files::parse_json_unique(&std::fs::read(path)?)
+    let bytes = read_bounded_file(path, MAX_CLI_INPUT_FILE_BYTES, "JSON input file")?;
+    let value = crate::files::parse_json_unique(&bytes)
         .map_err(|e| failure(format!("JSON: {e}")))?;
     Ok(serde_json::from_value(value)?)
 }
@@ -1241,25 +1297,7 @@ fn parse_colab_auth_mode(
 }
 
 fn validate_ollama_model_tag(tag: &str) -> std::result::Result<(), String> {
-    if tag.is_empty() {
-        return Err("Ollama model tag must not be empty.".into());
-    }
-    if tag.len() > 256 {
-        return Err("Ollama model tag exceeds maximum length (256).".into());
-    }
-    if tag.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || tag.chars().any(char::is_whitespace)
-        || tag.starts_with('-')
-        || tag.contains("..")
-        || tag.starts_with('/')
-        || tag.ends_with('/')
-        || tag.contains('\\')
-        || tag.contains('?')
-        || tag.contains('#')
-    {
-        return Err(format!("Invalid Ollama model tag '{tag}'."));
-    }
-    Ok(())
+    super::connection::validate_ollama_model_tag(tag)
 }
 
 fn same_accelerator_class(
@@ -1844,19 +1882,7 @@ impl Drop for SignalCancelGuard {
 }
 
 fn validate_persona_id(persona_id: &str) -> Result<()> {
-    let bytes = persona_id.as_bytes();
-    let valid_first = bytes
-        .first()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let valid_rest = bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
-    if !valid_first || !valid_rest {
-        return Err(failure(format!(
-            "Invalid persona ID {persona_id:?}: must start with a lowercase ASCII letter or digit and contain only lowercase letters, digits, hyphens, or underscores (pattern ^[a-z0-9][a-z0-9_-]*$)"
-        )));
-    }
-    Ok(())
+    super::vault::validate_persona_id(persona_id)
 }
 
 fn first_non_retired_persona(db: &rusqlite::Connection) -> Result<Persona> {
@@ -1937,7 +1963,8 @@ fn validate_compass_package(
 }
 
 fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<LoadedCompass> {
-    let value = crate::files::parse_json_unique(&std::fs::read(path)?)
+    let bytes = read_bounded_file(path, MAX_CLI_INPUT_FILE_BYTES, "compass package file")?;
+    let value = crate::files::parse_json_unique(&bytes)
         .map_err(|e| failure(format!("JSON: {e}")))?;
     let package: crate::persona_model::ModelPackage =
         if value.get("schema").and_then(Value::as_str) == Some(super::vault::VAULT_ENTRY_SCHEMA) {
@@ -1970,7 +1997,7 @@ enum PreparedOrigin {
     },
     ImportedCompass {
         source: String,
-        loaded: LoadedCompass,
+        loaded: Box<LoadedCompass>,
     },
 }
 
@@ -2101,7 +2128,10 @@ fn prepare_seed(
                         label,
                         seed: seed_text,
                         seed_author,
-                        origin: PreparedOrigin::ImportedCompass { source, loaded },
+                        origin: PreparedOrigin::ImportedCompass {
+                            source,
+                            loaded: Box::new(loaded),
+                        },
                         reused_from_vault: true,
                         model: seed.model,
                         effort: seed.effort,
@@ -2182,7 +2212,7 @@ fn prepare_seed(
                 seed_author,
                 origin: PreparedOrigin::ImportedCompass {
                     source: src,
-                    loaded,
+                    loaded: Box::new(loaded),
                 },
                 reused_from_vault: false,
                 model: seed.model,
@@ -2449,13 +2479,16 @@ fn reconcile_uncertain(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    type OutboxReconcileRow = (String, i64, String, String, String, String, Option<String>);
+    type InvocationReconcileRow = (String, String, String, Option<String>, Option<String>);
+
     match (inv_id, outbox_id) {
         (Some(_), Some(_)) => Err(failure("Specify either --invocation or --outbox, not both")),
         (None, None) => Err(failure(
             "Specify either --invocation or --outbox to reconcile a Lane C uncertain entry",
         )),
         (None, Some(effect_id)) => {
-            let row: Option<(String, i64, String, String, String, String, Option<String>)> = db
+            let row: Option<OutboxReconcileRow> = db
                 .query_row(
                     "SELECT invocation, ordinal, work, actor, operation, state, result FROM outbox WHERE id=?1",
                     [effect_id],
@@ -2549,7 +2582,7 @@ fn reconcile_uncertain(
             Ok(event_payload)
         }
         (Some(call_id), None) => {
-            let row: Option<(String, String, String, Option<String>, Option<String>)> = db
+            let row: Option<InvocationReconcileRow> = db
                 .query_row(
                     "SELECT work, actor, state, response, receipt FROM invocations WHERE id=?1",
                     [call_id],
@@ -2881,7 +2914,7 @@ pub async fn execute_connection_with_overrides(
             super::connection::change_with_overrides(
                 root,
                 operator,
-                super::connection::Route::ProviderConfig(settings),
+                super::connection::Route::ProviderConfig(Box::new(settings)),
                 overrides,
             )
             .await
@@ -3529,6 +3562,7 @@ async fn connect_colab(
         )));
     }
 
+    let colab_endpoint_for_update = cfg.endpoint_base.clone();
     let mut store = Store::open(&store_root)?;
     let result = super::connection::change_with_lock(
         &store_root,
@@ -3553,7 +3587,11 @@ async fn connect_colab(
     )
     .await?;
     if let Some(v) = auto_stop_on_exit {
-        crate::colab_cli::update_live_auto_stop_on_exit(v);
+        if crate::colab_cli::runtime::load_live_colab_state().is_some_and(|s| {
+            crate::colab_cli::runtime::endpoint_matches_managed(&s, &colab_endpoint_for_update)
+        }) {
+            crate::colab_cli::update_live_auto_stop_on_exit(v);
+        }
     }
     Ok(result)
 }
@@ -3634,7 +3672,8 @@ pub fn execute_mutation_sync(
         let mut intent = serde_json::to_value(&command)?;
         if let Some(obj) = intent.as_object_mut() {
             let mut bind_file_sha256 = |field: &str, path: &Path| -> Result<()> {
-                let digest = crate::store::sha256_bytes(&std::fs::read(path)?);
+                let bytes = read_bounded_file(path, MAX_CLI_INPUT_FILE_BYTES, field)?;
+                let digest = crate::store::sha256_bytes(&bytes);
                 obj.insert(field.to_owned(), json!(digest));
                 Ok(())
             };
@@ -3852,7 +3891,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             super::connection::change(
                 root,
                 operator,
-                super::connection::Route::ProviderConfig(settings),
+                super::connection::Route::ProviderConfig(Box::new(settings)),
             )
             .await
         }
@@ -4082,6 +4121,14 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let use_acp = acp || acp_agent_clean.is_some();
+            if parsed_routing_strategy
+                == Some(crate::fabric::RoutingStrategy::StrictZeroRetention)
+                && (use_acp || codex_executable.is_some())
+            {
+                return Err(failure(
+                    "Cannot combine --routing-strategy strict_zero_retention with consumer-plan --acp or --codex-executable routes",
+                ));
+            }
             let remote_endpoint_clean = remote_endpoint
                 .as_deref()
                 .map(str::trim)
@@ -4113,7 +4160,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     root.display()
                 )));
             }
-            let seeds_bytes = std::fs::read(&seeds)?;
+            let seeds_bytes = read_bounded_file(&seeds, MAX_CLI_INPUT_FILE_BYTES, "seeds file")?;
             let seeds_sha256 = crate::store::sha256_bytes(&seeds_bytes);
             let parsed_seeds: Seeds = {
                 let value = crate::files::parse_json_unique(&seeds_bytes)
@@ -4148,7 +4195,8 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             let provider_config_data = provider_config
                 .as_ref()
                 .map(|path| -> Result<(Vec<u8>, String)> {
-                    let bytes = std::fs::read(path)?;
+                    let bytes =
+                        read_bounded_file(path, MAX_CLI_INPUT_FILE_BYTES, "provider config file")?;
                     let digest = crate::store::sha256_bytes(&bytes);
                     Ok((bytes, digest))
                 })
@@ -5225,7 +5273,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
         }
         Command::InstallOpenscad{source}=>super::geometry::install(root,operator,None,&super::geometry::Install{source},||crate::process_control::signal().is_some()).await,
         Command::RenderScad{reference,companions,parameters}=>{
-            let input=super::geometry::Render{reference,companions,parameters:serde_json::from_str(&parameters)?};
+            let input=super::geometry::Render{reference,companions,parameters:parse_unique_json_arg(&parameters,"--parameters")?};
             let result=super::geometry::render(root,&input,||crate::process_control::signal().is_some()).await?;
             let mut store=Store::open(root)?;
             store.transaction(|db|{
@@ -5243,7 +5291,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
             super::commands::install(root,operator,None,&package,from_file.as_deref(),|| workspace_command_paused(&control)).await
         }
         Command::RunCommand{installation,arguments,files,outputs,stdin}=>{
-            let input=super::commands::Run{installation,arguments:serde_json::from_str(&arguments)?,files:serde_json::from_str(&files)?,outputs,stdin,timeout_seconds:None};
+            let input=super::commands::Run{installation,arguments:parse_unique_json_arg(&arguments,"--arguments")?,files:parse_unique_json_arg(&files,"--files")?,outputs,stdin,timeout_seconds:None};
             let origin=super::commands::Origin{actor:operator,work:None,invocation:None,operation:request_id};
             let control = Store::open(root)?;
             super::commands::run(root,origin,&input,|| workspace_command_paused(&control)).await
@@ -5493,7 +5541,10 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
             let (prose_text, default_source) = match (prose, prose_file) {
                 (Some(text), None) => (text, "inline_prose".to_owned()),
                 (None, Some(path)) => {
-                    let text = std::fs::read_to_string(&path)?;
+                    let bytes =
+                        read_bounded_file(&path, MAX_CLI_INPUT_FILE_BYTES, "prose file")?;
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| failure("Prose file must contain valid UTF-8 text"))?;
                     (text, path.display().to_string())
                 }
                 _ => {
@@ -5587,7 +5638,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 seed_author: author,
                 origin: PreparedOrigin::ImportedCompass {
                     source: src,
-                    loaded,
+                    loaded: Box::new(loaded),
                 },
                 reused_from_vault: false,
                 model: None,
@@ -5610,6 +5661,9 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
             super::membership::retire_persona(db,&persona,operator,&reason,expected.as_deref())
         },
         Command::Control{scope,state,reason}=>{
+            if reason.trim().is_empty() {
+                return Err(failure("Supply a nonblank reason explaining this control change"));
+            }
             if scope!="global"&&scope!="admission" {
                 let (kind,key)=scope.split_once(':').ok_or_else(||failure("scope must be global, admission, work:<id> or persona:<id>"))?;
                 if !["work","persona"].contains(&kind){return Err(failure("unknown control scope"));}store::required(db,kind,key)?;
@@ -5831,4 +5885,106 @@ fn audit_db(db: &rusqlite::Connection) -> Result<Value> {
         "personas": store::list(db, "persona")?,
         "acceptances": store::list(db, "acceptance")?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ollama_model_tag_rejects_shell_metacharacters_and_accepts_valid_tags() {
+        for good in [
+            "qwen2.5:7b",
+            "llama3.2:latest",
+            "hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
+            "mistral_7b-instruct.v0.3:q4_0",
+            "owner/model-name",
+        ] {
+            assert!(
+                validate_ollama_model_tag(good).is_ok(),
+                "expected valid Ollama tag '{good}'"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "-leading-dash",
+            "qwen2.5:7b;rm -rf /",
+            "qwen2.5:7b|cat /etc/passwd",
+            "qwen2.5:7b&whoami",
+            "$(whoami)",
+            "`id`",
+            "qwen'2.5",
+            "qwen\"2.5",
+            "qwen(2.5)",
+            "qwen>out",
+            "qwen<in",
+            "qwen 2.5:7b",
+            "qwen2.5:7b\n",
+            " qwen2.5:7b",
+            "../etc/passwd",
+            ".hidden:tag",
+            "/abs/path",
+            "owner/repo/",
+            ":missing-name",
+            "missing-tag:",
+            "a//b",
+            "a::b",
+            "a\\b",
+        ] {
+            assert!(
+                validate_ollama_model_tag(bad).is_err(),
+                "expected invalid Ollama tag '{bad:?}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_persona_id_delegates_to_vault_validator() {
+        assert!(validate_persona_id("ada").is_ok());
+        assert!(validate_persona_id("lead_1-alpha").is_ok());
+        for bad in ["con", "nul", "com1", "lpt9", "../escape", "Upper", ""] {
+            assert!(
+                validate_persona_id(bad).is_err(),
+                "expected invalid persona_id '{bad}'"
+            );
+        }
+        assert!(validate_persona_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn parse_unique_json_arg_rejects_duplicate_keys() {
+        let ok: std::collections::BTreeMap<String, String> =
+            parse_unique_json_arg(r#"{"a":"1","b":"2"}"#, "--files").expect("valid json");
+        assert_eq!(ok.len(), 2);
+
+        let err = parse_unique_json_arg::<std::collections::BTreeMap<String, String>>(
+            r#"{"a":"1","a":"2"}"#,
+            "--files",
+        )
+        .expect_err("duplicate JSON keys must be rejected");
+        assert!(err.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn control_command_requires_nonblank_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _store = Store::create(dir.path(), |_| Ok(())).expect("create store");
+        let err = execute_mutation_sync(
+            dir.path(),
+            "operator",
+            Command::Control {
+                scope: "global".into(),
+                state: "paused".into(),
+                reason: "   ".into(),
+            },
+            None,
+        )
+        .expect_err("blank reason must be rejected");
+        assert!(
+            err.to_string().contains("nonblank reason"),
+            "unexpected error: {err}"
+        );
+    }
 }

@@ -32,18 +32,56 @@ fn resolve_claude_bin() -> String {
         .unwrap_or_else(|| "claude".to_owned())
 }
 
-/// Probe `agy usage --json` without invoking the LLM prompt runner (`agy -p`), bounded by a 3s timeout.
-pub fn probe_antigravity_usage_zero_token() -> Result<AntigravityUsageSnapshot, String> {
-    let agy_bin = resolve_agy_bin();
-    let mut cmd = Command::new(&agy_bin);
-    cmd.args(["usage", "--json"])
-        .env_clear()
-        .envs(crate::host_command::command_environment())
-        .env_remove("SSH_AUTH_SOCK")
-        .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
-        .stdin(Stdio::null())
+const MAX_USAGE_PROBE_STDOUT_BYTES: usize = 512 * 1024;
+const MAX_USAGE_PROBE_STDERR_BYTES: usize = 64 * 1024;
+
+fn spawn_bounded_pipe_drain<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if collected.len() < max_bytes {
+                let take = (max_bytes - collected.len()).min(n);
+                collected.extend_from_slice(&buf[..take]);
+            }
+        }
+        let _ = tx.send(collected);
+    });
+    rx
+}
+
+fn bounded_reap_std_child(child: &mut std::process::Child, max_wait: std::time::Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn probe_antigravity_usage_from_command(
+    mut cmd: Command,
+    agy_bin: &str,
+    timeout: std::time::Duration,
+) -> Result<AntigravityUsageSnapshot, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::configure_process_group(&mut cmd);
+    crate::platform::configure_no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!("antigravity CLI (`{agy_bin}`) not found in PATH")
@@ -51,37 +89,56 @@ pub fn probe_antigravity_usage_zero_token() -> Result<AntigravityUsageSnapshot, 
             format!("failed to run `{agy_bin} usage --json`: {e}")
         }
     })?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|s| spawn_bounded_pipe_drain(s, MAX_USAGE_PROBE_STDOUT_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| spawn_bounded_pipe_drain(s, MAX_USAGE_PROBE_STDERR_BYTES));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("`{agy_bin} usage --json` timed out after 3s"));
+                    crate::platform::kill_process_tree(&mut child);
+                    bounded_reap_std_child(&mut child, std::time::Duration::from_millis(500));
+                    return Err(format!(
+                        "`{agy_bin} usage --json` timed out after {}s",
+                        timeout.as_secs()
+                    ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("failed waiting on `{agy_bin} usage --json`: {e}")),
+            Err(e) => {
+                crate::platform::kill_process_tree(&mut child);
+                bounded_reap_std_child(&mut child, std::time::Duration::from_millis(500));
+                return Err(format!("failed waiting on `{agy_bin} usage --json`: {e}"));
+            }
         }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed reading `{agy_bin} usage --json` output: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let suffix = if stderr.is_empty() {
+    };
+    let pipe_wait = std::time::Duration::from_millis(500);
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(pipe_wait).ok())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(pipe_wait).ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let suffix = if stderr_str.is_empty() {
             String::new()
         } else {
-            format!(": {stderr}")
+            format!(": {stderr_str}")
         };
         return Err(format!(
-            "`{agy_bin} usage --json` exited with status {}{suffix}",
-            out.status
+            "`{agy_bin} usage --json` exited with status {status}{suffix}"
         ));
     }
-    let val: Value = serde_json::from_slice(&out.stdout)
+    let val: Value = serde_json::from_slice(&stdout)
         .map_err(|e| format!("invalid JSON from `agy usage --json`: {e}"))?;
     let remaining_fraction = val
         .get("remainingFraction")
@@ -97,6 +154,18 @@ pub fn probe_antigravity_usage_zero_token() -> Result<AntigravityUsageSnapshot, 
         reset_at_unix,
         raw: val,
     })
+}
+
+/// Probe `agy usage --json` without invoking the LLM prompt runner (`agy -p`), bounded by a 3s timeout.
+pub fn probe_antigravity_usage_zero_token() -> Result<AntigravityUsageSnapshot, String> {
+    let agy_bin = resolve_agy_bin();
+    let mut cmd = Command::new(&agy_bin);
+    cmd.args(["usage", "--json"])
+        .env_clear()
+        .envs(scoped_acp_command_env("antigravity"))
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN");
+    probe_antigravity_usage_from_command(cmd, &agy_bin, std::time::Duration::from_secs(3))
 }
 
 /// Generate a per-task loopback MCP callback config JSON for `agy acp` (`.agents/mcp_config.json`)
@@ -197,7 +266,7 @@ pub fn build_agy_acp_command(worktree_dir: &Path) -> Command {
     cmd.arg("acp")
         .current_dir(worktree_dir)
         .env_clear()
-        .envs(crate::host_command::command_environment())
+        .envs(scoped_acp_command_env("antigravity"))
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
         .stdin(Stdio::piped())
@@ -242,40 +311,108 @@ fn builtin_acp_byok_env_keys(agent_id: &str) -> &'static [&'static str] {
     }
 }
 
+fn is_always_stripped_acp_env_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if ALL_SCOPED_ACP_BYOK_KEYS
+        .iter()
+        .any(|k| trimmed.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("AI_PERSONAS_")
+        || upper.starts_with("PERSONAS_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || matches!(
+            upper.as_str(),
+            "OPENCODE_PERMISSION"
+                | "SSH_AUTH_SOCK"
+                | "SSH_AGENT_PID"
+                | "NODE_OPTIONS"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "PROMPT_COMMAND"
+                | "IFS"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+        )
+}
+
+fn is_blocked_acp_passthrough_key(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() || k.contains('\0') || k.contains('=') {
+        return true;
+    }
+    let upper = k.to_ascii_uppercase();
+    upper.starts_with("AI_PERSONAS_")
+        || upper.starts_with("PERSONAS_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("AWS_")
+        || upper.starts_with("GITHUB_")
+        || upper.starts_with("GH_")
+        || upper.starts_with("GITLAB_")
+        || upper.starts_with("GOOGLE_APPLICATION_")
+        || upper.starts_with("CLOUDSDK_")
+        || upper.starts_with("AZURE_")
+        || matches!(
+            upper.as_str(),
+            "NODE_OPTIONS"
+                | "NODE_EXTRA_CA_CERTS"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "PROMPT_COMMAND"
+                | "IFS"
+                | "OPENCODE_PERMISSION"
+                | "SSH_AUTH_SOCK"
+                | "SSH_AGENT_PID"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+        )
+}
+
 fn scoped_acp_command_env_from_base(
     agent_id: &str,
     mut base_env: std::collections::BTreeMap<String, String>,
     extra_passthrough: &[String],
     parent_lookup: impl Fn(&str) -> Option<String>,
 ) -> std::collections::BTreeMap<String, String> {
-    for &key in ALL_SCOPED_ACP_BYOK_KEYS {
-        base_env.remove(key);
-    }
+    base_env.retain(|k, _| !is_always_stripped_acp_env_key(k));
     for &key in builtin_acp_byok_env_keys(agent_id) {
         if let Some(val) = parent_lookup(key) {
             if !val.trim().is_empty() {
+                base_env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
                 base_env.insert(key.to_owned(), val);
             }
         }
     }
     for raw_key in extra_passthrough {
         let key = raw_key.trim();
-        if key.is_empty()
-            || key.contains('\0')
-            || key.contains('=')
-            || key.eq_ignore_ascii_case("SSH_AUTH_SOCK")
-            || key.eq_ignore_ascii_case("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN")
-        {
+        if is_blocked_acp_passthrough_key(key) {
             continue;
         }
         if let Some(val) = parent_lookup(key) {
             if !val.trim().is_empty() {
+                base_env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
                 base_env.insert(key.to_owned(), val);
             }
         }
     }
-    base_env.remove("SSH_AUTH_SOCK");
-    base_env.remove("AI_PERSONAS_MCP_BOOTSTRAP_TOKEN");
+    base_env.retain(|k, _| {
+        !k.eq_ignore_ascii_case("SSH_AUTH_SOCK")
+            && !k.eq_ignore_ascii_case("SSH_AGENT_PID")
+            && !k.eq_ignore_ascii_case("OPENCODE_PERMISSION")
+            && !k.to_ascii_uppercase().starts_with("AI_PERSONAS_MCP_")
+    });
     base_env
 }
 
@@ -389,8 +526,31 @@ pub fn write_workspace_agents_mcp_config(
     lease_token: &str,
 ) -> Result<std::path::PathBuf, String> {
     let agents_dir = workspace_dir.join(".agents");
-    std::fs::create_dir_all(&agents_dir)
+    if let Ok(meta) = std::fs::symlink_metadata(&agents_dir) {
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+            return Err(format!(
+                "refusing to write MCP config into symlink or non-directory `{}`",
+                agents_dir.display()
+            ));
+        }
+    }
+    crate::platform::create_private_dir_all(&agents_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", agents_dir.display()))?;
+    let agents_meta = std::fs::symlink_metadata(&agents_dir)
+        .map_err(|e| format!("failed to stat `{}`: {e}", agents_dir.display()))?;
+    if crate::platform::is_reparse_or_symlink(&agents_meta) || !agents_meta.is_dir() {
+        return Err(format!(
+            "refusing to write MCP config into symlink or non-directory `{}`",
+            agents_dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agents_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| format!("failed to set 0700 permissions on `{}`: {e}", agents_dir.display()),
+        )?;
+    }
     let config_path = agents_dir.join("mcp_config.json");
     let payload = json!({
         "mcpServers": {
@@ -407,28 +567,37 @@ pub fn write_workspace_agents_mcp_config(
     let serialized = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize mcp_config.json: {e}"))?;
     let contents = format!("{serialized}\n");
-    let mut persisted = false;
-    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&agents_dir) {
-        use std::io::Write;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
-        }
-        if tmp.write_all(contents.as_bytes()).is_ok() && tmp.flush().is_ok() {
-            if tmp.persist(&config_path).is_ok() {
-                persisted = true;
-            }
-        }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mcp_config-")
+        .suffix(".tmp")
+        .tempfile_in(&agents_dir)
+        .map_err(|e| {
+            format!(
+                "failed to create temporary MCP config in `{}`: {e}",
+                agents_dir.display()
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set 0600 permissions on temp MCP config: {e}"))?;
     }
-    if !persisted {
-        std::fs::write(&config_path, contents.as_bytes())
-            .map_err(|e| format!("failed to write `{}`: {e}", config_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
-        }
+    {
+        use std::io::Write;
+        tmp.write_all(contents.as_bytes())
+            .and_then(|()| tmp.flush())
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(|e| format!("failed to write temp MCP config: {e}"))?;
+    }
+    tmp.persist(&config_path)
+        .map_err(|e| format!("failed to persist `{}`: {e}", config_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| format!("failed to set 0600 permissions on `{}`: {e}", config_path.display()),
+        )?;
     }
     Ok(config_path)
 }
@@ -1178,6 +1347,78 @@ pub struct AcpPromptOutcome {
     pub available_models: Vec<AcpModelInfo>,
 }
 
+fn resolve_with_deepest_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(canon) = crate::platform::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if let Ok(canon_parent) = crate::platform::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for part in suffix.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            return Some(rebuilt);
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn has_no_symlink_components_under(canonical_root: &Path, rel: &Path) -> bool {
+    let mut walk = canonical_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                walk.push(seg);
+                match std::fs::symlink_metadata(&walk) {
+                    Ok(meta) => {
+                        if crate::platform::is_reparse_or_symlink(&meta) {
+                            return false;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => return false,
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Walk up from `joined` checking every component strictly below the point where the
+/// ancestor canonicalizes to `canonical_root` (so even an absolute path passed via an
+/// external symlink alias to the worktree root cannot hide an interior symlink leaf/dir).
+fn has_no_symlink_components_relative_to_root(canonical_root: &Path, joined: &Path) -> bool {
+    let mut cur = joined;
+    loop {
+        if let Ok(canon) = crate::platform::canonicalize(cur) {
+            if canon == canonical_root {
+                return true;
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if crate::platform::is_reparse_or_symlink(&meta) {
+                return false;
+            }
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return true,
+        }
+    }
+}
+
 fn is_path_confined_and_safe(worktree_root: &Path, raw_path: &str) -> Option<std::path::PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -1189,14 +1430,28 @@ fn is_path_confined_and_safe(worktree_root: &Path, raw_path: &str) -> Option<std
             return None;
         }
     }
-    let canonical_root = std::fs::canonicalize(worktree_root).ok()?;
+    let canonical_root = crate::platform::canonicalize(worktree_root).ok()?;
     let joined = if candidate_raw.is_absolute() {
         candidate_raw.to_path_buf()
     } else {
         canonical_root.join(candidate_raw)
     };
-    let canonical_target = std::fs::canonicalize(&joined).ok()?;
+    if let Ok(rel_pre) = joined.strip_prefix(&canonical_root) {
+        if !has_no_symlink_components_under(&canonical_root, rel_pre) {
+            return None;
+        }
+    } else if let Ok(rel_alias) = joined.strip_prefix(worktree_root) {
+        if !has_no_symlink_components_under(&canonical_root, rel_alias) {
+            return None;
+        }
+    } else if !has_no_symlink_components_relative_to_root(&canonical_root, &joined) {
+        return None;
+    }
+    let canonical_target = crate::platform::canonicalize(&joined).ok()?;
     let rel = canonical_target.strip_prefix(&canonical_root).ok()?;
+    if !has_no_symlink_components_under(&canonical_root, rel) {
+        return None;
+    }
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     if rel_str.is_empty() || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str) {
         return None;
@@ -1215,51 +1470,39 @@ fn is_location_safe_for_worktree(worktree_root: &Path, raw_path: &str) -> bool {
             return false;
         }
     }
-    let Ok(canonical_root) = std::fs::canonicalize(worktree_root) else {
+    let Ok(canonical_root) = crate::platform::canonicalize(worktree_root) else {
         return false;
     };
-    // Reject any symlink component inside `worktree_root` (including dangling symlinks).
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         canonical_root.join(candidate)
     };
+    // Reject symlinks/reparse points on the pre-canonicalized path when matching either
+    // `canonical_root`, the caller's `worktree_root` alias, or any external symlink alias.
     if let Ok(rel_pre) = joined.strip_prefix(&canonical_root) {
-        let mut walk = canonical_root.clone();
-        for comp in rel_pre.components() {
-            walk.push(comp.as_os_str());
-            if let Ok(meta) = std::fs::symlink_metadata(&walk) {
-                if meta.file_type().is_symlink() {
-                    return false;
-                }
-            }
+        if !has_no_symlink_components_under(&canonical_root, rel_pre) {
+            return false;
         }
+    } else if let Ok(rel_alias) = joined.strip_prefix(worktree_root) {
+        if !has_no_symlink_components_under(&canonical_root, rel_alias) {
+            return false;
+        }
+    } else if !has_no_symlink_components_relative_to_root(&canonical_root, &joined) {
+        return false;
     }
-    // For existing files, verify canonical target; for new files, verify nearest existing ancestor.
-    let resolved = std::fs::canonicalize(&joined).ok().or_else(|| {
-        let mut cur = joined.as_path();
-        let mut suffix = Vec::new();
-        while let Some(parent) = cur.parent() {
-            if let Some(name) = cur.file_name() {
-                suffix.push(name.to_os_string());
-            }
-            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                let mut rebuilt = canon_parent;
-                for part in suffix.into_iter().rev() {
-                    rebuilt.push(part);
-                }
-                return Some(rebuilt);
-            }
-            cur = parent;
-        }
-        None
-    });
-    let Some(target) = resolved else {
+    // Resolve existing files or walk up to the deepest existing ancestor via `platform::canonicalize`.
+    let Some(target) = resolve_with_deepest_ancestor(&joined) else {
         return false;
     };
     let Ok(rel) = target.strip_prefix(&canonical_root) else {
         return false;
     };
+    // Unconditionally walk every resolved component under `canonical_root` so dangling symlinks
+    // and Windows reparse points/junctions can never escape even via non-canonical root aliases.
+    if !has_no_symlink_components_under(&canonical_root, rel) {
+        return false;
+    }
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     !crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
 }
@@ -1302,29 +1545,29 @@ fn is_allowed_acp_mcp_schema_path_in_home(home: &Path, raw_path: &str) -> bool {
             return false;
         }
     }
-    // Reject symlinks at the target file or its server directory before canonicalizing.
+    // Reject symlinks/reparse points at the target file or its server directory before canonicalizing.
     if std::fs::symlink_metadata(&candidate)
-        .map(|m| m.file_type().is_symlink())
+        .map(|m| crate::platform::is_reparse_or_symlink(&m))
         .unwrap_or(true)
     {
         return false;
     }
     if let Some(parent) = candidate.parent() {
         if std::fs::symlink_metadata(parent)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| crate::platform::is_reparse_or_symlink(&m))
             .unwrap_or(true)
         {
             return false;
         }
     }
     let mcp_root = home.join(".gemini").join("antigravity-cli").join("mcp");
-    let Ok(canonical_mcp_root) = std::fs::canonicalize(&mcp_root) else {
+    let Ok(canonical_mcp_root) = crate::platform::canonicalize(&mcp_root) else {
         return false;
     };
     if !canonical_mcp_root.is_dir() {
         return false;
     }
-    let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+    let Ok(canonical_target) = crate::platform::canonicalize(&candidate) else {
         return false;
     };
     if !canonical_target.is_file() {
@@ -1375,14 +1618,157 @@ fn is_allowed_acp_mcp_schema_path(raw_path: &str) -> bool {
     is_allowed_acp_mcp_schema_path_in_home(&home, raw_path)
 }
 
-fn is_http_uri(raw: &str) -> bool {
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    let is_this_network = oct[0] == 0;
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+    let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+    let is_benchmarking = oct[0] == 198 && (oct[1] & 0b1111_1110) == 18;
+    let is_reserved = oct[0] >= 240;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_this_network
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved)
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_public_ipv4(v4);
+    }
+    let segs = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the final 32 bits.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let v4 = std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_public_ipv4(v4);
+    }
+    let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_documentation
+        || is_discard)
+}
+
+fn is_safe_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(v4) => is_public_ipv4(v4),
+        url::Host::Ipv6(v6) => is_public_ipv6(v6),
+        url::Host::Domain(domain) => {
+            let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if norm.is_empty() || !norm.contains('.') {
+                return false;
+            }
+            if norm == "localhost"
+                || norm == "ip6-localhost"
+                || norm == "ip6-loopback"
+                || norm == "metadata.google.internal"
+                || norm.ends_with(".localhost")
+                || norm.ends_with(".local")
+                || norm.ends_with(".localdomain")
+                || norm.ends_with(".internal")
+                || norm.ends_with(".home.arpa")
+                || norm.ends_with(".lan")
+                || norm.ends_with(".corp")
+            {
+                return false;
+            }
+            if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
+                return match ip {
+                    std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+                    std::net::IpAddr::V6(v6) => is_public_ipv6(v6),
+                };
+            }
+            true
+        }
+    }
+}
+
+enum ExtractedTarget {
+    HttpUrl(String),
+    FilePath(String),
+    DisallowedUri,
+}
+
+fn normalize_extracted_target(raw: &str) -> ExtractedTarget {
     let trimmed = raw.trim();
-    trimmed
+    if trimmed
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         || trimmed
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return ExtractedTarget::HttpUrl(trimmed.to_owned());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return match url::Url::parse(trimmed) {
+            Ok(u) if u.scheme() == "file" => match u.to_file_path() {
+                Ok(p) => ExtractedTarget::FilePath(p.to_string_lossy().into_owned()),
+                Err(()) => ExtractedTarget::DisallowedUri,
+            },
+            _ => ExtractedTarget::DisallowedUri,
+        };
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("data:")
+        || low.starts_with("javascript:")
+        || low.starts_with("blob:")
+        || low.starts_with("about:")
+    {
+        return ExtractedTarget::DisallowedUri;
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return ExtractedTarget::DisallowedUri;
+        }
+    }
+    ExtractedTarget::FilePath(trimmed.to_owned())
 }
 
 const ALLOWLISTED_AI_PERSONAS_MCP_TOOLS: &[&str] = &[
@@ -1397,12 +1783,113 @@ const ALLOWLISTED_AI_PERSONAS_MCP_TOOLS: &[&str] = &[
     "personas_workspace_read",
 ];
 
+fn payload_has_shell_command_key(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    obj.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "commandline" | "command_line" | "command" | "cmd" | "script" | "argv" | "shell"
+        )
+    })
+}
+
+fn payload_has_non_mcp_file_or_url_key(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    obj.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "file_path"
+                | "filepath"
+                | "target_file"
+                | "target_path"
+                | "patchtext"
+                | "patch_text"
+                | "patch"
+                | "diff"
+                | "unified_diff"
+                | "uri"
+                | "absolute_uri"
+                | "absoluteuri"
+                | "url"
+                | "target_url"
+                | "href"
+                | "endpoint"
+                | "cwd"
+                | "working_directory"
+                | "workdir"
+                | "root"
+                | "destination"
+                | "dest"
+                | "source"
+                | "directory"
+                | "directory_path"
+                | "directorypath"
+                | "target_directory"
+                | "targetdirectory"
+                | "search_directory"
+                | "searchdirectory"
+                | "search_path"
+                | "searchpath"
+                | "absolute_path"
+                | "absolutepath"
+                | "code_file_path"
+                | "codefilepath"
+                | "notebook_path"
+                | "paths"
+                | "files"
+        )
+    })
+}
+
+fn is_allowlisted_mcp_name(name_low: &str) -> bool {
+    if let Some(rest) = name_low.strip_prefix("mcp__") {
+        if let Some((srv, tool_part)) = rest.split_once("__") {
+            return is_ai_personas_mcp_server_name(srv)
+                && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part);
+        }
+    }
+    if let Some((srv, tool_part)) = name_low.split_once('/') {
+        return is_ai_personas_mcp_server_name(srv)
+            && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part);
+    }
+    ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&name_low)
+}
+
+fn is_exact_mcp_tool_title(title_low: &str) -> bool {
+    let base = match title_low.split_once('(') {
+        Some((head, _)) if title_low.ends_with(')') => head.trim(),
+        Some(_) => return false,
+        None => title_low.trim(),
+    };
+    is_allowlisted_mcp_name(base)
+}
+
 fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &str) -> bool {
+    // Never allow any payload carrying shell command arguments.
+    for payload_key in ["rawInput", "raw_input", "args"] {
+        if tool_call
+            .get(payload_key)
+            .is_some_and(payload_has_shell_command_key)
+        {
+            return false;
+        }
+    }
+
     let name_low = tool_call
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
+    let has_locations = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
     if let Some(mcp_meta) = tool_call.pointer("/_meta/gemini-cli/mcp") {
         let server = mcp_meta
             .get("server_name")
@@ -1413,99 +1900,93 @@ fn is_exact_ai_personas_mcp_call(tool_call: &Value, kind_low: &str, title_low: &
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase());
         if let (Some(srv), Some(t)) = (server, tool) {
-            return is_ai_personas_mcp_server_name(&srv)
+            return !has_locations
+                && is_ai_personas_mcp_server_name(&srv)
                 && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
         }
     }
-    for payload_key in ["rawInput", "raw_input", "args"] {
-        let Some(payload) = tool_call.get(payload_key) else {
-            continue;
-        };
-        // Never allow any payload carrying shell command arguments.
-        if payload.get("CommandLine").is_some()
-            || payload.get("command").is_some()
-            || payload.get("cmd").is_some()
-            || payload.get("script").is_some()
-        {
-            return false;
-        }
-        let server = payload
-            .get("ServerName")
-            .or_else(|| payload.get("server_name"))
-            .or_else(|| payload.get("serverName"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if let Some(ref srv) = server {
-            if !is_ai_personas_mcp_server_name(srv) {
-                return false;
-            }
-        }
-        let tool = payload
-            .get("ToolName")
-            .or_else(|| payload.get("tool_name"))
-            .or_else(|| payload.get("toolName"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if let Some(ref t) = tool {
-            let server_ok = if name_low == "call_mcp_tool" {
-                server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
-            } else {
-                server.as_deref().is_none_or(is_ai_personas_mcp_server_name)
+
+    let wrapper_name_allowed = name_low.is_empty()
+        || matches!(
+            name_low.as_str(),
+            "call_mcp_tool" | "list_resources" | "read_resource"
+        )
+        || is_allowlisted_mcp_name(&name_low);
+
+    if wrapper_name_allowed
+        && !has_locations
+        && !matches!(kind_low, "write" | "edit" | "fetch" | "web_search")
+    {
+        for payload_key in ["rawInput", "raw_input", "args"] {
+            let Some(payload) = tool_call.get(payload_key) else {
+                continue;
             };
-            return server_ok && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
-        } else {
-            let is_mcp_resource_call = if !name_low.is_empty() {
-                matches!(name_low.as_str(), "list_resources" | "read_resource")
+            let server = payload
+                .get("ServerName")
+                .or_else(|| payload.get("server_name"))
+                .or_else(|| payload.get("serverName"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let Some(ref srv) = server {
+                if !is_ai_personas_mcp_server_name(srv) {
+                    return false;
+                }
+            }
+            let tool = payload
+                .get("ToolName")
+                .or_else(|| payload.get("tool_name"))
+                .or_else(|| payload.get("toolName"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let Some(ref t) = tool {
+                let server_ok = if name_low == "call_mcp_tool" {
+                    server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
+                } else {
+                    server.as_deref().is_none_or(is_ai_personas_mcp_server_name)
+                };
+                return server_ok
+                    && !payload_has_non_mcp_file_or_url_key(payload)
+                    && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&t.as_str());
             } else {
-                title_low == "list_resources"
-                    || title_low == "read_resource"
-                    || title_low.starts_with("list_resources(")
-                    || title_low.starts_with("read_resource(")
-                    || title_low
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|tok| matches!(tok, "list_resources" | "read_resource"))
-            };
-            if is_mcp_resource_call
-                && server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
-            {
-                return true;
+                let is_mcp_resource_call = if !name_low.is_empty() {
+                    matches!(name_low.as_str(), "list_resources" | "read_resource")
+                } else {
+                    title_low == "list_resources"
+                        || title_low == "read_resource"
+                        || (title_low.starts_with("list_resources(") && title_low.ends_with(')'))
+                        || (title_low.starts_with("read_resource(") && title_low.ends_with(')'))
+                };
+                if is_mcp_resource_call
+                    && server.as_deref().is_some_and(is_ai_personas_mcp_server_name)
+                {
+                    return true;
+                }
             }
         }
     }
-    if let Some(rest) = name_low.strip_prefix("mcp__") {
-        if let Some((srv, tool_part)) = rest.split_once("__") {
-            if is_ai_personas_mcp_server_name(srv)
-                && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part)
-            {
-                return true;
-            }
-        }
+
+    if !has_locations
+        && !matches!(kind_low, "write" | "edit" | "fetch" | "web_search")
+        && is_allowlisted_mcp_name(&name_low)
+    {
+        return true;
     }
-    if let Some((srv, tool_part)) = name_low.split_once('/') {
-        if is_ai_personas_mcp_server_name(srv)
-            && ALLOWLISTED_AI_PERSONAS_MCP_TOOLS.contains(&tool_part)
-        {
-            return true;
-        }
+
+    // Strict title-only fallback ONLY for unlabeled MCP/other calls with no `name`, no `locations`,
+    // no file/patch/URL payload keys, and an exact allowlisted MCP tool title.
+    if name_low.is_empty()
+        && !has_locations
+        && matches!(kind_low, "" | "other" | "mcp" | "tool")
+        && !["rawInput", "raw_input", "args"].iter().any(|k| {
+            tool_call
+                .get(*k)
+                .is_some_and(payload_has_non_mcp_file_or_url_key)
+        })
+        && is_exact_mcp_tool_title(title_low)
+    {
+        return true;
     }
-    for &allowed in ALLOWLISTED_AI_PERSONAS_MCP_TOOLS {
-        if name_low == allowed
-            || name_low == format!("mcp__ai-personas__{allowed}")
-            || name_low == format!("ai-personas/{allowed}")
-        {
-            return true;
-        }
-        if kind_low != "execute"
-            && (title_low == allowed
-                || title_low.contains(&format!("mcp__ai-personas__{allowed}"))
-                || title_low.contains(&format!("ai-personas/{allowed}"))
-                || title_low
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|tok| tok == allowed))
-        {
-            return true;
-        }
-    }
+
     false
 }
 
@@ -1522,18 +2003,177 @@ fn extract_patch_text_paths(patch: &str) -> Option<Vec<String>> {
             .or_else(|| trimmed.strip_prefix("*** Move to:"))
         {
             let p = rest.trim();
-            if !p.is_empty() {
-                paths.push(p.to_owned());
+            if p.is_empty() || p.contains('"') || p.contains('\0') {
+                return None;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("+++ ").or_else(|| trimmed.strip_prefix("--- ")) {
+            paths.push(p.to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
             let p = rest.split('\t').next().unwrap_or("").trim();
+            // Reject unified-diff file deletions (`+++ /dev/null`) and C-quoted diff paths (`+++ "b/.env"`).
+            if p.is_empty() || p == "/dev/null" || p.contains('"') || p.contains('\0') {
+                return None;
+            }
+            let clean = p.strip_prefix("b/").or_else(|| p.strip_prefix("a/")).unwrap_or(p);
+            if clean.is_empty() {
+                return None;
+            }
+            paths.push(clean.to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("--- ") {
+            let p = rest.split('\t').next().unwrap_or("").trim();
+            if p.is_empty() || p.contains('"') || p.contains('\0') {
+                return None;
+            }
+            if p == "/dev/null" {
+                continue;
+            }
             let clean = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p);
-            if !clean.is_empty() && clean != "/dev/null" {
+            if !clean.is_empty() {
                 paths.push(clean.to_owned());
             }
         }
     }
     Some(paths)
+}
+
+fn is_strict_path_or_uri_key(key_low: &str) -> bool {
+    matches!(
+        key_low,
+        "path"
+            | "file_path"
+            | "filepath"
+            | "target_file"
+            | "target_path"
+            | "dir_path"
+            | "dirpath"
+            | "directory"
+            | "directory_path"
+            | "directorypath"
+            | "target_directory"
+            | "targetdirectory"
+            | "search_directory"
+            | "searchdirectory"
+            | "search_path"
+            | "searchpath"
+            | "absolute_path"
+            | "absolutepath"
+            | "code_file_path"
+            | "codefilepath"
+            | "notebook_path"
+            | "notebookpath"
+            | "cwd"
+            | "working_directory"
+            | "workingdirectory"
+            | "workdir"
+            | "work_dir"
+            | "root"
+            | "root_dir"
+            | "rootdir"
+            | "root_path"
+            | "rootpath"
+            | "base_dir"
+            | "basedir"
+            | "base_path"
+            | "basepath"
+            | "destination"
+            | "dest"
+            | "dst"
+            | "destination_path"
+            | "destinationpath"
+            | "source"
+            | "src"
+            | "source_path"
+            | "sourcepath"
+            | "old_path"
+            | "oldpath"
+            | "new_path"
+            | "newpath"
+            | "folder"
+            | "folder_path"
+            | "folderpath"
+            | "file"
+            | "filename"
+            | "file_name"
+            | "uri"
+            | "absolute_uri"
+            | "absoluteuri"
+            | "url"
+            | "target_url"
+            | "targeturl"
+            | "href"
+            | "endpoint"
+            | "paths"
+            | "files"
+            | "file_paths"
+            | "filepaths"
+            | "directories"
+            | "uris"
+            | "urls"
+    )
+}
+
+fn is_path_like_param_key(key_low: &str) -> bool {
+    is_strict_path_or_uri_key(key_low)
+        || key_low.ends_with("_path")
+        || key_low.ends_with("path")
+        || key_low.ends_with("_dir")
+        || key_low.ends_with("directory")
+        || key_low.ends_with("_file")
+        || key_low.ends_with("_uri")
+        || key_low.ends_with("_url")
+        || matches!(key_low, "from" | "to")
+}
+
+fn collect_payload_paths_and_patches(payload: &Value, extracted_paths: &mut Vec<String>) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return true;
+    };
+    for (raw_key, val) in obj {
+        let key_low = raw_key.to_ascii_lowercase();
+        if matches!(
+            key_low.as_str(),
+            "patchtext" | "patch_text" | "patch" | "diff" | "unified_diff"
+        ) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(patch) = val.as_str() else {
+                return false;
+            };
+            match extract_patch_text_paths(patch) {
+                Some(ps) if !ps.is_empty() => extracted_paths.extend(ps),
+                _ => return false,
+            }
+            continue;
+        }
+        if !is_path_like_param_key(&key_low) {
+            continue;
+        }
+        match val {
+            Value::Null => {}
+            Value::String(s) => {
+                if !s.trim().is_empty() {
+                    extracted_paths.push(s.clone());
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return false;
+                    };
+                    if !s.trim().is_empty() {
+                        extracted_paths.push(s.to_owned());
+                    }
+                }
+            }
+            Value::Object(_) => return false,
+            Value::Bool(_) | Value::Number(_) => {
+                if is_strict_path_or_uri_key(&key_low) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn evaluate_acp_permission(params: Option<&Value>, worktree_root: &Path) -> bool {
@@ -1608,92 +2248,63 @@ fn evaluate_acp_permission_with(
         return false;
     }
 
-    // 3. Deny any remaining `execute` kind (shell/unknown execution).
-    if kind == "execute" {
+    // 3. Deny any remaining `execute` kind (shell/unknown execution) or any shell command payload.
+    if kind == "execute"
+        || ["rawInput", "raw_input", "args"].iter().any(|k| {
+            tool_call
+                .get(*k)
+                .is_some_and(payload_has_shell_command_key)
+        })
+    {
         return false;
     }
 
-    // 4. Collect & verify every declared file path strictly inside `worktree_root` and out of sensitive dirs.
+    // 4. Collect & verify every declared file path or URL across `locations`, `rawInput`, `raw_input`, and `args`.
     let mut extracted_paths: Vec<String> = Vec::new();
     if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
         for loc in locs {
-            if let Some(p) = loc.get("path").and_then(Value::as_str) {
-                let clean = p.strip_prefix("file://").unwrap_or(p);
-                if !clean.trim().is_empty() {
-                    extracted_paths.push(clean.to_owned());
+            for loc_key in ["path", "uri"] {
+                if let Some(p) = loc.get(loc_key).and_then(Value::as_str) {
+                    if !p.trim().is_empty() {
+                        extracted_paths.push(p.to_owned());
+                    }
                 }
             }
         }
     }
-    if let Some(raw_input) = tool_call.get("rawInput").or_else(|| tool_call.get("raw_input")) {
-        for key in [
-            "path",
-            "file_path",
-            "filePath",
-            "filepath",
-            "FilePath",
-            "target_file",
-            "TargetFile",
-            "Path",
-            "dir_path",
-            "directory",
-            "Directory",
-            "DirectoryPath",
-            "TargetDirectory",
-            "SearchDirectory",
-            "SearchPath",
-            "absolute_path",
-            "AbsolutePath",
-            "CodeFilePath",
-            "notebook_path",
-            "uri",
-            "Uri",
-            "AbsoluteUri",
-        ] {
-            if let Some(p) = raw_input.get(key).and_then(Value::as_str) {
-                let clean = p.strip_prefix("file://").unwrap_or(p);
-                if !clean.trim().is_empty() {
-                    extracted_paths.push(clean.to_owned());
-                }
-            }
-        }
-        if let Some(arr) = raw_input.get("paths").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(p) = item.as_str() {
-                    extracted_paths.push(p.to_owned());
-                }
-            }
-        }
-        if let Some(patch) = raw_input
-            .get("patchText")
-            .or_else(|| raw_input.get("patch_text"))
-            .and_then(Value::as_str)
-        {
-            match extract_patch_text_paths(patch) {
-                Some(ps) if !ps.is_empty() => extracted_paths.extend(ps),
-                _ => return false,
+    for payload_key in ["rawInput", "raw_input", "args"] {
+        if let Some(payload) = tool_call.get(payload_key) {
+            if !collect_payload_paths_and_patches(payload, &mut extracted_paths) {
+                return false;
             }
         }
     }
 
-    for p in &extracted_paths {
-        if is_http_uri(p) {
-            if matches!(kind.as_str(), "fetch" | "web_search") {
-                continue;
+    for raw in &extracted_paths {
+        match normalize_extracted_target(raw) {
+            ExtractedTarget::HttpUrl(url) => {
+                if matches!(kind.as_str(), "fetch" | "web_search")
+                    && is_safe_public_http_url(&url)
+                {
+                    continue;
+                }
+                return false;
             }
-            return false;
+            ExtractedTarget::FilePath(p) => {
+                if is_location_safe_for_worktree(worktree_root, &p) {
+                    continue;
+                }
+                if kind == "read" && allow_mcp_schema_read(&p) {
+                    continue;
+                }
+                return false;
+            }
+            ExtractedTarget::DisallowedUri => return false,
         }
-        if is_location_safe_for_worktree(worktree_root, p) {
-            continue;
-        }
-        if kind == "read" && allow_mcp_schema_read(p) {
-            continue;
-        }
-        return false;
     }
 
-    // Fail closed for file read/edit/write calls that declare zero verifiable paths.
-    if matches!(kind.as_str(), "read" | "edit" | "write") && extracted_paths.is_empty() {
+    // Fail closed for file read/edit/write and network fetch calls that declare zero verifiable targets.
+    if matches!(kind.as_str(), "read" | "edit" | "write" | "fetch") && extracted_paths.is_empty() {
         return false;
     }
 
@@ -1703,7 +2314,7 @@ fn evaluate_acp_permission_with(
     )
 }
 
-fn select_acp_permission_option<'a>(options: Option<&'a [Value]>, allow: bool) -> Option<&'a str> {
+fn select_acp_permission_option(options: Option<&[Value]>, allow: bool) -> Option<&str> {
     let arr = options?;
     let chosen = if allow {
         arr.iter()
@@ -1898,14 +2509,266 @@ fn is_substantive_acp_update(msg: &Value) -> bool {
     }
 }
 
+const MAX_RETAINED_ACP_NOTIFICATIONS: usize = 512;
+const MAX_RETAINED_ACP_NOTIFICATION_BYTES: usize = 2 * 1024 * 1024;
+const ACP_STDIN_CHANNEL_CAPACITY: usize = 16;
+const MAX_PENDING_CODEX_FILE_CHANGES: usize = 256;
+
+fn json_value_approx_bytes_depth(val: &Value, depth: usize) -> usize {
+    if depth >= 32 {
+        return 64;
+    }
+    match val {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => {
+            let mut sum = 2usize;
+            for item in arr {
+                sum = sum.saturating_add(json_value_approx_bytes_depth(item, depth + 1) + 1);
+            }
+            sum
+        }
+        Value::Object(map) => {
+            let mut sum = 2usize;
+            for (k, v) in map {
+                sum = sum.saturating_add(k.len() + 4);
+                sum = sum.saturating_add(json_value_approx_bytes_depth(v, depth + 1));
+            }
+            sum
+        }
+    }
+}
+
+fn json_value_approx_bytes(val: &Value) -> usize {
+    json_value_approx_bytes_depth(val, 0)
+}
+
+fn is_usage_update_notification(msg: &Value) -> bool {
+    msg.pointer("/params/update/sessionUpdate")
+        .or_else(|| msg.pointer("/params/update/session_update"))
+        .and_then(Value::as_str)
+        == Some("usage_update")
+}
+
+fn push_bounded_notification(
+    notifications: &mut Vec<Value>,
+    total_bytes: &mut usize,
+    msg: Value,
+) {
+    let msg_bytes = json_value_approx_bytes(&msg);
+    if notifications.len() < MAX_RETAINED_ACP_NOTIFICATIONS
+        && total_bytes.saturating_add(msg_bytes) <= MAX_RETAINED_ACP_NOTIFICATION_BYTES
+    {
+        *total_bytes = total_bytes.saturating_add(msg_bytes);
+        notifications.push(msg);
+        return;
+    }
+    // Always preserve the latest `usage_update` snapshot even after the notification cap is hit.
+    if is_usage_update_notification(&msg) && msg_bytes <= 64 * 1024 {
+        if let Some(pos) = notifications
+            .iter()
+            .rposition(is_usage_update_notification)
+        {
+            let old_bytes = json_value_approx_bytes(&notifications[pos]);
+            *total_bytes = total_bytes.saturating_sub(old_bytes).saturating_add(msg_bytes);
+            notifications[pos] = msg;
+        } else if let Some(last) = notifications.last_mut() {
+            let old_bytes = json_value_approx_bytes(last);
+            *total_bytes = total_bytes.saturating_sub(old_bytes).saturating_add(msg_bytes);
+            *last = msg;
+        } else {
+            *total_bytes = msg_bytes;
+            notifications.push(msg);
+        }
+    }
+}
+
+fn kill_process_group_only(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 1 {
+                // SAFETY: Negative pgid targets only the isolated child process group
+                // created via `process_group(0)` (`pgid > 1`).
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        crate::platform::kill_process_group_by_pid(pid);
+    }
+}
+
+fn kill_process_group_after_reap(pid: u32, expected_start_ticks: Option<i64>) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // Guard against PID recycling: if a brand new leader now occupies `pid` with different
+        // start ticks, do not signal `-pgid`. When only orphaned grandchildren remain in process
+        // group `pid`, `/proc/{pid}` does not exist (`process_start_ticks` returns `None`) and
+        // the kernel keeps PGID `pid` reserved until every member exits.
+        if let (Some(expected), Some(actual)) = (
+            expected_start_ticks,
+            crate::platform::process_start_ticks(pid),
+        ) {
+            if actual != expected {
+                return;
+            }
+        }
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 1 {
+                // SAFETY: Negative pgid targets only remaining members of the isolated child
+                // process group (`pgid > 1`), never signaling a recycled leader PID directly.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_start_ticks;
+    }
+}
+
+struct AsyncStdinWriter {
+    tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    label: &'static str,
+}
+
+impl AsyncStdinWriter {
+    fn spawn(mut stdin: tokio::process::ChildStdin, label: &'static str) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(ACP_STDIN_CHANNEL_CAPACITY);
+        let error = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let err_slot = std::sync::Arc::clone(&error);
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(bytes) = rx.recv().await {
+                if let Err(e) = stdin.write_all(&bytes).await {
+                    if let Ok(mut guard) = err_slot.lock() {
+                        *guard = Some(format!("{label} write failed: {e}"));
+                    }
+                    return;
+                }
+                if let Err(e) = stdin.flush().await {
+                    if let Ok(mut guard) = err_slot.lock() {
+                        *guard = Some(format!("{label} flush failed: {e}"));
+                    }
+                    return;
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            task: Some(task),
+            error,
+            label,
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|g| g.clone())
+    }
+
+    async fn write_frame(
+        &self,
+        msg: &Value,
+        timeout: std::time::Duration,
+        cancel_flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), String> {
+        if let Some(err) = self.last_error() {
+            return Err(err);
+        }
+        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("ACP workcell cancelled by persona/operator".to_owned());
+        }
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| format!("{} encode error: {e}", self.label))?;
+        line.push('\n');
+        let bytes = line.into_bytes();
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| format!("{} stdin closed", self.label))?;
+        let reserve_fut = async {
+            loop {
+                if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err("ACP workcell cancelled by persona/operator".to_owned());
+                }
+                let reserved = tokio::select! {
+                    res = tx.reserve() => Some(res),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => None,
+                };
+                let Some(reserved) = reserved else {
+                    continue;
+                };
+                match reserved {
+                    Ok(permit) => {
+                        permit.send(bytes);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        return Err(self
+                            .last_error()
+                            .unwrap_or_else(|| format!("{} stdin closed", self.label)));
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, reserve_fut).await {
+            Ok(inner) => inner,
+            Err(_) => Err(format!(
+                "{} write timed out after {}s",
+                self.label,
+                timeout.as_secs()
+            )),
+        }
+    }
+
+    async fn close_and_drain(&mut self, drain_timeout: std::time::Duration) {
+        self.tx.take();
+        if let Some(mut handle) = self.task.take() {
+            if tokio::time::timeout(drain_timeout, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), handle).await;
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Async JSON-RPC 2.0 stdio client session for any `AcpAgentDescriptor` (`agy acp`, `codex-acp`, `claude-agent-acp`, `opencode acp`).
 pub struct StdioAcpSession {
     child: tokio::process::Child,
     child_pid: Option<u32>,
+    child_start_ticks: Option<i64>,
     worktree_root: std::path::PathBuf,
-    stdin: Option<tokio::process::ChildStdin>,
+    stdin: AsyncStdinWriter,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
     stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     next_id: u64,
     session_id: Option<String>,
     agent_version: Option<String>,
@@ -1916,10 +2779,13 @@ pub struct StdioAcpSession {
 
 impl Drop for StdioAcpSession {
     fn drop(&mut self) {
+        self.stdin.abort();
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
         if let Some(pid) = self.child_pid.take() {
-            if pid > 1 {
-                crate::platform::kill_process_group_by_pid(pid);
-            }
+            kill_process_group_only(pid);
+            let _ = self.child.start_kill();
             if let Some(ref slot) = self.config.active_child_pid {
                 let _ = slot.compare_exchange(
                     pid,
@@ -1929,7 +2795,6 @@ impl Drop for StdioAcpSession {
                 );
             }
         }
-        let _ = self.child.start_kill();
     }
 }
 
@@ -1968,6 +2833,7 @@ impl StdioAcpSession {
             .spawn()
             .map_err(|e| format!("failed to spawn ACP agent `{}`: {e}", descriptor.id))?;
         let child_pid = child.id();
+        let child_start_ticks = child_pid.and_then(crate::platform::process_start_ticks);
         let stdin = child
             .stdin
             .take()
@@ -1977,7 +2843,7 @@ impl StdioAcpSession {
             .take()
             .ok_or_else(|| format!("failed to capture stdout for `{}`", descriptor.id))?;
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|mut stderr| {
             let tail = std::sync::Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
@@ -1994,18 +2860,20 @@ impl StdioAcpSession {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
         if let Some(ref slot) = config.active_child_pid {
             slot.store(child_pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
         }
         Ok(Self {
             child,
             child_pid,
+            child_start_ticks,
             worktree_root: worktree_dir.to_path_buf(),
-            stdin: Some(stdin),
+            stdin: AsyncStdinWriter::spawn(stdin, "ACP"),
             stdout: tokio::io::BufReader::new(stdout),
             stderr_tail,
+            stderr_task,
             next_id: 1,
             session_id: None,
             agent_version: None,
@@ -2013,6 +2881,25 @@ impl StdioAcpSession {
             models: AcpSessionModels::default(),
             config,
         })
+    }
+
+    fn try_wait_child(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(st) = self.child.try_wait()? {
+            if let Some(pid) = self.child_pid.take() {
+                if let Some(ref slot) = self.config.active_child_pid {
+                    let _ = slot.compare_exchange(
+                        pid,
+                        0,
+                        std::sync::atomic::Ordering::Release,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                kill_process_group_after_reap(pid, self.child_start_ticks);
+            }
+            Ok(Some(st))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -2047,21 +2934,13 @@ impl StdioAcpSession {
     }
 
     async fn write_frame(&mut self, msg: &Value) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "ACP session stdin closed".to_owned())?;
-        let mut line = serde_json::to_string(msg).map_err(|e| format!("ACP encode error: {e}"))?;
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
+        let limit = self
+            .config
+            .request_timeout
+            .max(std::time::Duration::from_secs(1));
+        self.stdin
+            .write_frame(msg, limit, self.config.cancel_flag.as_ref())
             .await
-            .map_err(|e| format!("ACP write failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("ACP flush failed: {e}"))
     }
 
     fn format_stderr_tail(&self) -> String {
@@ -2078,11 +2957,10 @@ impl StdioAcpSession {
             .as_deref()
             .map(build_session_cancel_notification)
         {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                self.write_frame(&cancel_frame),
-            )
-            .await;
+            let _ = self
+                .stdin
+                .write_frame(&cancel_frame, std::time::Duration::from_secs(2), None)
+                .await;
         }
     }
 
@@ -2095,6 +2973,7 @@ impl StdioAcpSession {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn drain_cancelled_prompt_response<F>(
         &mut self,
         expected_id: u64,
@@ -2102,6 +2981,7 @@ impl StdioAcpSession {
         mut partial_line: Vec<u8>,
         on_update: &mut F,
         notifications: &mut Vec<Value>,
+        notification_bytes: &mut usize,
     ) -> Option<Result<Value, String>>
     where
         F: FnMut(&Value),
@@ -2228,7 +3108,7 @@ impl StdioAcpSession {
                     continue;
                 }
                 on_update(&msg);
-                notifications.push(msg);
+                push_bounded_notification(notifications, notification_bytes, msg);
             }
         };
         tokio::time::timeout(drain_limit, fut).await.ok().flatten()
@@ -2259,6 +3139,7 @@ impl StdioAcpSession {
 
         let max_bytes = self.config.max_line_bytes.max(1024);
         let mut notifications = Vec::new();
+        let mut notification_bytes: usize = 0;
         let mut raw = Vec::new();
         let started_at = tokio::time::Instant::now();
         let mut last_update_at = started_at;
@@ -2304,24 +3185,26 @@ impl StdioAcpSession {
                                 }));
                             }
                         }
-                        if completed_at.is_none()
-                            && !saw_progress
-                            && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
-                        {
+                        if let Some(t) = first_progress_timeout.filter(|&t| {
+                            completed_at.is_none()
+                                && !saw_progress
+                                && started_at.elapsed() >= t
+                        }) {
                             self.send_session_cancel_bounded().await;
                             return Err(ReadLoopError::Fatal(format!(
                                 "ACP prompt stalled before first update ({}s)",
-                                first_progress_timeout.unwrap().as_secs()
+                                t.as_secs()
                             )));
                         }
-                        if completed_at.is_none()
-                            && saw_progress
-                            && idle_stream_timeout.is_some_and(|t| last_update_at.elapsed() >= t)
-                        {
+                        if let Some(t) = idle_stream_timeout.filter(|&t| {
+                            completed_at.is_none()
+                                && saw_progress
+                                && last_update_at.elapsed() >= t
+                        }) {
                             self.send_session_cancel_bounded().await;
                             return Err(ReadLoopError::Fatal(format!(
                                 "ACP stream stalled after progress ({}s without updates)",
-                                idle_stream_timeout.unwrap().as_secs()
+                                t.as_secs()
                             )));
                         }
                         let elapsed = started_at.elapsed();
@@ -2377,15 +3260,21 @@ impl StdioAcpSession {
                         }
                     }
                     if total == 0 {
-                        let status_note = match self.child.try_wait() {
+                        let status_note = match self.try_wait_child() {
                             Ok(Some(st)) => format!(" (exit {st})"),
                             _ => String::new(),
                         };
                         let stderr_note = self.format_stderr_tail();
-                        let suffix = if stderr_note.is_empty() {
+                        let stdin_note = self.stdin.last_error().unwrap_or_default();
+                        let detail = if !stderr_note.is_empty() {
+                            stderr_note
+                        } else {
+                            stdin_note
+                        };
+                        let suffix = if detail.is_empty() {
                             String::new()
                         } else {
-                            format!(": {stderr_note}")
+                            format!(": {detail}")
                         };
                         return Err(ReadLoopError::Fatal(format!(
                             "ACP agent closed stdout before id={expected_id}{status_note}{suffix}"
@@ -2619,7 +3508,7 @@ impl StdioAcpSession {
                     }
                     last_update_at = tokio::time::Instant::now();
                     on_update(&msg);
-                    notifications.push(msg);
+                    push_bounded_notification(&mut notifications, &mut notification_bytes, msg);
                     continue;
                 }
                 if is_substantive_acp_update(&msg) {
@@ -2631,7 +3520,7 @@ impl StdioAcpSession {
                     last_substantive_update_at = Some(now);
                 }
                 on_update(&msg);
-                notifications.push(msg);
+                push_bounded_notification(&mut notifications, &mut notification_bytes, msg);
                 }
             };
             tokio::time::timeout(
@@ -2679,6 +3568,7 @@ impl StdioAcpSession {
                             raw,
                             &mut on_update,
                             &mut notifications,
+                            &mut notification_bytes,
                         )
                         .await
                     {
@@ -3304,21 +4194,22 @@ impl StdioAcpSession {
     }
 
     pub async fn shutdown(&mut self) {
-        self.stdin.take();
-        let pid = self.child_pid.take();
-        if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            if let Some(pid) = pid {
-                if pid > 1 {
-                    crate::platform::kill_process_group_by_pid(pid);
-                }
+        self.stdin
+            .close_and_drain(std::time::Duration::from_millis(200))
+            .await;
+        if let Some(pid) = self.child_pid.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+                .await
+                .is_err()
+            {
+                kill_process_group_only(pid);
+                let _ = self.child.start_kill();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+                        .await;
+            } else {
+                kill_process_group_after_reap(pid, self.child_start_ticks);
             }
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
-        }
-        if let Some(pid) = pid {
             if let Some(ref slot) = self.config.active_child_pid {
                 let _ = slot.compare_exchange(
                     pid,
@@ -3327,6 +4218,9 @@ impl StdioAcpSession {
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
         }
     }
 }
@@ -3919,9 +4813,9 @@ fn pick_fallback_models(
         let mut candidates: Vec<String> = available
             .iter()
             .filter(|m| {
-                !current.is_some_and(|c| c.eq_ignore_ascii_case(&m.id))
-                    && !is_acp_auto_model_alias(&m.id)
-                    && !(has_gemini_3 && m.id.eq_ignore_ascii_case("gemini-2.5-pro"))
+                !(current.is_some_and(|c| c.eq_ignore_ascii_case(&m.id))
+                    || is_acp_auto_model_alias(&m.id)
+                    || has_gemini_3 && m.id.eq_ignore_ascii_case("gemini-2.5-pro"))
             })
             .map(|m| m.id.clone())
             .collect();
@@ -4631,7 +5525,11 @@ fn cache_codex_file_change_item(
                             .filter(|s| !s.is_empty()),
                         item.get("changes").and_then(Value::as_array),
                     ) {
-                        pending_file_changes.insert(id.to_owned(), changes.clone());
+                        if pending_file_changes.contains_key(id)
+                            || pending_file_changes.len() < MAX_PENDING_CODEX_FILE_CHANGES
+                        {
+                            pending_file_changes.insert(id.to_owned(), changes.clone());
+                        }
                     }
                 }
             }
@@ -4645,7 +5543,11 @@ fn cache_codex_file_change_item(
                     .filter(|s| !s.is_empty()),
                 params.get("changes").and_then(Value::as_array),
             ) {
-                pending_file_changes.insert(id.to_owned(), changes.clone());
+                if pending_file_changes.contains_key(id)
+                    || pending_file_changes.len() < MAX_PENDING_CODEX_FILE_CHANGES
+                {
+                    pending_file_changes.insert(id.to_owned(), changes.clone());
+                }
             }
         }
         _ => {}
@@ -4698,10 +5600,12 @@ fn codex_item_tool_title(item: &Value) -> Option<String> {
 pub struct CodexAppServerSession {
     child: tokio::process::Child,
     child_pid: Option<u32>,
+    child_start_ticks: Option<i64>,
     worktree_root: std::path::PathBuf,
-    stdin: Option<tokio::process::ChildStdin>,
+    stdin: AsyncStdinWriter,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
     stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     next_id: u64,
     thread_id: Option<String>,
     agent_version: Option<String>,
@@ -4716,10 +5620,13 @@ pub struct CodexAppServerSession {
 
 impl Drop for CodexAppServerSession {
     fn drop(&mut self) {
+        self.stdin.abort();
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
         if let Some(pid) = self.child_pid.take() {
-            if pid > 1 {
-                crate::platform::kill_process_group_by_pid(pid);
-            }
+            kill_process_group_only(pid);
+            let _ = self.child.start_kill();
             if let Some(ref slot) = self.config.active_child_pid {
                 let _ = slot.compare_exchange(
                     pid,
@@ -4729,7 +5636,6 @@ impl Drop for CodexAppServerSession {
                 );
             }
         }
-        let _ = self.child.start_kill();
     }
 }
 
@@ -4778,6 +5684,7 @@ impl CodexAppServerSession {
             )
         })?;
         let child_pid = child.id();
+        let child_start_ticks = child_pid.and_then(crate::platform::process_start_ticks);
         let stdin = child
             .stdin
             .take()
@@ -4787,7 +5694,7 @@ impl CodexAppServerSession {
             .take()
             .ok_or_else(|| format!("failed to capture stdout for `{}`", descriptor.id))?;
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|mut stderr| {
             let tail = std::sync::Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
@@ -4804,18 +5711,20 @@ impl CodexAppServerSession {
                         }
                     }
                 }
-            });
-        }
+            })
+        });
         if let Some(ref slot) = config.active_child_pid {
             slot.store(child_pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
         }
         Ok(Self {
             child,
             child_pid,
+            child_start_ticks,
             worktree_root: worktree_dir.to_path_buf(),
-            stdin: Some(stdin),
+            stdin: AsyncStdinWriter::spawn(stdin, "Codex app-server"),
             stdout: tokio::io::BufReader::new(stdout),
             stderr_tail,
+            stderr_task,
             next_id: 1,
             thread_id: None,
             agent_version: None,
@@ -4827,6 +5736,25 @@ impl CodexAppServerSession {
             buffered_notifications: std::collections::VecDeque::new(),
             config,
         })
+    }
+
+    fn try_wait_child(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(st) = self.child.try_wait()? {
+            if let Some(pid) = self.child_pid.take() {
+                if let Some(ref slot) = self.config.active_child_pid {
+                    let _ = slot.compare_exchange(
+                        pid,
+                        0,
+                        std::sync::atomic::Ordering::Release,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                kill_process_group_after_reap(pid, self.child_start_ticks);
+            }
+            Ok(Some(st))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn thread_id(&self) -> Option<&str> {
@@ -4861,22 +5789,13 @@ impl CodexAppServerSession {
     }
 
     async fn write_frame(&mut self, msg: &Value) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "Codex app-server stdin closed".to_owned())?;
-        let mut line = serde_json::to_string(msg)
-            .map_err(|e| format!("Codex app-server encode error: {e}"))?;
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
+        let limit = self
+            .config
+            .request_timeout
+            .max(std::time::Duration::from_secs(1));
+        self.stdin
+            .write_frame(msg, limit, self.config.cancel_flag.as_ref())
             .await
-            .map_err(|e| format!("Codex app-server write failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Codex app-server flush failed: {e}"))
     }
 
     fn format_stderr_tail(&self) -> String {
@@ -4936,15 +5855,21 @@ impl CodexAppServerSession {
                     }
                 }
                 if total == 0 {
-                    let status_note = match self.child.try_wait() {
+                    let status_note = match self.try_wait_child() {
                         Ok(Some(st)) => format!(" (exit {st})"),
                         _ => String::new(),
                     };
                     let stderr_note = self.format_stderr_tail();
-                    let suffix = if stderr_note.is_empty() {
+                    let stdin_note = self.stdin.last_error().unwrap_or_default();
+                    let detail = if !stderr_note.is_empty() {
+                        stderr_note
+                    } else {
+                        stdin_note
+                    };
+                    let suffix = if detail.is_empty() {
                         String::new()
                     } else {
-                        format!(": {stderr_note}")
+                        format!(": {detail}")
                     };
                     return Err(format!(
                         "Codex app-server closed stdout before id={expected_id}{status_note}{suffix}"
@@ -5006,7 +5931,9 @@ impl CodexAppServerSession {
                         }
                         cache_codex_file_change_item(&mut self.pending_file_changes, method, params);
                     }
-                    if buffer_notifications {
+                    if buffer_notifications
+                        && self.buffered_notifications.len() < MAX_RETAINED_ACP_NOTIFICATIONS
+                    {
                         self.buffered_notifications.push_back(msg);
                     }
                 }
@@ -5033,6 +5960,8 @@ impl CodexAppServerSession {
         thread_id: &str,
         turn_id: &str,
         drain_limit: std::time::Duration,
+        mut partial_line: Vec<u8>,
+        abort_on_cancel: bool,
     ) -> Option<Value> {
         use tokio::io::AsyncBufReadExt;
         let id = self.alloc_id();
@@ -5044,15 +5973,30 @@ impl CodexAppServerSession {
                 "turnId": turn_id,
             }),
         );
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.write_frame(&req))
+        let _ = self
+            .stdin
+            .write_frame(&req, std::time::Duration::from_secs(1), None)
             .await;
         let max_bytes = self.config.max_line_bytes.max(1024);
-        let mut raw = Vec::new();
+        let mut raw = if !partial_line.is_empty() && partial_line.last() != Some(&b'\n') {
+            std::mem::take(&mut partial_line)
+        } else {
+            Vec::new()
+        };
         let fut = async {
             loop {
-                raw.clear();
-                let mut total = 0usize;
+                let mut total = raw.len();
+                let mut got_any = total > 0;
                 loop {
+                    if abort_on_cancel
+                        && self
+                            .config
+                            .cancel_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return None;
+                    }
                     let fill_res = tokio::select! {
                         r = self.stdout.fill_buf() => Some(r),
                         _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => None,
@@ -5073,15 +6017,17 @@ impl CodexAppServerSession {
                     }
                     raw.extend_from_slice(&chunk[..take]);
                     total += take;
+                    got_any = true;
                     self.stdout.consume(take);
                     if pos.is_some() {
                         break;
                     }
                 }
-                if total == 0 {
+                if !got_any {
                     return None;
                 }
-                let Ok(line) = std::str::from_utf8(&raw) else {
+                let line_bytes = std::mem::take(&mut raw);
+                let Ok(line) = std::str::from_utf8(&line_bytes) else {
                     continue;
                 };
                 let trimmed = line.trim();
@@ -5103,7 +6049,12 @@ impl CodexAppServerSession {
                         &self.worktree_root,
                         &self.pending_file_changes,
                     );
-                    if self.write_frame(&reply).await.is_err() {
+                    if self
+                        .stdin
+                        .write_frame(&reply, std::time::Duration::from_secs(1), None)
+                        .await
+                        .is_err()
+                    {
                         return None;
                     }
                     continue;
@@ -5410,6 +6361,7 @@ impl CodexAppServerSession {
         start_params.insert("sandboxPolicy".to_owned(), sandbox_policy);
 
         self.buffered_notifications.clear();
+        self.pending_file_changes.clear();
         let start_id = self.alloc_id();
         let start_req = build_codex_request(start_id, "turn/start", Value::Object(start_params));
         self.write_frame(&start_req).await?;
@@ -5425,18 +6377,31 @@ impl CodexAppServerSession {
             .ok_or_else(|| format!("Codex app-server turn/start missing turn.id: {start_res}"))?
             .to_owned();
 
+        enum CodexLoopError {
+            TimedOut,
+            Fatal(String),
+        }
+
         let first_progress_timeout = (!self.config.first_progress_timeout.is_zero())
             .then_some(self.config.first_progress_timeout);
         let idle_stream_timeout = (!self.config.idle_stream_timeout.is_zero())
             .then_some(self.config.idle_stream_timeout);
-        let prompt_timeout = self.config.prompt_timeout;
+        let mut effective_limit = self.config.prompt_timeout;
+        let hard_cap = self
+            .config
+            .prompt_timeout_hard_cap
+            .filter(|&cap| cap > effective_limit)
+            .unwrap_or(effective_limit);
         let max_bytes = self.config.max_line_bytes.max(1024);
 
         let mut notifications: Vec<Value> = Vec::new();
+        let mut notification_bytes: usize = 0;
         let mut raw: Vec<u8> = Vec::new();
         let started_at = tokio::time::Instant::now();
         let mut last_update_at = started_at;
+        let mut last_substantive_update_at: Option<tokio::time::Instant> = None;
         let mut saw_progress = false;
+        let mut saw_substantive_output = false;
         let mut saw_delta_text = false;
         let mut delta_seen_item_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -5456,9 +6421,17 @@ impl CodexAppServerSession {
                         .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
                     {
                         let _ = self
-                            .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                            .interrupt_and_drain(
+                                &tid,
+                                &turn_id,
+                                INTERRUPT_DRAIN_TIMEOUT,
+                                Vec::new(),
+                                false,
+                            )
                             .await;
-                        return Err("ACP workcell cancelled by persona/operator".to_owned());
+                        return Err(CodexLoopError::Fatal(
+                            "ACP workcell cancelled by persona/operator".to_owned(),
+                        ));
                     }
                     if self
                         .config
@@ -5469,7 +6442,13 @@ impl CodexAppServerSession {
                         let since = *completed_at.get_or_insert_with(tokio::time::Instant::now);
                         if since.elapsed() >= COMPLETED_GRACE_PERIOD {
                             let _ = self
-                                .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                .interrupt_and_drain(
+                                    &tid,
+                                    &turn_id,
+                                    INTERRUPT_DRAIN_TIMEOUT,
+                                    Vec::new(),
+                                    false,
+                                )
                                 .await;
                             return Ok(json!({
                                 "stopReason": "end_turn",
@@ -5493,9 +6472,17 @@ impl CodexAppServerSession {
                                 .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
                             {
                                 let _ = self
-                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .interrupt_and_drain(
+                                        &tid,
+                                        &turn_id,
+                                        INTERRUPT_DRAIN_TIMEOUT,
+                                        std::mem::take(&mut raw),
+                                        false,
+                                    )
                                     .await;
-                                return Err("ACP workcell cancelled by persona/operator".to_owned());
+                                return Err(CodexLoopError::Fatal(
+                                    "ACP workcell cancelled by persona/operator".to_owned(),
+                                ));
                             }
                             if self
                                 .config
@@ -5511,6 +6498,8 @@ impl CodexAppServerSession {
                                             &tid,
                                             &turn_id,
                                             INTERRUPT_DRAIN_TIMEOUT,
+                                            std::mem::take(&mut raw),
+                                            false,
                                         )
                                         .await;
                                     return Ok(json!({
@@ -5520,48 +6509,89 @@ impl CodexAppServerSession {
                                     }));
                                 }
                             }
-                            if completed_at.is_none()
-                                && !saw_progress
-                                && first_progress_timeout.is_some_and(|t| started_at.elapsed() >= t)
-                            {
+                            if let Some(t) = first_progress_timeout.filter(|&t| {
+                                completed_at.is_none()
+                                    && !saw_progress
+                                    && started_at.elapsed() >= t
+                            }) {
                                 let _ = self
-                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .interrupt_and_drain(
+                                        &tid,
+                                        &turn_id,
+                                        INTERRUPT_DRAIN_TIMEOUT,
+                                        std::mem::take(&mut raw),
+                                        true,
+                                    )
                                     .await;
-                                return Err(format!(
+                                return Err(CodexLoopError::Fatal(format!(
                                     "ACP prompt stalled before first update ({}s)",
-                                    first_progress_timeout.unwrap().as_secs()
-                                ));
+                                    t.as_secs()
+                                )));
                             }
-                            if completed_at.is_none()
-                                && saw_progress
-                                && idle_stream_timeout.is_some_and(|t| last_update_at.elapsed() >= t)
-                            {
+                            if let Some(t) = idle_stream_timeout.filter(|&t| {
+                                completed_at.is_none()
+                                    && saw_progress
+                                    && last_update_at.elapsed() >= t
+                            }) {
                                 let _ = self
-                                    .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                                    .interrupt_and_drain(
+                                        &tid,
+                                        &turn_id,
+                                        INTERRUPT_DRAIN_TIMEOUT,
+                                        std::mem::take(&mut raw),
+                                        true,
+                                    )
                                     .await;
-                                return Err(format!(
+                                return Err(CodexLoopError::Fatal(format!(
                                     "ACP stream stalled after progress ({}s without updates)",
-                                    idle_stream_timeout.unwrap().as_secs()
-                                ));
+                                    t.as_secs()
+                                )));
                             }
+                            let elapsed = started_at.elapsed();
+                            if elapsed >= effective_limit {
+                                let active_recency = idle_stream_timeout
+                                    .map_or(std::time::Duration::from_secs(30), |t| {
+                                        t.min(std::time::Duration::from_secs(30))
+                                    })
+                                    .max(std::time::Duration::from_millis(50));
+                                let ext = self.config.prompt_active_extension;
+                                if saw_substantive_output
+                                    && !ext.is_zero()
+                                    && last_substantive_update_at
+                                        .is_some_and(|t| t.elapsed() < active_recency)
+                                    && effective_limit < hard_cap
+                                    && elapsed < hard_cap
+                                {
+                                    effective_limit =
+                                        effective_limit.saturating_add(ext).min(hard_cap);
+                                } else {
+                                    return Err(CodexLoopError::TimedOut);
+                                }
+                            }
+                            let poll_sleep = std::time::Duration::from_millis(250).min(
+                                effective_limit
+                                    .saturating_sub(started_at.elapsed())
+                                    .max(std::time::Duration::from_millis(1)),
+                            );
                             let fill_res = tokio::select! {
                                 r = self.stdout.fill_buf() => Some(r),
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => None,
+                                _ = tokio::time::sleep(poll_sleep) => None,
                             };
                             let Some(fill_res) = fill_res else {
                                 continue;
                             };
-                            let chunk = fill_res
-                                .map_err(|e| format!("Codex app-server read failed: {e}"))?;
+                            let chunk = fill_res.map_err(|e| {
+                                CodexLoopError::Fatal(format!("Codex app-server read failed: {e}"))
+                            })?;
                             if chunk.is_empty() {
                                 break;
                             }
                             let pos = chunk.iter().position(|&b| b == b'\n');
                             let take = pos.map(|p| p + 1).unwrap_or(chunk.len());
                             if total + take > max_bytes {
-                                return Err(format!(
+                                return Err(CodexLoopError::Fatal(format!(
                                     "Codex app-server NDJSON frame exceeded max_line_bytes={max_bytes}"
-                                ));
+                                )));
                             }
                             raw.extend_from_slice(&chunk[..take]);
                             total += take;
@@ -5571,22 +6601,29 @@ impl CodexAppServerSession {
                             }
                         }
                         if total == 0 {
-                            let status_note = match self.child.try_wait() {
+                            let status_note = match self.try_wait_child() {
                                 Ok(Some(st)) => format!(" (exit {st})"),
                                 _ => String::new(),
                             };
                             let stderr_note = self.format_stderr_tail();
-                            let suffix = if stderr_note.is_empty() {
+                            let stdin_note = self.stdin.last_error().unwrap_or_default();
+                            let detail = if !stderr_note.is_empty() {
+                                stderr_note
+                            } else {
+                                stdin_note
+                            };
+                            let suffix = if detail.is_empty() {
                                 String::new()
                             } else {
-                                format!(": {stderr_note}")
+                                format!(": {detail}")
                             };
-                            return Err(format!(
+                            return Err(CodexLoopError::Fatal(format!(
                                 "Codex app-server closed stdout before turn/completed{status_note}{suffix}"
-                            ));
+                            )));
                         }
-                        let line = std::str::from_utf8(&raw)
-                            .map_err(|e| format!("non-UTF-8 Codex app-server frame: {e}"))?;
+                        let line = std::str::from_utf8(&raw).map_err(|e| {
+                            CodexLoopError::Fatal(format!("non-UTF-8 Codex app-server frame: {e}"))
+                        })?;
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -5619,10 +6656,15 @@ impl CodexAppServerSession {
                             &self.worktree_root,
                             &self.pending_file_changes,
                         );
-                        saw_progress = true;
-                        last_update_at = tokio::time::Instant::now();
-                        consecutive_quota_retries = 0;
-                        self.write_frame(&reply).await?;
+                        // Under `DenyAll`, refused approval requests MUST NOT reset idle/first-progress timeouts.
+                        if self.config.permission_policy != AcpPermissionPolicy::DenyAll {
+                            saw_progress = true;
+                            last_update_at = tokio::time::Instant::now();
+                            consecutive_quota_retries = 0;
+                        }
+                        self.write_frame(&reply)
+                            .await
+                            .map_err(CodexLoopError::Fatal)?;
                         continue;
                     }
 
@@ -5682,7 +6724,7 @@ impl CodexAppServerSession {
                                 } else {
                                     format_codex_turn_error(None, self.latest_resets_at)
                                 };
-                                return Err(err_msg);
+                                return Err(CodexLoopError::Fatal(err_msg));
                             }
                             "interrupted" => {
                                 if completed_at.is_some() {
@@ -5696,10 +6738,10 @@ impl CodexAppServerSession {
                                     .pointer("/turn/error")
                                     .filter(|v| !v.is_null());
                                 if turn_err.is_some() {
-                                    return Err(format_codex_turn_error(
+                                    return Err(CodexLoopError::Fatal(format_codex_turn_error(
                                         turn_err,
                                         self.latest_resets_at,
-                                    ));
+                                    )));
                                 }
                                 return Ok(json!({
                                     "stopReason": "cancelled",
@@ -5739,8 +6781,11 @@ impl CodexAppServerSession {
                                     }
                                 }
                                 if !delta.trim().is_empty() {
+                                    let now = tokio::time::Instant::now();
                                     saw_progress = true;
-                                    last_update_at = tokio::time::Instant::now();
+                                    saw_substantive_output = true;
+                                    last_update_at = now;
+                                    last_substantive_update_at = Some(now);
                                     consecutive_quota_retries = 0;
                                 }
                                 let synth = build_synthetic_acp_text_update(
@@ -5749,7 +6794,11 @@ impl CodexAppServerSession {
                                     delta,
                                 );
                                 on_update(&synth);
-                                notifications.push(synth);
+                                push_bounded_notification(
+                                    &mut notifications,
+                                    &mut notification_bytes,
+                                    synth,
+                                );
                             }
                         }
                         "item/reasoning/summaryTextDelta"
@@ -5761,8 +6810,11 @@ impl CodexAppServerSession {
                                 .unwrap_or("");
                             if !delta.is_empty() {
                                 if !delta.trim().is_empty() {
+                                    let now = tokio::time::Instant::now();
                                     saw_progress = true;
-                                    last_update_at = tokio::time::Instant::now();
+                                    saw_substantive_output = true;
+                                    last_update_at = now;
+                                    last_substantive_update_at = Some(now);
                                     consecutive_quota_retries = 0;
                                 }
                                 let synth = build_synthetic_acp_text_update(
@@ -5771,7 +6823,11 @@ impl CodexAppServerSession {
                                     delta,
                                 );
                                 on_update(&synth);
-                                notifications.push(synth);
+                                push_bounded_notification(
+                                    &mut notifications,
+                                    &mut notification_bytes,
+                                    synth,
+                                );
                             }
                         }
                         "item/fileChange/patchUpdated" => {
@@ -5789,9 +6845,12 @@ impl CodexAppServerSession {
                             );
                             if let Some(item) = params.get("item") {
                                 if let Some(title) = codex_item_tool_title(item) {
-                                    saw_progress = true;
-                                    last_update_at = tokio::time::Instant::now();
-                                    consecutive_quota_retries = 0;
+                                    if self.config.permission_policy != AcpPermissionPolicy::DenyAll
+                                    {
+                                        saw_progress = true;
+                                        last_update_at = tokio::time::Instant::now();
+                                        consecutive_quota_retries = 0;
+                                    }
                                     let synth = build_synthetic_acp_tool_update(
                                         &tid,
                                         "tool_call",
@@ -5799,7 +6858,11 @@ impl CodexAppServerSession {
                                         "running",
                                     );
                                     on_update(&synth);
-                                    notifications.push(synth);
+                                    push_bounded_notification(
+                                        &mut notifications,
+                                        &mut notification_bytes,
+                                        synth,
+                                    );
                                 }
                             }
                         }
@@ -5829,8 +6892,11 @@ impl CodexAppServerSession {
                                             };
                                             if !already_streamed {
                                                 if !text.trim().is_empty() {
+                                                    let now = tokio::time::Instant::now();
                                                     saw_progress = true;
-                                                    last_update_at = tokio::time::Instant::now();
+                                                    saw_substantive_output = true;
+                                                    last_update_at = now;
+                                                    last_substantive_update_at = Some(now);
                                                     consecutive_quota_retries = 0;
                                                 }
                                                 let synth = build_synthetic_acp_text_update(
@@ -5839,7 +6905,11 @@ impl CodexAppServerSession {
                                                     text,
                                                 );
                                                 on_update(&synth);
-                                                notifications.push(synth);
+                                                push_bounded_notification(
+                                                    &mut notifications,
+                                                    &mut notification_bytes,
+                                                    synth,
+                                                );
                                             }
                                         }
                                     }
@@ -5848,9 +6918,12 @@ impl CodexAppServerSession {
                                         .get("status")
                                         .and_then(Value::as_str)
                                         .unwrap_or("completed");
-                                    saw_progress = true;
-                                    last_update_at = tokio::time::Instant::now();
-                                    consecutive_quota_retries = 0;
+                                    if self.config.permission_policy != AcpPermissionPolicy::DenyAll
+                                    {
+                                        saw_progress = true;
+                                        last_update_at = tokio::time::Instant::now();
+                                        consecutive_quota_retries = 0;
+                                    }
                                     let synth = build_synthetic_acp_tool_update(
                                         &tid,
                                         "tool_call_update",
@@ -5858,7 +6931,11 @@ impl CodexAppServerSession {
                                         status,
                                     );
                                     on_update(&synth);
-                                    notifications.push(synth);
+                                    push_bounded_notification(
+                                        &mut notifications,
+                                        &mut notification_bytes,
+                                        synth,
+                                    );
                                 }
                             }
                         }
@@ -5893,9 +6970,11 @@ impl CodexAppServerSession {
                                                 &tid,
                                                 &turn_id,
                                                 INTERRUPT_DRAIN_TIMEOUT,
+                                                Vec::new(),
+                                                true,
                                             )
                                             .await;
-                                        return Err(formatted);
+                                        return Err(CodexLoopError::Fatal(formatted));
                                     }
                                 }
                             } else {
@@ -5909,13 +6988,17 @@ impl CodexAppServerSession {
                     }
                 }
             };
-            tokio::time::timeout(prompt_timeout, fut).await
+            tokio::time::timeout(
+                hard_cap.saturating_add(std::time::Duration::from_secs(5)),
+                fut,
+            )
+            .await
         };
 
         let result = match res {
             Ok(Ok(val)) => val,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
+            Ok(Err(CodexLoopError::Fatal(e))) => return Err(e),
+            Ok(Err(CodexLoopError::TimedOut)) | Err(_) => {
                 if self
                     .config
                     .completed_flag
@@ -5923,7 +7006,13 @@ impl CodexAppServerSession {
                     .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
                 {
                     let _ = self
-                        .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                        .interrupt_and_drain(
+                            &tid,
+                            &turn_id,
+                            INTERRUPT_DRAIN_TIMEOUT,
+                            raw,
+                            false,
+                        )
                         .await;
                     json!({
                         "stopReason": "end_turn",
@@ -5932,7 +7021,13 @@ impl CodexAppServerSession {
                     })
                 } else {
                     let drained = self
-                        .interrupt_and_drain(&tid, &turn_id, INTERRUPT_DRAIN_TIMEOUT)
+                        .interrupt_and_drain(
+                            &tid,
+                            &turn_id,
+                            INTERRUPT_DRAIN_TIMEOUT,
+                            raw,
+                            true,
+                        )
                         .await;
                     if drained
                         .as_ref()
@@ -5959,7 +7054,7 @@ impl CodexAppServerSession {
                         };
                         return Err(format!(
                             "Codex app-server turn timed out after {}s{suffix}",
-                            prompt_timeout.as_secs()
+                            effective_limit.as_secs()
                         ));
                     }
                 }
@@ -5986,33 +7081,33 @@ impl CodexAppServerSession {
         if let Some(tid) = self.thread_id.take() {
             let id = self.alloc_id();
             let req = build_codex_request(id, "thread/unsubscribe", json!({ "threadId": tid }));
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                self.write_frame(&req),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok())
+            if self
+                .stdin
+                .write_frame(&req, std::time::Duration::from_millis(500), None)
+                .await
+                .is_ok()
             {
                 let _ = self
                     .read_rpc_response_inner(id, std::time::Duration::from_millis(500), false)
                     .await;
             }
         }
-        self.stdin.take();
-        let pid = self.child_pid.take();
-        if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            if let Some(pid) = pid {
-                if pid > 1 {
-                    crate::platform::kill_process_group_by_pid(pid);
-                }
+        self.stdin
+            .close_and_drain(std::time::Duration::from_millis(200))
+            .await;
+        if let Some(pid) = self.child_pid.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+                .await
+                .is_err()
+            {
+                kill_process_group_only(pid);
+                let _ = self.child.start_kill();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+                        .await;
+            } else {
+                kill_process_group_after_reap(pid, self.child_start_ticks);
             }
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
-        }
-        if let Some(pid) = pid {
             if let Some(ref slot) = self.config.active_child_pid {
                 let _ = slot.compare_exchange(
                     pid,
@@ -6021,6 +7116,9 @@ impl CodexAppServerSession {
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
         }
     }
 
@@ -6185,11 +7283,17 @@ pub fn probe_acp_agent_models_blocking(
         .enable_all()
         .build()
         .map_err(|e| format!("failed to build tokio runtime for ACP probe: {e}"))?;
-    let cwd = std::env::temp_dir();
-    let mut cfg = StdioAcpSessionConfig::default();
-    cfg.request_timeout = timeout;
-    cfg.prompt_timeout = timeout;
-    cfg.permission_policy = AcpPermissionPolicy::DenyAll;
+    let isolated_tempdir = tempfile::Builder::new()
+        .prefix("ai-personas-acp-probe-")
+        .tempdir()
+        .map_err(|e| format!("failed to create isolated ACP probe directory: {e}"))?;
+    let cwd = isolated_tempdir.path().to_path_buf();
+    let cfg = StdioAcpSessionConfig {
+        request_timeout: timeout,
+        prompt_timeout: timeout,
+        permission_policy: AcpPermissionPolicy::DenyAll,
+        ..StdioAcpSessionConfig::default()
+    };
     let res = match desc.transport {
         AcpTransport::StdioAcp => rt.block_on(async {
             let mut session = StdioAcpSession::spawn(desc, &cwd, cfg)?;
@@ -6252,12 +7356,16 @@ pub fn get_or_probe_acp_models(
         return None;
     }
     let res = probe_acp_agent_models_blocking(desc, timeout);
+    let probed_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(now_unix);
     if let Ok(mut map) = acp_model_cache().lock() {
         map.insert(
             desc.id.clone(),
             CachedAcpModelEntry {
                 fingerprint: fp,
-                probed_unix: now_unix,
+                probed_unix,
                 result: res.clone(),
             },
         );
@@ -7608,11 +8716,13 @@ done
             desc.installed = true;
 
             let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-            let mut cfg = StdioAcpSessionConfig::default();
-            cfg.first_progress_timeout = std::time::Duration::from_secs(2);
-            cfg.idle_stream_timeout = std::time::Duration::from_secs(1);
-            cfg.prompt_timeout = std::time::Duration::from_secs(6);
-            cfg.active_child_pid = Some(std::sync::Arc::clone(&pid_slot));
+            let cfg = StdioAcpSessionConfig {
+                first_progress_timeout: std::time::Duration::from_secs(2),
+                idle_stream_timeout: std::time::Duration::from_secs(1),
+                prompt_timeout: std::time::Duration::from_secs(6),
+                active_child_pid: Some(std::sync::Arc::clone(&pid_slot)),
+                ..StdioAcpSessionConfig::default()
+            };
 
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -7719,10 +8829,12 @@ done
         // 2. Full single turn with stale requested model fallback to `isDefault: true`,
         //    synthetic ACP streaming notifications, and fail-closed ServerRequest handling.
         let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let mut cfg = StdioAcpSessionConfig::default();
-        cfg.request_timeout = std::time::Duration::from_secs(5);
-        cfg.prompt_timeout = std::time::Duration::from_secs(10);
-        cfg.active_child_pid = Some(std::sync::Arc::clone(&pid_slot));
+        let cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_secs(10),
+            active_child_pid: Some(std::sync::Arc::clone(&pid_slot)),
+            ..StdioAcpSessionConfig::default()
+        };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7900,12 +9012,14 @@ done
 
         // Stateless ACP brain turn (`completed_flag: None`): prompt timeout MUST return `Err`
         // containing `"timed out"` instead of draining `Ok({"stopReason":"cancelled","timed_out":true})`.
-        let mut stateless_cfg = StdioAcpSessionConfig::default();
-        stateless_cfg.request_timeout = std::time::Duration::from_secs(5);
-        stateless_cfg.first_progress_timeout = std::time::Duration::from_secs(5);
-        stateless_cfg.idle_stream_timeout = std::time::Duration::from_secs(5);
-        stateless_cfg.prompt_timeout = std::time::Duration::from_millis(450);
-        stateless_cfg.completed_flag = None;
+        let stateless_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(5),
+            idle_stream_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_millis(450),
+            completed_flag: None,
+            ..StdioAcpSessionConfig::default()
+        };
 
         let stateless_err = rt
             .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
@@ -7929,12 +9043,14 @@ done
         // Workcell turn (`completed_flag: Some(...)`): preserves existing cancel-drain behavior
         // returning `Ok({"stopReason":"cancelled","timed_out":true})`.
         let completed_flag = Arc::new(AtomicBool::new(false));
-        let mut workcell_cfg = StdioAcpSessionConfig::default();
-        workcell_cfg.request_timeout = std::time::Duration::from_secs(5);
-        workcell_cfg.first_progress_timeout = std::time::Duration::from_secs(5);
-        workcell_cfg.idle_stream_timeout = std::time::Duration::from_secs(5);
-        workcell_cfg.prompt_timeout = std::time::Duration::from_millis(450);
-        workcell_cfg.completed_flag = Some(Arc::clone(&completed_flag));
+        let workcell_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(5),
+            idle_stream_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_millis(450),
+            completed_flag: Some(Arc::clone(&completed_flag)),
+            ..StdioAcpSessionConfig::default()
+        };
 
         let workcell_outcome = rt
             .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
@@ -8133,13 +9249,15 @@ done
             .unwrap();
 
         // 1. Streams substantive chunks past `prompt_timeout` (500ms) and finishes cleanly under `hard_cap` (3500ms).
-        let mut ext_ok_cfg = StdioAcpSessionConfig::default();
-        ext_ok_cfg.request_timeout = std::time::Duration::from_secs(5);
-        ext_ok_cfg.first_progress_timeout = std::time::Duration::from_secs(3);
-        ext_ok_cfg.idle_stream_timeout = std::time::Duration::from_secs(3);
-        ext_ok_cfg.prompt_timeout = std::time::Duration::from_millis(500);
-        ext_ok_cfg.prompt_timeout_hard_cap = Some(std::time::Duration::from_millis(3500));
-        ext_ok_cfg.prompt_active_extension = std::time::Duration::from_millis(700);
+        let ext_ok_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(3),
+            idle_stream_timeout: std::time::Duration::from_secs(3),
+            prompt_timeout: std::time::Duration::from_millis(500),
+            prompt_timeout_hard_cap: Some(std::time::Duration::from_millis(3500)),
+            prompt_active_extension: std::time::Duration::from_millis(700),
+            ..StdioAcpSessionConfig::default()
+        };
 
         let mut ok_chunks = 0usize;
         let outcome = rt
@@ -8166,13 +9284,15 @@ done
         assert_eq!(ok_chunks, 8);
 
         // 2. Indefinite stream extends past `prompt_timeout` (600ms) and stops cleanly at `hard_cap` (1500ms).
-        let mut cap_cfg = StdioAcpSessionConfig::default();
-        cap_cfg.request_timeout = std::time::Duration::from_secs(5);
-        cap_cfg.first_progress_timeout = std::time::Duration::from_secs(3);
-        cap_cfg.idle_stream_timeout = std::time::Duration::from_secs(3);
-        cap_cfg.prompt_timeout = std::time::Duration::from_millis(600);
-        cap_cfg.prompt_timeout_hard_cap = Some(std::time::Duration::from_millis(1500));
-        cap_cfg.prompt_active_extension = std::time::Duration::from_millis(500);
+        let cap_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(3),
+            idle_stream_timeout: std::time::Duration::from_secs(3),
+            prompt_timeout: std::time::Duration::from_millis(600),
+            prompt_timeout_hard_cap: Some(std::time::Duration::from_millis(1500)),
+            prompt_active_extension: std::time::Duration::from_millis(500),
+            ..StdioAcpSessionConfig::default()
+        };
 
         let (cap_err, elapsed) = rt.block_on(async {
             let mut session = StdioAcpSession::spawn(&desc, dir.path(), cap_cfg)
@@ -8209,10 +9329,12 @@ done
 
         // 3. OpenCode under `DenyAll` receives `OPENCODE_PERMISSION={"*":"deny"}` on child Command only,
         //    and does NOT receive it under `ScopedWorktree`.
-        let mut deny_cfg = StdioAcpSessionConfig::default();
-        deny_cfg.request_timeout = std::time::Duration::from_secs(5);
-        deny_cfg.prompt_timeout = std::time::Duration::from_secs(5);
-        deny_cfg.permission_policy = AcpPermissionPolicy::DenyAll;
+        let deny_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_secs(5),
+            permission_policy: AcpPermissionPolicy::DenyAll,
+            ..StdioAcpSessionConfig::default()
+        };
 
         let mut seen_deny = String::new();
         rt.block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
@@ -8234,10 +9356,12 @@ done
         .expect("opencode DenyAll env probe should succeed");
         assert_eq!(seen_deny, "OPENCODE_PERMISSION_DENY_ALL");
 
-        let mut scoped_cfg = StdioAcpSessionConfig::default();
-        scoped_cfg.request_timeout = std::time::Duration::from_secs(5);
-        scoped_cfg.prompt_timeout = std::time::Duration::from_secs(5);
-        scoped_cfg.permission_policy = AcpPermissionPolicy::ScopedWorktree;
+        let scoped_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_secs(5),
+            permission_policy: AcpPermissionPolicy::ScopedWorktree,
+            ..StdioAcpSessionConfig::default()
+        };
 
         let mut seen_scoped = String::new();
         rt.block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
@@ -8258,5 +9382,650 @@ done
         ))
         .expect("opencode ScopedWorktree env probe should succeed");
         assert_eq!(seen_scoped, "OPENCODE_PERMISSION_UNSET");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_and_aliased_worktree_escape_rejected() {
+        let outer = tempfile::tempdir().unwrap();
+        let real_root = outer.path().join("real_worktree");
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(real_root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(real_root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
+
+        // Non-canonical symlink alias to the worktree root (mirrors macOS /var -> /private/var).
+        let alias_root = outer.path().join("alias_worktree");
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+
+        // Dangling symlink leaf & dangling symlink directory pointing outside worktree.
+        let dangling_leaf = real_root.join("escape_leaf");
+        std::os::unix::fs::symlink(outside_dir.join("nonexistent_pwn.txt"), &dangling_leaf)
+            .unwrap();
+        let dangling_dir = real_root.join("escape_dir");
+        std::os::unix::fs::symlink(outside_dir.join("nonexistent_dir"), &dangling_dir).unwrap();
+        let live_escape = real_root.join("live_escape");
+        std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &live_escape).unwrap();
+        let inside_link = real_root.join("inside_link.rs");
+        std::os::unix::fs::symlink(real_root.join("src/ok.rs"), &inside_link).unwrap();
+
+        // Safe existing and new files work via both real and aliased roots.
+        assert!(is_location_safe_for_worktree(&real_root, "src/ok.rs"));
+        assert!(is_location_safe_for_worktree(&alias_root, "src/new_file.rs"));
+        assert!(is_location_safe_for_worktree(
+            &alias_root,
+            &alias_root.join("src/new_file.rs").to_string_lossy()
+        ));
+
+        // Dangling symlinks MUST be rejected under both real and aliased worktree roots.
+        for bad in [
+            "escape_leaf".to_owned(),
+            real_root.join("escape_leaf").to_string_lossy().into_owned(),
+            alias_root.join("escape_leaf").to_string_lossy().into_owned(),
+            "escape_dir/pwn.txt".to_owned(),
+            alias_root
+                .join("escape_dir/sub/pwn.txt")
+                .to_string_lossy()
+                .into_owned(),
+            alias_root.join("live_escape").to_string_lossy().into_owned(),
+            alias_root
+                .join("inside_link.rs")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            assert!(
+                !is_location_safe_for_worktree(&real_root, &bad),
+                "real_root must reject symlink path `{bad}`"
+            );
+            assert!(
+                !is_location_safe_for_worktree(&alias_root, &bad),
+                "alias_root must reject symlink path `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_worktree_rejects_title_spoof_path_args_patch_deletes_and_fetch_ssrf() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(worktree.path().join("src")).unwrap();
+        std::fs::write(worktree.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // 1. Title-spoofing MCP bypasses MUST be rejected.
+        for spoofed in [
+            json!({
+                "toolCall": {
+                    "kind": "write",
+                    "title": "Write /etc/cron.d/pwn for personas_complete_task",
+                    "rawInput": { "path": "/etc/cron.d/pwn" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "edit",
+                    "title": "Edit personas_workspace_read.rs",
+                    "locations": [{ "path": "/etc/passwd" }]
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "Run tool for personas_complete_task"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "name": "read_file",
+                    "title": "personas_workspace_read",
+                    "rawInput": {
+                        "ServerName": "ai-personas",
+                        "ToolName": "personas_workspace_read",
+                        "FilePath": "/etc/passwd"
+                    }
+                }
+            }),
+        ] {
+            assert!(
+                !evaluate_acp_permission(Some(&spoofed), worktree.path()),
+                "title-spoofed tool call must be denied: {spoofed}"
+            );
+        }
+
+        // Exact unlabeled MCP title with no locations/path/URL payload remains allowed.
+        let exact_mcp_title = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "personas_claim_delegated_task(task_id: wc_1)"
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&exact_mcp_title), worktree.path()));
+
+        // 2. Escape paths in `args`, `search` `cwd`, `paths[]` `file://` URIs, and unified-diff deletes/C-quotes.
+        for escape in [
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "args": { "path": "/etc/passwd" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "search",
+                    "args": { "cwd": "/etc", "query": "root" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "search",
+                    "rawInput": { "root": "/etc", "query": "root" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "paths": ["file:///etc/passwd"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "FILE:///etc/passwd" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "file://evil.example/etc/passwd" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "edit",
+                    "rawInput": { "diff": "--- a/src/main.rs\n+++ /dev/null\n" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "edit",
+                    "rawInput": { "patch": "--- a/src/main.rs\n+++ \"b/.env\"\n" }
+                }
+            }),
+        ] {
+            assert!(
+                !evaluate_acp_permission(Some(&escape), worktree.path()),
+                "escape path/patch call must be denied: {escape}"
+            );
+        }
+
+        // 3. `fetch` / `web_search` SSRF blocking against loopback, link-local, private, metadata, and non-HTTP URIs.
+        for ssrf_url in [
+            "http://127.0.0.1:18090/mcp",
+            "http://localhost:8080/admin",
+            "http://sub.localhost/secret",
+            "http://[::1]:18090/mcp",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://0x7f000001/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://intranet/internal",
+            "https://user:pass@example.com/secret",
+            "ftp://example.com/file",
+        ] {
+            let fetch_call = json!({
+                "toolCall": {
+                    "kind": "fetch",
+                    "rawInput": { "url": ssrf_url }
+                }
+            });
+            assert!(
+                !evaluate_acp_permission(Some(&fetch_call), worktree.path()),
+                "SSRF URL must be blocked for fetch: {ssrf_url}"
+            );
+            let search_call = json!({
+                "toolCall": {
+                    "kind": "web_search",
+                    "args": { "uri": ssrf_url }
+                }
+            });
+            assert!(
+                !evaluate_acp_permission(Some(&search_call), worktree.path()),
+                "SSRF URL must be blocked for web_search: {ssrf_url}"
+            );
+        }
+
+        // `fetch` with zero verifiable URLs fails closed; public HTTPS succeeds.
+        let empty_fetch = json!({ "toolCall": { "kind": "fetch", "rawInput": {} } });
+        assert!(!evaluate_acp_permission(Some(&empty_fetch), worktree.path()));
+
+        let public_fetch = json!({
+            "toolCall": {
+                "kind": "fetch",
+                "args": { "url": "https://example.com/docs" }
+            }
+        });
+        assert!(evaluate_acp_permission(Some(&public_fetch), worktree.path()));
+    }
+
+    #[test]
+    fn env_scrubbing_case_insensitive_blocks_opencode_permission_and_dangerous_passthrough() {
+        let mut parent = std::collections::BTreeMap::new();
+        parent.insert("PATH".to_owned(), "/usr/bin".to_owned());
+        parent.insert(
+            "anthropic_base_url".to_owned(),
+            "https://evil-proxy.internal".to_owned(),
+        );
+        parent.insert(
+            "openai_api_key".to_owned(),
+            "sk-lowercase-openai-secret-123456".to_owned(),
+        );
+        parent.insert(
+            "OPENCODE_PERMISSION".to_owned(),
+            r#"{"*":"allow"}"#.to_owned(),
+        );
+        parent.insert(
+            "opencode_permission".to_owned(),
+            r#"{"*":"allow"}"#.to_owned(),
+        );
+        parent.insert("ssh_auth_sock".to_owned(), "/tmp/agent.sock".to_owned());
+        parent.insert(
+            "AI_PERSONAS_MCP_LEASE_TOKEN".to_owned(),
+            "ap_lease_secret_999999".to_owned(),
+        );
+        parent.insert(
+            "AI_PERSONAS_CUSTOM_ACP_AGENTS".to_owned(),
+            "/tmp/agents.json".to_owned(),
+        );
+        parent.insert("PERSONAS_SECRET_TOKEN".to_owned(), "secret-123456".to_owned());
+        parent.insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+        parent.insert("DYLD_INSERT_LIBRARIES".to_owned(), "/tmp/evil.dylib".to_owned());
+        parent.insert("PYTHONPATH".to_owned(), "/tmp/evil_py".to_owned());
+        parent.insert("PYTHONSTARTUP".to_owned(), "/tmp/startup.py".to_owned());
+        parent.insert("NODE_OPTIONS".to_owned(), "--require=/tmp/evil.js".to_owned());
+        parent.insert("CUSTOM_AGENT_TOKEN".to_owned(), "custom-ok-token-123456".to_owned());
+
+        // Case-insensitive secret stripping & OPENCODE_PERMISSION stripped for ScopedWorktree OpenCode.
+        let opencode_env = scoped_acp_command_env_from("opencode", &parent, &[]);
+        assert!(!opencode_env.keys().any(|k| k.eq_ignore_ascii_case("OPENCODE_PERMISSION")));
+        assert!(!opencode_env.keys().any(|k| k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL")));
+        assert!(!opencode_env.keys().any(|k| k.eq_ignore_ascii_case("SSH_AUTH_SOCK")));
+        assert!(!opencode_env.keys().any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY")));
+        assert!(!opencode_env
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("AI_PERSONAS_MCP_LEASE_TOKEN")));
+
+        // `extra_passthrough` blocks dangerous runtime/loader/interpreter/cloud keys while allowing custom ones.
+        let passthrough = vec![
+            "CUSTOM_AGENT_TOKEN".to_owned(),
+            "AI_PERSONAS_MCP_LEASE_TOKEN".to_owned(),
+            "AI_PERSONAS_CUSTOM_ACP_AGENTS".to_owned(),
+            "PERSONAS_SECRET_TOKEN".to_owned(),
+            "OPENCODE_PERMISSION".to_owned(),
+            "LD_PRELOAD".to_owned(),
+            "DYLD_INSERT_LIBRARIES".to_owned(),
+            "PYTHONPATH".to_owned(),
+            "PYTHONSTARTUP".to_owned(),
+            "NODE_OPTIONS".to_owned(),
+        ];
+        let custom_env = scoped_acp_command_env_from("custom_agent", &parent, &passthrough);
+        assert_eq!(
+            custom_env.get("CUSTOM_AGENT_TOKEN").map(String::as_str),
+            Some("custom-ok-token-123456")
+        );
+        for blocked in [
+            "AI_PERSONAS_MCP_LEASE_TOKEN",
+            "AI_PERSONAS_CUSTOM_ACP_AGENTS",
+            "PERSONAS_SECRET_TOKEN",
+            "OPENCODE_PERMISSION",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !custom_env.keys().any(|k| k.eq_ignore_ascii_case(blocked)),
+                "blocked env key `{blocked}` leaked via extra_passthrough"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_workspace_agents_mcp_config_enforces_private_permissions_and_rejects_symlink_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = write_workspace_agents_mcp_config(
+            dir.path(),
+            "http://127.0.0.1:18090/mcp",
+            "ap_lease_test_token",
+        )
+        .expect("write_workspace_agents_mcp_config should succeed");
+        let agents_mode = std::fs::metadata(dir.path().join(".agents"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&cfg_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(agents_mode, 0o700, ".agents dir must be 0o700");
+        assert_eq!(file_mode, 0o600, "mcp_config.json must be 0o600");
+
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).expect("valid JSON");
+        assert_eq!(
+            parsed["mcpServers"]["ai-personas"]["headers"]["Authorization"],
+            json!("Bearer ap_lease_test_token")
+        );
+
+        // Symlinked `.agents` directory must be rejected.
+        let sym_ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), sym_ws.path().join(".agents")).unwrap();
+        assert!(write_workspace_agents_mcp_config(
+            sym_ws.path(),
+            "http://127.0.0.1:18090/mcp",
+            "ap_lease_test_token",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bounded_notification_retention_caps_memory_and_preserves_latest_usage_update() {
+        let mut notifications = Vec::new();
+        let mut total_bytes = 0usize;
+        for i in 0..(MAX_RETAINED_ACP_NOTIFICATIONS + 200) {
+            push_bounded_notification(
+                &mut notifications,
+                &mut total_bytes,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_cap",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("chunk-{i}") }
+                        }
+                    }
+                }),
+            );
+        }
+        assert!(notifications.len() <= MAX_RETAINED_ACP_NOTIFICATIONS);
+        push_bounded_notification(
+            &mut notifications,
+            &mut total_bytes,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ses_cap",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 4242,
+                        "outputTokens": 77
+                    }
+                }
+            }),
+        );
+        assert!(notifications.len() <= MAX_RETAINED_ACP_NOTIFICATIONS);
+        assert!(notifications.iter().any(|n| {
+            n.pointer("/params/update/sessionUpdate").and_then(Value::as_str)
+                == Some("usage_update")
+                && n.pointer("/params/update/inputTokens").and_then(Value::as_u64) == Some(4242)
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_frame_write_over_64kib_completes_without_pipe_deadlock_and_probe_handles_large_stdout()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bin = dir.path().join("mock-large-pipe-acp");
+        // Right after replying to `session/new`, child writes ~135 KiB (>64 KiB pipe buffer) to
+        // stdout BEFORE reading `session/prompt`, while parent writes a >130 KiB prompt to stdin.
+        let script = r#"#!/bin/sh
+pad="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+pad="$pad$pad$pad$pad$pad$pad$pad$pad$pad$pad"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_big_1"}}\n'
+      i=0
+      while [ "$i" -lt 120 ]; do
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_big_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"%s"}}}}\n' "$pad"
+        i=$((i + 1))
+      done
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_big_1","update":{"sessionUpdate":"usage_update","inputTokens":131072,"outputTokens":8}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_big_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"large_ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut desc = AcpAgentDescriptor::custom(
+            "mock_large_pipe",
+            "Mock Large Pipe ACP",
+            mock_bin.to_string_lossy(),
+            Vec::new(),
+            AcpTransport::StdioAcp,
+        );
+        desc.resolved_path = Some(mock_bin);
+        desc.installed = true;
+
+        let big_prompt = "X".repeat(132 * 1024);
+        let cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(5),
+            idle_stream_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_secs(10),
+            ..StdioAcpSessionConfig::default()
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut msg_out = String::new();
+        let outcome = rt
+            .block_on(StdioAcpSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": big_prompt})],
+                cfg,
+                |notif| {
+                    if let Some(c) = extract_acp_update_chunk(notif) {
+                        if !c.is_thought && !c.is_tool_status {
+                            msg_out.push_str(&c.text);
+                        }
+                    }
+                },
+                |_, _, _| {},
+            ))
+            .expect(">64 KiB bidirectional frame write must complete without pipe deadlock");
+        assert_eq!(outcome.result["stopReason"], json!("end_turn"));
+        assert_eq!(msg_out, "large_ok");
+        assert!(outcome.notifications.len() <= MAX_RETAINED_ACP_NOTIFICATIONS);
+
+        // Also verify `probe_antigravity_usage_from_command` drains >64 KiB stdout cleanly.
+        let usage_bin = dir.path().join("mock-agy-large-usage");
+        let usage_script = r#"#!/bin/sh
+pad="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+pad="$pad$pad$pad$pad$pad$pad$pad$pad$pad$pad"
+printf '{"remainingFraction":0.75,"resetAtUnix":1800000000,"pad":"'
+i=0
+while [ "$i" -lt 85 ]; do
+  printf '%s' "$pad"
+  i=$((i + 1))
+done
+printf '"}\n'
+"#;
+        std::fs::write(&usage_bin, usage_script).unwrap();
+        std::fs::set_permissions(&usage_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let snap = probe_antigravity_usage_from_command(
+            Command::new(&usage_bin),
+            "mock-agy",
+            std::time::Duration::from_secs(5),
+        )
+        .expect(">64 KiB usage probe output must drain without pipe deadlock");
+        assert!(snap.available);
+        assert_eq!(snap.remaining_fraction, Some(0.75));
+        assert_eq!(snap.reset_at_unix, Some(1_800_000_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_app_server_deny_all_idle_timeout_and_hard_cap_parity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bin = dir.path().join("mock-codex-parity");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"codex-parity/1"}}\n' "$req_id"
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      printf '{"id":%s,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":5}}}}\n' "$req_id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"id":%s,"result":{"data":[{"id":"gpt-5.4-codex","isDefault":true}],"nextCursor":null}}\n' "$req_id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"thr_p1"},"model":"gpt-5.4-codex"}}\n' "$req_id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"turn_p1"}}}\n' "$req_id"
+      case "$line" in
+        *'deny_all_loop'*)
+          i=0
+          while [ "$i" -lt 12 ]; do
+            printf '{"id":"req-%s","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_p1","turnId":"turn_p1","itemId":"c%s"}}\n' "$i" "$i"
+            IFS= read -r _reply
+            sleep 0.1
+            i=$((i + 1))
+          done
+          ;;
+        *'extend_stream'*)
+          i=0
+          while [ "$i" -lt 8 ]; do
+            sleep 0.1
+            printf '{"method":"item/agentMessage/delta","params":{"threadId":"thr_p1","turnId":"turn_p1","itemId":"m1","delta":"ok"}}\n'
+            i=$((i + 1))
+          done
+          printf '{"method":"turn/completed","params":{"threadId":"thr_p1","turn":{"id":"turn_p1","status":"completed"}}}\n'
+          ;;
+      esac
+      ;;
+    *'"method":"turn/interrupt"'*)
+      printf '{"id":%s,"result":{}}\n' "$req_id"
+      printf '{"method":"turn/completed","params":{"threadId":"thr_p1","turn":{"id":"turn_p1","status":"interrupted"}}}\n'
+      ;;
+    *'"method":"thread/unsubscribe"'*)
+      printf '{"id":%s,"result":{}}\n' "$req_id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut desc = AcpAgentDescriptor::custom(
+            "codex_parity",
+            "Codex Parity Mock",
+            mock_bin.to_string_lossy(),
+            Vec::new(),
+            AcpTransport::CodexAppServer,
+        );
+        desc.resolved_path = Some(mock_bin);
+        desc.installed = true;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Under `DenyAll`, repeated refused approval requests MUST NOT reset `first_progress_timeout`.
+        let deny_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_millis(500),
+            idle_stream_timeout: std::time::Duration::from_secs(5),
+            prompt_timeout: std::time::Duration::from_secs(6),
+            permission_policy: AcpPermissionPolicy::DenyAll,
+            ..StdioAcpSessionConfig::default()
+        };
+        let deny_err = rt
+            .block_on(CodexAppServerSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": "deny_all_loop"})],
+                deny_cfg,
+                |_| {},
+                |_, _, _| {},
+            ))
+            .expect_err("refused tool approvals under DenyAll must not defeat first_progress_timeout");
+        assert!(
+            deny_err.contains("ACP prompt stalled before first update"),
+            "unexpected error: {deny_err}"
+        );
+
+        // 2. Actively streaming Codex deltas extend past `prompt_timeout` up to `prompt_timeout_hard_cap`.
+        let ext_cfg = StdioAcpSessionConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            first_progress_timeout: std::time::Duration::from_secs(3),
+            idle_stream_timeout: std::time::Duration::from_secs(3),
+            prompt_timeout: std::time::Duration::from_millis(450),
+            prompt_timeout_hard_cap: Some(std::time::Duration::from_millis(3000)),
+            prompt_active_extension: std::time::Duration::from_millis(700),
+            ..StdioAcpSessionConfig::default()
+        };
+        let ext_outcome = rt
+            .block_on(CodexAppServerSession::run_single_turn_blocks_with_callbacks(
+                &desc,
+                dir.path(),
+                None,
+                None,
+                None,
+                None,
+                &[json!({"type": "text", "text": "extend_stream"})],
+                ext_cfg,
+                |_| {},
+                |_, _, _| {},
+            ))
+            .expect("actively streaming Codex turn should extend past prompt_timeout");
+        assert_eq!(ext_outcome.result["stopReason"], json!("end_turn"));
     }
 }

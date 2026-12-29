@@ -850,9 +850,10 @@ fn tessellate_legacy_arc(
 fn close_ring_if_needed(pts: &mut Vec<[f64; 2]>) {
     if pts.len() >= 3 {
         let first = pts[0];
-        let last = *pts.last().unwrap();
-        if (first[0] - last[0]).abs() > 1e-9 || (first[1] - last[1]).abs() > 1e-9 {
-            pts.push(first);
+        if let Some(&last) = pts.last() {
+            if (first[0] - last[0]).abs() > 1e-9 || (first[1] - last[1]).abs() > 1e-9 {
+                pts.push(first);
+            }
         }
     }
 }

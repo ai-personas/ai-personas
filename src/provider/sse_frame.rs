@@ -230,7 +230,7 @@ impl SseFrameParser {
             self.first_line = false;
             self.frame_bytes = 0;
             return Ok(Some(SseEventRef {
-                event: Some(event),
+                event: (!event.is_empty()).then_some(event),
                 data,
             }));
         }
@@ -378,12 +378,81 @@ impl SseFrameParser {
                 Ok(())
             }
             "event" => {
-                self.event_name = Some(value.to_owned());
+                if value.is_empty() {
+                    self.event_name = None;
+                } else {
+                    self.event_name = Some(value.to_owned());
+                }
                 Ok(())
             }
             // SSE transport IDs and retry hints do not authorize a replay.
             "id" | "retry" => Ok(()),
             _ => Err(SseFrameError::UnsupportedField),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_event_field_resets_to_none_on_fast_and_fallback_paths() {
+        // Fast direct-frame path: `event:\ndata: {"ok":true}\n\n`
+        let mut fast = SseFrameParser::new();
+        let raw = b"event:\ndata: {\"ok\":true}\n\n";
+        fast.observe_chunk(raw.len()).unwrap();
+        let mut rem = raw.as_slice();
+        let ev = fast.try_next_direct_frame(&mut rem).unwrap().unwrap();
+        assert_eq!(ev.event, None);
+        assert_eq!(ev.data, "{\"ok\":true}");
+        assert!(rem.is_empty());
+
+        // Fast direct-frame path with trailing single space: `event: \ndata: hi\r\n\r\n`
+        let raw_sp = b"event: \ndata: hi\r\n\r\n";
+        fast.observe_chunk(raw_sp.len()).unwrap();
+        let mut rem_sp = raw_sp.as_slice();
+        let ev_sp = fast.try_next_direct_frame(&mut rem_sp).unwrap().unwrap();
+        assert_eq!(ev_sp.event, None);
+        assert_eq!(ev_sp.data, "hi");
+
+        // Fallback path: `event: custom` followed by `event:` resets event name back to None.
+        let mut slow = SseFrameParser::new();
+        let chunked = b"event: custom\nevent:\ndata: line1\ndata: line2\n\n";
+        slow.observe_chunk(chunked.len()).unwrap();
+        let mut rem_slow = chunked.as_slice();
+        assert!(slow.try_next_direct_frame(&mut rem_slow).unwrap().is_none());
+        let ev_slow = slow.next_event(&mut rem_slow).unwrap().unwrap();
+        assert_eq!(ev_slow.event, None);
+        assert_eq!(ev_slow.data, "line1\nline2");
+
+        // Standalone empty `event:\n\n` produces no error and no event per WHATWG SSE.
+        let empty_only = b"event:\n\n";
+        slow.observe_chunk(empty_only.len()).unwrap();
+        let mut rem_empty = empty_only.as_slice();
+        assert_eq!(slow.next_event(&mut rem_empty), Ok(None));
+        assert!(!slow.has_pending());
+    }
+
+    #[test]
+    fn split_multibyte_utf8_and_crlf_across_chunks_parse_cleanly() {
+        let frame = "\u{feff}event: delta\r\ndata: café 🚀\r\n\r\n";
+        let bytes = frame.as_bytes();
+        let mut parser = SseFrameParser::new();
+        let mut events = Vec::new();
+        for &b in bytes {
+            parser.observe_chunk(1).unwrap();
+            let mut rem = &[b][..];
+            while let Some(ev) = parser.next_event(&mut rem).unwrap() {
+                events.push(ev);
+            }
+        }
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: Some("delta".to_owned()),
+                data: "café 🚀".to_owned(),
+            }]
+        );
     }
 }

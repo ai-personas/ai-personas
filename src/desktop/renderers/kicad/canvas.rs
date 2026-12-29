@@ -21,7 +21,7 @@ use super::geom::{
 };
 use super::model::{
     HitId, KicadDoc, LabelKind, PadKind, PadShape, PcbDoc, PcbGraphic, PcbPad, PcbTrack, PcbVia,
-    PcbZone, SchLabel, SchPrim, SchematicDoc, SpatialGrid,
+    PcbZone, SchLabel, SchPrim, SchematicDoc, SpatialGrid, TriangulatedPoly,
 };
 use super::palette::{self, SchPalette};
 use crate::desktop::renderers::{
@@ -87,7 +87,10 @@ impl ViewportXform {
         let visible_world = BBox {
             min: [p0[0].min(p1[0]), p0[1].min(p1[1])],
             max: [p0[0].max(p1[0]), p0[1].max(p1[1])],
-            valid: true,
+            valid: p0[0].is_finite()
+                && p0[1].is_finite()
+                && p1[0].is_finite()
+                && p1[1].is_finite(),
         };
 
         (
@@ -103,7 +106,7 @@ impl ViewportXform {
     }
 
     #[inline]
-    pub(crate) fn to_screen(&self, pt: [f64; 2]) -> Pos2 {
+    pub(crate) fn to_screen(self, pt: [f64; 2]) -> Pos2 {
         let dx = if self.flip_x {
             self.world_center[0] - pt[0]
         } else {
@@ -117,7 +120,7 @@ impl ViewportXform {
     }
 
     #[inline]
-    pub(crate) fn to_world(&self, pos: Pos2) -> [f64; 2] {
+    pub(crate) fn to_world(self, pos: Pos2) -> [f64; 2] {
         let sx = (pos.x - self.screen_center.x) as f64 / self.scale;
         let sy = (pos.y - self.screen_center.y) as f64 / self.scale;
         let wx = if self.flip_x {
@@ -1153,10 +1156,7 @@ pub(crate) fn extract_edge_cuts_loops(doc: &PcbDoc) -> Vec<Vec<[f64; 2]>> {
             }
             used[start_i] = true;
             let mut chain = vec![segs[start_i].0, segs[start_i].1];
-            loop {
-                let Some(&tail) = chain.last() else {
-                    break;
-                };
+            while let Some(&tail) = chain.last() {
                 if chain.len() >= 4 && near(tail, chain[0]) {
                     chain.pop();
                     loops.push(chain);
@@ -1352,7 +1352,7 @@ struct SchRenderCache {
 }
 
 enum DocRenderCache {
-    Pcb(PcbRenderCache),
+    Pcb(Box<PcbRenderCache>),
     Sch(SchRenderCache),
 }
 
@@ -1370,7 +1370,7 @@ struct HoverPickKey {
 pub struct KicadCanvasView {
     doc: KicadDoc,
     grid: SpatialGrid,
-    edge_loops: Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)>,
+    edge_loops: Vec<TriangulatedPoly>,
     render_cache: DocRenderCache,
     galley_cache: CanvasGalleyCache,
     top_left_badge: String,
@@ -1418,13 +1418,13 @@ impl KicadCanvasView {
             KicadDoc::Pcb(pcb) => {
                 let loops = triangulate_edge_loops(pcb);
                 let (entries, vis) = collect_pcb_layers(pcb, false);
-                let cache = DocRenderCache::Pcb(build_pcb_render_cache(pcb, &loops));
+                let cache = DocRenderCache::Pcb(Box::new(build_pcb_render_cache(pcb, &loops)));
                 (loops, entries, vis, cache)
             }
             KicadDoc::Footprint(pcb) => {
                 let loops = triangulate_edge_loops(pcb);
                 let (entries, vis) = collect_pcb_layers(pcb, true);
-                let cache = DocRenderCache::Pcb(build_pcb_render_cache(pcb, &loops));
+                let cache = DocRenderCache::Pcb(Box::new(build_pcb_render_cache(pcb, &loops)));
                 (loops, entries, vis, cache)
             }
             KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
@@ -1960,14 +1960,12 @@ impl KicadCanvasView {
                                 }
                             }
                         }
-                        HitId::PcbVia(vi) => {
-                            if self.any_copper_visible() {
-                                if let Some(v) = pcb.vias.get(vi) {
-                                    let d = ((wp[0] - v.at[0]).hypot(wp[1] - v.at[1]) - v.size * 0.5)
-                                        .max(0.0);
-                                    if d <= pick_r {
-                                        consider(1, d, hit);
-                                    }
+                        HitId::PcbVia(vi) if self.any_copper_visible() => {
+                            if let Some(v) = pcb.vias.get(vi) {
+                                let d = ((wp[0] - v.at[0]).hypot(wp[1] - v.at[1]) - v.size * 0.5)
+                                    .max(0.0);
+                                if d <= pick_r {
+                                    consider(1, d, hit);
                                 }
                             }
                         }
@@ -2000,10 +1998,11 @@ impl KicadCanvasView {
                         }
                         HitId::PcbZone(zi) => {
                             if let Some(z) = pcb.zones.get(zi) {
-                                if self.is_layer_visible(&z.layer) && z.bbox.contains(wp) {
-                                    if point_in_zone(wp, z) {
-                                        consider(4, 0.0, hit);
-                                    }
+                                if self.is_layer_visible(&z.layer)
+                                    && z.bbox.contains(wp)
+                                    && point_in_zone(wp, z)
+                                {
+                                    consider(4, 0.0, hit);
                                 }
                             }
                         }
@@ -4662,7 +4661,7 @@ fn build_spatial_grid(doc: &KicadDoc) -> SpatialGrid {
     }
 }
 
-fn triangulate_edge_loops(pcb: &PcbDoc) -> Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+fn triangulate_edge_loops(pcb: &PcbDoc) -> Vec<TriangulatedPoly> {
     extract_edge_cuts_loops(pcb)
         .into_iter()
         .filter_map(|pts| {
@@ -4843,7 +4842,7 @@ fn build_top_left_badge_text(doc: &KicadDoc) -> String {
 
 fn build_pcb_render_cache(
     pcb: &PcbDoc,
-    edge_loops: &[(Vec<[f64; 2]>, Vec<[u32; 3]>)],
+    edge_loops: &[TriangulatedPoly],
 ) -> PcbRenderCache {
     let edge_loop_bboxes: Vec<BBox> = edge_loops
         .iter()
@@ -5121,6 +5120,42 @@ fn brighten(c: Color32, amount: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(c.r()), mix(c.g()), mix(c.b()), c.a())
 }
 
+fn metric_grid_index_range(vis: BBox, step: f64) -> Option<((i64, i64), (i64, i64))> {
+    if !vis.valid
+        || !step.is_finite()
+        || step <= 0.0
+        || !vis.min[0].is_finite()
+        || !vis.min[1].is_finite()
+        || !vis.max[0].is_finite()
+        || !vis.max[1].is_finite()
+    {
+        return None;
+    }
+    let fx0 = (vis.min[0] / step).floor();
+    let fx1 = (vis.max[0] / step).ceil();
+    let fy0 = (vis.min[1] / step).floor();
+    let fy1 = (vis.max[1] / step).ceil();
+    if !fx0.is_finite()
+        || !fx1.is_finite()
+        || !fy0.is_finite()
+        || !fy1.is_finite()
+        || fx0 < (i64::MIN as f64)
+        || fx1 > (i64::MAX as f64)
+        || fy0 < (i64::MIN as f64)
+        || fy1 > (i64::MAX as f64)
+    {
+        return None;
+    }
+    let x0 = fx0 as i64;
+    let x1 = fx1 as i64;
+    let y0 = fy0 as i64;
+    let y1 = fy1 as i64;
+    if x1 < x0 || y1 < y0 || x0.abs_diff(x1) > 260 || y0.abs_diff(y1) > 260 {
+        return None;
+    }
+    Some(((x0, x1), (y0, y1)))
+}
+
 fn paint_metric_grid(
     painter: &egui::Painter,
     rect: Rect,
@@ -5132,14 +5167,9 @@ fn paint_metric_grid(
     let Some(&step) = steps_mm.iter().find(|&&s| s * xf.scale >= 18.0) else {
         return;
     };
-    let vis = xf.visible_world;
-    let x0 = (vis.min[0] / step).floor() as i64;
-    let x1 = (vis.max[0] / step).ceil() as i64;
-    let y0 = (vis.min[1] / step).floor() as i64;
-    let y1 = (vis.max[1] / step).ceil() as i64;
-    if (x1 - x0).abs() > 260 || (y1 - y0).abs() > 260 {
+    let Some(((x0, x1), (y0, y1))) = metric_grid_index_range(xf.visible_world, step) else {
         return;
-    }
+    };
 
     for ix in x0..=x1 {
         let wx = (ix as f64) * step;
@@ -5459,4 +5489,35 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_grid_index_range_rejects_extreme_and_invalid_bounds() {
+        let extreme = BBox {
+            min: [-1e20, -1e20],
+            max: [1e20, 1e20],
+            valid: true,
+        };
+        assert_eq!(metric_grid_index_range(extreme, 1.0), None);
+        assert_eq!(metric_grid_index_range(BBox::empty(), 1.0), None);
+        let nan_box = BBox {
+            min: [f64::NAN, 0.0],
+            max: [10.0, 10.0],
+            valid: true,
+        };
+        assert_eq!(metric_grid_index_range(nan_box, 1.0), None);
+        let normal = BBox {
+            min: [-10.0, -5.0],
+            max: [10.0, 5.0],
+            valid: true,
+        };
+        assert_eq!(
+            metric_grid_index_range(normal, 1.0),
+            Some(((-10, 10), (-5, 5)))
+        );
+    }
 }

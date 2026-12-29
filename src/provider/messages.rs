@@ -149,13 +149,14 @@ fn pick_best_midpoint_chunk(
     let target = total_bytes / 2;
     let mut cumulative: usize = 0;
     let mut best: Option<(usize, usize, usize)> = None;
-    for idx in lo_inclusive..hi_exclusive {
-        cumulative = cumulative.saturating_add(chunks[idx].len());
+    for (offset, chunk) in chunks[lo_inclusive..hi_exclusive].iter().enumerate() {
+        let idx = lo_inclusive + offset;
+        cumulative = cumulative.saturating_add(chunk.len());
         if excluded.contains(&idx) {
             continue;
         }
         let dist = cumulative.abs_diff(target);
-        let candidate = (dist, usize::MAX - chunks[idx].len(), idx);
+        let candidate = (dist, usize::MAX - chunk.len(), idx);
         if best.is_none_or(|b| candidate < b) {
             best = Some(candidate);
         }
@@ -234,12 +235,13 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
     for msg in raw_history {
         push_or_merge_message(&mut messages, msg);
     }
-    // Count any existing cache_control blocks in history so we strictly stay <= 4 breakpoints.
-    for msg in &messages {
-        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+    // Strip stale `cache_control` annotations from historical messages so multi-turn
+    // histories never accumulate >4 total cache breakpoints across system + history + current.
+    for msg in &mut messages {
+        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks {
-                if block.get("cache_control").is_some() {
-                    breakpoints += 1;
+                if let Some(obj) = block.as_object_mut() {
+                    obj.remove("cache_control");
                 }
             }
         }
@@ -252,10 +254,8 @@ pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &st
                 for block in blocks.iter_mut().rev() {
                     if is_cacheable_block(block) {
                         if let Some(obj) = block.as_object_mut() {
-                            if !obj.contains_key("cache_control") {
-                                obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-                                breakpoints += 1;
-                            }
+                            obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                            breakpoints += 1;
                         }
                         break 'history_bp;
                     }
@@ -342,10 +342,10 @@ pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Optio
 }
 
 pub(super) enum Stream {
-    Responses { collector: sse::Collector },
-    Messages(Messages),
-    ChatCompletions(chat_completions::ChatCompletions),
-    Gemini(gemini::GeminiStream),
+    Responses { collector: Box<sse::Collector> },
+    Messages(Box<Messages>),
+    ChatCompletions(Box<chat_completions::ChatCompletions>),
+    Gemini(Box<gemini::GeminiStream>),
 }
 impl Stream {
     pub fn new(
@@ -356,35 +356,37 @@ impl Stream {
         invocation: &str,
     ) -> Self {
         if settings.mode == AccessMode::AnthropicApiKey {
-            return Self::Messages(Messages::new(
+            return Self::Messages(Box::new(Messages::new(
                 &settings.model,
                 cancellation,
                 invocation,
                 &settings.effort,
-            ));
+            )));
         }
         if settings.mode == AccessMode::GeminiApiKey {
-            return Self::Gemini(gemini::GeminiStream::new(
+            return Self::Gemini(Box::new(gemini::GeminiStream::new(
                 &settings.model,
                 cancellation,
                 invocation,
                 &settings.effort,
-            ));
+            )));
         }
         if is_chat_completions_mode(settings.mode) {
-            return Self::ChatCompletions(chat_completions::ChatCompletions::new(
+            return Self::ChatCompletions(Box::new(chat_completions::ChatCompletions::new(
                 &settings.model,
                 cancellation,
                 invocation,
                 &settings.effort,
-            ));
+            )));
         }
         let collector = sse::Collector::new(&settings.model)
             .with_mode(settings.mode)
             .with_decision_carrier(carrier)
             .with_web_search(web_search)
             .with_public_reply(cancellation, invocation, &settings.effort);
-        Self::Responses { collector }
+        Self::Responses {
+            collector: Box::new(collector),
+        }
     }
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         match self {
@@ -442,7 +444,9 @@ impl Stream {
                 r.response_completed = c.stopped && c.stop_reason.as_deref() == Some("tool_use");
                 r.reported_terminal_status = c.stop_reason.as_deref().map(|reason| match reason {
                     "tool_use" => ReportedTerminalStatus::Completed,
-                    "max_tokens" | "refusal" | "pause_turn" => ReportedTerminalStatus::Incomplete,
+                    "max_tokens" | "model_context_window_exceeded" | "refusal" | "pause_turn" => {
+                        ReportedTerminalStatus::Incomplete
+                    }
                     _ => ReportedTerminalStatus::Failed,
                 });
                 r.stream_diagnostic = c.diagnostic.clone();
@@ -488,6 +492,7 @@ pub(super) struct Messages {
     signature_buffers: BTreeMap<u64, String>,
     total_text_bytes: usize,
     total_thinking_bytes: usize,
+    total_redacted_thinking_bytes: usize,
     total_signature_bytes: usize,
     raw_inputs: BTreeMap<u64, String>,
     closed: BTreeSet<u64>,
@@ -565,6 +570,7 @@ impl Messages {
             signature_buffers: BTreeMap::new(),
             total_text_bytes: 0,
             total_thinking_bytes: 0,
+            total_redacted_thinking_bytes: 0,
             total_signature_bytes: 0,
             raw_inputs: BTreeMap::new(),
             closed: BTreeSet::new(),
@@ -649,6 +655,12 @@ impl Messages {
         );
         Failure::Limit
     }
+    fn protocol(&mut self, stage: &'static str, rule: &'static str) -> Failure {
+        self.public_reply = None;
+        self.cancellation.clear_live_preview();
+        self.diagnostic = Some(StreamDiagnostic::new(stage, Some(self.events), rule));
+        Failure::Protocol
+    }
     fn map_frame_error(&mut self, err: sse_frame::SseFrameError) -> Failure {
         match err {
             sse_frame::SseFrameError::StreamByteCountOverflow => Failure::Unrepresentable,
@@ -658,9 +670,15 @@ impl Messages {
             sse_frame::SseFrameError::FrameLimitExceeded => {
                 self.limit("sse_frame", None, "frame_bytes")
             }
-            sse_frame::SseFrameError::InvalidUtf8
-            | sse_frame::SseFrameError::UnsupportedField
-            | sse_frame::SseFrameError::EventWithoutData => Failure::Protocol,
+            sse_frame::SseFrameError::InvalidUtf8 => {
+                self.protocol("sse_frame", "frame_invalid_utf8")
+            }
+            sse_frame::SseFrameError::UnsupportedField => {
+                self.protocol("sse_frame", "invalid_sse_line")
+            }
+            sse_frame::SseFrameError::EventWithoutData => {
+                self.protocol("sse_frame", "frame_event_without_data")
+            }
         }
     }
     fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
@@ -770,6 +788,8 @@ impl Messages {
         Ok(())
     }
     fn observe_error(&mut self, v: &Value, raw: Vec<u8>) {
+        self.public_reply = None;
+        self.cancellation.clear_live_preview();
         self.remote_error_event = Some(raw);
         let error = v.get("error").filter(|error| error.is_object());
         let classified = error_classify::classify_remote_error(
@@ -800,6 +820,17 @@ impl Messages {
                 let model = v["message"]["model"].as_str().filter(|s| identifier(s)).ok_or(Failure::Protocol)?;
                 self.reported_model = Some(model.into());
                 if !model_matches_requested(AccessMode::AnthropicApiKey, &self.model, model) {
+                    self.public_reply = None;
+                    self.cancellation.clear_live_preview();
+                    self.diagnostic = Some(
+                        StreamDiagnostic::new(
+                            "event",
+                            Some(self.events),
+                            "reported_model_mismatch",
+                        )
+                        .with_event_type(Some("message_start"))
+                        .with_field("model"),
+                    );
                     return Err(Failure::ReportedModelMismatch);
                 }
                 self.observe_usage(&v["message"]["usage"])?;
@@ -861,6 +892,28 @@ impl Messages {
                                     Some("content_block_start"),
                                     "carrier_text_bytes",
                                 ));
+                            }
+                        }
+                        if kind == "redacted_thinking" {
+                            if block
+                                .get("data")
+                                .is_some_and(|d| !d.is_string() && !d.is_null())
+                            {
+                                return Err(self.protocol("event", "invalid_redacted_thinking_data"));
+                            }
+                            if let Some(data) = block["data"].as_str() {
+                                let Some(next_total) = self
+                                    .total_redacted_thinking_bytes
+                                    .checked_add(data.len())
+                                    .filter(|&len| len <= sse::MAX_CARRIER_TEXT_BYTES)
+                                else {
+                                    return Err(self.limit(
+                                        "event",
+                                        Some("content_block_start"),
+                                        "reasoning_text_bytes",
+                                    ));
+                                };
+                                self.total_redacted_thinking_bytes = next_total;
                             }
                         }
                         if kind == "text" {
@@ -1170,6 +1223,8 @@ impl Messages {
     }
     fn finish(&mut self) -> Result<String, Failure> {
         if self.frame.has_pending() || !self.stopped {
+            self.public_reply = None;
+            self.cancellation.clear_live_preview();
             self.diagnostic = Some(StreamDiagnostic::new(
                 "stream_eof",
                 None,
@@ -1180,6 +1235,8 @@ impl Messages {
         match self.stop_reason.as_deref() {
             Some("tool_use") => {}
             Some("max_tokens") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1191,7 +1248,23 @@ impl Messages {
                 );
                 return Err(Failure::RemoteFailure);
             }
+            Some("model_context_window_exceeded") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
+                self.diagnostic = Some(
+                    StreamDiagnostic::new(
+                        "message_delta",
+                        Some(self.events),
+                        "stop_reason_context_window_exceeded",
+                    )
+                    .with_field("stop_reason")
+                    .with_incomplete_reason("context_length_exceeded"),
+                );
+                return Err(Failure::RemoteFailure);
+            }
             Some("refusal") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1204,6 +1277,8 @@ impl Messages {
                 return Err(Failure::RemoteFailure);
             }
             Some("pause_turn") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1216,6 +1291,8 @@ impl Messages {
                 return Err(Failure::RemoteFailure);
             }
             Some("end_turn") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1227,6 +1304,8 @@ impl Messages {
                 return Err(Failure::RemoteFailure);
             }
             Some("stop_sequence") => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1238,6 +1317,8 @@ impl Messages {
                 return Err(Failure::RemoteFailure);
             }
             _ => {
+                self.public_reply = None;
+                self.cancellation.clear_live_preview();
                 self.diagnostic = Some(
                     StreamDiagnostic::new(
                         "message_delta",
@@ -1342,5 +1423,223 @@ mod tests {
         ];
         let selected = select_cache_breakpoint_indices(&chunks, 5, 2);
         assert_eq!(selected, BTreeSet::from([0, 2]));
+    }
+
+    #[test]
+    fn anthropic_multi_turn_history_strips_stale_cache_control_to_stay_at_most_4() {
+        let profile = AccessMode::AnthropicApiKey.wire_profile();
+        // History carries 5 stale cache_control blocks from earlier turns.
+        let history: InputHistory = serde_json::from_value(json!({
+            "format": "selected-messages-input-history-v1",
+            "model": "claude-sonnet-4-5",
+            "transport_profile": profile.id,
+            "turns": ["inv-1", "inv-2"],
+            "items": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "t1a", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "t1b", "cache_control": {"type": "ephemeral"}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "a1", "cache_control": {"type": "ephemeral"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "t2a", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "t2b", "cache_control": {"type": "ephemeral"}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "a2"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let prompt = "SYSTEM_PREFIX{\"a\":1,\"b\":2,\"c\":3,\"d\":4}";
+        let b_sys = "SYSTEM_PREFIX".len();
+        let b1 = b_sys + 7;
+        let b2 = b1 + 6;
+        let b3 = b2 + 6;
+        let payload = body(
+            &profile,
+            "claude-sonnet-4-5",
+            "medium",
+            prompt,
+            Some(b_sys),
+            Some(b3),
+            &[b1, b2, b3],
+            &[],
+            Some(&history),
+            &json_object_schema(),
+            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        )
+        .unwrap();
+
+        let sys_bps = payload["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b.get("cache_control").is_some())
+            .count();
+        let msg_bps: usize = payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                m["content"]
+                    .as_array()
+                    .map_or(0, |arr| arr.iter().filter(|b| b.get("cache_control").is_some()).count())
+            })
+            .sum();
+        assert_eq!(sys_bps, 1);
+        assert!(
+            sys_bps + msg_bps <= MAX_CACHE_BREAKPOINTS,
+            "total cache_control blocks ({}) exceeded Anthropic cap {}",
+            sys_bps + msg_bps,
+            MAX_CACHE_BREAKPOINTS
+        );
+        // Stale breakpoints on earlier history turns were stripped.
+        assert!(payload["messages"][0]["content"][0].get("cache_control").is_none());
+        assert!(payload["messages"][0]["content"][1].get("cache_control").is_none());
+        assert!(payload["messages"][1]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn messages_redacted_thinking_exceeding_limit_is_rejected() {
+        let cancel = Cancellation::default();
+        let mut stream = Messages::new("claude-sonnet-4-5", &cancel, "inv-rt", "medium");
+        let start = format!(
+            "event: message_start\ndata: {}\n\n",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_01",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 1}
+                }
+            })
+        );
+        stream.push(start.as_bytes()).unwrap();
+
+        let huge_data = "X".repeat(sse::MAX_CARRIER_TEXT_BYTES + 1);
+        let block_start = format!(
+            "event: content_block_start\ndata: {}\n\n",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "redacted_thinking", "data": huge_data}
+            })
+        );
+        assert_eq!(stream.push(block_start.as_bytes()), Err(Failure::Limit));
+        assert_eq!(
+            stream.diagnostic.as_ref().and_then(|d| d.field),
+            Some("reasoning_text_bytes")
+        );
+    }
+
+    #[test]
+    fn messages_decision_v5_live_public_reply_and_context_window_stop_reason() {
+        // DecisionV5 live streaming through Messages input_json_delta fast path.
+        let cancel = Cancellation::with_public_reply("inv-msg-v5");
+        let mut stream = Messages::new("claude-sonnet-4-5", &cancel, "inv-msg-v5", "medium");
+        let events = [
+            format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_v5",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [],
+                        "usage": {"input_tokens": 10, "output_tokens": 1}
+                    }
+                })
+            ),
+            format!(
+                "event: content_block_start\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_1", "name": TOOL, "input": {}}
+                })
+            ),
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": r#"{"version":5,"invocation":"inv-msg-v5","reply":"Hello v5"}"#}
+                })
+            ),
+            format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                json!({"type": "content_block_stop", "index": 0})
+            ),
+            format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}})
+            ),
+            format!(
+                "event: message_stop\ndata: {}\n\n",
+                json!({"type": "message_stop"})
+            ),
+        ];
+        for ev in events {
+            stream.push(ev.as_bytes()).unwrap();
+        }
+        let (_, live) = cancel.public_reply_since(0).expect("v5 live reply");
+        assert_eq!(live, Some(("Hello v5".to_owned(), false)));
+        let finished = stream.finish().unwrap();
+        assert!(finished.contains("Hello v5"));
+
+        // `model_context_window_exceeded` stop_reason maps to context_length_exceeded.
+        let cancel2 = Cancellation::default();
+        let mut ctx_stream = Messages::new("claude-sonnet-4-5", &cancel2, "inv-ctx", "medium");
+        for ev in [
+            format!(
+                "event: message_start\ndata: {}\n\n",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_ctx",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [],
+                        "usage": {"input_tokens": 1000, "output_tokens": 1}
+                    }
+                })
+            ),
+            format!(
+                "event: message_delta\ndata: {}\n\n",
+                json!({"type": "message_delta", "delta": {"stop_reason": "model_context_window_exceeded"}, "usage": {"output_tokens": 1}})
+            ),
+            format!(
+                "event: message_stop\ndata: {}\n\n",
+                json!({"type": "message_stop"})
+            ),
+        ] {
+            ctx_stream.push(ev.as_bytes()).unwrap();
+        }
+        assert_eq!(ctx_stream.finish(), Err(Failure::RemoteFailure));
+        assert_eq!(
+            ctx_stream.diagnostic.as_ref().and_then(|d| d.incomplete_reason),
+            Some("context_length_exceeded")
+        );
     }
 }

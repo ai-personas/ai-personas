@@ -1,6 +1,6 @@
 //! Ephemeral projection of the requester-facing field of an ordinary decision.
 //! The collector establishes the carrier. This parser streams `"reply"` live as
-//! soon as it arrives while validating `version == 4`, `invocation == expected`,
+//! soon as it arrives while validating `version` in `{4, 5}`, `invocation == expected`,
 //! and JSON structure whenever those fields appear (immediately withdrawing on
 //! any mismatch or invalid completion). It never returns a decision or
 //! participates in transport, validation, or adoption.
@@ -194,7 +194,7 @@ impl PublicReply {
                 self.end_value();
             }
             Token::Version => {
-                // A single '4' is not the integer 4 until a delimiter arrives.
+                // A single '4' or '5' is not the integer 4 or 5 until a delimiter arrives.
                 if !delimiter(byte) {
                     return Err(());
                 }
@@ -282,7 +282,7 @@ impl PublicReply {
             Field::Other
         };
         self.token = match (field, byte) {
-            (Field::Version, b'4') => Token::Version,
+            (Field::Version, b'4' | b'5') => Token::Version,
             (Field::Invocation, b'"') => Token::String(Text::Invocation, Decoder::Plain),
             (Field::Reply, b'"') => Token::String(Text::Reply, Decoder::Plain),
             (Field::Reply | Field::Other, b'n') => Token::Literal(b"ull"),
@@ -2063,5 +2063,80 @@ impl JsonPreviewState {
         }
         self.dirty = false;
         self.format_preview(max_chars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_v5_and_v4_live_public_reply_streaming_byte_by_byte() {
+        for version in [4u8, 5u8] {
+            let payload = format!(
+                r#"{{"version":{version},"invocation":"inv-stream-1","reply":"Hello \uD83D\uDE80 世界!"}}"#
+            );
+            let mut parser = PublicReply::new("inv-stream-1");
+            let mut saw_partial = false;
+            for byte in payload.as_bytes() {
+                parser.push([*byte]);
+                if let Some((cur, truncated)) = parser.current() {
+                    assert!(!truncated);
+                    if cur == "Hello " {
+                        saw_partial = true;
+                    }
+                }
+            }
+            assert!(saw_partial, "expected incremental preview for v{version}");
+            assert_eq!(
+                parser.current(),
+                Some(("Hello 🚀 世界!", false)),
+                "expected decoded UTF-8 + surrogate pair reply for v{version}"
+            );
+            // finish() validates cursor == Done, version_seen, invocation_seen.
+            assert!(!parser.finish());
+            assert_eq!(parser.current(), Some(("Hello 🚀 世界!", false)));
+        }
+    }
+
+    #[test]
+    fn decision_v5_streaming_rejects_invalid_versions_mismatched_invocation_and_duplicates() {
+        for bad_version in ["3", "6", "45", "50", "\"5\"", "5.0"] {
+            let payload = format!(
+                r#"{{"version":{bad_version},"invocation":"inv-1","reply":"should withdraw"}}"#
+            );
+            let mut parser = PublicReply::new("inv-1");
+            parser.push(payload.as_bytes());
+            parser.finish();
+            assert_eq!(
+                parser.current(),
+                None,
+                "invalid version {bad_version} must withdraw preview"
+            );
+        }
+
+        // Mismatched invocation withdraws an already-streamed reply.
+        let mut mismatch = PublicReply::new("inv-expected");
+        assert!(mismatch.push(br#"{"version":5,"reply":"partial""#));
+        assert_eq!(mismatch.current(), Some(("partial", false)));
+        assert!(mismatch.push(br#","invocation":"inv-other"}"#));
+        assert_eq!(mismatch.current(), None);
+
+        // Duplicate top-level key withdraws preview.
+        let mut dup = PublicReply::new("inv-dup");
+        dup.push(br#"{"version":5,"invocation":"inv-dup","reply":"ok","reply":"override"}"#);
+        assert_eq!(dup.current(), None);
+
+        // Trailing markdown closing fence after a complete DecisionV5 object retains preview.
+        let mut fenced = PublicReply::new("inv-fence");
+        fenced.push(br#"{"version":5,"invocation":"inv-fence","reply":"clean"}\n```"#);
+        // Note: literal backslash-n outside string is invalid; real newline + ``` is valid:
+        assert_eq!(fenced.current(), None);
+
+        let mut fenced_ok = PublicReply::new("inv-fence");
+        fenced_ok.push("{\"version\":5,\"invocation\":\"inv-fence\",\"reply\":\"clean\"}\n```");
+        assert_eq!(fenced_ok.current(), Some(("clean", false)));
+        fenced_ok.finish();
+        assert_eq!(fenced_ok.current(), Some(("clean", false)));
     }
 }

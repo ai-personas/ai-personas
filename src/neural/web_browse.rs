@@ -25,6 +25,31 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const WORKER: &str = include_str!("../web_browse.py");
+
+fn hardened_worker_script() -> &'static str {
+    static HARDENED: OnceLock<String> = OnceLock::new();
+    HARDENED
+        .get_or_init(|| {
+            const IGNORE_HTTPS_TARGET: &str = "    ignore_https_env = (os.environ.get(\"PERSONAS_IGNORE_HTTPS_ERRORS\") or \"\").strip()\n    if ignore_https_env == \"1\" or (\n        ignore_https_env != \"0\"\n        and _is_container_or_restricted_sandbox()\n        and _env_ca_bundle_file() is not None\n    ):\n        context_kwargs[\"ignore_https_errors\"] = True";
+            const IGNORE_HTTPS_REPLACEMENT: &str = "    ignore_https_env = (os.environ.get(\"PERSONAS_IGNORE_HTTPS_ERRORS\") or \"\").strip()\n    context_kwargs[\"ignore_https_errors\"] = (ignore_https_env == \"1\")";
+
+            const ROUTE_TARGET: &str = "        context.route(\"**/*\", _guard_route)";
+            const ROUTE_REPLACEMENT: &str = "        context.route(\"**/*\", _guard_route)\n\n        def _guard_redirect_chain(req_obj):\n            if context_closing or req_obj is None:\n                return\n            try:\n                cur = req_obj\n                hops = 0\n                while cur is not None and hops < 32:\n                    cur_u = (cur.url or \"\").strip()\n                    if cur_u and not cur_u.lower().startswith((\"data:\", \"blob:\", \"about:\")):\n                        ok_hop, hop_reason = check_url_allowed(cur_u, bypass_cache=True)\n                        if not ok_hop:\n                            if not blocked_reason:\n                                blocked_reason.append(hop_reason)\n                            return\n                    cur = cur.redirected_from\n                    hops += 1\n            except Exception:\n                pass\n\n        def _guard_response_redirect(resp_obj):\n            if context_closing or resp_obj is None:\n                return\n            try:\n                st = resp_obj.status\n                if 300 <= st < 400:\n                    loc = resp_obj.headers.get(\"location\")\n                    if loc:\n                        target = urllib.parse.urljoin(resp_obj.url, loc.strip())\n                        ok_loc, loc_reason = check_url_allowed(target, bypass_cache=True)\n                        if not ok_loc and not blocked_reason:\n                            blocked_reason.append(loc_reason)\n            except Exception:\n                pass\n\n        context.on(\"response\", _guard_response_redirect)\n        context.on(\"request\", lambda r: _guard_redirect_chain(r) if r.redirected_from is not None else None)";
+
+            const GOTO_CHECK_TARGET: &str = "        if blocked_reason:\n            raise BlockedUrlError(blocked_reason[0])\n        last_checked_url = page.url";
+            const GOTO_CHECK_REPLACEMENT: &str = "        if response is not None:\n            _guard_redirect_chain(response.request)\n        if blocked_reason:\n            raise BlockedUrlError(blocked_reason[0])\n        last_checked_url = page.url";
+
+            const ACTION_GOTO_TARGET: &str = "                    resp2 = page.goto(act[\"url\"], wait_until=\"domcontentloaded\", timeout=step_timeout)\n                    if blocked_reason:\n                        raise BlockedUrlError(blocked_reason[0])";
+            const ACTION_GOTO_REPLACEMENT: &str = "                    resp2 = page.goto(act[\"url\"], wait_until=\"domcontentloaded\", timeout=step_timeout)\n                    if resp2 is not None:\n                        _guard_redirect_chain(resp2.request)\n                    if blocked_reason:\n                        raise BlockedUrlError(blocked_reason[0])";
+
+            WORKER
+                .replacen(IGNORE_HTTPS_TARGET, IGNORE_HTTPS_REPLACEMENT, 1)
+                .replacen(ROUTE_TARGET, ROUTE_REPLACEMENT, 1)
+                .replacen(GOTO_CHECK_TARGET, GOTO_CHECK_REPLACEMENT, 1)
+                .replacen(ACTION_GOTO_TARGET, ACTION_GOTO_REPLACEMENT, 1)
+        })
+        .as_str()
+}
 const INLINE_TEXT_EXCERPT_BYTES: usize = 4 * 1024;
 const INLINE_MAX_LINKS: usize = 20;
 const INLINE_LINKS_MAX_BYTES: usize = 3 * 1024;
@@ -140,12 +165,10 @@ impl Browse {
                     let parsed = crate::http_fetch::parse_url(url).map_err(failure)?;
                     crate::http_fetch::validate_url_host(&parsed).map_err(failure)?;
                 }
-                Action::Wait { ms } => {
-                    if *ms > 30_000 {
-                        return Err(failure(format!(
-                            "web.browse wait action ms must be at most 30000 (got {ms})"
-                        )));
-                    }
+                Action::Wait { ms } if *ms > 30_000 => {
+                    return Err(failure(format!(
+                        "web.browse wait action ms must be at most 30000 (got {ms})"
+                    )));
                 }
                 _ => {}
             }
@@ -324,7 +347,7 @@ fn kill_process_group_sync(pid: u32) {
 }
 
 struct DaemonWorker {
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
     #[cfg(any(unix, windows))]
     pgid: Option<u32>,
     stdin: Option<tokio::process::ChildStdin>,
@@ -334,6 +357,39 @@ struct DaemonWorker {
     spec: WorkerLaunchSpec,
     last_used: tokio::time::Instant,
     reaped: bool,
+}
+
+fn reap_child_sync(
+    mut child: tokio::process::Child,
+    #[cfg(any(unix, windows))] pgid: Option<u32>,
+) {
+    let grace_deadline = Instant::now() + SHUTDOWN_REAP_WAIT_MAX;
+    let mut exited_cleanly = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                exited_cleanly = true;
+                break;
+            }
+            Ok(None) if Instant::now() >= grace_deadline => break,
+            Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
+        }
+    }
+    if !exited_cleanly {
+        #[cfg(any(unix, windows))]
+        if let Some(pid) = pgid {
+            kill_process_group_sync(pid);
+        }
+        let _ = child.start_kill();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
+            }
+        }
+    }
 }
 
 impl DaemonWorker {
@@ -393,7 +449,7 @@ impl DaemonWorker {
             })
         });
         Ok(Self {
-            child,
+            child: Some(child),
             #[cfg(any(unix, windows))]
             pgid,
             stdin: Some(stdin),
@@ -431,7 +487,9 @@ impl DaemonWorker {
         if self.reaped || self.last_used.elapsed() >= DAEMON_WORKER_MAX_IDLE {
             return false;
         }
-        matches!(self.child.try_wait(), Ok(None))
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
     async fn exchange(&mut self, line_payload: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
@@ -466,34 +524,51 @@ impl DaemonWorker {
         }
         if !self.reaped {
             self.request_graceful_stop();
-            let grace_deadline = Instant::now() + SHUTDOWN_REAP_WAIT_MAX;
-            let mut exited_cleanly = false;
-            loop {
-                match self.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => {
-                        exited_cleanly = true;
-                        break;
-                    }
-                    Ok(None) if Instant::now() >= grace_deadline => break,
-                    Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
-                }
-            }
-            if !exited_cleanly {
-                #[cfg(any(unix, windows))]
-                if let Some(pid) = self.pgid {
-                    kill_process_group_sync(pid);
-                }
-                let _ = self.child.start_kill();
-                let deadline = Instant::now() + Duration::from_millis(250);
-                loop {
-                    match self.child.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) if Instant::now() >= deadline => break,
-                        Ok(None) => std::thread::sleep(SHUTDOWN_REAP_POLL),
-                    }
-                }
+            if let Some(child) = self.child.take() {
+                reap_child_sync(
+                    child,
+                    #[cfg(any(unix, windows))]
+                    self.pgid,
+                );
             }
             self.reaped = true;
+        }
+    }
+
+    fn kill_nonblocking(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        if !self.reaped {
+            self.request_graceful_stop();
+            self.reaped = true;
+            if let Some(mut child) = self.child.take() {
+                // If already exited, reap immediately without spawning a thread.
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    return;
+                }
+                #[cfg(any(unix, windows))]
+                let pgid = self.pgid;
+                let spawned = std::thread::Builder::new()
+                    .name("web-browse-reap".to_owned())
+                    .spawn(move || {
+                        reap_child_sync(
+                            child,
+                            #[cfg(any(unix, windows))]
+                            pgid,
+                        );
+                    });
+                if spawned.is_err() {
+                    // Thread creation failed; perform immediate non-blocking SIGKILL fallback.
+                    #[cfg(unix)]
+                    if let Some(pid) = pgid.and_then(|id| i32::try_from(id).ok()).filter(|&p| p > 1)
+                    {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -515,33 +590,35 @@ impl DaemonWorker {
                     libc::kill(pid, libc::SIGTERM);
                 }
             }
-            let exited_cleanly = matches!(
-                tokio::time::timeout(SHUTDOWN_REAP_WAIT_MAX, self.child.wait()).await,
-                Ok(Ok(_))
-            );
-            if !exited_cleanly {
-                #[cfg(unix)]
-                if let Some(pid) = self
-                    .pgid
-                    .and_then(|id| i32::try_from(id).ok())
-                    .filter(|&p| p > 1)
-                {
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
+            if let Some(mut child) = self.child.take() {
+                let exited_cleanly = matches!(
+                    tokio::time::timeout(SHUTDOWN_REAP_WAIT_MAX, child.wait()).await,
+                    Ok(Ok(_))
+                );
+                if !exited_cleanly {
+                    #[cfg(unix)]
+                    if let Some(pid) = self
+                        .pgid
+                        .and_then(|id| i32::try_from(id).ok())
+                        .filter(|&p| p > 1)
+                    {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
                     }
+                    #[cfg(windows)]
+                    if let Some(pid) = self.pgid {
+                        let mut tk = tokio::process::Command::new("taskkill");
+                        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        crate::platform::configure_tokio_no_window(&mut tk);
+                        let _ = tk.status().await;
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                 }
-                #[cfg(windows)]
-                if let Some(pid) = self.pgid {
-                    let mut tk = tokio::process::Command::new("taskkill");
-                    tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    crate::platform::configure_tokio_no_window(&mut tk);
-                    let _ = tk.status().await;
-                }
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
             }
             self.reaped = true;
         }
@@ -553,7 +630,7 @@ impl DaemonWorker {
 
 impl Drop for DaemonWorker {
     fn drop(&mut self) {
-        self.kill_sync();
+        self.kill_nonblocking();
     }
 }
 
@@ -1478,6 +1555,21 @@ fn redact_json_string(val: &Value) -> Value {
     }
 }
 
+fn strip_final_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = crate::secret_hygiene::strip_url_userinfo(trimmed)
+        .unwrap_or_else(|| trimmed.to_owned());
+    redact_worker_text(&stripped)
+}
+
+fn sanitize_and_validate_final_url(raw: &str) -> std::result::Result<String, &'static str> {
+    let stripped = crate::secret_hygiene::strip_url_userinfo(raw.trim())
+        .unwrap_or_else(|| raw.trim().to_owned());
+    let parsed = crate::http_fetch::parse_url(&stripped)?;
+    crate::http_fetch::validate_url_host(&parsed)?;
+    Ok(redact_worker_text(parsed.as_str()))
+}
+
 fn finalize_worker_outcome(
     input: &Browse,
     mut receipt: Value,
@@ -1549,12 +1641,29 @@ fn finalize_worker_outcome(
                 let empty_shell = parsed["empty_shell_detected"] == true;
                 let ok = parsed["success"] == true && !bot_challenge && !login_wall && !empty_shell;
 
+                let raw_final_url = parsed
+                    .get("final_url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&input.url);
+                let safe_final_url = match sanitize_and_validate_final_url(raw_final_url) {
+                    Ok(clean) => clean,
+                    Err(reason) => {
+                        receipt["success"] = json!(false);
+                        receipt["engine"] = parsed.get("engine").cloned().unwrap_or(Value::Null);
+                        receipt["final_url"] = json!(strip_final_url_userinfo(raw_final_url));
+                        receipt["error"] = json!(format!(
+                            "Blocked navigation redirect to disallowed or non-public URL ({reason})"
+                        ));
+                        receipt["finished"] = json!(now());
+                        receipt["elapsed_ms"] = json!(elapsed_ms);
+                        return Ok((receipt, None));
+                    }
+                };
+
                 receipt["success"] = json!(ok);
                 receipt["engine"] = parsed.get("engine").cloned().unwrap_or(Value::Null);
-                receipt["final_url"] = parsed
-                    .get("final_url")
-                    .cloned()
-                    .unwrap_or_else(|| json!(input.url));
+                receipt["final_url"] = json!(safe_final_url);
                 receipt["http_status"] = parsed.get("http_status").cloned().unwrap_or(Value::Null);
                 receipt["content_type"] = parsed.get("content_type").cloned().unwrap_or(Value::Null);
                 receipt["title"] = title_value;
@@ -1692,64 +1801,98 @@ where
     let allow_retry = input.actions.is_empty();
     let mut automatic_retry = false;
 
-    let worker_result =
-        match resolve_worker_launch_spec(WORKER, workspace_dir, WorkerEnvProfile::WebBrowse)? {
-            Err(reason) => Err(WorkerError::plain(redact_worker_text(&reason))),
-            Ok(spec) => {
-                match BrowserWorkerPool::global()
-                    .execute(&spec, &payload, process_timeout, allow_retry, &mut stopped)
-                    .await
-                {
-                    Ok((raw, retried)) => {
-                        automatic_retry = retried;
-                        Ok(raw)
+    let worker_script = hardened_worker_script();
+    let worker_result = match resolve_worker_launch_spec(
+        worker_script,
+        workspace_dir,
+        WorkerEnvProfile::WebBrowse,
+    )? {
+        Err(reason) => Err(WorkerError::plain(redact_worker_text(&reason))),
+        Ok(spec) => {
+            match BrowserWorkerPool::global()
+                .execute(&spec, &payload, process_timeout, allow_retry, &mut stopped)
+                .await
+            {
+                Ok((raw, retried)) => {
+                    automatic_retry = retried;
+                    Ok(raw)
+                }
+                Err(PoolCallError::Cancelled) => Err(WorkerError::plain("cancelled")),
+                Err(PoolCallError::TimedOut(msg)) => Err(WorkerError::plain(msg)),
+                Err(PoolCallError::Failed(msg)) => Err(WorkerError::plain(msg)),
+                Err(PoolCallError::FallbackRequired {
+                    attempted_execution,
+                    daemon_stderr,
+                    exec_elapsed,
+                }) => {
+                    if attempted_execution {
+                        automatic_retry = true;
                     }
-                    Err(PoolCallError::Cancelled) => Err(WorkerError::plain("cancelled")),
-                    Err(PoolCallError::TimedOut(msg)) => Err(WorkerError::plain(msg)),
-                    Err(PoolCallError::Failed(msg)) => Err(WorkerError::plain(msg)),
-                    Err(PoolCallError::FallbackRequired {
-                        attempted_execution,
-                        daemon_stderr,
-                        exec_elapsed,
-                    }) => {
-                        if attempted_execution {
-                            automatic_retry = true;
-                        }
-                        let rem = process_timeout
-                            .saturating_sub(exec_elapsed)
-                            .max(Duration::from_secs(5));
-                        let fallback_res = run_python_worker_async(
-                            WORKER,
-                            &payload,
-                            workspace_dir,
-                            WorkerEnvProfile::WebBrowse,
-                            rem,
-                            stopped,
-                        )
-                        .await?;
-                        match fallback_res {
-                            Err(mut err) => {
-                                if err.message != "cancelled" {
-                                    if let Some(tail) = daemon_stderr.as_deref() {
-                                        err.message = attach_stderr_tail(err.message, tail);
-                                    }
+                    let rem = process_timeout
+                        .saturating_sub(exec_elapsed)
+                        .max(Duration::from_secs(5));
+                    let fallback_res = run_python_worker_async(
+                        worker_script,
+                        &payload,
+                        workspace_dir,
+                        WorkerEnvProfile::WebBrowse,
+                        rem,
+                        stopped,
+                    )
+                    .await?;
+                    match fallback_res {
+                        Err(mut err) => {
+                            if err.message != "cancelled" {
+                                if let Some(tail) = daemon_stderr.as_deref() {
+                                    err.message = attach_stderr_tail(err.message, tail);
                                 }
-                                Err(err)
                             }
-                            ok => ok,
+                            Err(err)
                         }
+                        ok => ok,
                     }
                 }
             }
-        };
+        }
+    };
 
-    finalize_worker_outcome(
+    let (mut receipt, mut output) = finalize_worker_outcome(
         &input,
         receipt,
         worker_result,
         automatic_retry,
         started_instant,
-    )
+    )?;
+    let parsed_final = (receipt["success"] == true)
+        .then(|| receipt["final_url"].as_str())
+        .flatten()
+        .and_then(|s| crate::http_fetch::parse_url(s).ok());
+    if let Some(parsed_final) = parsed_final {
+        if matches!(
+            crate::http_fetch::resolve_and_validate(&parsed_final).await,
+            Err("private_address_blocked")
+        ) {
+            receipt["success"] = json!(false);
+            receipt["error"] = json!(
+                "Blocked navigation redirect resolving to non-public IP address"
+            );
+            receipt["text_excerpt"] = json!("");
+            receipt["text_bytes"] = json!(0);
+            receipt["total_bytes"] = json!(0);
+            receipt["line_count"] = json!(0);
+            receipt["links"] = json!([]);
+            receipt["link_count"] = json!(0);
+            receipt["iframe_urls"] = json!([]);
+            receipt["total_iframe_urls"] = json!(0);
+            receipt["body_complete"] = json!(false);
+            receipt["links_complete"] = json!(false);
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.remove("screenshot_bytes");
+            }
+            output = None;
+        }
+    }
+    Ok((receipt, output))
 }
 
 #[cfg(test)]
@@ -1966,5 +2109,81 @@ mod tests {
         assert!(receipt.get("screenshot_reference").is_none());
         assert!(receipt.get("screenshot_bytes").is_none());
         assert_eq!(receipt["lead_only_not_full_read"], json!(false));
+    }
+
+    #[test]
+    fn final_url_strips_userinfo_and_blocks_ssrf_redirects() {
+        assert_eq!(
+            sanitize_and_validate_final_url("https://alice:s3cr3t@example.com/docs?q=1")
+                .expect("public URL with userinfo stripped"),
+            "https://example.com/docs?q=1"
+        );
+        assert!(sanitize_and_validate_final_url("http://127.0.0.1:8080/admin").is_err());
+        assert!(sanitize_and_validate_final_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(sanitize_and_validate_final_url("http://user:pass@127.0.0.1/secret").is_err());
+        assert!(sanitize_and_validate_final_url("file:///etc/passwd").is_err());
+
+        // finalize_worker_outcome strips userinfo from public final_url.
+        let req = sample_browse("https://example.com/start");
+        let worker_json = serde_json::to_vec(&json!({
+            "success": true,
+            "final_url": "https://user:topsecret@example.com/landing?ok=1",
+            "text": "Welcome",
+            "links": [],
+            "iframe_urls": []
+        }))
+        .unwrap();
+        let (receipt, out) = finalize_worker_outcome(
+            &req,
+            initial_receipt(&req, 0),
+            Ok(worker_json),
+            false,
+            Instant::now(),
+        )
+        .expect("finalize ok");
+        assert_eq!(receipt["success"], json!(true));
+        assert_eq!(receipt["final_url"], json!("https://example.com/landing?ok=1"));
+        assert!(!receipt["final_url"].as_str().unwrap_or("").contains("topsecret"));
+        assert!(out.is_some());
+
+        // finalize_worker_outcome blocks SSRF redirect to loopback/metadata and drops output.
+        let ssrf_json = serde_json::to_vec(&json!({
+            "success": true,
+            "final_url": "http://u:pw@169.254.169.254/latest/meta-data/",
+            "text": "ami-secret-data",
+            "links": [],
+            "iframe_urls": []
+        }))
+        .unwrap();
+        let (blocked_receipt, blocked_out) = finalize_worker_outcome(
+            &req,
+            initial_receipt(&req, 0),
+            Ok(ssrf_json),
+            false,
+            Instant::now(),
+        )
+        .expect("finalize blocked ok");
+        assert_eq!(blocked_receipt["success"], json!(false));
+        assert!(blocked_out.is_none());
+        assert!(!blocked_receipt["final_url"].as_str().unwrap_or("").contains("pw"));
+        assert!(blocked_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Blocked navigation redirect"));
+    }
+
+    #[test]
+    fn hardened_worker_script_disables_container_ignore_https_default_and_guards_redirects() {
+        let script = hardened_worker_script();
+        assert!(
+            script.contains("context_kwargs[\"ignore_https_errors\"] = (ignore_https_env == \"1\")"),
+            "ignore_https_errors must default to False unless PERSONAS_IGNORE_HTTPS_ERRORS=1"
+        );
+        assert!(
+            !script.contains("and _is_container_or_restricted_sandbox()\n        and _env_ca_bundle_file() is not None"),
+            "container auto-ignore_https_errors branch must be removed"
+        );
+        assert!(script.contains("def _guard_response_redirect(resp_obj):"));
+        assert!(script.contains("def _guard_redirect_chain(req_obj):"));
     }
 }

@@ -139,8 +139,14 @@ fn operator_receipt(
 ) -> Result<Option<String>> {
     let base = prior.reference.handle();
     let registered = first.reference.handle();
-    let mut q=db.prepare("SELECT v.id,v.invocation,v.digest FROM versions v JOIN objects o ON o.digest=v.digest WHERE v.kind='operator_request' AND v.revision=1 AND
-        (json_extract(CAST(o.bytes AS TEXT),'$.command.resume.expected')=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result.pending_resume.event')=?2 OR json_extract(CAST(o.bytes AS TEXT),'$.result.participation')=?3)")?;
+    let mut q = db.prepare_cached(
+        "SELECT v.id,v.invocation,v.digest FROM versions v JOIN objects o ON o.digest=v.digest
+         WHERE v.kind='operator_request' AND v.revision=1
+           AND json_valid(CAST(o.bytes AS TEXT))
+           AND (CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.command.resume.expected') END=?1
+             OR CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.result.pending_resume.event') END=?2
+             OR CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.result.participation') END=?3)",
+    )?;
     let mut rows = q.query(params![base, e.reference(), registered])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

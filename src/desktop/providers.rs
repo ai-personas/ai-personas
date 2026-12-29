@@ -5,16 +5,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// Cap Anthropic catalog default `max_tokens` to avoid reserving 32K-64K OTPM
 /// per concurrent persona turn and tripping Anthropic rate limits.
 const ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const CATALOGUE_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATALOGUE_PAGES: usize = 32;
+const MAX_CATALOGUE_MODELS: usize = 10_000;
+const MAX_CATALOGUE_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KEY_QUOTA_BODY_BYTES: usize = 1024 * 1024;
 
 static PROVIDER_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static PROVIDER_HTTP_CLIENT_INIT: Mutex<()> = Mutex::new(());
 static PROVIDER_HTTP_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static PROVIDER_HTTP_RUNTIME_INIT: Mutex<()> = Mutex::new(());
 
 fn provider_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(client) = PROVIDER_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let _guard = PROVIDER_HTTP_CLIENT_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(client) = PROVIDER_HTTP_CLIENT.get() {
         return Ok(client);
     }
@@ -22,6 +39,8 @@ fn provider_http_client() -> Result<&'static reqwest::Client> {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .build()
         .map_err(|_| "Could not initialize provider connection.")?;
     let _ = PROVIDER_HTTP_CLIENT.set(client);
@@ -31,6 +50,12 @@ fn provider_http_client() -> Result<&'static reqwest::Client> {
 }
 
 fn provider_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    if let Some(runtime) = PROVIDER_HTTP_RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let _guard = PROVIDER_HTTP_RUNTIME_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(runtime) = PROVIDER_HTTP_RUNTIME.get() {
         return Ok(runtime);
     }
@@ -44,6 +69,37 @@ fn provider_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
     PROVIDER_HTTP_RUNTIME
         .get()
         .ok_or_else(|| "Could not initialize provider runtime.".into())
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    read_err: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!(
+            "{read_err} (response exceeds {} MiB limit).",
+            (max_bytes / (1024 * 1024)).max(1)
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(256 * 1024));
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(|_| read_err)? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{read_err} (response exceeds {} MiB limit).",
+                (max_bytes / (1024 * 1024)).max(1)
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Name only a recognized transport profile, not a credential file or account.
@@ -95,14 +151,21 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
         let mut models = Vec::new();
         if provider == ApiProvider::OpenRouter {
             // The model catalogue is public; verify this key separately.
-            let response = client.get("https://openrouter.ai/api/v1/key").bearer_auth(&key)
-                .send().await.map_err(|_| "Could not check the OpenRouter key.")?;
+            let response = client
+                .get("https://openrouter.ai/api/v1/key")
+                .timeout(KEY_CHECK_TIMEOUT)
+                .bearer_auth(&key)
+                .send()
+                .await
+                .map_err(|_| "Could not check the OpenRouter key.")?;
             helpers::require(response.status().is_success(), &format!("OpenRouter key verification returned HTTP {}.", response.status().as_u16()))?;
         }
         let mut after = None;
         let mut seen = BTreeSet::new();
+        let mut pages = 0usize;
         loop {
-            let mut request = client.get(provider.models_url());
+            pages += 1;
+            let mut request = client.get(provider.models_url()).timeout(CATALOGUE_PAGE_TIMEOUT);
             if provider == ApiProvider::Anthropic {
                 request = request.header("x-api-key", &key).header("anthropic-version", "2026-10-21");
                 if let Some(cursor) = &after { request = request.query(&[("after_id", cursor)]); }
@@ -112,11 +175,14 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
             } else { request = request.bearer_auth(&key); }
             let response = request.send().await.map_err(|_| format!("Could not reach {}. Check your connection or use manual model entry.", provider.label()))?;
             helpers::require(response.status().is_success(), &format!("{} model discovery returned HTTP {}. Check the API key and account access.", provider.label(), response.status().as_u16()))?;
-            let bytes = response.bytes().await.map_err(|_| "Could not read the model catalogue.")?;
+            let bytes = read_bounded_body(response, MAX_CATALOGUE_BODY_BYTES, "Could not read the model catalogue.").await?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| "The provider returned an invalid model catalogue.")?;
             if provider == ApiProvider::Gemini {
                 let data = value["models"].as_array().ok_or("The Gemini catalogue is missing its models list.")?;
                 for m in data {
+                    if models.len() >= MAX_CATALOGUE_MODELS {
+                        break;
+                    }
                     let raw_name = m["name"].as_str().unwrap_or("");
                     let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
                     if id.is_empty() || id.chars().any(char::is_whitespace) {
@@ -133,6 +199,9 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
                         "is_free": false,
                     }));
                 }
+                if pages >= MAX_CATALOGUE_PAGES || models.len() >= MAX_CATALOGUE_MODELS {
+                    break;
+                }
                 let Some(next_token) = value["nextPageToken"].as_str().filter(|s| !s.is_empty()) else {
                     break;
                 };
@@ -142,6 +211,9 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
             }
             let data = value["data"].as_array().ok_or("The provider catalogue is missing its model list.")?;
             for m in data {
+                if models.len() >= MAX_CATALOGUE_MODELS {
+                    break;
+                }
                 let id = m["id"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)).ok_or("The provider returned an invalid model ID.")?;
                 let is_free = provider == ApiProvider::OpenRouter
                     && (id.ends_with(":free")
@@ -170,7 +242,13 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: helpers::Cancel) ->
                     "is_free": is_free,
                 }));
             }
-            if provider != ApiProvider::Anthropic || value["has_more"] != true { break; }
+            if provider != ApiProvider::Anthropic
+                || value["has_more"] != true
+                || pages >= MAX_CATALOGUE_PAGES
+                || models.len() >= MAX_CATALOGUE_MODELS
+            {
+                break;
+            }
             let cursor = value["last_id"].as_str().ok_or("The provider catalogue omitted its next page cursor.")?.to_owned();
             helpers::require(seen.insert(cursor.clone()), "The provider catalogue repeated a page.")?;
             after = Some(cursor);
@@ -246,10 +324,12 @@ pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModel
                 response.status().as_u16()
             ),
         )?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| "Could not read OpenRouter pricing catalogue.")?;
+        let bytes = read_bounded_body(
+            response,
+            MAX_CATALOGUE_BODY_BYTES,
+            "Could not read OpenRouter pricing catalogue.",
+        )
+        .await?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "OpenRouter pricing catalogue returned invalid JSON.")?;
         let data = value["data"]
@@ -352,10 +432,12 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
                 response.status().as_u16()
             ),
         )?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| "Could not read OpenRouter key metadata.")?;
+        let bytes = read_bounded_body(
+            response,
+            MAX_KEY_QUOTA_BODY_BYTES,
+            "Could not read OpenRouter key metadata.",
+        )
+        .await?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| "OpenRouter key endpoint returned invalid JSON.")?;
         let d = &value["data"];

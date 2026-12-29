@@ -25,6 +25,7 @@ import json
 import os
 import random
 import re
+import select
 import signal
 import sys
 import threading
@@ -44,20 +45,73 @@ ISOLATED_SESSION_BOUNDARY = (
 )
 MAX_ACP_TURNS = 8
 TURN_SETTLE_SECS = 2.4
-TURN_TIMEOUT_SECS = 180.0
+TURN_IDLE_STALL_SECS = 120.0
+TURN_MAX_TOTAL_SECS = 600.0
+TURN_ACTIVE_EXTENSION_SECS = 180.0
+TURN_HARD_CAP_SECS = 1200.0
+TURN_TIMEOUT_SECS = TURN_MAX_TOTAL_SECS
 DEFAULT_RELAY_TIMEOUT_SECS = 1200.0
 CONSULT_POLL_TIMEOUT_SECS = 180.0
 CONSULT_KEEPALIVE_SECS = 15.0
 CDP_HEARTBEAT_INTERVAL_SECS = 10.0
-UNUSUAL_TRAFFIC_COOLDOWN_SECS = 21600
-UNUSUAL_TRAFFIC_URL_RE = re.compile(r"/sorry\b|recaptcha|challenge/recaptcha", re.IGNORECASE)
+UNUSUAL_TRAFFIC_COOLDOWN_SECS = 21600  # 6 hours (standard)
+UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS = 86400  # 24 hours (severe)
+UNUSUAL_TRAFFIC_URL_RE = re.compile(
+    r"/sorry\b|recaptcha|challenge/recaptcha|g\.co/verifyaccount|"
+    r"accounts\.google\.com/(?:.*?(?:challenge|disabled|locked|suspended|signin|servicelogin|"
+    r"interactivelogin|accountchooser|logout|signout|verify|recovery|rejected|denied|v3/signin))",
+    re.IGNORECASE,
+)
+SEVERE_ACCOUNT_URL_RE = re.compile(
+    r"g\.co/verifyaccount|accounts\.google\.com/(?:.*?(?:disabled|locked|suspended|challenge|verify|rejected|denied))",
+    re.IGNORECASE,
+)
 _SORRY_CAPTCHA_OR_SIGNIN_URL_RE = re.compile(
     r"/sorry\b|recaptcha|challenge/recaptcha|g\.co/verifyaccount|"
     r"accounts\.google\.com(?:/|\b)",
     re.IGNORECASE,
 )
+SEVERE_ACCOUNT_SAFETY_TEXT_RE = re.compile(
+    r"account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|"
+    r"your\s+(?:google\s+)?account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|"
+    r"access\s+(?:to\s+gemini\s+)?(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted)|"
+    r"you(?:'ve| have)\s+been\s+signed\s+out|"
+    r"signed\s+out\s+of\s+your\s+(?:google\s+)?account|"
+    r"sign\s+in\s+to\s+continue|please\s+sign\s+in\s+again|session\s+(?:has\s+)?expired|"
+    r"verify\s+your\s+identity|verify\s+your\s+account|verify\s+it(?:'s| is)\s+you|"
+    r"confirm\s+it(?:'s| is)\s+you|identity\s+verification|"
+    r"automated\s+(?:queries|requests|traffic|access|activity)|suspicious\s+activity|"
+    r"policy\s+violation|violat(?:ed|ing)\s+(?:our\s+|google(?:'s)?\s+)?(?:terms|policies|policy)|prohibited\s+use",
+    re.IGNORECASE,
+)
+UNUSUAL_TRAFFIC_TEXT_PATTERN = (
+    r"our\s+systems\s+have\s+detected\s+unusual\s+traffic|"
+    r"unusual\s+traffic\s+from\s+your\s+computer|unusual\s+traffic|"
+    r"verify\s+you(?:'re| are)\s+human|verify\s+your\s+identity|verify\s+your\s+account|"
+    r"verify\s+it(?:'s| is)\s+you|confirm\s+it(?:'s| is)\s+you|identity\s+verification|"
+    r"you(?:'ve| have)\s+been\s+signed\s+out|signed\s+out\s+of\s+your\s+(?:google\s+)?account|"
+    r"sign\s+in\s+to\s+continue|please\s+sign\s+in\s+again|session\s+(?:has\s+)?expired|"
+    r"account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|"
+    r"your\s+(?:google\s+)?account\s+(?:has\s+been\s+|was\s+|is\s+)?(?:suspended|disabled|locked|restricted|flagged|deactivated|terminated)|"
+    r"access\s+(?:to\s+gemini\s+)?(?:has\s+been\s+|is\s+)?(?:suspended|disabled|restricted)|"
+    r"automated\s+(?:queries|requests|traffic|access|activity)|suspicious\s+activity|"
+    r"too\s+many\s+requests|"
+    r"you(?:'ve| have)\s+reached\s+your\s+(?:daily\s+|hourly\s+|message\s+|usage\s+)?limit|"
+    r"rate\s+limit(?:\s+exceeded)?|quota\s+(?:exceeded|limit|reached)|usage\s+limit(?:\s+reached)?|"
+    r"policy\s+violation|violat(?:ed|ing)\s+(?:our\s+|google(?:'s)?\s+)?(?:terms|policies|policy)|"
+    r"acceptable\s+use\s+policy|terms\s+of\s+service|updated\s+(?:our\s+)?(?:terms|policies)|privacy\s+policy\s+update"
+)
+UNUSUAL_TRAFFIC_TEXT_RE = re.compile(UNUSUAL_TRAFFIC_TEXT_PATTERN, re.IGNORECASE)
+SECURITY_OR_TOS_DIALOG_PATTERN = (
+    r"\b(?:terms(?:\s+of\s+service|\s+and\s+conditions)?|tos|privacy|policy|policies|"
+    r"consent|cookie(?:s)?|agree|verify|verification|captcha|recaptcha|"
+    r"unusual\s+(?:traffic|activity)|suspicious|sign\s*in|signed\s*out|log\s*in|"
+    r"account|suspended|disabled|locked|restricted|flagged|quota|limit|"
+    r"billing|upgrade|subscribe|subscription|payment)\b"
+)
+SECURITY_OR_TOS_DIALOG_RE = re.compile(SECURITY_OR_TOS_DIALOG_PATTERN, re.IGNORECASE)
 UNUSUAL_TRAFFIC_HUD_MESSAGE = (
-    "PAUSED: Google unusual traffic / verification detected — automated browser dispatch halted"
+    "PAUSED: Google ToS / account-safety / unusual traffic check detected — automated browser dispatch halted"
 )
 
 ALLOWLISTED_ACP_TOOLS = frozenset(
@@ -129,10 +183,6 @@ def normalize_mode(raw: Optional[str]) -> str:
     if "chat" in low or "planning" in low:
         return "chat"
     return "task"
-
-
-def mode_from_model_id(model_id: Optional[str]) -> str:
-    return normalize_mode(model_id)
 
 
 def _build_model_config_option(current_model_id: str) -> Dict[str, Any]:
@@ -231,6 +281,33 @@ def emit_tool_update(
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker so loopback requests with bearer tokens never follow redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect blocked on loopback client ({code})",
+            headers,
+            fp,
+        )
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
 def http_json(
     url: str,
     method: str = "GET",
@@ -238,6 +315,12 @@ def http_json(
     headers: Optional[Dict[str, str]] = None,
     timeout: float = 30.0,
 ) -> Dict[str, Any]:
+    if not _is_loopback_origin(url):
+        return {
+            "ok": False,
+            "error": f"Blocked non-loopback or invalid URL scheme: {url}",
+            "security_error": True,
+        }
     hdrs = {BRIDGE_HEADER[0]: BRIDGE_HEADER[1]}
     if headers:
         hdrs.update(headers)
@@ -247,7 +330,7 @@ def http_json(
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
@@ -395,13 +478,28 @@ def _read_gateway_base_from_cwd(cwd: Optional[str]) -> Optional[str]:
         scanned = _scan_gateway_port_pool(ancestor_dirs)
         if scanned:
             return scanned
-    elif fallback_workspaces:
-        return fallback_origin
     return fallback_origin
 
 
 class CdpUnreachableError(RuntimeError):
     """Raised when Chrome DevTools Protocol cannot be reached (e.g. connection refused)."""
+
+
+class CdpTurnTimeoutError(RuntimeError):
+    """Raised when a CDP Gemini turn hits its idle-stall or max-total/hard-cap timeout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        timeout_kind: str = "idle_stall",
+        partial_output: str = "",
+        turn_num: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.timeout_kind = timeout_kind
+        self.partial_output = partial_output
+        self.turn_num = turn_num
 
 
 _CDP_UNREACHABLE_RE = re.compile(
@@ -436,10 +534,37 @@ def _is_cdp_unreachable_error(exc: BaseException) -> bool:
 
 
 def _is_loopback_origin(origin: Optional[str]) -> bool:
-    if not origin:
+    if not origin or not isinstance(origin, str):
         return False
-    parsed = urllib.parse.urlparse(origin)
+    raw = origin.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        _ = parsed.port  # validates numeric port if present
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_loopback_cdp_url(cdp_url: Optional[str]) -> bool:
+    if not cdp_url or not isinstance(cdp_url, str):
+        return False
+    raw = cdp_url.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https", "ws", "wss"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
         return False
     return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
 
@@ -539,6 +664,8 @@ def extract_mcp_server_config(mcp_servers: Any) -> Tuple[Optional[str], Optional
     def _parse_entry(srv: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
         url_raw = srv.get("url") or srv.get("serverUrl") or srv.get("server_url")
         url = str(url_raw).strip() if isinstance(url_raw, str) and url_raw.strip() else None
+        if not url or not _is_loopback_origin(url):
+            return None, None
         token: Optional[str] = None
         headers = srv.get("headers")
         if isinstance(headers, dict):
@@ -717,13 +844,13 @@ def parse_acp_calls(text: str) -> List[Dict[str, Any]]:
             seen.add(key)
             out.append(call)
 
-    # 1. Explicit <acp_call>...</acp_call> XML tags
+    # 1. Explicit <acp_call>...</acp_call> XML tags (strictly allowlisted)
     for match in re.finditer(r"<acp_call(?:\s[^>]*)?>\s*([\s\S]*?)\s*</acp_call>", norm, re.IGNORECASE):
-        _add(_decode_call_object(match.group(1), require_allowlisted=False))
+        _add(_decode_call_object(match.group(1), require_allowlisted=True))
 
-    # 2. Fenced ```acp_call ... ``` blocks
-    for match in re.finditer(r"```(?:acp_call|acp-call)\s*\r?\n([\s\S]*?)\r?\n?```", norm, re.IGNORECASE):
-        _add(_decode_call_object(match.group(1), require_allowlisted=False))
+    # 2. Fenced ```acp_call / ```acp-call / ```json blocks (strictly allowlisted)
+    for match in re.finditer(r"```(?:acp_call|acp-call|json)\s*\r?\n([\s\S]*?)\r?\n?```", norm, re.IGNORECASE):
+        _add(_decode_call_object(match.group(1), require_allowlisted=True))
 
     # 3. Fallback standalone JSON objects invoking allowlisted `personas_*` tools
     decoder = json.JSONDecoder()
@@ -767,6 +894,56 @@ def strip_acp_calls(text: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
+
+    def _strip_json_fence(match: re.Match[str]) -> str:
+        if _decode_call_object(match.group(1), require_allowlisted=True) is not None:
+            return ""
+        return match.group(0)
+
+    cleaned = re.sub(
+        r"```json\s*\r?\n([\s\S]*?)\r?\n?```",
+        _strip_json_fence,
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Strip standalone allowlisted JSON call objects
+    decoder = json.JSONDecoder()
+    spans: List[Tuple[int, int]] = []
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, pos)
+            if isinstance(obj, dict):
+                tool = obj.get("tool") or obj.get("name")
+                if (
+                    isinstance(tool, str)
+                    and tool.strip() in ALLOWLISTED_ACP_TOOLS
+                    and (obj.get("arguments") is None or isinstance(obj.get("arguments"), dict))
+                ):
+                    call_obj = {
+                        "tool": tool.strip(),
+                        "arguments": obj.get("arguments") if isinstance(obj.get("arguments"), dict) else {},
+                    }
+                    if not _is_placeholder_example_call(call_obj):
+                        spans.append((pos, end))
+                        idx = end
+                        continue
+            idx = max(pos + 1, end)
+        except Exception:
+            idx = pos + 1
+    if spans:
+        parts: List[str] = []
+        cursor = 0
+        for s, e in spans:
+            parts.append(cleaned[cursor:s])
+            cursor = e
+        parts.append(cleaned[cursor:])
+        cleaned = "".join(parts)
+
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 
@@ -804,10 +981,17 @@ def compute_lcp_delta(prev: str, curr: str) -> Tuple[str, str]:
 class StreamCoalescer:
     """Non-blocking background worker that coalesces & POSTs `/workcell/api/stream` updates."""
 
-    def __init__(self, gateway_base: Optional[str], task_id: str, lease_token: Optional[str]):
+    def __init__(
+        self,
+        gateway_base: Optional[str],
+        task_id: str,
+        lease_token: Optional[str],
+        cancel_event: Optional[threading.Event] = None,
+    ):
         self.gateway_base = gateway_base
         self.task_id = task_id
         self.lease_token = lease_token
+        self._cancel_event = cancel_event
         self._cond = threading.Condition()
         self._pending: List[Dict[str, Any]] = []
         self._closed = False
@@ -859,8 +1043,22 @@ class StreamCoalescer:
             else:
                 self._pending.append(payload)
                 if len(self._pending) > 4:
-                    # Keep the newest coalesced updates without unbounded queue growth
-                    self._pending = self._pending[-4:]
+                    # Coalesce by channel instead of silently dropping deltas
+                    merged: Dict[bool, Dict[str, Any]] = {}
+                    order: List[bool] = []
+                    for item in self._pending:
+                        ch = bool(item.get("is_thought"))
+                        if ch not in merged:
+                            merged[ch] = dict(item)
+                            order.append(ch)
+                        else:
+                            merged[ch]["delta"] = (merged[ch].get("delta") or "") + (item.get("delta") or "")
+                            merged[ch]["preview"] = item.get("preview") or merged[ch].get("preview")
+                            merged[ch]["reasoning"] = item.get("reasoning") or merged[ch].get("reasoning")
+                            merged[ch]["stream_bytes"] = item.get("stream_bytes", merged[ch].get("stream_bytes"))
+                            merged[ch]["model_id"] = item.get("model_id") or merged[ch].get("model_id")
+                            merged[ch]["model_name"] = item.get("model_name") or merged[ch].get("model_name")
+                    self._pending = [merged[ch] for ch in order]
             self._cond.notify()
 
     def _run(self) -> None:
@@ -874,7 +1072,16 @@ class StreamCoalescer:
                     return
                 item = self._pending.pop(0)
             try:
-                http_json(url, method="POST", payload=item, timeout=2.0)
+                resp = http_json(url, method="POST", payload=item, timeout=2.0)
+                if isinstance(resp, dict) and self._cancel_event is not None:
+                    st = str(resp.get("task_status") or resp.get("status") or "").strip().lower()
+                    if (
+                        resp.get("abort") is True
+                        or resp.get("cancelled") is True
+                        or st in ("cancelled", "aborted")
+                        or (resp.get("ignored") is True and st in ("cancelled", "failed", "uncertain", "completed"))
+                    ):
+                        self._cancel_event.set()
             except Exception:
                 pass
 
@@ -884,6 +1091,10 @@ class StreamCoalescer:
             self._cond.notify_all()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=wait_timeout)
+
+
+_CDP_HEARTBEAT_LOCK = threading.Lock()
+_CDP_HEARTBEAT_IN_FLIGHT = False
 
 
 def _post_cdp_heartbeat_async(
@@ -897,7 +1108,9 @@ def _post_cdp_heartbeat_async(
     stream_bytes: int,
     active_tabs: int,
     active: bool = True,
+    sync: bool = False,
 ) -> None:
+    global _CDP_HEARTBEAT_IN_FLIGHT
     if not gateway_base:
         return
     sessions = (
@@ -924,7 +1137,7 @@ def _post_cdp_heartbeat_async(
         "active_sessions": sessions,
     }
 
-    def _send() -> None:
+    def _send_once() -> None:
         try:
             http_json(
                 f"{gateway_base}/workcell/api/bridge/heartbeat",
@@ -935,24 +1148,65 @@ def _post_cdp_heartbeat_async(
         except Exception:
             pass
 
-    threading.Thread(target=_send, daemon=True).start()
+    if sync:
+        _send_once()
+        return
+
+    with _CDP_HEARTBEAT_LOCK:
+        if _CDP_HEARTBEAT_IN_FLIGHT:
+            return
+        _CDP_HEARTBEAT_IN_FLIGHT = True
+
+    def _send_bg() -> None:
+        global _CDP_HEARTBEAT_IN_FLIGHT
+        try:
+            _send_once()
+        finally:
+            with _CDP_HEARTBEAT_LOCK:
+                _CDP_HEARTBEAT_IN_FLIGHT = False
+
+    threading.Thread(target=_send_bg, daemon=True).start()
 
 
-def _check_google_signin_redirect(page: Any) -> None:
+def _classify_unusual_traffic_severity(hit_text: str, cur_url: str = "") -> Tuple[str, int]:
+    """Return `(severity, cooldown_secs)` matching extension 24h severe vs 6h standard classification."""
+    if (cur_url and SEVERE_ACCOUNT_URL_RE.search(cur_url)) or SEVERE_ACCOUNT_SAFETY_TEXT_RE.search(
+        hit_text or ""
+    ):
+        return "severe", UNUSUAL_TRAFFIC_SEVERE_COOLDOWN_SECS
+    return "standard", UNUSUAL_TRAFFIC_COOLDOWN_SECS
+
+
+def _check_google_signin_redirect(
+    page: Any,
+    *,
+    gateway_base: Optional[str] = None,
+    task_id: Optional[str] = None,
+) -> None:
     url = ""
     try:
         url = page.url or ""
     except Exception:
         return
-    if "accounts.google.com" in url.lower():
-        raise RuntimeError(
-            f"Google account sign-in required in Chrome CDP profile (redirected to {url}). "
+    if "accounts.google.com" in url.lower() or (url and UNUSUAL_TRAFFIC_URL_RE.search(url)):
+        severity, cooldown_secs = _classify_unusual_traffic_severity(url, url)
+        reason = (
+            f"Google account sign-in / safety redirect detected ({severity}, {url}). "
             "Sign into Gemini in the Chrome window and retry."
         )
+        if gateway_base:
+            _post_bridge_cooldown(
+                gateway_base,
+                task_id,
+                reason,
+                cooldown_secs,
+                severity=severity,
+            )
+        raise RuntimeError(reason)
 
 
 def _check_unusual_traffic_or_rate_limit(page: Any, *, url_only: bool = False) -> Optional[str]:
-    """Detect Google unusual-traffic, CAPTCHA, or rate-limit walls without ever clicking or bypassing."""
+    """Detect Google unusual-traffic, account-safety, CAPTCHA, or rate-limit walls without ever clicking or bypassing."""
     if page is None:
         return None
     try:
@@ -963,16 +1217,16 @@ def _check_unusual_traffic_or_rate_limit(page: Any, *, url_only: bool = False) -
         cur_url = ""
 
     if cur_url and UNUSUAL_TRAFFIC_URL_RE.search(cur_url):
-        return f"Google unusual traffic / verification URL ({cur_url})"
+        return f"Google account-safety / unusual traffic URL ({cur_url})"
 
     if url_only:
         return None
 
     try:
         hit = page.evaluate(
-            """() => {
+            f"""() => {{
                 const EXCLUDED = 'pre, code, user-query, #ap-browser-acp-hud, #ap-gemini-acp-hud, #ap-cdp-acp-hud';
-                const TEXT_RE = /our systems have detected unusual traffic|unusual traffic from your computer|verify you(?:'re| are) human|too many requests|you(?:'ve| have) reached your (?:daily |hourly |message )?limit|rate limit exceeded/i;
+                const TEXT_RE = new RegExp({json.dumps(UNUSUAL_TRAFFIC_TEXT_PATTERN)}, 'i');
                 const INTERSTITIAL = [
                     '[role="alert"]',
                     '[role="alertdialog"]',
@@ -999,54 +1253,54 @@ def _check_unusual_traffic_or_rate_limit(page: Any, *, url_only: bool = False) -
                     '[data-test-id*="banner" i]',
                     '[data-test-id*="limit" i]'
                 ].join(', ');
-                const isVis = (el) => {
+                const isVis = (el) => {{
                     if (!el || !el.isConnected) return false;
                     const st = window.getComputedStyle(el);
                     if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
                     const r = el.getBoundingClientRect();
                     return r.width > 4 && r.height > 4;
-                };
-                const cleanAlertText = (el) => {
-                    try {
+                }};
+                const cleanAlertText = (el) => {{
+                    try {{
                         const clone = el.cloneNode(true);
                         clone.querySelectorAll(EXCLUDED).forEach(n => n.remove());
                         return String(clone.textContent || '').replace(/\\s+/g, ' ').trim();
-                    } catch (_) {
+                    }} catch (_) {{
                         return String(el.textContent || '').replace(/\\s+/g, ' ').trim();
-                    }
-                };
+                    }}
+                }};
 
-                for (const frame of document.querySelectorAll('iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]')) {
+                for (const frame of document.querySelectorAll('iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]')) {{
                     if (frame.closest(EXCLUDED)) continue;
                     if (isVis(frame)) return 'Google reCAPTCHA verification challenge detected';
-                }
+                }}
 
-                for (const el of document.querySelectorAll(INTERSTITIAL)) {
+                for (const el of document.querySelectorAll(INTERSTITIAL)) {{
                     if (el.matches(EXCLUDED) || el.closest(EXCLUDED)) continue;
                     if (
                         el.closest('.markdown') &&
                         !el.matches('[role="alert"], [role="alertdialog"], [role="dialog"], mat-dialog-container, snack-bar-container, .mat-mdc-snack-bar-container, response-error, model-response-error')
-                    ) {
+                    ) {{
                         continue;
-                    }
+                    }}
                     if (!isVis(el)) continue;
                     const txt = cleanAlertText(el);
                     if (!txt) continue;
                     const m = txt.match(TEXT_RE);
-                    if (m) return 'Google unusual traffic / rate limit message: "' + m[0] + '"';
-                }
+                    if (m) return 'Google ToS / account-safety / rate-limit notice: "' + m[0] + '"';
+                }}
 
                 // Bare interstitial page fallback when Gemini app UI is not present
                 const hasAppUi = Boolean(
                     document.querySelector('div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea.query-box-input, model-response')
                 );
-                if (!hasAppUi && document.body) {
+                if (!hasAppUi && document.body) {{
                     const bodyTxt = cleanAlertText(document.body);
                     const m = bodyTxt.match(TEXT_RE);
-                    if (m) return 'Google unusual traffic / verification page: "' + m[0] + '"';
-                }
+                    if (m) return 'Google ToS / account-safety / verification interstitial: "' + m[0] + '"';
+                }}
                 return null;
-            }"""
+            }}"""
         )
         return str(hit) if hit else None
     except Exception:
@@ -1098,7 +1352,7 @@ def _abort_if_unusual_traffic(
     gateway_base: Optional[str],
     url_only: bool = False,
 ) -> None:
-    """Detect unusual traffic / rate limits and abort cleanly without clicking on /sorry, CAPTCHA, or sign-in pages."""
+    """Detect unusual traffic / account-safety walls and abort cleanly without clicking or injecting HUD on /sorry, CAPTCHA, or sign-in pages."""
     hit = _check_unusual_traffic_or_rate_limit(page, url_only=url_only)
     if not hit:
         return
@@ -1108,13 +1362,15 @@ def _abort_if_unusual_traffic(
             cur_url = page.url or ""
     except Exception:
         cur_url = ""
-    # Only attempt to stop generation on normal Gemini pages — NEVER click UI on /sorry, CAPTCHA, or sign-in pages
-    if not _is_sorry_captcha_or_signin_url(cur_url) and "recaptcha" not in hit.lower():
+    severity, cooldown_secs = _classify_unusual_traffic_severity(hit, cur_url)
+    on_blocked_page = _is_sorry_captcha_or_signin_url(cur_url) or ("recaptcha" in hit.lower())
+    # NEVER click UI or inject Studio HUD on /sorry, CAPTCHA, or sign-in/challenge pages
+    if not on_blocked_page:
         _click_stop_button_cdp(page)
-    _upsert_hud(page, task_id, eff_mode, UNUSUAL_TRAFFIC_HUD_MESSAGE, active=False)
-    reason = f"Google unusual traffic detected — automated browser dispatch halted ({hit})"
-    emit_text_chunk(session_id, f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail: {hit}\n", is_thought=True)
-    _post_bridge_cooldown(gateway_base, task_id, reason, UNUSUAL_TRAFFIC_COOLDOWN_SECS)
+        _upsert_hud(page, task_id, eff_mode, UNUSUAL_TRAFFIC_HUD_MESSAGE, active=False)
+    reason = f"Google unusual traffic detected ({severity}, {cooldown_secs}s) — automated browser dispatch halted ({hit})"
+    emit_text_chunk(session_id, f"{UNUSUAL_TRAFFIC_HUD_MESSAGE}\nDetail ({severity}, {cooldown_secs}s): {hit}\n", is_thought=True)
+    _post_bridge_cooldown(gateway_base, task_id, reason, cooldown_secs, severity=severity)
     raise RuntimeError(reason)
 
 
@@ -1123,6 +1379,7 @@ def _post_bridge_cooldown(
     task_id: Optional[str],
     reason: str,
     cooldown_secs: int = UNUSUAL_TRAFFIC_COOLDOWN_SECS,
+    severity: str = "standard",
 ) -> None:
     if not gateway_base:
         return
@@ -1132,6 +1389,7 @@ def _post_bridge_cooldown(
             method="POST",
             payload={
                 "cooldown_secs": cooldown_secs,
+                "severity": severity,
                 "reason": reason,
                 "task_id": task_id,
             },
@@ -1199,6 +1457,9 @@ def _upsert_hud(
 ) -> None:
     try:
         if page is None or page.is_closed():
+            return
+        cur_url = page.url or ""
+        if _is_sorry_captcha_or_signin_url(cur_url):
             return
         page.evaluate(
             """([taskId, mode, status, active]) => {
@@ -1360,16 +1621,32 @@ def _click_surface_control(
     while True:
         if cancel_event and cancel_event.is_set():
             return False, False
+        try:
+            if page is None or page.is_closed():
+                return False, False
+            if _is_sorry_captcha_or_signin_url(page.url or ""):
+                return False, False
+        except Exception:
+            return False, False
         token = f"ap_ctl_{uuid.uuid4().hex[:8]}"
         try:
             res = page.evaluate(
-                """([names, exactFirst, scopeSels, allowDialogs, tok]) => {
+                """([names, exactFirst, scopeSels, allowDialogs, tok, secDialogPattern]) => {
+                    const secDialogRe = new RegExp(secDialogPattern, 'i');
                     const isVis = (el) => {
                         if (!el || !el.isConnected) return false;
                         const st = window.getComputedStyle(el);
                         if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
                         const r = el.getBoundingClientRect();
                         return r.width > 4 && r.height > 4;
+                    };
+                    const isBlockedSecurityDialog = (dlg) => {
+                        if (!dlg) return false;
+                        if (dlg.querySelector('iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]')) {
+                            return true;
+                        }
+                        const dlgTxt = String(dlg.innerText || dlg.textContent || '').replace(/\\s+/g, ' ').trim();
+                        return Boolean(dlgTxt && secDialogRe.test(dlgTxt));
                     };
                     const cleanText = (el) => {
                         const skipSel = 'mat-icon, .mat-icon, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-icons, svg, [aria-hidden="true"]';
@@ -1430,12 +1707,15 @@ def _click_surface_control(
                             if (seen.has(el)) continue;
                             seen.add(el);
                             if (el.closest('#ap-cdp-acp-hud')) continue;
-                            if (!allowDialogs && el.closest('[role="dialog"], mat-dialog-container')) continue;
+                            const enclosingDialog = el.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container');
+                            if (!allowDialogs && enclosingDialog) continue;
+                            if (enclosingDialog && isBlockedSecurityDialog(enclosingDialog)) continue;
                             if (el.matches('a[href*="/app/"]') || el.closest('a[href*="/app/"]')) continue;
                             if (!isVis(el)) continue;
                             if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
                             const label = cleanText(el);
                             const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                            if (secDialogRe.test(label) || secDialogRe.test(aria)) continue;
                             const labelLow = label.toLowerCase();
                             const ariaLow = aria.toLowerCase();
                             const strippedPlus = labelLow.replace(/^\\+\\s*/, '');
@@ -1497,7 +1777,7 @@ def _click_surface_control(
                     chosen.el.setAttribute('data-ap-click', tok);
                     return { found: true, active: chosen.active };
                 }""",
-                [names, exact_first, scope_selectors or [], allow_dialogs, token],
+                [names, exact_first, scope_selectors or [], allow_dialogs, token, SECURITY_OR_TOS_DIALOG_PATTERN],
             )
             if isinstance(res, dict) and res.get("found"):
                 if skip_if_active and res.get("active"):
@@ -1658,12 +1938,50 @@ def _mark_composer_container(page: Any, composer_tok: str) -> Optional[str]:
 
 
 def _dismiss_onboarding_ctas(page: Any, cancel_event: threading.Event, rounds: int = 2) -> None:
+    """Dismiss ONLY safe Gemini feature onboarding banners — never clicks 'Continue' or ToS/consent/security/CAPTCHA dialogs."""
+    if page is None:
+        return
+    try:
+        if page.is_closed() or _is_sorry_captcha_or_signin_url(page.url or ""):
+            return
+    except Exception:
+        return
     for _ in range(rounds):
         if cancel_event.is_set():
             return
+        try:
+            if page.is_closed() or _is_sorry_captcha_or_signin_url(page.url or ""):
+                return
+            has_blocked_dialog = bool(
+                page.evaluate(
+                    f"""() => {{
+                        const secRe = new RegExp({json.dumps(SECURITY_OR_TOS_DIALOG_PATTERN)}, 'i');
+                        const isVis = (el) => {{
+                            if (!el || !el.isConnected) return false;
+                            const st = window.getComputedStyle(el);
+                            if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 4 && r.height > 4;
+                        }};
+                        for (const frame of document.querySelectorAll('iframe[src*="recaptcha" i], iframe[title*="recaptcha" i]')) {{
+                            if (isVis(frame)) return true;
+                        }}
+                        for (const dlg of document.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container')) {{
+                            if (!isVis(dlg)) continue;
+                            const txt = String(dlg.innerText || dlg.textContent || '').replace(/\\s+/g, ' ').trim();
+                            if (txt && secRe.test(txt)) return true;
+                        }}
+                        return false;
+                    }}"""
+                )
+            )
+            if has_blocked_dialog:
+                return
+        except Exception:
+            return
         found, clicked = _click_surface_control(
             page,
-            ["Let's get started", "Get started", "Continue", "Got it"],
+            ["Let's get started", "Get started", "Got it"],
             exact_first=True,
             allow_dialogs=True,
             timeout_ms=900,
@@ -1746,7 +2064,7 @@ def _handle_notebook_create_modal(
         cancel_event.wait(0.25)
         _click_surface_control(
             page,
-            ["Create", "Save", "Continue"],
+            ["Create", "Save"],
             exact_first=True,
             scope_selectors=['[role="dialog"]', "mat-dialog-container", ".cdk-overlay-pane"],
             allow_dialogs=True,
@@ -2443,7 +2761,25 @@ def _count_response_nodes(page: Any) -> int:
         return 0
 
 
-def _scrape_turn_snapshot(page: Any, baseline: int) -> Dict[str, Any]:
+def _tag_baseline_response_nodes(page: Any) -> str:
+    """Tag all currently rendered response nodes with a per-turn token so set-based diffing survives DOM virtualization."""
+    turn_tok = f"ap_turn_{uuid.uuid4().hex[:10]}"
+    try:
+        page.evaluate(
+            f"""(turnTok) => {{
+                {_JS_FIND_RESPONSE_NODES}
+                for (const node of findResponseNodes()) {{
+                    node.setAttribute('data-ap-baseline-turn', turnTok);
+                }}
+            }}""",
+            turn_tok,
+        )
+    except Exception:
+        pass
+    return turn_tok
+
+
+def _scrape_turn_snapshot(page: Any, baseline: Any) -> Dict[str, Any]:
     return page.evaluate(
         f"""(baseline) => {{
             const isVis = (el) => {{
@@ -2471,12 +2807,19 @@ def _scrape_turn_snapshot(page: Any, baseline: int) -> Dict[str, Any]:
                 if (generating) break;
             }}
 
-            // STRICT baseline guard: never scrape stale prior-turn node while waiting for new node
-            if (nodes.length <= baseline) {{
+            // STRICT set-based baseline guard (or legacy integer count fallback)
+            let newNodes;
+            if (typeof baseline === 'string' && baseline) {{
+                newNodes = nodes.filter(n => n.getAttribute('data-ap-baseline-turn') !== baseline);
+            }} else {{
+                const baseCount = Number(baseline) || 0;
+                newNodes = nodes.length > baseCount ? nodes.slice(baseCount) : [];
+            }}
+            if (!newNodes.length) {{
                 return {{ generating, thought: '', text: '', nodeCount: nodes.length }};
             }}
 
-            const node = nodes[nodes.length - 1];
+            const node = newNodes[newNodes.length - 1];
             if (!node) return {{ generating, thought: '', text: '', nodeCount: nodes.length }};
 
             // Auto-expand collapsed model-thoughts ONCE per response node
@@ -2759,6 +3102,32 @@ def _select_or_open_page(context: Any, mode: str, tab_policy: str) -> Tuple[Any,
     return context.new_page(), True
 
 
+def _check_gateway_circuit_breaker_preflight(gateway_base: Optional[str]) -> None:
+    """Fail fast before opening Chrome CDP if the loopback gateway circuit breaker is active."""
+    if not gateway_base or not _is_loopback_origin(gateway_base):
+        return
+    clean_base = gateway_base.rstrip("/")
+    status_resp = http_json(f"{clean_base}/workcell/api/bridge/status", method="GET", timeout=2.0)
+    if not isinstance(status_resp, dict) or status_resp.get("ok") is False or status_resp.get("network_error"):
+        return
+    bridge_obj = status_resp.get("bridge") if isinstance(status_resp.get("bridge"), dict) else {}
+    raw_until = status_resp.get("circuit_breaker_until_unix")
+    if raw_until is None:
+        raw_until = bridge_obj.get("circuit_breaker_until_unix")
+    if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and raw_until > 0:
+        until_secs = raw_until / 1000.0 if raw_until > 1e12 else float(raw_until)
+        if until_secs > time.time():
+            reason = (
+                status_resp.get("circuit_breaker_reason")
+                or bridge_obj.get("circuit_breaker_reason")
+                or "Google unusual traffic cooldown active"
+            )
+            remaining = max(1, int(until_secs - time.time()))
+            raise RuntimeError(
+                f"Browser ACP circuit breaker is active ({remaining}s remaining): {reason}"
+            )
+
+
 def run_via_cdp(
     cdp_url: str,
     session_id: str,
@@ -2774,12 +3143,20 @@ def run_via_cdp(
     model_id: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Drive a live Gemini / NotebookLM tab over Chrome DevTools Protocol (Playwright) with real-time ACP streaming."""
-    from playwright.sync_api import sync_playwright
+    if not _is_loopback_cdp_url(cdp_url):
+        raise ValueError(f"Blocked non-loopback or invalid CDP URL: {cdp_url}")
+    if mcp_url is not None and not _is_loopback_origin(mcp_url):
+        raise ValueError(f"Blocked non-loopback or invalid MCP URL: {mcp_url}")
 
     eff_mode = normalize_mode(mode)
     eff_model_id = model_id or f"gemini-web-{eff_mode}"
     task_id = extract_task_id_from_prompt(prompt_text) or f"browser_{session_id[:8]}"
     gateway_base = discover_gateway_base(mcp_url, relay_url, cwd)
+
+    # Pre-flight gateway circuit-breaker check BEFORE touching Chrome CDP
+    _check_gateway_circuit_breaker_preflight(gateway_base)
+
+    from playwright.sync_api import sync_playwright
 
     # Emit immediate progress so `acp.rs`'s first_progress_timeout never trips while SPA loads
     emit_text_chunk(
@@ -2790,7 +3167,7 @@ def run_via_cdp(
     if cancel_event.is_set():
         return "cancelled", ""
 
-    stream_worker = StreamCoalescer(gateway_base, task_id, lease_token)
+    stream_worker = StreamCoalescer(gateway_base, task_id, lease_token, cancel_event=cancel_event)
     detected_model = f"Gemini Ultra · {eff_mode.capitalize()}"
     total_bytes = 0
     final_text = ""
@@ -2820,10 +3197,10 @@ def run_via_cdp(
             model_name=detected_model,
         )
 
-    def maybe_heartbeat(phase: str, force: bool = False, active: bool = True) -> None:
+    def maybe_heartbeat(phase: str, force: bool = False, active: bool = True, sync: bool = False) -> None:
         nonlocal last_hb
         now_t = time.monotonic()
-        if not force and (now_t - last_hb) < CDP_HEARTBEAT_INTERVAL_SECS:
+        if not force and not sync and (now_t - last_hb) < CDP_HEARTBEAT_INTERVAL_SECS:
             return
         last_hb = now_t
         cur_url = None
@@ -2857,6 +3234,7 @@ def run_via_cdp(
             stream_bytes=total_bytes,
             active_tabs=tab_count,
             active=active,
+            sync=sync,
         )
 
     def abort_if_unusual_traffic(*, url_only: bool = False) -> None:
@@ -2894,17 +3272,18 @@ def run_via_cdp(
 
         abort_if_unusual_traffic()
 
-        baseline = _count_response_nodes(page)
+        baseline = _tag_baseline_response_nodes(page)
         composer_tok = _find_visible_composer(page, cancel_event, timeout_secs=12.0)
         if not composer_tok:
             if cancel_event.is_set():
                 return "cancelled", ""
             abort_if_unusual_traffic()
-            _check_google_signin_redirect(page)
+            _check_google_signin_redirect(page, gateway_base=gateway_base, task_id=task_id)
             raise RuntimeError("Gemini composer input not visible or enabled (verify signed-in Gemini tab)")
 
         _fill_composer_and_send(page, composer_tok, turn_prompt, cancel_event)
         if cancel_event.is_set():
+            _click_stop_button_cdp(page)
             return "cancelled", ""
         prompt_sent = True
         emit_text_chunk(
@@ -2916,16 +3295,22 @@ def run_via_cdp(
         maybe_heartbeat("streaming", force=True)
 
         t0 = time.monotonic()
+        effective_max_total = float(TURN_MAX_TOTAL_SECS)
+        hard_cap_secs = max(effective_max_total, float(TURN_HARD_CAP_SECS))
+        idle_stall_secs = float(TURN_IDLE_STALL_SECS)
         last_text = ""
         last_thought = ""
-        last_change = time.monotonic()
+        last_change = t0
         last_traffic_dom_check = 0.0
         saw_output = False
-        while time.monotonic() - t0 < TURN_TIMEOUT_SECS:
+        settled = False
+        timeout_kind: Optional[str] = None
+        while True:
             if cancel_event.is_set():
+                _click_stop_button_cdp(page)
                 return "cancelled", last_text
-            cancel_event.wait(0.25)
-            if cancel_event.is_set():
+            if cancel_event.wait(0.25):
+                _click_stop_button_cdp(page)
                 return "cancelled", last_text
             now_mono = time.monotonic()
             do_dom_check = (now_mono - last_traffic_dom_check) >= 1.0
@@ -2936,30 +3321,74 @@ def run_via_cdp(
             try:
                 snap = _scrape_turn_snapshot(page, baseline)
             except Exception:
-                continue
-            thought = snap.get("thought") or ""
-            text = snap.get("text") or ""
-            generating = bool(snap.get("generating"))
+                snap = None
+            if isinstance(snap, dict):
+                thought = snap.get("thought") or ""
+                text = snap.get("text") or ""
+                generating = bool(snap.get("generating"))
 
-            t_delta, last_thought = compute_lcp_delta(last_thought, thought)
-            if t_delta:
-                last_change = time.monotonic()
-                saw_output = True
-                post_stream(t_delta, True, last_text, last_thought)
+                t_delta, last_thought = compute_lcp_delta(last_thought, thought)
+                if t_delta:
+                    last_change = time.monotonic()
+                    saw_output = True
+                    post_stream(t_delta, True, last_text, last_thought)
 
-            m_delta, last_text = compute_lcp_delta(last_text, text)
-            if m_delta:
-                last_change = time.monotonic()
-                saw_output = True
-                post_stream(m_delta, False, last_text, last_thought)
+                m_delta, last_text = compute_lcp_delta(last_text, text)
+                if m_delta:
+                    last_change = time.monotonic()
+                    saw_output = True
+                    post_stream(m_delta, False, last_text, last_thought)
 
-            idle_secs = time.monotonic() - last_change
-            if saw_output and not generating and idle_secs >= TURN_SETTLE_SECS:
+                idle_secs = time.monotonic() - last_change
+                if saw_output and not generating and idle_secs >= TURN_SETTLE_SECS:
+                    settled = True
+                    break
+                if saw_output and not generating and "</acp_call>" in last_text.lower() and idle_secs >= 0.9:
+                    settled = True
+                    break
+                if saw_output and not generating and idle_secs >= 1.3 and parse_acp_calls(last_text):
+                    settled = True
+                    break
+
+            now_after = time.monotonic()
+            elapsed_secs = now_after - t0
+            idle_secs = now_after - last_change
+            if elapsed_secs >= effective_max_total:
+                if (
+                    saw_output
+                    and idle_secs < min(idle_stall_secs, 30.0)
+                    and effective_max_total < hard_cap_secs
+                ):
+                    effective_max_total = min(
+                        hard_cap_secs, effective_max_total + float(TURN_ACTIVE_EXTENSION_SECS)
+                    )
+                    emit_text_chunk(
+                        session_id,
+                        f"Gemini turn {turn_num} still streaming; extending deadline to {int(effective_max_total)}s…\n",
+                        is_thought=True,
+                    )
+                    continue
+                timeout_kind = "max_total"
                 break
-            if saw_output and not generating and "</acp_call>" in last_text.lower() and idle_secs >= 0.9:
+            if idle_secs >= idle_stall_secs:
+                timeout_kind = "idle_stall"
                 break
-            if saw_output and not generating and idle_secs >= 1.3 and parse_acp_calls(last_text):
-                break
+
+        if not settled and not cancel_event.is_set():
+            _click_stop_button_cdp(page)
+            clean_partial = strip_acp_calls(last_text)[:32000]
+            limit_secs = int(effective_max_total if timeout_kind == "max_total" else idle_stall_secs)
+            detail = (
+                f"with partial/truncated output ({len(clean_partial)} chars)"
+                if clean_partial
+                else "with no response output"
+            )
+            raise CdpTurnTimeoutError(
+                f"CDP Gemini turn {turn_num} timed out ({timeout_kind or 'timeout'}, {limit_secs}s) {detail}",
+                timeout_kind=timeout_kind or "idle_stall",
+                partial_output=clean_partial,
+                turn_num=turn_num,
+            )
 
         if last_text:
             final_text = last_text
@@ -2973,7 +3402,13 @@ def run_via_cdp(
         for idx, call in enumerate(calls):
             if cancel_event.is_set():
                 return "cancelled", result_blocks, task_done
-            tool_name = call["tool"]
+            tool_name = str(call.get("tool") or "").strip()
+            safe_tool_attr = html.escape(tool_name, quote=True)
+            if tool_name not in ALLOWLISTED_ACP_TOOLS:
+                result_blocks.append(
+                    f'<acp_result tool="{safe_tool_attr}">{json.dumps({"error": f"Tool {tool_name!r} is not allowlisted"}, ensure_ascii=False)}</acp_result>'
+                )
+                continue
             tool_args = dict(call["arguments"])
             if tool_name == "personas_poll_consultation":
                 # `personas_poll_consultation` enforces `additionalProperties: false` and forbids `task_id`
@@ -3074,7 +3509,7 @@ def run_via_cdp(
                 is_start=False,
             )
             result_blocks.append(
-                f'<acp_result tool="{tool_name}">{json.dumps(res, ensure_ascii=False)}</acp_result>'
+                f'<acp_result tool="{safe_tool_attr}">{json.dumps(res, ensure_ascii=False)}</acp_result>'
             )
             if ok and tool_name == "personas_complete_task":
                 task_done = True
@@ -3115,7 +3550,7 @@ def run_via_cdp(
 
             _wait_for_hydration(page, cancel_event, timeout_secs=12.0)
             abort_if_unusual_traffic()
-            _check_google_signin_redirect(page)
+            _check_google_signin_redirect(page, gateway_base=gateway_base, task_id=task_id)
 
             if not created_new and eff_mode in ("task", "chat", "agent"):
                 _start_fresh_chat_in_tab(page, cancel_event)
@@ -3257,7 +3692,7 @@ def run_via_cdp(
             stream_worker.close(wait_timeout=2.0)
             if browser is not None:
                 _upsert_hud(page, task_id, eff_mode, hud_state, active=False)
-                maybe_heartbeat(hud_state.lower(), force=True, active=False)
+                maybe_heartbeat(hud_state.lower(), force=True, active=False, sync=True)
 
             should_close_created = tab_policy == "close" or (
                 not prompt_sent
@@ -3288,6 +3723,8 @@ def run_via_extension_relay(
     timeout_secs: Optional[float] = None,
 ) -> Tuple[str, str]:
     """Stream real-time ACP updates produced by the Chrome MV3 Extension via the loopback gateway event ring."""
+    if not _is_loopback_origin(relay_base):
+        raise ValueError(f"Blocked non-loopback or invalid Extension Relay URL: {relay_base}")
     task_id = extract_task_id_from_prompt(prompt_text)
     if not task_id:
         raise RuntimeError(
@@ -3319,6 +3756,15 @@ def run_via_extension_relay(
             resp = {"ok": False, "error": str(exc), "network_error": True}
 
         if resp.get("ok") is False or resp.get("network_error"):
+            status_code = resp.get("status_code")
+            if (
+                not resp.get("network_error")
+                and isinstance(status_code, int)
+                and status_code in (401, 403, 404)
+            ):
+                raise RuntimeError(
+                    f"Extension relay fatal HTTP {status_code}: {resp.get('error', 'request rejected')}"
+                )
             consecutive_errors += 1
             if consecutive_errors in (4, 20):
                 emit_text_chunk(
@@ -3340,7 +3786,11 @@ def run_via_extension_relay(
         for ev in events:
             if not isinstance(ev, dict):
                 continue
-            ev_seq = int(ev.get("seq", after_seq))
+            raw_seq = ev.get("seq", after_seq)
+            if isinstance(raw_seq, (int, float)) and not isinstance(raw_seq, bool):
+                ev_seq = int(raw_seq)
+            else:
+                ev_seq = after_seq
             after_seq = max(after_seq, ev_seq)
             kind = str(ev.get("session_update") or "").strip()
             txt = str(ev.get("text") or "")
@@ -3464,6 +3914,18 @@ class BrowserAcpServer:
         tab_policy: str = "reuse",
         relay_timeout_secs: Optional[float] = None,
     ):
+        if cdp_url is not None and str(cdp_url).strip():
+            if not _is_loopback_cdp_url(str(cdp_url).strip()):
+                raise ValueError(f"Blocked non-loopback or invalid --cdp-url: {cdp_url}")
+            cdp_url = str(cdp_url).strip()
+        else:
+            cdp_url = None
+        if relay_url is not None and str(relay_url).strip():
+            if not _is_loopback_origin(str(relay_url).strip()):
+                raise ValueError(f"Blocked non-loopback or invalid --relay-url: {relay_url}")
+            relay_url = str(relay_url).strip()
+        else:
+            relay_url = None
         self.cdp_url = cdp_url
         self.relay_url = relay_url
         self.default_mode = normalize_mode(default_mode)
@@ -3472,11 +3934,27 @@ class BrowserAcpServer:
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._workers: List[threading.Thread] = []
+        # Hard-locked global max_concurrent = 1 across ALL sessions
+        self._active_prompt_sid: Optional[str] = None
+        # Lock-free shutdown flag & copy-on-write cancel event snapshot (safe inside POSIX signal handlers)
+        self.shutdown_event = threading.Event()
+        self._cancel_events: Tuple[threading.Event, ...] = ()
+
+    def request_shutdown_lockfree(self) -> None:
+        """Signal-safe lock-free shutdown trigger: NEVER acquires self._lock."""
+        self.shutdown_event.set()
+        for ev in self._cancel_events:
+            try:
+                ev.set()
+            except Exception:
+                pass
 
     def cancel_all(self) -> None:
+        self.shutdown_event.set()
         with self._lock:
-            for sess in self.sessions.values():
-                sess["cancel"].set()
+            events = [sess["cancel"] for sess in self.sessions.values()]
+        for ev in events:
+            ev.set()
 
     def join_workers(self, timeout: Optional[float] = None) -> None:
         with self._lock:
@@ -3590,10 +4068,24 @@ class BrowserAcpServer:
                 if sess.get("busy"):
                     send_error(req_id, -32603, f"session {sid} already has an active prompt")
                     return
+                if self._active_prompt_sid is not None or any(
+                    s.get("busy") for s in self.sessions.values()
+                ):
+                    other_sid = self._active_prompt_sid or "another session"
+                    send_error(
+                        req_id,
+                        -32603,
+                        f"Browser ACP hard-locked max_concurrent=1: session {other_sid} already has an active prompt",
+                    )
+                    return
                 # Allocate a fresh cancel event per prompt invocation to avoid races with prior cancel
                 cancel_ev = threading.Event()
+                if self.shutdown_event.is_set():
+                    cancel_ev.set()
                 sess["cancel"] = cancel_ev
                 sess["busy"] = True
+                self._active_prompt_sid = sid
+                self._cancel_events = tuple(s["cancel"] for s in self.sessions.values())
                 snap_mode = sess["mode"]
                 snap_model_id = sess["model_id"]
                 snap_mcp_url = sess.get("mcp_url")
@@ -3687,6 +4179,11 @@ class BrowserAcpServer:
                         s = self.sessions.get(sid)
                         if s:
                             s["busy"] = False
+                        if self._active_prompt_sid == sid:
+                            self._active_prompt_sid = None
+                        self._cancel_events = tuple(
+                            item["cancel"] for item in self.sessions.values() if item.get("busy")
+                        )
 
             t = threading.Thread(target=_worker, name=f"acp-prompt-{sid[:12]}", daemon=True)
             with self._lock:
@@ -3741,8 +4238,33 @@ def main() -> int:
         relay_timeout_secs=args.relay_timeout_secs,
     )
 
+    wake_r: Optional[int] = None
+    wake_w: Optional[int] = None
+    try:
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+    except Exception:
+        if wake_r is not None:
+            try:
+                os.close(wake_r)
+            except OSError:
+                pass
+        if wake_w is not None:
+            try:
+                os.close(wake_w)
+            except OSError:
+                pass
+        wake_r, wake_w = None, None
+
     def _handle_sig(_signum: int, _frame: Any) -> None:
-        server.cancel_all()
+        # Strictly lock-free inside signal handler to avoid self._lock re-entrancy deadlocks
+        server.request_shutdown_lockfree()
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"x")
+            except OSError:
+                pass
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -3750,18 +4272,75 @@ def main() -> int:
         except Exception:
             pass
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(msg, dict) and "method" in msg:
-            server.handle_request(msg)
+    try:
+        stdin_fd: Optional[int] = None
+        if wake_r is not None:
+            try:
+                stdin_fd = sys.stdin.fileno()
+                # Probe selectability on stdin_fd
+                select.select([stdin_fd, wake_r], [], [], 0.0)
+            except Exception:
+                stdin_fd = None
 
-    server.join_workers()
+        if stdin_fd is not None and wake_r is not None:
+            buf = b""
+            while not server.shutdown_event.is_set():
+                try:
+                    readable, _, _ = select.select([stdin_fd, wake_r], [], [], 0.5)
+                except InterruptedError:
+                    continue
+                if wake_r in readable or server.shutdown_event.is_set():
+                    break
+                if stdin_fd in readable:
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_bytes, buf = buf.split(b"\n", 1)
+                        line = raw_bytes.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except Exception:
+                            continue
+                        if isinstance(msg, dict) and "method" in msg:
+                            server.handle_request(msg)
+            if buf.strip() and not server.shutdown_event.is_set():
+                try:
+                    msg = json.loads(buf.decode("utf-8", errors="replace").strip())
+                    if isinstance(msg, dict) and "method" in msg:
+                        server.handle_request(msg)
+                except Exception:
+                    pass
+        else:
+            for raw_line in sys.stdin:
+                if server.shutdown_event.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and "method" in msg:
+                    server.handle_request(msg)
+    finally:
+        server.cancel_all()
+        server.join_workers(timeout=10.0)
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     return 0
 
 

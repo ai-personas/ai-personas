@@ -539,6 +539,21 @@ pub(super) fn close(db: &Connection, snapshot: &Snapshot, choice: Close) -> Resu
     Ok(json!({"reference": saved.handle(), "record": body}))
 }
 
+fn append_json_array_item(body: &mut Value, field: &str, item: Value) -> Result<()> {
+    let obj = body
+        .as_object_mut()
+        .ok_or_else(|| failure("Development record body must be a JSON object"))?;
+    let entry = obj.entry(field.to_owned()).or_insert_with(|| json!([]));
+    if !entry.is_array() {
+        *entry = json!([]);
+    }
+    let arr = entry
+        .as_array_mut()
+        .ok_or_else(|| failure(format!("Development record field '{field}' must be a JSON array")))?;
+    arr.push(item);
+    Ok(())
+}
+
 pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -> Result<Value> {
     let blank: Vec<&str> = [
         ("question", &update.question),
@@ -589,6 +604,8 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
         let prior = owned(db, &snapshot.actor, base)?;
         let base_seen = if update.follow_up.is_some() {
             observed_record(snapshot, base) == Some(&prior.body)
+        } else if matches!(update.disposition, Disposition::ClosedNoChange) {
+            observed_development_input(db, snapshot, base, &prior.body)?
         } else {
             observed_development_input(db, snapshot, base, &prior.body)?
                 || examination_source(snapshot, &prior).is_some()
@@ -617,13 +634,26 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
             .as_array()
             .is_some_and(|rows| !rows.is_empty());
         let dev_prefix = format!("development:{key}@");
-        let has_adoption = has_recorded_adoption
-            || store::list(db, "adoption")?.into_iter().any(|rec| {
-                rec.body["owner"] == snapshot.actor
-                    && rec.body["development"]
-                        .as_str()
-                        .is_some_and(|d| d.starts_with(&dev_prefix))
-            });
+        let has_adoption = has_recorded_adoption || {
+            let mut stmt = db.prepare(
+                "SELECT json_extract(CAST(o.bytes AS TEXT), '$.development')
+                 FROM heads h JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind = 'adoption'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1",
+            )?;
+            let mut rows = stmt.query([&snapshot.actor])?;
+            let mut matched = false;
+            while let Some(row) = rows.next()? {
+                if let Some(dev) = row.get::<_, Option<String>>(0)? {
+                    if dev.starts_with(&dev_prefix) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            matched
+        };
         if !has_adoption {
             return Err(failure(
                 "Disposition adopted_and_under_observation requires a recorded model adoption on this development question",
@@ -692,17 +722,18 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
             }
             super::assessment::verify(db, &assessment)?;
         }
-        if !body["candidate_reviews"].is_array() {
-            body["candidate_reviews"] = json!([]);
-        }
-        body["candidate_reviews"].as_array_mut().unwrap().push(json!({
-            "review": review,
-            "decision": snapshot.invocation,
-            "disposition": update.disposition,
-            "scope_of_evidence": "candidate comparison",
-            "candidate_input": candidate_input,
-            "assessment_input": assessment_input
-        }));
+        append_json_array_item(
+            &mut body,
+            "candidate_reviews",
+            json!({
+                "review": review,
+                "decision": snapshot.invocation,
+                "disposition": update.disposition,
+                "scope_of_evidence": "candidate comparison",
+                "candidate_input": candidate_input,
+                "assessment_input": assessment_input
+            }),
+        )?;
     } else if matches!(
         update.disposition,
         Disposition::Rejected | Disposition::Assessed
@@ -715,17 +746,18 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
     if let Some(follow_up) = &update.follow_up {
         let observation = follow_up_record(db, snapshot, &body, follow_up)?;
         follow_up_epoch = observation["numerical_comparison"]["epoch"].as_u64();
-        if !body["follow_ups"].is_array() {
-            body["follow_ups"] = json!([]);
-        }
-        body["follow_ups"].as_array_mut().unwrap().push(json!({
-            "observation": observation,
-            "interpretation": follow_up,
-            "disposition": update.disposition,
-            "alternative_explanations": update.alternatives,
-            "decision": snapshot.invocation,
-            "work": snapshot.work
-        }));
+        append_json_array_item(
+            &mut body,
+            "follow_ups",
+            json!({
+                "observation": observation,
+                "interpretation": follow_up,
+                "disposition": update.disposition,
+                "alternative_explanations": update.alternatives,
+                "decision": snapshot.invocation,
+                "work": snapshot.work
+            }),
+        )?;
     } else if matches!(
         update.disposition,
         Disposition::Supported | Disposition::Regressed
@@ -734,10 +766,18 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
             "Disposition supported or regressed requires follow_up citing a later character_use and observed outcome under the adopted model",
         ));
     }
-    if !matches!(update.disposition, Disposition::ClosedNoChange) {
-        if let Some(fields) = body.as_object_mut() {
-            fields.remove("closure");
+    if matches!(update.disposition, Disposition::ClosedNoChange) {
+        if let Some(base_ref) = &update.base {
+            body["closure"] = json!({
+                "previous": base_ref,
+                "decision": snapshot.invocation,
+                "work": snapshot.work,
+                "reason": update.interpretation,
+                "evidence": update.evidence,
+            });
         }
+    } else if let Some(fields) = body.as_object_mut() {
+        fields.remove("closure");
     }
     // Preserve prior contrary evidence across revisions so a later update never erases it.
     let mut retained_contrary: Vec<String> = Vec::new();
@@ -962,10 +1002,11 @@ pub fn deferred_revisions(db: &Connection, call: &str) -> Result<Vec<Value>> {
 pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     let persona = store::required(db, "persona", actor)?;
+    let now_unix = super::now();
     let mut assessments_by_candidate: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     {
         let mut stmt = db.prepare(
-            "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
+            "SELECT h.id,h.revision,o.bytes FROM heads h JOIN objects o ON h.digest=o.digest
              JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
              WHERE h.kind='assessment' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
              ORDER BY v.rowid DESC",
@@ -974,11 +1015,11 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(2)?,
             ))
         })? {
-            let (id, rev, digest) = row?;
-            let body: Value = store::object(db, &digest)?;
+            let (id, rev, bytes) = row?;
+            let body: Value = serde_json::from_slice(&bytes)?;
             if body["owner"] != actor || body["completed"] != true {
                 continue;
             }
@@ -996,7 +1037,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
     let mut candidates_by_question: BTreeMap<String, Vec<(Value, String)>> = BTreeMap::new();
     {
         let mut stmt = db.prepare(
-            "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
+            "SELECT h.id,h.revision,o.bytes FROM heads h JOIN objects o ON h.digest=o.digest
              JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
              WHERE h.kind='candidate' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
              ORDER BY v.rowid DESC",
@@ -1005,11 +1046,11 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(2)?,
             ))
         })? {
-            let (id, rev, digest) = row?;
-            let body: Value = store::object(db, &digest)?;
+            let (id, rev, bytes) = row?;
+            let body: Value = serde_json::from_slice(&bytes)?;
             if body["owner"] != actor || body["model"] == persona.body["model"] {
                 continue;
             }
@@ -1041,125 +1082,175 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                 ));
         }
     }
-    let mut statement = db.prepare(
-        "SELECT h.id FROM heads h JOIN objects o ON h.digest=o.digest
-        JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
-        WHERE h.kind='development' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1 ORDER BY v.rowid DESC",
-    )?;
-    let ids = statement
-        .query_map([actor], |r| r.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for key in ids {
-        let record = store::required(db, "development", &key)?;
-        let detail = &record.body["interpretation"];
-        let revisit = &detail["revisit"];
-        let revisit_work_norm = revisit["work"].as_str().map(normalize_revisit_work);
-        let mut revisit_kinds: Vec<&str> = Vec::new();
-        if let Some(kind) = revisit["event_kind"].as_str() {
-            revisit_kinds.push(kind);
+    let dev_records: Vec<(String, i64, String, Value)> = {
+        let mut statement = db.prepare(
+            "SELECT h.id, h.revision, h.digest, o.bytes FROM heads h JOIN objects o ON h.digest=o.digest
+            JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
+            WHERE h.kind='development' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1 ORDER BY v.rowid DESC",
+        )?;
+        let raw_rows = statement
+            .query_map([actor], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut parsed = Vec::with_capacity(raw_rows.len());
+        for (key, rev, digest, bytes) in raw_rows {
+            parsed.push((key, rev, digest, serde_json::from_slice::<Value>(&bytes)?));
         }
-        if let Some(kinds) = revisit["on_events"].as_array() {
-            for k in kinds.iter().filter_map(Value::as_str) {
-                if !revisit_kinds.contains(&k) {
-                    revisit_kinds.push(k);
+        parsed
+    };
+    type RecentUsageRow = (String, String, Value, Option<i64>);
+    let mut recent_calls_cache: Option<Vec<RecentUsageRow>> = None;
+    for (key, revision, digest, record_body) in dev_records {
+        let detail = &record_body["interpretation"];
+        let revisit = &detail["revisit"];
+        let is_closed = matches!(
+            detail["disposition"].as_str(),
+            Some("closed_no_change" | "rejected")
+        );
+        let mut matching: Option<i64> = None;
+        let mut feedback: Option<i64> = None;
+        if !is_closed {
+            let revisit_work_norm = revisit["work"].as_str().map(normalize_revisit_work);
+            let mut revisit_kinds: Vec<&str> = Vec::new();
+            if let Some(kind) = revisit["event_kind"].as_str() {
+                revisit_kinds.push(kind);
+            }
+            if let Some(kinds) = revisit["on_events"].as_array() {
+                for k in kinds.iter().filter_map(Value::as_str) {
+                    if !revisit_kinds.contains(&k) {
+                        revisit_kinds.push(k);
+                    }
                 }
             }
-        }
-        let mut matching: Option<i64> = None;
-        for kind in revisit_kinds {
-            let seq: Option<i64> = db.query_row(
-                "SELECT MIN(e.seq) FROM events e WHERE e.seq>?1 AND e.kind=?2
-                AND (?3 IS NULL OR e.work=?3) AND (e.actor=?4 OR e.target=?4 OR (e.target='*'
-                AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?4 AND j.kind='invitation' AND j.seq<=e.seq)
-                AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                  OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
-                    WHERE accepted.work=e.work AND accepted.actor=?4 AND accepted.kind='invitation_response'
-                    AND accepted.seq<=e.seq
-                    AND json_valid(CAST(accept_body.bytes AS TEXT))
-                    AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-                    AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-                      AND ended.seq>accepted.seq AND ended.seq<=e.seq
-                      AND ((ended.actor=?4 AND ended.kind IN ('participation_left','invitation_response'))
-                        OR (ended.target=?4 AND ended.kind IN ('invitation','persona_retired'))
-                        OR ended.kind='activity_dissolved'))))))",
+            for kind in revisit_kinds {
+                let seq: Option<i64> = db.query_row(
+                    "SELECT MIN(e.seq) FROM events e WHERE e.seq>?1 AND e.kind=?2
+                    AND (?3 IS NULL OR e.work=?3) AND (e.actor=?4 OR e.target=?4 OR (e.target='*'
+                    AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?4 AND j.kind='invitation' AND j.seq<=e.seq)
+                    AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
+                      OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
+                        WHERE accepted.work=e.work AND accepted.actor=?4 AND accepted.kind='invitation_response'
+                        AND accepted.seq<=e.seq
+                        AND json_valid(CAST(accept_body.bytes AS TEXT))
+                        AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
+                        AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
+                          AND ended.seq>accepted.seq AND ended.seq<=e.seq
+                          AND ((ended.actor=?4 AND ended.kind IN ('participation_left','invitation_response'))
+                            OR (ended.target=?4 AND ended.kind IN ('invitation','persona_retired'))
+                            OR ended.kind='activity_dissolved'))))))",
+                    params![
+                        record_body["revisit_after_event"].as_i64().unwrap_or(0),
+                        kind,
+                        revisit_work_norm,
+                        actor
+                    ],
+                    |r| r.get(0),
+                )?;
+                if let Some(seq) = seq {
+                    matching = Some(matching.map_or(seq, |prev| prev.min(seq)));
+                }
+            }
+            feedback = db.query_row(
+                "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest=e.digest
+                 WHERE e.work=?1 AND e.seq>?2
+                   AND (e.target=?3 OR (e.target='*'
+                     AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
+                     AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
+                       OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
+                         WHERE accepted.work=e.work AND accepted.actor=?3 AND accepted.kind='invitation_response'
+                         AND accepted.seq<=e.seq
+                         AND json_valid(CAST(accept_body.bytes AS TEXT))
+                         AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
+                         AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
+                           AND ended.seq>accepted.seq AND ended.seq<=e.seq
+                           AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
+                             OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
+                             OR ended.kind='activity_dissolved'))))))
+                   AND (
+                     e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
+                     OR (e.kind='package_review' AND e.actor<>?3)
+                     OR (e.kind='delivery_check' AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
+                     OR (
+                       e.kind='delegated_task_completed'
+                       AND e.target=?3
+                       AND (
+                         NOT json_valid(CAST(o.bytes AS TEXT))
+                         OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.status'),'')<>'completed'
+                         OR TRIM(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),''))=''
+                         OR instr(lower(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),'')),'interrupted with error:')>0
+                       )
+                     )
+                     OR (e.kind='decision_rejected' AND e.actor='runtime' AND e.target=?3)
+                   )",
                 params![
-                    record.body["revisit_after_event"].as_i64().unwrap_or(0),
-                    kind,
-                    revisit_work_norm,
+                    record_body["origin_work"].as_str(),
+                    record_body["revisit_after_event"].as_i64().unwrap_or(0),
                     actor
                 ],
                 |r| r.get(0),
             )?;
-            if let Some(seq) = seq {
-                matching = Some(matching.map_or(seq, |prev| prev.min(seq)));
-            }
         }
-        let feedback: Option<i64> = db.query_row(
-            "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.work=?1 AND e.seq>?2
-               AND (e.target=?3 OR (e.target='*'
-                 AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-                 AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                   OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
-                     WHERE accepted.work=e.work AND accepted.actor=?3 AND accepted.kind='invitation_response'
-                     AND accepted.seq<=e.seq
-                     AND json_valid(CAST(accept_body.bytes AS TEXT))
-                     AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-                     AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-                       AND ended.seq>accepted.seq AND ended.seq<=e.seq
-                       AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
-                         OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
-                         OR ended.kind='activity_dissolved'))))))
-               AND (
-                 e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
-                 OR (e.kind='package_review' AND e.actor<>?3)
-                 OR (e.kind='delivery_check' AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
-                 OR (
-                   e.kind='delegated_task_completed'
-                   AND e.target=?3
-                   AND (
-                     NOT json_valid(CAST(o.bytes AS TEXT))
-                     OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.status'),'')<>'completed'
-                     OR TRIM(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),''))=''
-                     OR instr(lower(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),'')),'interrupted with error:')>0
-                   )
-                 )
-                 OR (e.kind='decision_rejected' AND e.actor='runtime' AND e.target=?3)
-               )",
-            params![
-                record.body["origin_work"].as_str(),
-                record.body["revisit_after_event"].as_i64().unwrap_or(0),
-                actor
-            ],
-            |r| r.get(0),
-        )?;
-        let last = record.body["adoptions"].as_array().and_then(|a| a.last());
+        let last = record_body["adoptions"].as_array().and_then(|a| a.last());
         let active = last
             .is_some_and(|a| a["model"] == persona.body["model"] && a["epoch"] == persona.body["epoch"]);
-        let current_handle = record.reference.handle();
+        let current_handle = store::Reference {
+            kind: "development".into(),
+            id: key.clone(),
+            revision,
+            digest,
+        }
+        .handle();
         let mut follow_up_ready = Vec::new();
-        if active {
+        if active && !is_closed {
             if let (Some(adoption_decision), Some(model), Some(epoch)) = (
                 last.and_then(|a| a["decision"].as_str()),
                 persona.body["model"].as_str(),
                 persona.body["epoch"].as_u64(),
             ) {
-                let recorded_uses: BTreeSet<String> = record.body["follow_ups"]
+                let recorded_uses: BTreeSet<String> = record_body["follow_ups"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|f| f["observation"]["character_use"].as_str().map(str::to_owned))
                     .collect();
-                let mut stmt = db.prepare(
-                    "SELECT i.id, i.work, v.digest FROM invocations i
-                     JOIN versions v ON v.kind='character_use' AND v.id=i.id AND v.revision=1
-                     WHERE i.actor=?1 AND i.state='accepted' AND i.response IS NOT NULL
-                     ORDER BY i.rowid DESC LIMIT 12",
-                )?;
-                let recent_calls: Vec<(String, String, String)> = stmt
-                    .query_map([actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                for (call, work_id, usage_digest) in recent_calls {
+                if recent_calls_cache.is_none() {
+                    let mut stmt = db.prepare(
+                        "SELECT i.id, i.work, uo.bytes,
+                                CASE
+                                    WHEN deo.bytes IS NOT NULL AND json_valid(CAST(deo.bytes AS TEXT))
+                                    THEN json_extract(CAST(deo.bytes AS TEXT), '$.last_event')
+                                    ELSE NULL
+                                END
+                         FROM invocations i
+                         JOIN versions v ON v.kind='character_use' AND v.id=i.id AND v.revision=1
+                         JOIN objects uo ON uo.digest = v.digest
+                         LEFT JOIN heads deh ON deh.kind='decision_effects' AND deh.id=i.id
+                         LEFT JOIN objects deo ON deo.digest = deh.digest
+                         WHERE i.actor=?1 AND i.state='accepted' AND i.response IS NOT NULL
+                         ORDER BY i.rowid DESC LIMIT 12",
+                    )?;
+                    let raw: Vec<(String, String, Vec<u8>, Option<i64>)> = stmt
+                        .query_map([actor], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let mut parsed = Vec::with_capacity(raw.len());
+                    for (call, work_id, ubytes, last_event) in raw {
+                        if let Ok(usage_body) = serde_json::from_slice::<Value>(&ubytes) {
+                            parsed.push((call, work_id, usage_body, last_event));
+                        }
+                    }
+                    recent_calls_cache = Some(parsed);
+                }
+                for (call, work_id, usage_body, last_event_opt) in
+                    recent_calls_cache.as_deref().unwrap_or(&[])
+                {
                     if call == adoption_decision {
                         continue;
                     }
@@ -1167,23 +1258,17 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                     if recorded_uses.contains(&usage_handle) {
                         continue;
                     }
-                    let Ok(usage_body) = store::object::<Value>(db, &usage_digest) else {
-                        continue;
-                    };
                     if usage_body["owner"] != actor
                         || usage_body["package"] != model
                         || usage_body["epoch"] != json!(epoch)
                     {
                         continue;
                     }
-                    let Some(boundary) = store::head(db, "decision_effects", &call)? else {
-                        continue;
-                    };
-                    let Some(last_event) = boundary.body["last_event"].as_i64() else {
+                    let Some(last_event) = *last_event_opt else {
                         continue;
                     };
                     let mut chosen: Option<(String, String)> = None;
-                    if let Ok(responses) = experience::responses_to_call(db, actor, &work_id, &call) {
+                    if let Ok(responses) = experience::responses_to_call(db, actor, work_id, call) {
                         if let Some(resp) = responses.last() {
                             if let Some(exp) = resp["experience"].as_str() {
                                 let rel = resp["relation"].as_str().unwrap_or("linked_response");
@@ -1237,7 +1322,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         }
         let mut entry = json!({
             "reference": &current_handle,
-            "origin_work": record.body["origin_work"],
+            "origin_work": record_body["origin_work"],
             "question": detail["question"],
             "disposition": detail["disposition"],
             "revisit": revisit,
@@ -1249,22 +1334,22 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                 "revision_uses": a["decision"].as_str().map(|id| format!("experience:{id}@1"))
             })),
             "observing_active_model": active,
-            "outcome_observations": record.body["follow_ups"].as_array().map_or(0, Vec::len),
-            "due_by_time": revisit["at_unix"].as_i64().is_some_and(|t| t <= super::now()),
+            "outcome_observations": record_body["follow_ups"].as_array().map_or(0, Vec::len),
+            "due_by_time": !is_closed && revisit["at_unix"].as_i64().is_some_and(|t| t <= now_unix),
             "matching_experience": matching.map(|n| format!("experience:event-{n}@1")),
             "later_feedback": feedback.map(|n| format!("experience:event-{n}@1"))
         });
         if !follow_up_ready.is_empty() {
             entry["follow_up_ready"] = json!(follow_up_ready);
         }
-        let non_goals = record.body["protected_non_goals"]
+        let non_goals = record_body["protected_non_goals"]
             .as_array()
             .or_else(|| detail["protected_non_goals"].as_array());
         if let Some(goals) = non_goals.filter(|g| !g.is_empty()) {
             entry["protected_non_goals"] = json!(goals);
         }
         if detail["disposition"].as_str() != Some("closed_no_change") {
-            let reviews = record.body["candidate_reviews"].as_array();
+            let reviews = record_body["candidate_reviews"].as_array();
             let candidates: Vec<Value> = candidates_by_question
                 .get(&key)
                 .into_iter()
@@ -1293,15 +1378,43 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
 }
 
 pub(super) fn related_to_use(db: &Connection, usage: &Value) -> Result<Vec<Value>> {
+    let Some(owner) = usage["owner"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = db.prepare(
+        "SELECT h.id, h.revision, h.digest, o.bytes
+         FROM heads h JOIN objects o ON o.digest = h.digest
+         WHERE h.kind = 'development'
+           AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1
+         ORDER BY h.id",
+    )?;
+    let rows = stmt
+        .query_map([owner], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut related = Vec::new();
-    for record in store::list(db, "development")? {
-        if record.body["owner"] != usage["owner"] {
+    for (id, revision, digest, bytes) in rows {
+        let body: Value = serde_json::from_slice(&bytes)?;
+        if body["owner"] != usage["owner"] {
             continue;
         }
-        for adoption in record.body["adoptions"].as_array().into_iter().flatten() {
+        let handle = store::Reference {
+            kind: "development".into(),
+            id,
+            revision,
+            digest,
+        }
+        .handle();
+        for adoption in body["adoptions"].as_array().into_iter().flatten() {
             if adoption["model"] == usage["package"] && adoption["epoch"] == usage["epoch"] {
                 related.push(json!({
-                    "current_question": record.reference.handle(),
+                    "current_question": &handle,
                     "adopted_from": adoption["origin"],
                     "candidate": adoption["candidate"],
                     "adoption_decision": adoption["decision"]
@@ -1310,4 +1423,25 @@ pub(super) fn related_to_use(db: &Connection, usage: &Value) -> Result<Vec<Value
         }
     }
     Ok(related)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_json_array_item_handles_corrupt_bodies_without_panicking() {
+        let mut non_object = json!("not an object");
+        assert!(append_json_array_item(&mut non_object, "follow_ups", json!({"x": 1})).is_err());
+
+        let mut wrong_field_type = json!({"candidate_reviews": 42});
+        append_json_array_item(&mut wrong_field_type, "candidate_reviews", json!({"a": 1}))
+            .expect("replace non-array field safely");
+        assert_eq!(wrong_field_type["candidate_reviews"], json!([{"a": 1}]));
+
+        let mut missing_field = json!({});
+        append_json_array_item(&mut missing_field, "follow_ups", json!({"b": 2}))
+            .expect("create missing array field safely");
+        assert_eq!(missing_field["follow_ups"], json!([{"b": 2}]));
+    }
 }

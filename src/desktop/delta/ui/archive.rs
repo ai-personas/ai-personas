@@ -547,7 +547,7 @@ pub(super) fn paint_summary_only_body(
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width((avail_w - 24.0_f32).max(120.0_f32));
-            ui.set_min_height((body_h - 22.0_f32).min(110.0_f32).max(68.0_f32));
+            ui.set_min_height((body_h - 22.0_f32).clamp(68.0_f32, 110.0_f32));
             ui.spacing_mut().item_spacing.y = 6.0_f32;
 
             ui.horizontal(|ui| {
@@ -607,7 +607,7 @@ pub(super) fn paint_loading_body(
     dark: bool,
 ) {
     let avail_w = ui.available_width().max(140.0_f32);
-    let card_h = body_h.min(132.0_f32).max(84.0_f32);
+    let card_h = body_h.clamp(84.0_f32, 132.0_f32);
     egui::Frame::new()
         .fill(p.plinth)
         .stroke(Stroke::new(0.85_f32, p.hairline))

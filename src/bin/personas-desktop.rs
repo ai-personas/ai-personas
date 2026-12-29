@@ -53,25 +53,6 @@ fn main() -> eframe::Result {
 }
 
 #[cfg(target_os = "linux")]
-fn has_accessible_dri_device() -> bool {
-    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if (name_str.starts_with("renderD") || name_str.starts_with("card"))
-            && std::fs::OpenOptions::new().read(true).open(entry.path()).is_ok()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
 fn detect_active_x11_display() -> Option<String> {
     use std::os::unix::net::UnixStream;
     let entries = std::fs::read_dir("/tmp/.X11-unix").ok()?;
@@ -90,6 +71,44 @@ fn detect_active_x11_display() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn has_active_x11_display() -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let Ok(raw) = std::env::var("DISPLAY") else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let local_spec = trimmed
+        .strip_prefix("unix:")
+        .or_else(|| trimmed.strip_prefix(':'));
+    if let Some(spec) = local_spec {
+        let display_num = spec.split('.').next().unwrap_or("");
+        if let Ok(n) = display_num.parse::<u32>() {
+            let sock = format!("/tmp/.X11-unix/X{n}");
+            if UnixStream::connect(&sock).is_ok() {
+                return true;
+            }
+            if SocketAddr::from_abstract_name(sock.as_bytes())
+                .is_ok_and(|addr| UnixStream::connect_addr(&addr).is_ok())
+            {
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if trimmed.starts_with('/') {
+        return UnixStream::connect(trimmed).is_ok();
+    }
+    // Non-local (TCP/SSH-forwarded) DISPLAY specifications are left to Xlib/winit.
+    true
+}
+
+#[cfg(target_os = "linux")]
 fn has_active_wayland_display() -> bool {
     let Ok(wl) = std::env::var("WAYLAND_DISPLAY") else {
         return false;
@@ -101,23 +120,31 @@ fn has_active_wayland_display() -> bool {
     let sock_path = if std::path::Path::new(trimmed).is_absolute() {
         std::path::PathBuf::from(trimmed)
     } else if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        let rt = rt.trim();
+        if rt.is_empty() {
+            return false;
+        }
         std::path::PathBuf::from(rt).join(trimmed)
     } else {
-        return true;
+        return false;
     };
     std::os::unix::net::UnixStream::connect(sock_path).is_ok()
 }
 
 #[cfg(target_os = "linux")]
 fn configure_linux_graphics_env() {
-    if std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() && !has_accessible_dri_device() {
+    if std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none()
+        && !desktop::has_accessible_dri_device()
+    {
         std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
     }
-    let has_display = std::env::var("DISPLAY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
     let has_wayland = has_active_wayland_display();
-    if !has_display && !has_wayland {
+    let has_x11 = has_active_x11_display();
+    if !has_wayland && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // Clear stale WAYLAND_DISPLAY so winit cleanly falls back to X11.
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+    if !has_x11 && !has_wayland {
         if let Some(display) = detect_active_x11_display() {
             std::env::set_var("DISPLAY", display);
         } else {

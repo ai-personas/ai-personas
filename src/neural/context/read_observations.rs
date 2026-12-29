@@ -79,10 +79,41 @@ impl ReadBody {
     }
 }
 
+fn same_value_exact(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
+                // Distinguish signed zero (`-0.0` vs `+0.0`) and int vs float representations
+                // without allocating serialized strings.
+                x == y
+                    && xf.to_bits() == yf.to_bits()
+                    && x.is_f64() == y.is_f64()
+                    && x.is_i64() == y.is_i64()
+                    && x.is_u64() == y.is_u64()
+            } else {
+                x == y
+            }
+        }
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| same_value_exact(l, r))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((lk, lv), (rk, rv))| lk == rk && same_value_exact(lv, rv))
+        }
+        _ => false,
+    }
+}
+
 fn same_body(a: &Value, b: &Value) -> bool {
     // An object must render identically, including signed floating-point zero.
     if a.is_object() && b.is_object() {
-        a.to_string() == b.to_string()
+        same_value_exact(a, b)
     } else {
         a == b
     }
@@ -94,6 +125,26 @@ fn same_body(a: &Value, b: &Value) -> bool {
 /// the exact same `object:<sha256>` is already supplied in full in
 /// `selected_resources` or via `asset.read`/`persona.read` in the same turn.
 pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Option<&Record>) {
+    share_bodies_inner(events, selected, work, true);
+}
+
+/// Deduplicate `new_events` only against immutable external sources (`selected_resources`
+/// and `work`), safe to run BEFORE `apply_new_events_byte_budget` without risking dangling
+/// `/tray_2_commission/new_events/<idx>/...` pointers.
+pub(super) fn share_bodies_external_only(
+    events: &mut [Value],
+    selected: &[Value],
+    work: Option<&Record>,
+) {
+    share_bodies_inner(events, selected, work, false);
+}
+
+fn share_bodies_inner(
+    events: &mut [Value],
+    selected: &[Value],
+    work: Option<&Record>,
+    allow_event_to_event: bool,
+) {
     let read_count = events
         .iter()
         .filter(|e| {
@@ -126,7 +177,9 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
     }
     for (i, view) in selected.iter().enumerate() {
         if let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) {
-            let reference = view["reference"].as_str().expect("read reference");
+            let Some(reference) = view["reference"].as_str() else {
+                continue;
+            };
             let pointer = format!("/tray_3_chosen_pages/selected_resources/{i}/{field}");
             sources
                 .entry(reference.to_owned())
@@ -155,10 +208,9 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
             let Some(field) = ReadBody::from_result(view).and_then(ReadBody::whole_field) else {
                 continue;
             };
-            let reference = view["reference"]
-                .as_str()
-                .expect("read reference")
-                .to_owned();
+            let Some(reference) = view["reference"].as_str().map(str::to_owned) else {
+                continue;
+            };
             let dedup_pointer = sources
                 .get(reference.as_str())
                 .and_then(|rows| {
@@ -167,16 +219,17 @@ pub(super) fn share_bodies(events: &mut [Value], selected: &[Value], work: Optio
                 })
                 .map(|(_, pointer)| pointer.clone());
             if let Some(pointer) = dedup_pointer {
-                let result = event["supplied_result"].as_object_mut().expect("read body");
-                let marker = format!("{field}_supplied_at");
-                if !result.contains_key(&marker) {
-                    result.remove(field);
-                    result.insert(marker, Value::String(pointer.clone()));
+                if let Some(result) = event["supplied_result"].as_object_mut() {
+                    let marker = format!("{field}_supplied_at");
+                    if !result.contains_key(&marker) {
+                        result.remove(field);
+                        result.insert(marker, Value::String(pointer.clone()));
+                    }
                 }
                 if reference.starts_with("object:") {
                     full_object_pointers.entry(reference).or_insert(pointer);
                 }
-            } else {
+            } else if allow_event_to_event {
                 let pointer =
                     format!("/tray_2_commission/new_events/{ev_idx}/supplied_result/{field}");
                 if read_count > 1 {

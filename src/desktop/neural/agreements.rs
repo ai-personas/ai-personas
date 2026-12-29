@@ -178,7 +178,7 @@ pub(super) struct Book {
     base_sigils: BTreeMap<String, design::PersonaSigilSpec>,
     participants: Vec<String>,
     participant_count: usize,
-    stance_cache_key: Option<(u64, usize, u64)>,
+    stance_cache_key: Option<(u64, u64, u64)>,
     stances: HashMap<String, StanceCue>,
 }
 
@@ -284,12 +284,13 @@ impl Book {
     fn ensure_stance_cache(
         &mut self,
         snapshot_generation: u64,
+        decisions_generation: u64,
         decisions: &[Value],
         participations: &[Value],
         evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
         characters: &BTreeMap<String, Arc<data::Character>>,
     ) {
-        let key = (self.report_serial, decisions.len(), snapshot_generation);
+        let key = (self.report_serial, decisions_generation, snapshot_generation);
         if self.stance_cache_key == Some(key) {
             return;
         }
@@ -807,6 +808,7 @@ impl App {
             .unwrap_or(&[]);
         self.agreement_book.ensure_stance_cache(
             self.snapshot_generation,
+            self.decisions_generation,
             &self.character_decisions,
             participations,
             &self.snapshot.evaluations,
@@ -1810,6 +1812,7 @@ fn signatory_seal_strip(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reader(
     ui: &mut Ui,
     detail: &Value,

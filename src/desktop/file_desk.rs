@@ -100,6 +100,7 @@ impl Host {
 
 impl eframe::App for Host {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        design::record_frame_metrics(ctx);
         self.app.update(ctx, frame);
         let action = ctx.data_mut(|d| d.remove_temp::<bool>(request_id()));
         let requested = ctx
@@ -1753,7 +1754,7 @@ fn paint_centered_format_strip(
     let (strip_rect, _) =
         ui.allocate_exact_size(egui::vec2(max_width, total_h), egui::Sense::hover());
     let painter = ui.painter().with_clip_rect(strip_rect.intersect(ui.clip_rect()));
-    for (row_idx, (row, row_w)) in rows.into_iter().zip(row_widths.into_iter()).enumerate() {
+    for (row_idx, (row, row_w)) in rows.into_iter().zip(row_widths).enumerate() {
         let mut x = strip_rect.center().x - row_w * 0.5_f32;
         let y = strip_rect.top() + row_idx as f32 * (pill_h + gap_y);
         for (galley, hue, w) in row {

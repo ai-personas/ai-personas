@@ -10,6 +10,10 @@ use std::time::Duration;
 
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const LOGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_LOGIN_NOTIFICATIONS: usize = 4096;
+const MAX_MODEL_PAGES: usize = 64;
+const MAX_MODEL_CHOICES: usize = 4096;
 const CLEANUP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 
@@ -39,6 +43,8 @@ pub(crate) trait JsonRpcPeer: Send {
     fn close(&mut self) -> Result<(), RpcError>;
     /// Allow a bounded cancellation acknowledgement before process cleanup.
     fn begin_cancel_cleanup(&mut self) {}
+    /// Adjust per-read timeout (e.g. for interactive login flows).
+    fn set_read_timeout(&mut self, _timeout: Duration) {}
 }
 
 /// Every acquisition opens a fresh connection.
@@ -115,6 +121,7 @@ pub(crate) struct ProcessJsonRpcPeer {
     closed: bool,
     cancellation: Option<p::Cancellation>,
     cleanup_deadline: Option<std::time::Instant>,
+    read_timeout: Duration,
 }
 #[cfg(unix)]
 const PROCESS_READ_CHUNK: usize = 4096;
@@ -134,11 +141,16 @@ fn process_set_nonblocking(fd: i32) -> Result<(), RpcError> {
 #[cfg(unix)]
 fn cleanup_child_group(child: &mut std::process::Child, pgid: i32) -> Result<(), RpcError> {
     let mut uncertain = false;
-    // SAFETY: negative pid targets the process group created with process_group(0).
-    let group_kill = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    if group_kill < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) { uncertain = true; }
+    if pgid > 1 {
+        // SAFETY: positive pgid > 1 targets only the process group created with process_group(0),
+        // never 0 (caller's process group) or 1 (init).
+        let group_kill = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if group_kill < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                uncertain = true;
+            }
+        }
     }
     match child.try_wait() {
         Ok(Some(_)) => {}
@@ -258,7 +270,7 @@ impl ProcessJsonRpcPeer {
     fn read_line(&mut self) -> Result<Vec<u8>, RpcError> {
         let deadline = self
             .cleanup_deadline
-            .unwrap_or_else(|| std::time::Instant::now() + RPC_READ_TIMEOUT);
+            .unwrap_or_else(|| std::time::Instant::now() + self.read_timeout);
         loop {
             if let Some(end) = self.stdout_buffer.iter().position(|byte| *byte == b'\n') {
                 if end >= MAX_RPC_LINE_BYTES {
@@ -292,6 +304,9 @@ impl JsonRpcPeer for ProcessJsonRpcPeer {
         // bounds authentication, model calls, or ordinary runtime execution.
         self.cleanup_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
     }
+    fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
+    }
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), RpcError> {
         self.write_all(frame)
     }
@@ -317,7 +332,7 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
             .stderr(Stdio::piped())
             .process_group(0);
         let mut child = command.spawn().map_err(|_| RpcError::Transport)?;
-        let pgid = child.id() as i32;
+        let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1).unwrap_or(0);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -332,6 +347,7 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
             stderr_eof: false, closed: false,
             cancellation: self.cancellation.clone(),
             cleanup_deadline: None,
+            read_timeout: RPC_READ_TIMEOUT,
         };
         for fd in [peer.stdin.as_ref().ok_or(RpcError::Transport)?.as_raw_fd(), peer.stdout.as_ref().ok_or(RpcError::Transport)?.as_raw_fd(), peer.stderr.as_ref().ok_or(RpcError::Transport)?.as_raw_fd()] {
             if process_set_nonblocking(fd).is_err() {
@@ -353,6 +369,7 @@ pub(crate) struct ProcessJsonRpcPeer {
     closed: bool,
     cancellation: Option<p::Cancellation>,
     cleanup_deadline: Option<std::time::Instant>,
+    read_timeout: Duration,
 }
 
 #[cfg(not(unix))]
@@ -399,6 +416,10 @@ impl JsonRpcPeer for ProcessJsonRpcPeer {
         self.cleanup_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
     }
 
+    fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
+    }
+
     fn write_frame(&mut self, frame: &[u8]) -> Result<(), RpcError> {
         use std::io::Write;
         if frame.is_empty() || !frame.ends_with(b"\n") {
@@ -414,7 +435,7 @@ impl JsonRpcPeer for ProcessJsonRpcPeer {
     fn read_frame(&mut self) -> Result<Vec<u8>, RpcError> {
         let deadline = self
             .cleanup_deadline
-            .unwrap_or_else(|| std::time::Instant::now() + RPC_READ_TIMEOUT);
+            .unwrap_or_else(|| std::time::Instant::now() + self.read_timeout);
         loop {
             self.check_cancelled()?;
             if std::time::Instant::now() >= deadline {
@@ -503,6 +524,7 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
             closed: false,
             cancellation: self.cancellation.clone(),
             cleanup_deadline: None,
+            read_timeout: RPC_READ_TIMEOUT,
         })
     }
 }
@@ -612,16 +634,33 @@ impl<F: JsonRpcPeerFactory> AuthOnlyJsonRpc<F> {
                 return Err(RpcError::InvalidResponse);
             }
             event(json!({"event":"authorization", "url":url, "user_code":start["userCode"].as_str()}));
+            // Allow interactive browser/device-code SSO + 2FA while bounding total wait time
+            // and notification count so stalled or noisy peers cannot hang indefinitely.
+            let login_deadline = std::time::Instant::now() + LOGIN_WAIT_TIMEOUT;
+            peer.set_read_timeout(LOGIN_WAIT_TIMEOUT);
+            let mut notifications = 0usize;
             loop {
+                if std::time::Instant::now() >= login_deadline {
+                    return Err(RpcError::Transport);
+                }
                 let raw = peer.read_frame()?;
-                let value = crate::auth::codex_adapter::parse_json(&raw).map_err(|_| RpcError::MalformedFrame)?;
+                if raw.is_empty() || !raw.ends_with(b"\n") {
+                    return Err(RpcError::MalformedFrame);
+                }
+                let value = crate::auth::codex_adapter::parse_json(&raw[..raw.len() - 1])
+                    .map_err(|_| RpcError::MalformedFrame)?;
                 if value.get("id").is_some() { return Err(RpcError::OutOfOrderResponse); }
                 if value["method"] == "account/login/completed" && value["params"]["loginId"] == id {
+                    peer.set_read_timeout(RPC_READ_TIMEOUT);
                     if value["params"]["success"] != true { return Err(RpcError::RemoteError); }
                     Self::send(&mut *peer, json!({"id":3,"method":"account/read","params":{"refreshToken":false}}))?;
                     return Self::account_projection(Self::response(&mut *peer, 3)?);
                 }
                 if value["method"].as_str().is_none() { return Err(RpcError::MalformedFrame); }
+                notifications += 1;
+                if notifications > MAX_LOGIN_NOTIFICATIONS {
+                    return Err(RpcError::InvalidResponse);
+                }
             }
         })();
         if matches!(result, Err(RpcError::Cancelled)) {
@@ -677,7 +716,12 @@ impl<F: JsonRpcPeerFactory> AuthOnlyJsonRpc<F> {
         let mut cursors = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut id = 2_u64;
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_MODEL_PAGES {
+                return Err(RpcError::InvalidResponse);
+            }
             Self::send(peer, json!({
                 "id": id, "method": "model/list",
                 "params": {"limit": 50, "includeHidden": false, "cursor": cursor}
@@ -692,6 +736,7 @@ impl<F: JsonRpcPeerFactory> AuthOnlyJsonRpc<F> {
                     || !model.efforts.iter().all(|effort| valid_label(&effort.label)
                         && efforts.insert(effort.label.clone()))
                     || !efforts.contains(&model.default_effort)
+                    || models.len() >= MAX_MODEL_CHOICES
                 {
                     return Err(RpcError::InvalidResponse);
                 }
@@ -707,75 +752,15 @@ impl<F: JsonRpcPeerFactory> AuthOnlyJsonRpc<F> {
     }
 
     fn send(peer: &mut F::Peer, value: Value) -> Result<(), RpcError> {
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| RpcError::MalformedFrame)?;
-        bytes.push(b'\n');
-        peer.write_frame(&bytes)
+        rpc_send(peer, value)
     }
 
     fn response(peer: &mut F::Peer, expected_id: u64) -> Result<Value, RpcError> {
-        loop {
-            let bytes = peer.read_frame()?;
-            if bytes.is_empty() || !bytes.ends_with(b"\n") {
-                return Err(RpcError::MalformedFrame);
-            }
-            let value = crate::auth::codex_adapter::parse_json(&bytes[..bytes.len()-1])
-                .map_err(|_| RpcError::MalformedFrame)?;
-            let object = value.as_object().ok_or(RpcError::MalformedFrame)?;
-            if object.get("jsonrpc").is_some_and(|v| v.as_str() != Some("2.0")) {
-                return Err(RpcError::MalformedFrame);
-            }
-            let has_id = object.contains_key("id");
-            let has_method = object.contains_key("method");
-            let has_result = object.contains_key("result");
-            let has_error = object.contains_key("error");
-            if has_method && has_id { return Err(RpcError::MalformedFrame); }
-            if !has_id {
-                if object.get("method").and_then(Value::as_str).is_none()
-                    || has_result
-                    || has_error
-                {
-                    return Err(RpcError::MalformedFrame);
-                }
-                continue;
-            }
-            if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
-                return Err(RpcError::OutOfOrderResponse);
-            }
-            if has_result == has_error { return Err(RpcError::MalformedFrame); }
-            if has_error { return Err(RpcError::RemoteError); }
-            return object.get("result").cloned().ok_or(RpcError::InvalidResponse);
-        }
+        rpc_response(peer, expected_id)
     }
 
     fn initialize(peer: &mut F::Peer) -> Result<(), RpcError> {
-        Self::send(peer, json!({
-            "id":1, "method":"initialize",
-            "params":{"clientInfo":{
-                "name":"ai-personas-runtime",
-                "title":"Personas account and model setup",
-                "version":env!("CARGO_PKG_VERSION")
-            }, "capabilities":{}}
-        }))?;
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct InitializeResponse {
-            user_agent: String,
-            codex_home: String,
-            platform_family: String,
-            platform_os: String,
-        }
-        let initialized: InitializeResponse = serde_json::from_value(
-            Self::response(peer, 1)?
-        ).map_err(|_| RpcError::InvalidResponse)?;
-        if initialized.user_agent.is_empty()
-            || !std::path::Path::new(&initialized.codex_home).is_absolute()
-            || initialized.platform_family.is_empty()
-            || initialized.platform_os.is_empty()
-        {
-            return Err(RpcError::InvalidResponse);
-        }
-
-        Self::send(peer, json!({"method":"initialized"}))
+        rpc_initialize(peer)
     }
 
     fn request_status_inner(peer: &mut F::Peer) -> Result<AuthStatusOutput, RpcError> {
@@ -819,5 +804,225 @@ impl<F: JsonRpcPeerFactory> AuthorizedAuthStatusSource for AuthOnlyJsonRpc<F> {
             None => None,
         };
         Ok(AuthStatusSnapshot { auth_method, auth_token: result.auth_token })
+    }
+}
+
+pub(super) fn rpc_send(peer: &mut impl JsonRpcPeer, value: Value) -> Result<(), RpcError> {
+    let mut bytes = serde_json::to_vec(&value).map_err(|_| RpcError::MalformedFrame)?;
+    bytes.push(b'\n');
+    peer.write_frame(&bytes)
+}
+
+pub(super) fn rpc_response(peer: &mut impl JsonRpcPeer, expected_id: u64) -> Result<Value, RpcError> {
+    loop {
+        let bytes = peer.read_frame()?;
+        if bytes.is_empty() || !bytes.ends_with(b"\n") {
+            return Err(RpcError::MalformedFrame);
+        }
+        let value = crate::auth::codex_adapter::parse_json(&bytes[..bytes.len() - 1])
+            .map_err(|_| RpcError::MalformedFrame)?;
+        let object = value.as_object().ok_or(RpcError::MalformedFrame)?;
+        if object.get("jsonrpc").is_some_and(|v| v.as_str() != Some("2.0")) {
+            return Err(RpcError::MalformedFrame);
+        }
+        let has_id = object.contains_key("id");
+        let has_method = object.contains_key("method");
+        let has_result = object.contains_key("result");
+        let has_error = object.contains_key("error");
+        if has_method && has_id {
+            return Err(RpcError::MalformedFrame);
+        }
+        if !has_id {
+            if object.get("method").and_then(Value::as_str).is_none() || has_result || has_error {
+                return Err(RpcError::MalformedFrame);
+            }
+            continue;
+        }
+        if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            return Err(RpcError::OutOfOrderResponse);
+        }
+        if has_result == has_error {
+            return Err(RpcError::MalformedFrame);
+        }
+        if has_error {
+            return Err(RpcError::RemoteError);
+        }
+        return object.get("result").cloned().ok_or(RpcError::InvalidResponse);
+    }
+}
+
+pub(super) fn rpc_initialize(peer: &mut impl JsonRpcPeer) -> Result<(), RpcError> {
+    rpc_send(
+        peer,
+        json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "ai-personas-runtime",
+                    "title": "Personas account and model setup",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {}
+            }
+        }),
+    )?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InitializeResponse {
+        user_agent: String,
+        codex_home: String,
+        platform_family: String,
+        platform_os: String,
+    }
+    let initialized: InitializeResponse =
+        serde_json::from_value(rpc_response(peer, 1)?).map_err(|_| RpcError::InvalidResponse)?;
+    if initialized.user_agent.is_empty()
+        || !std::path::Path::new(&initialized.codex_home).is_absolute()
+        || initialized.platform_family.is_empty()
+        || initialized.platform_os.is_empty()
+    {
+        return Err(RpcError::InvalidResponse);
+    }
+    rpc_send(peer, json!({"method": "initialized"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedPeer {
+        responses: VecDeque<Vec<u8>>,
+        last_timeout: Option<Duration>,
+    }
+
+    impl ScriptedPeer {
+        fn from_values(values: Vec<Value>) -> Self {
+            let responses = values
+                .into_iter()
+                .map(|v| {
+                    let mut b = serde_json::to_vec(&v).unwrap_or_default();
+                    b.push(b'\n');
+                    b
+                })
+                .collect();
+            Self {
+                responses,
+                last_timeout: None,
+            }
+        }
+    }
+
+    impl JsonRpcPeer for ScriptedPeer {
+        fn write_frame(&mut self, frame: &[u8]) -> Result<(), RpcError> {
+            if frame.is_empty() || !frame.ends_with(b"\n") {
+                return Err(RpcError::MalformedFrame);
+            }
+            Ok(())
+        }
+        fn read_frame(&mut self) -> Result<Vec<u8>, RpcError> {
+            self.responses.pop_front().ok_or(RpcError::Transport)
+        }
+        fn close(&mut self) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, timeout: Duration) {
+            self.last_timeout = Some(timeout);
+        }
+    }
+
+    struct OneShotFactory(std::sync::Mutex<Option<ScriptedPeer>>);
+    impl JsonRpcPeerFactory for OneShotFactory {
+        type Peer = ScriptedPeer;
+        fn open(&self) -> Result<Self::Peer, RpcError> {
+            self.0
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .ok_or(RpcError::Transport)
+        }
+    }
+
+    fn init_ok() -> Value {
+        let home = if cfg!(windows) {
+            "C:\\codex"
+        } else {
+            "/tmp/codex"
+        };
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "userAgent": "codex-test/1.0",
+                "codexHome": home,
+                "platformFamily": "unix",
+                "platformOs": "linux"
+            }
+        })
+    }
+
+    #[test]
+    fn request_models_caps_unbounded_pagination() {
+        let mut frames = vec![init_ok()];
+        for page_idx in 0..=(MAX_MODEL_PAGES + 2) {
+            let id = (page_idx as u64) + 2;
+            frames.push(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "data": [{
+                        "model": format!("model-{page_idx}"),
+                        "displayName": format!("Model {page_idx}"),
+                        "description": "test",
+                        "isDefault": false,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": "m"}]
+                    }],
+                    "nextCursor": format!("cursor-{page_idx}")
+                }
+            }));
+        }
+        let rpc = AuthOnlyJsonRpc::new(OneShotFactory(std::sync::Mutex::new(Some(
+            ScriptedPeer::from_values(frames),
+        ))));
+        assert_eq!(rpc.request_models().err(), Some(RpcError::InvalidResponse));
+    }
+
+    #[test]
+    fn account_login_sets_interactive_timeout_and_completes() {
+        let frames = vec![
+            init_ok(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "loginId": "login-1",
+                    "authUrl": "https://auth.openai.com/authorize?x=1"
+                }
+            }),
+            json!({"jsonrpc": "2.0", "method": "account/login/progress", "params": {}}),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "account/login/completed",
+                "params": {"loginId": "login-1", "success": true}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": {
+                    "account": {"type": "chatgpt", "email": "u@example.com", "planType": "plus"}
+                }
+            }),
+        ];
+        let rpc = AuthOnlyJsonRpc::new(OneShotFactory(std::sync::Mutex::new(Some(
+            ScriptedPeer::from_values(frames),
+        ))));
+        let mut seen_events = 0usize;
+        let out = rpc
+            .account_login(false, |_| seen_events += 1)
+            .expect("login succeeds");
+        assert_eq!(seen_events, 1);
+        assert_eq!(out["connected"], json!(true));
     }
 }

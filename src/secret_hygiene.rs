@@ -580,12 +580,13 @@ fn is_live_secret_value_env_key(key: &str) -> bool {
 fn dsn_password_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s;])(?:password|pwd)\s*=\s*([^\s;]+)").expect("valid DSN regex")
+        Regex::new(r"(?i)(?:^|[\s;?&])(?:password|pwd)\s*=\s*([^\s;&]+)").expect("valid DSN regex")
     })
 }
 
-/// Detects embedded `user:pass@` userinfo in `*_PROXY`/`*_URL`/`*_URI`/`*_DSN`
-/// values or high-confidence secret patterns in any environment variable value.
+/// Detects embedded `user:pass@` userinfo or `password=`/`pwd=` conninfo in
+/// `*_PROXY`/`*_URL`/`*_URI`/`*_DSN`/`DSN` values, or high-confidence secret
+/// patterns in any environment variable value.
 pub fn env_value_contains_secret(key: &str, value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -594,7 +595,7 @@ pub fn env_value_contains_secret(key: &str, value: &str) -> bool {
     if is_url_or_dsn_env_key(key) {
         if let Ok(parsed) = Url::parse(trimmed) {
             if parsed.has_authority()
-                && (parsed.password().is_some()
+                && (parsed.password().is_some_and(|p| !p.is_empty())
                     || (!parsed.username().is_empty()
                         && !matches!(
                             parsed.username().to_ascii_lowercase().as_str(),
@@ -604,9 +605,7 @@ pub fn env_value_contains_secret(key: &str, value: &str) -> bool {
                 return true;
             }
         }
-        if key.trim().to_ascii_uppercase().ends_with("_DSN")
-            && dsn_password_regex().is_match(trimmed)
-        {
+        if dsn_password_regex().is_match(trimmed) {
             return true;
         }
     }
@@ -644,7 +643,7 @@ pub fn collect_live_secrets(extra: &[&str]) -> LiveSecretSet {
         if is_url_or_dsn_env_key(&key) {
             if let Ok(parsed) = Url::parse(trimmed) {
                 if parsed.has_authority() {
-                    if let Some(pass) = parsed.password() {
+                    if let Some(pass) = parsed.password().filter(|p| !p.is_empty()) {
                         set.insert_runtime_env(pass);
                         if !parsed.username().is_empty() {
                             set.insert_runtime_env(&format!("{}:{pass}", parsed.username()));
@@ -687,7 +686,7 @@ fn read_key_file_secrets(path: &Path, set: &mut LiveSecretSet) {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
             return;
         }
     }
@@ -776,7 +775,7 @@ fn read_codex_auth_secrets(codex_home: &Path, set: &mut LiveSecretSet) {
         let Ok(meta) = std::fs::symlink_metadata(&auth_path) else {
             return;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
             return;
         }
     }
@@ -909,6 +908,27 @@ pub fn collect_live_secrets_for_db(db: &Connection, extra: &[&str]) -> LiveSecre
     set
 }
 
+fn is_ssh_private_key_basename(basename: &str) -> bool {
+    const SSH_KEY_STEMS: &[&str] = &[
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "id_ecdsa_sk",
+        "id_ed25519_sk",
+        "id_xmss",
+    ];
+    if basename.ends_with(".pub") {
+        return false;
+    }
+    SSH_KEY_STEMS.iter().any(|stem| {
+        basename == *stem
+            || basename
+                .strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with(['.', '_', '-']))
+    })
+}
+
 /// Returns `true` if `rel_path` names a sensitive credential/key/config file
 /// that should not be silently bundled or exported from a workspace.
 pub fn is_sensitive_workspace_filename(rel_path: &str) -> bool {
@@ -956,22 +976,21 @@ pub fn is_sensitive_workspace_filename(rel_path: &str) -> bool {
         || basename == "fabric.sqlite"
         || basename.starts_with("fabric.sqlite-")
         || basename.starts_with(".stream-")
-        || basename.starts_with("id_")
+        || is_ssh_private_key_basename(basename)
     {
         return true;
     }
     if matches!(
         basename,
-        "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-            | ".npmrc"
+        ".npmrc"
             | ".pypirc"
             | ".netrc"
             | "_netrc"
+            | ".envrc"
+            | ".vault-token"
             | ".git-credentials"
             | ".pgpass"
+            | "application_default_credentials.json"
             | "provider-credentials.json"
             | "auth.json"
             | "credentials.json"
@@ -1070,15 +1089,15 @@ fn patterns() -> &'static CompiledPatterns {
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}")
             .expect("valid jwt regex"),
         url_userinfo: Regex::new(
-            r#"[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"'<>()\[\]{}`|]+@[^\s"'<>()\[\]{}`|]+"#,
+            r#"[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"'<>()\[\]{}`|/?#]+@[^\s"'<>()\[\]{}`|,;/?#]+"#,
         )
         .expect("valid url_userinfo regex"),
         authorization_header: Regex::new(
-            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+([A-Za-z0-9._~+/=-]{10,})"#,
+            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?(?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+([A-Za-z0-9._~+/=-]{10,})"#,
         )
         .expect("valid authorization_header regex"),
         api_key_header: Regex::new(
-            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?x-api-key["']?\s*[:=]\s*["']?([A-Za-z0-9._~+/=-]{10,})"#,
+            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?(?:x-api-key|x-goog-api-key|api-key)["']?\s*[:=]\s*["']?([A-Za-z0-9._~+/=-]{10,})"#,
         )
         .expect("valid api_key_header regex"),
         bearer_token: Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{16,})")
@@ -1338,19 +1357,15 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn looks_like_pem_continuation_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with("Proc-Type:")
+fn is_pem_header_line(trimmed: &str) -> bool {
+    trimmed.starts_with("Proc-Type:")
         || trimmed.starts_with("DEK-Info:")
         || trimmed.starts_with("Version:")
         || trimmed.starts_with("Comment:")
-    {
-        return true;
-    }
-    trimmed.len() >= 16
+}
+
+fn is_pem_base64_line(trimmed: &str, min_len: usize) -> bool {
+    trimmed.len() >= min_len
         && trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
@@ -1391,13 +1406,17 @@ fn find_pem_block_end(text: &str, begin_start: usize, begin_end: usize, end_re: 
         return begin_end + end_match.end();
     }
     // Truncated PEM without END line: consume contiguous header/base64 lines,
-    // supporting both raw newlines and JSON-escaped `\n` / `\r\n` separators.
+    // supporting raw newlines, JSON-escaped `\n`/`\r\n`, RFC 1421 blank-line
+    // separators after headers, and short final base64 lines.
     let mut cursor = begin_end;
     let mut last_valid_end = begin_end;
+    let mut saw_base64 = false;
+    let mut skipped_pre_body_blank = false;
     while cursor < safe_window_end {
         let rest = &text[cursor..safe_window_end];
         let (line, advance, stop_after) = next_pem_segment(rest);
-        if cursor == begin_end && line.trim().is_empty() {
+        let trimmed = line.trim();
+        if cursor == begin_end && trimmed.is_empty() {
             if advance == 0 {
                 break;
             }
@@ -1407,10 +1426,41 @@ fn find_pem_block_end(text: &str, begin_start: usize, begin_end: usize, end_re: 
             }
             continue;
         }
-        if looks_like_pem_continuation_line(line) {
+        if trimmed.is_empty() {
+            if !saw_base64 && !skipped_pre_body_blank && advance > 0 {
+                skipped_pre_body_blank = true;
+                cursor += advance;
+                if stop_after {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if !saw_base64 && is_pem_header_line(trimmed) {
             cursor += advance;
             last_valid_end = cursor;
             if stop_after || advance == 0 {
+                break;
+            }
+            continue;
+        }
+        let is_body_line = if saw_base64 {
+            is_pem_base64_line(trimmed, 16)
+                || (is_pem_base64_line(trimmed, 4)
+                    && (trimmed.ends_with('=')
+                        || stop_after
+                        || has_token_diversity(trimmed)
+                        || trimmed.contains('+')
+                        || trimmed.contains('/')))
+        } else {
+            is_pem_base64_line(trimmed, 16)
+        };
+        if is_body_line {
+            saw_base64 = true;
+            cursor += advance;
+            last_valid_end = cursor;
+            if stop_after || advance == 0 || trimmed.len() < 16 || trimmed.ends_with('=') {
                 break;
             }
         } else {
@@ -1768,8 +1818,8 @@ fn find_pattern_matches(text: &str) -> Vec<RawMatch> {
         let Some(host) = parsed.host_str() else {
             continue;
         };
-        if let Some(pass) = parsed.password() {
-            if pass.is_empty() || is_placeholder_url_password(pass) {
+        if let Some(pass) = parsed.password().filter(|p| !p.is_empty()) {
+            if is_placeholder_url_password(pass) {
                 continue;
             }
             if is_example_doc_host(host) && is_generic_doc_username(parsed.username()) {
@@ -2139,120 +2189,137 @@ fn scan_bytes_inner(
     total_zip_bytes: &mut usize,
 ) -> ScanReport {
     if looks_like_zip(bytes) {
-        if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
-            let mut report = ScanReport::default();
-            let total_members = archive.len();
-            let limit = total_members.min(MAX_ZIP_MEMBERS);
-            if total_members > MAX_ZIP_MEMBERS {
-                report.findings.push(SecretFinding {
-                    kind: SecretKind::UninspectedArchiveContent,
-                    location: location.to_owned(),
-                    line: None,
-                    redacted_preview: format!(
-                        "archive member count ({total_members}) exceeds scan cap ({MAX_ZIP_MEMBERS}); {} member(s) uninspected",
-                        total_members - MAX_ZIP_MEMBERS
-                    ),
-                    sha256_prefix: sha256_prefix_12(bytes),
-                });
-            }
-            for idx in 0..limit {
-                let entry = match archive.by_index(idx) {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        report.findings.push(SecretFinding {
-                            kind: SecretKind::UninspectedArchiveContent,
-                            location: format!("{location}!#{idx}"),
-                            line: None,
-                            redacted_preview:
-                                "unable to open archive member for secret scan".to_owned(),
-                            sha256_prefix: sha256_prefix_12(bytes),
-                        });
-                        continue;
-                    }
-                };
-                if entry.is_dir() {
-                    continue;
-                }
-                let member_name = entry.name().to_owned();
-                let member_loc = format!("{location}!{member_name}");
-                if entry.size() > MAX_ZIP_MEMBER_BYTES as u64 {
-                    report.findings.push(SecretFinding {
+        let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
+            Ok(archive) => archive,
+            Err(_) => {
+                let mut report = ScanReport {
+                    findings: vec![SecretFinding {
                         kind: SecretKind::UninspectedArchiveContent,
-                        location: member_loc,
-                        line: None,
-                        redacted_preview: format!(
-                            "archive member size ({} bytes) exceeds scan cap ({MAX_ZIP_MEMBER_BYTES} bytes)",
-                            entry.size()
-                        ),
-                        sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
-                    });
-                    continue;
-                }
-                if *total_zip_bytes >= MAX_ZIP_TOTAL_BYTES {
-                    report.findings.push(SecretFinding {
-                        kind: SecretKind::UninspectedArchiveContent,
-                        location: member_loc,
-                        line: None,
-                        redacted_preview: format!(
-                            "archive total uncompressed scan cap ({MAX_ZIP_TOTAL_BYTES} bytes) exceeded; remaining member(s) uninspected"
-                        ),
-                        sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
-                    });
-                    break;
-                }
-                let mut member_bytes = Vec::new();
-                let mut limited = entry.take((MAX_ZIP_MEMBER_BYTES as u64).saturating_add(1));
-                if limited.read_to_end(&mut member_bytes).is_err() {
-                    report.findings.push(SecretFinding {
-                        kind: SecretKind::UninspectedArchiveContent,
-                        location: member_loc,
+                        location: location.to_owned(),
                         line: None,
                         redacted_preview:
-                            "failed to read archive member bytes for secret scan".to_owned(),
-                        sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
+                            "unable to open ZIP archive for secret scan (corrupt or unsupported)"
+                                .to_owned(),
+                        sha256_prefix: sha256_prefix_12(bytes),
+                    }],
+                };
+                let lossy = String::from_utf8_lossy(bytes);
+                report.merge(scan_text(location, &lossy, live));
+                return report;
+            }
+        };
+        let mut report = ScanReport::default();
+        let total_members = archive.len();
+        let limit = total_members.min(MAX_ZIP_MEMBERS);
+        if total_members > MAX_ZIP_MEMBERS {
+            report.findings.push(SecretFinding {
+                kind: SecretKind::UninspectedArchiveContent,
+                location: location.to_owned(),
+                line: None,
+                redacted_preview: format!(
+                    "archive member count ({total_members}) exceeds scan cap ({MAX_ZIP_MEMBERS}); {} member(s) uninspected",
+                    total_members - MAX_ZIP_MEMBERS
+                ),
+                sha256_prefix: sha256_prefix_12(bytes),
+            });
+        }
+        for idx in 0..limit {
+            let entry = match archive.by_index(idx) {
+                Ok(entry) => entry,
+                Err(_) => {
+                    report.findings.push(SecretFinding {
+                        kind: SecretKind::UninspectedArchiveContent,
+                        location: format!("{location}!#{idx}"),
+                        line: None,
+                        redacted_preview:
+                            "unable to open archive member for secret scan".to_owned(),
+                        sha256_prefix: sha256_prefix_12(bytes),
                     });
                     continue;
                 }
-                if member_bytes.len() > MAX_ZIP_MEMBER_BYTES {
-                    member_bytes.truncate(MAX_ZIP_MEMBER_BYTES);
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let member_name = entry.name().to_owned();
+            let member_loc = format!("{location}!{member_name}");
+            if entry.size() > MAX_ZIP_MEMBER_BYTES as u64 {
+                report.findings.push(SecretFinding {
+                    kind: SecretKind::UninspectedArchiveContent,
+                    location: member_loc,
+                    line: None,
+                    redacted_preview: format!(
+                        "archive member size ({} bytes) exceeds scan cap ({MAX_ZIP_MEMBER_BYTES} bytes)",
+                        entry.size()
+                    ),
+                    sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
+                });
+                continue;
+            }
+            if *total_zip_bytes >= MAX_ZIP_TOTAL_BYTES {
+                report.findings.push(SecretFinding {
+                    kind: SecretKind::UninspectedArchiveContent,
+                    location: member_loc,
+                    line: None,
+                    redacted_preview: format!(
+                        "archive total uncompressed scan cap ({MAX_ZIP_TOTAL_BYTES} bytes) exceeded; remaining member(s) uninspected"
+                    ),
+                    sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
+                });
+                break;
+            }
+            let mut member_bytes = Vec::new();
+            let mut limited = entry.take((MAX_ZIP_MEMBER_BYTES as u64).saturating_add(1));
+            if limited.read_to_end(&mut member_bytes).is_err() {
+                report.findings.push(SecretFinding {
+                    kind: SecretKind::UninspectedArchiveContent,
+                    location: member_loc,
+                    line: None,
+                    redacted_preview:
+                        "failed to read archive member bytes for secret scan".to_owned(),
+                    sha256_prefix: sha256_prefix_12(member_name.as_bytes()),
+                });
+                continue;
+            }
+            if member_bytes.len() > MAX_ZIP_MEMBER_BYTES {
+                member_bytes.truncate(MAX_ZIP_MEMBER_BYTES);
+                report.findings.push(SecretFinding {
+                    kind: SecretKind::UninspectedArchiveContent,
+                    location: member_loc.clone(),
+                    line: None,
+                    redacted_preview: format!(
+                        "archive member uncompressed size exceeds scan cap ({MAX_ZIP_MEMBER_BYTES} bytes); scan truncated"
+                    ),
+                    sha256_prefix: sha256_prefix_12(&member_bytes),
+                });
+            }
+            *total_zip_bytes = total_zip_bytes.saturating_add(member_bytes.len());
+            if looks_like_zip(&member_bytes) {
+                if zip_depth < MAX_ZIP_DEPTH {
+                    report.merge(scan_bytes_inner(
+                        &member_loc,
+                        &member_bytes,
+                        live,
+                        zip_depth + 1,
+                        total_zip_bytes,
+                    ));
+                } else {
                     report.findings.push(SecretFinding {
                         kind: SecretKind::UninspectedArchiveContent,
-                        location: member_loc.clone(),
+                        location: member_loc,
                         line: None,
                         redacted_preview: format!(
-                            "archive member uncompressed size exceeds scan cap ({MAX_ZIP_MEMBER_BYTES} bytes); scan truncated"
+                            "nested archive depth exceeds scan cap ({MAX_ZIP_DEPTH}); inner contents uninspected"
                         ),
                         sha256_prefix: sha256_prefix_12(&member_bytes),
                     });
                 }
-                *total_zip_bytes = total_zip_bytes.saturating_add(member_bytes.len());
-                if looks_like_zip(&member_bytes) {
-                    if zip_depth < MAX_ZIP_DEPTH {
-                        report.merge(scan_bytes_inner(
-                            &member_loc,
-                            &member_bytes,
-                            live,
-                            zip_depth + 1,
-                            total_zip_bytes,
-                        ));
-                    } else {
-                        report.findings.push(SecretFinding {
-                            kind: SecretKind::UninspectedArchiveContent,
-                            location: member_loc,
-                            line: None,
-                            redacted_preview: format!(
-                                "nested archive depth exceeds scan cap ({MAX_ZIP_DEPTH}); inner contents uninspected"
-                            ),
-                            sha256_prefix: sha256_prefix_12(&member_bytes),
-                        });
-                    }
-                } else {
-                    let member_text = String::from_utf8_lossy(&member_bytes);
-                    report.merge(scan_text(&member_loc, &member_text, live));
-                }
+            } else {
+                let member_text = String::from_utf8_lossy(&member_bytes);
+                report.merge(scan_text(&member_loc, &member_text, live));
             }
-            return report;
         }
+        return report;
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => scan_text(location, text, live),
@@ -2360,6 +2427,15 @@ mod sensitive_workspace_filename_tests {
             "neural.sqlite-wal",
             "server.pem",
             "private.key",
+            "id_rsa",
+            "id_ed25519",
+            "id_ed25519_sk",
+            "id_ecdsa_sk",
+            "id_xmss",
+            "keys/id_rsa_deploy",
+            ".envrc",
+            ".vault-token",
+            "gcloud/application_default_credentials.json",
         ];
         for path in sensitive {
             assert!(
@@ -2377,6 +2453,10 @@ mod sensitive_workspace_filename_tests {
             "src/main.rs",
             "notes/target.txt",
             "config/.env.example",
+            "id_map.json",
+            "src/id_generator.py",
+            "id_map.rs",
+            "id_rsa.pub",
         ];
         for path in safe {
             assert!(
@@ -2404,5 +2484,130 @@ mod sensitive_workspace_filename_tests {
         let second = redact_text(&first.text, &live);
         assert_eq!(second.redacted_count, 0);
         assert_eq!(second.text, first.text);
+    }
+
+    #[test]
+    fn redacts_url_userinfo_nested_comma_empty_password_and_multi_at() {
+        let live = LiveSecretSet::default();
+
+        // Nested URL inside query parameter of a non-credentialed URL.
+        let nested = "https://a.com/cb?next=https://admin:SuperSecret99@db.internal:5432/prod";
+        let nested_res = redact_text(nested, &live);
+        assert_eq!(nested_res.redacted_count, 1);
+        assert!(!nested_res.text.contains("SuperSecret99"));
+        assert_eq!(
+            nested_res.text,
+            "https://a.com/cb?next=https://[REDACTED:url_userinfo]@db.internal:5432/prod"
+        );
+
+        // Comma-joined credentialed URLs.
+        let comma = "https://u1:PassSecret11@a.internal,https://u2:PassSecret22@b.internal";
+        let comma_res = redact_text(comma, &live);
+        assert_eq!(comma_res.redacted_count, 2);
+        assert!(!comma_res.text.contains("PassSecret11"));
+        assert!(!comma_res.text.contains("PassSecret22"));
+
+        // Empty-password Basic Auth token URL (`https://token:@host`).
+        let empty_pass = "https://VendorApiToken9f8e7d6c5b:@api.vendor.com/v1";
+        let empty_pass_res = redact_text(empty_pass, &live);
+        assert_eq!(empty_pass_res.redacted_count, 1);
+        assert!(!empty_pass_res.text.contains("VendorApiToken9f8e7d6c5b"));
+        assert_eq!(
+            empty_pass_res.text,
+            "https://[REDACTED:url_userinfo]@api.vendor.com/v1"
+        );
+
+        // Username-only token URL (`https://token@host`).
+        let user_only = "https://VendorApiToken9f8e7d6c5b@api.vendor.com/v1";
+        let user_only_res = redact_text(user_only, &live);
+        assert_eq!(user_only_res.redacted_count, 1);
+        assert!(!user_only_res.text.contains("VendorApiToken9f8e7d6c5b"));
+
+        // Password containing `@`.
+        let multi_at = "https://svc:p@ssW0rdSecret@db.internal/app";
+        let multi_at_res = redact_text(multi_at, &live);
+        assert_eq!(multi_at_res.redacted_count, 1);
+        assert!(!multi_at_res.text.contains("ssW0rdSecret"));
+        assert_eq!(
+            multi_at_res.text,
+            "https://[REDACTED:url_userinfo]@db.internal/app"
+        );
+    }
+
+    #[test]
+    fn env_value_contains_secret_catches_dsn_and_libpq_url_passwords() {
+        assert!(env_value_contains_secret(
+            "DSN",
+            "host=db.internal user=app password=RealPassword123"
+        ));
+        assert!(env_value_contains_secret(
+            "DATABASE_URL",
+            "host=db.internal user=app password=RealPassword123"
+        ));
+        assert!(env_value_contains_secret(
+            "DATABASE_URL",
+            "postgres://db.internal/mydb?sslmode=require&password=RealPassword123"
+        ));
+        assert!(env_value_contains_secret(
+            "API_URL",
+            "https://VendorApiToken9f8e7d6c5b:@api.vendor.com/v1"
+        ));
+        assert!(!env_value_contains_secret(
+            "DATABASE_URL",
+            "https://api.example.com/v1/health"
+        ));
+    }
+
+    #[test]
+    fn redacts_proxy_authorization_google_and_azure_api_key_headers_idempotently() {
+        let live = LiveSecretSet::default();
+        let sample = "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ5OTk=\n\
+                      x-goog-api-key: GemHeaderSecret987654\n\
+                      api-key: AzureKeyAbcDef1234567890";
+        let first = redact_text(sample, &live);
+        assert_eq!(first.redacted_count, 3);
+        assert!(!first.text.contains("dXNlcjpzZWNyZXQ5OTk="));
+        assert!(!first.text.contains("GemHeaderSecret987654"));
+        assert!(!first.text.contains("AzureKeyAbcDef1234567890"));
+        assert!(first.text.contains("[REDACTED:authorization_header]"));
+        assert!(first.text.contains("[REDACTED:api_key_header]"));
+
+        let second = redact_text(&first.text, &live);
+        assert_eq!(second.redacted_count, 0);
+        assert_eq!(second.text, first.text);
+    }
+
+    #[test]
+    fn redacts_truncated_rfc1421_encrypted_pem_with_blank_line_and_short_tail() {
+        let live = LiveSecretSet::default();
+        let sample = "prefix\n\
+-----BEGIN RSA PRIVATE KEY-----\n\
+Proc-Type: 4,ENCRYPTED\n\
+DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\
+\n\
+MIIEpAIBAAKCAQEA1234567890abcdefABCDEF0123456789\n\
+abcd==\n\
+safe trailing text";
+        let res = redact_text(sample, &live);
+        assert_eq!(res.redacted_count, 1);
+        assert!(res.text.contains("prefix"));
+        assert!(res.text.contains("safe trailing text"));
+        assert!(!res.text.contains("MIIEpAIBAAKCAQEA1234567890abcdef"));
+        assert!(!res.text.contains("abcd=="));
+        assert!(res.text.contains("[REDACTED:pem_private_key]"));
+    }
+
+    #[test]
+    fn scan_bytes_fails_closed_on_corrupt_zip() {
+        let live = LiveSecretSet::default();
+        let report = scan_bytes("corrupt.zip", b"PK\x03\x04corrupt_not_a_valid_zip", &live);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == SecretKind::UninspectedArchiveContent),
+            "expected UninspectedArchiveContent finding, got {:?}",
+            report.findings
+        );
     }
 }

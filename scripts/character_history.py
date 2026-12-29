@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import stat
 from collections import Counter
 from contextlib import closing
 
@@ -19,6 +20,21 @@ from contextlib import closing
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def require_dict(obj, message):
+    require(isinstance(obj, dict), message)
+    return obj
+
+
+def load_path_list(list_path):
+    paths = []
+    for raw_line in Path(list_path).read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        paths.append(Path(line))
+    return paths
 
 
 def sha(b):
@@ -42,7 +58,12 @@ def blob(db, digest):
 
 
 def coordinates(pack):
-    values = {(p["tensor"], p["row"], p["column"]): p["value"] for p in pack["parameters"]}
+    require(isinstance(pack, dict) and isinstance(pack.get("parameters"), list), "malformed model package")
+    values = {}
+    for p in pack["parameters"]:
+        require(isinstance(p, dict), "malformed model parameter entry")
+        key = (p["tensor"], p["row"], p["column"])
+        values[key] = p["value"]
     require(len(values) == len(pack["parameters"]), "duplicate numerical coordinate")
     return values
 
@@ -65,7 +86,7 @@ def census_source(db, cutoff):
     ):
         ledger.update(encoded(["persona", owner, rev, call, digest]) + b"\n")
         versions += 1
-        person = json.loads(blob(db, digest))
+        person = require_dict(json.loads(blob(db, digest)), f"malformed persona record: {owner}@{rev}")
         ep, model = person.get("epoch"), person.get("model")
         old = previous.get(owner)
         previous[owner] = (rev, ep, model)
@@ -93,26 +114,36 @@ def census_source(db, cutoff):
         "ORDER BY seq", (e,)
     ):
         ledger.update(encoded(["model_changed", seq, work, owner, call, digest]) + b"\n")
-        ev = json.loads(blob(db, digest))
+        ev = require_dict(json.loads(blob(db, digest)), f"malformed model_changed event {seq}")
         ep, model = ev["epoch"], ev["model"]
-        require(isinstance(ep, int) and ep > 0, f"invalid model change at event {seq}")
+        require(
+            isinstance(ep, int) and not isinstance(ep, bool) and ep > 0,
+            f"invalid model change at event {seq}",
+        )
         if ep == 1:
             require((owner, model) in initial, f"missing initial character version: {owner}")
             continue
-        rev, before, after = pairs.pop((owner, ep, call))
+        transition = pairs.pop((owner, ep, call), None)
+        require(transition is not None, f"change event has no matching persona transition: {call}")
+        rev, before, after = transition
         require(after == model, f"event and persona disagree: {call}")
         row = db.execute("SELECT work,actor,state,snapshot,response,receipt FROM invocations WHERE id=?",
                          (call,)).fetchone()
         require(row and row[:3] == (work, owner, "accepted"), f"missing accepted owner decision: {call}")
         snap, reply, receipt = row[3:]
-        s, y = (json.loads(blob(db, h)) for h in (snap, reply))
-        choice = ev["choice"]
+        s = require_dict(json.loads(blob(db, snap)), f"malformed snapshot object: {call}")
+        y = require_dict(json.loads(blob(db, reply)), f"malformed response object: {call}")
+        if receipt is not None:
+            require(isinstance(receipt, str) and bool(receipt), f"invalid receipt digest: {call}")
+            blob(db, receipt)
+        choice = require_dict(ev["choice"], f"malformed choice in event {seq}")
         require((s["invocation"], s["work"], s["actor"], s["epoch"], s["model"]) ==
                 (call, work, owner, ep - 1, before), f"pre-change input mismatch: {call}")
         require(y["invocation"] == call and
                 y["next_model"] == choice and
                 choice["expected_model"] == before, f"decision and event disagree: {call}")
-        a, b = (json.loads(blob(db, h)) for h in (before, after))
+        a = require_dict(json.loads(blob(db, before)), f"malformed predecessor package: {call}")
+        b = require_dict(json.loads(blob(db, after)), f"malformed successor package: {call}")
         require(a["persona"] == b["persona"] == owner, f"package owner mismatch: {call}")
         left, right = coordinates(a), coordinates(b)
         edits = [[*k, left.get(k, 0), right.get(k, 0)] for k in sorted(left.keys() | right.keys())
@@ -130,7 +161,7 @@ def census_source(db, cutoff):
         "SELECT id,invocation,digest FROM versions WHERE kind='candidate' AND revision=1 AND rowid<=? "
         "ORDER BY id", (v,)
     ):
-        record = json.loads(blob(db, digest))
+        record = require_dict(json.loads(blob(db, digest)), f"malformed candidate record: {i}")
         if record.get("predecessor") is not None:
             ref = f"candidate:{i}@1"
             candidates[ref] = dict(owner=record["owner"], writer=call, predecessor=record["predecessor"],
@@ -138,7 +169,9 @@ def census_source(db, cutoff):
             ledger.update(encoded([ref, call, digest]) + b"\n")
     for call, change in changes.items():
         if change["choice"] == "activate":
-            c = candidates[change["candidate"]]
+            cand_ref = change["candidate"]
+            require(cand_ref in candidates, f"missing candidate record {cand_ref}: {call}")
+            c = candidates[cand_ref]
             require((c["owner"], c["predecessor"], c["model"]) ==
                     (change["owner"], change["before"], change["after"]), f"wrong candidate: {call}")
         else:
@@ -153,6 +186,7 @@ def survey(paths, frozen=None):
     sources, changes, candidates, inodes = {}, {}, {}, set()
     for p in sorted({Path(p).expanduser().resolve(strict=True) for p in paths}):
         st = p.stat()
+        require(stat.S_ISREG(st.st_mode), f"{p}: not a regular file")
         if (st.st_dev, st.st_ino) in inodes:
             continue
         inodes.add((st.st_dev, st.st_ino))
@@ -166,7 +200,7 @@ def survey(paths, frozen=None):
                 require(changes.setdefault(call, change) == change, f"contradictory copies of {call}")
             for ref, proposal in proposed.items():
                 require(candidates.setdefault(ref, proposal) == proposal, f"contradictory copies of {ref}")
-        except (KeyError, ValueError, sqlite3.Error) as err:
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as err:
             raise ValueError(f"{p}: {err}") from err
     require(sources, "no Studio databases supplied")
     totals = dict(sources=len(sources), categories=dict(Counter(x["category"] for x in sources.values())),
@@ -189,6 +223,6 @@ if __name__ == "__main__":
     parser.add_argument("--list", type=Path, help="text file with one database path per line")
     parser.add_argument("--as-of", type=Path, help="reproduce this report at its saved boundaries")
     args = parser.parse_args()
-    paths = args.databases + ([Path(s) for s in args.list.read_text().splitlines() if s] if args.list else [])
+    paths = args.databases + (load_path_list(args.list) if args.list else [])
     report = survey(paths, json.loads(args.as_of.read_bytes()) if args.as_of else None)
     print(json.dumps(report, indent=2, sort_keys=True))

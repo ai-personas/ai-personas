@@ -77,6 +77,7 @@ pub(super) fn chip_pill(ui: &mut Ui, text: &str, fill: Color32, stroke: Color32,
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_badge_in_row(
     painter: &egui::Painter,
     left: f32,
@@ -201,47 +202,31 @@ fn append_highlighted(
         }
         return;
     }
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        if lower.contains(needle) {
-            job.append(
-                text,
-                0.0_f32,
-                egui::TextFormat {
-                    background: hl_bg,
-                    ..base
-                },
-            );
-        } else {
-            job.append(text, 0.0_f32, base);
-        }
+    let matches = crate::desktop::renderers::search_kit::find_matches_ci(text, needle);
+    if matches.is_empty() {
+        job.append(text, 0.0_f32, base);
         return;
     }
     let mut cursor = 0_usize;
-    while let Some(pos) = lower[cursor..].find(needle) {
-        let start = cursor + pos;
-        let end = start + needle.len();
+    for (start, end) in matches {
+        if start < cursor || end > text.len() || start >= end {
+            continue;
+        }
         if start > cursor {
-            if let Some(before) = text.get(cursor..start) {
-                job.append(before, 0.0_f32, base.clone());
-            }
+            job.append(&text[cursor..start], 0.0_f32, base.clone());
         }
-        if let Some(hit) = text.get(start..end) {
-            job.append(
-                hit,
-                0.0_f32,
-                egui::TextFormat {
-                    background: hl_bg,
-                    ..base.clone()
-                },
-            );
-        }
+        job.append(
+            &text[start..end],
+            0.0_f32,
+            egui::TextFormat {
+                background: hl_bg,
+                ..base.clone()
+            },
+        );
         cursor = end;
     }
     if cursor < text.len() {
-        if let Some(tail) = text.get(cursor..) {
-            job.append(tail, 0.0_f32, base);
-        }
+        job.append(&text[cursor..], 0.0_f32, base);
     }
 }
 
@@ -287,12 +272,7 @@ pub(super) fn rows_to_tsv(rows: &[Vec<String>]) -> String {
                 out.push('\t');
             }
             if cell.contains(['\t', '\n', '\r']) {
-                out.push_str(
-                    &cell
-                        .replace('\r', " ")
-                        .replace('\n', " ")
-                        .replace('\t', " "),
-                );
+                out.push_str(&cell.replace(['\r', '\n', '\t'], " "));
             } else {
                 out.push_str(cell);
             }
@@ -617,4 +597,26 @@ fn jsonl_record_entry(
 pub(super) fn render_jsonl_record_body(ui: &mut Ui, value: &serde_json::Value, needle: &str) {
     let key_col_base = (ui.available_width() * 0.26_f32).clamp(96.0_f32, 184.0_f32);
     jsonl_record_entry(ui, "Value", value, 0, needle, key_col_base);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_highlighted_preserves_mixed_width_unicode_casefold_text() {
+        // 'İ' (2B -> 3B lowercase) + 'İ' (2B -> 3B) + 'K' (3B -> 1B lowercase):
+        // Total byte length is 7 in both original and `.to_lowercase()`, while
+        // interior char boundaries shift.
+        let text = "\u{0130}\u{0130}\u{212A}";
+        assert_eq!(text.len(), text.to_lowercase().len());
+        let mut job = egui::text::LayoutJob::default();
+        let base = egui::TextFormat::default();
+        let hl = Color32::YELLOW;
+        append_highlighted(&mut job, text, "k", base, hl);
+        assert_eq!(job.text, text);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(&job.text[job.sections[1].byte_range.clone()], "\u{212A}");
+        assert_eq!(job.sections[1].format.background, hl);
+    }
 }

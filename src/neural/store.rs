@@ -49,7 +49,7 @@ fn verified_schema_key(db_path: &Path) -> Option<VerifiedSchemaKey> {
 }
 
 static VERIFIED_STORE_SCHEMAS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<VerifiedSchemaKey>>,
+    std::sync::Mutex<std::collections::HashMap<VerifiedSchemaKey, bool>>,
 > = std::sync::OnceLock::new();
 
 /// Evict any cached schema verification entries for `path` (accepting either a
@@ -71,7 +71,7 @@ pub fn invalidate_verified_schema(path: &Path) {
         targets.push(canon.join("neural.sqlite"));
     }
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|k| !targets.iter().any(|t| t == &k.path));
+    guard.retain(|k, _| !targets.iter().any(|t| t == &k.path));
 }
 
 pub struct Store {
@@ -79,12 +79,27 @@ pub struct Store {
     pub db: Connection,
 }
 
+fn add_column_if_missing(db: &Connection, sql: &str) -> Result<()> {
+    match db.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.to_ascii_lowercase().contains("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn ensure_delegated_tasks_model_columns(db: &Connection) -> Result<()> {
+    let mut table_exists = false;
     let mut has_model = false;
     let mut has_name = false;
     let mut stmt = db.prepare("PRAGMA table_info(delegated_tasks)")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    for col in rows.flatten() {
+    for col in rows {
+        let col = col?;
+        table_exists = true;
         if col == "effective_model" {
             has_model = true;
         } else if col == "effective_model_name" {
@@ -92,25 +107,34 @@ fn ensure_delegated_tasks_model_columns(db: &Connection) -> Result<()> {
         }
     }
     drop(stmt);
+    if !table_exists {
+        return Ok(());
+    }
     if !has_model {
-        let _ = db.execute("ALTER TABLE delegated_tasks ADD COLUMN effective_model TEXT", []);
+        add_column_if_missing(
+            db,
+            "ALTER TABLE delegated_tasks ADD COLUMN effective_model TEXT",
+        )?;
     }
     if !has_name {
-        let _ = db.execute(
+        add_column_if_missing(
+            db,
             "ALTER TABLE delegated_tasks ADD COLUMN effective_model_name TEXT",
-            [],
-        );
+        )?;
     }
     Ok(())
 }
 
 pub fn ensure_delegated_tasks_execution_columns(db: &Connection) -> Result<()> {
+    let mut table_exists = false;
     let mut has_surface = false;
     let mut has_transport = false;
     let mut has_reason = false;
     let mut stmt = db.prepare("PRAGMA table_info(delegated_tasks)")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    for col in rows.flatten() {
+    for col in rows {
+        let col = col?;
+        table_exists = true;
         if col == "execution_surface" {
             has_surface = true;
         } else if col == "execution_transport" {
@@ -120,23 +144,26 @@ pub fn ensure_delegated_tasks_execution_columns(db: &Connection) -> Result<()> {
         }
     }
     drop(stmt);
+    if !table_exists {
+        return Ok(());
+    }
     if !has_surface {
-        let _ = db.execute(
+        add_column_if_missing(
+            db,
             "ALTER TABLE delegated_tasks ADD COLUMN execution_surface TEXT",
-            [],
-        );
+        )?;
     }
     if !has_transport {
-        let _ = db.execute(
+        add_column_if_missing(
+            db,
             "ALTER TABLE delegated_tasks ADD COLUMN execution_transport TEXT",
-            [],
-        );
+        )?;
     }
     if !has_reason {
-        let _ = db.execute(
+        add_column_if_missing(
+            db,
             "ALTER TABLE delegated_tasks ADD COLUMN failover_reason TEXT",
-            [],
-        );
+        )?;
     }
     Ok(())
 }
@@ -240,7 +267,6 @@ impl Store {
             CREATE INDEX idx_delegated_consultations_task_status ON delegated_consultations(task_id,status,created DESC);
             CREATE INDEX idx_delegated_consultations_target_status ON delegated_consultations(target_actor,status);
             COMMIT;")?;
-        let _ = ensure_delegated_tasks_execution_columns(&db);
         let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         initialize(&transaction)?;
         transaction.commit()?;
@@ -257,14 +283,14 @@ impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_pragmas(
             root,
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32768; PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 400;",
         )
     }
 
     pub fn open_lightweight(root: &Path) -> Result<Self> {
         Self::open_with_pragmas(
             root,
-            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0; PRAGMA analysis_limit = 400;",
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0; PRAGMA analysis_limit = 400;",
         )
     }
 
@@ -278,13 +304,15 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch(pragmas)?;
         let initial_key = verified_schema_key(&db_path);
-        let schema_verified = initial_key.as_ref().is_some_and(|key| {
+        let cached_is_wal = initial_key.as_ref().and_then(|key| {
             let cache = VERIFIED_STORE_SCHEMAS
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard.contains(key)
+            guard.get(key).copied()
         });
-        if !schema_verified {
+        if let Some(is_wal) = cached_is_wal {
+            apply_synchronous_for_journal_mode(&db, is_wal)?;
+        } else {
             let format: String =
                 db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
                     r.get(0)
@@ -307,17 +335,18 @@ impl Store {
                     "SQLite journal mode is unsupported on this filesystem (reported '{journal_mode}')"
                 )));
             }
-            let _ = ensure_delegated_tasks_model_columns(&db);
-            let _ = ensure_delegated_tasks_execution_columns(&db);
+            let is_wal = configure_synchronous_for_mode(&db, &journal_mode)?;
+            ensure_delegated_tasks_model_columns(&db)?;
+            ensure_delegated_tasks_execution_columns(&db)?;
             let _ = db.execute_batch("PRAGMA optimize;");
             if let Some(final_key) = verified_schema_key(&db_path) {
                 let cache = VERIFIED_STORE_SCHEMAS
-                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.len() > 512 {
                     guard.clear();
                 }
-                guard.insert(final_key);
+                guard.insert(final_key, is_wal);
             }
         }
         Ok(Self { root, db })
@@ -390,6 +419,94 @@ impl Store {
     }
 }
 
+fn apply_synchronous_for_journal_mode(db: &Connection, is_wal: bool) -> Result<()> {
+    let pragma = if is_wal {
+        "PRAGMA synchronous = NORMAL;"
+    } else {
+        "PRAGMA synchronous = FULL;"
+    };
+    db.execute_batch(pragma)?;
+    Ok(())
+}
+
+fn configure_synchronous_for_mode(db: &Connection, journal_mode: &str) -> Result<bool> {
+    let is_wal = journal_mode.eq_ignore_ascii_case("wal");
+    apply_synchronous_for_journal_mode(db, is_wal)?;
+    Ok(is_wal)
+}
+
+fn percent_encode_sqlite_uri_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sqlite_uri(db_path: &Path, query: &str) -> String {
+    let raw = db_path.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let slashed = stripped.replace('\\', "/");
+        if slashed.as_bytes().get(1) == Some(&b':') {
+            format!("/{slashed}")
+        } else {
+            slashed
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = if raw.starts_with("//") {
+        format!("/{}", raw.trim_start_matches('/'))
+    } else {
+        raw.into_owned()
+    };
+    let encoded = percent_encode_sqlite_uri_path(&normalized);
+    if query.is_empty() {
+        format!("file:{encoded}")
+    } else {
+        format!("file:{encoded}?{query}")
+    }
+}
+
+fn is_readonly_open_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::PermissionDenied
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    )
+}
+
+fn has_live_wal_sidecar(db_path: &Path) -> bool {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    match std::fs::metadata(PathBuf::from(wal_os)) {
+        Ok(meta) if meta.len() > 0 => return true,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    match std::fs::metadata(PathBuf::from(shm_os)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 /// An operator inspection needs neither a writable database nor a runner lock.
 /// The first read pins a single version for every receipt and model in the view.
 /// Dropping the connection releases the read transaction.
@@ -397,7 +514,7 @@ pub fn open_inspection(root: &Path) -> Result<Connection> {
     let db_path = root.join("neural.sqlite");
     let try_open = |immutable: bool| -> rusqlite::Result<Connection> {
         let db = if immutable {
-            let uri = format!("file:{}?immutable=1", db_path.display());
+            let uri = sqlite_uri(&db_path, "immutable=1");
             Connection::open_with_flags(
                 uri,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -413,7 +530,14 @@ pub fn open_inspection(root: &Path) -> Result<Connection> {
     };
     let db = match try_open(false) {
         Ok(conn) => conn,
-        Err(_) => try_open(true)?,
+        Err(err)
+            if is_readonly_open_error(&err)
+                && db_path.is_file()
+                && !has_live_wal_sidecar(&db_path) =>
+        {
+            try_open(true)?
+        }
+        Err(err) => return Err(err.into()),
     };
     let format: String =
         db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
@@ -480,15 +604,23 @@ pub fn delivery_mandates(db: &Connection, work: Option<&str>) -> Result<std::col
         JOIN objects s ON s.digest=i.snapshot JOIN heads w ON w.kind='work' AND w.id=i.work
         WHERE h.kind='delivery' AND (?1 IS NULL OR i.work=?1)
         AND json_valid(CAST(b.bytes AS TEXT)) AND json_valid(CAST(s.bytes AS TEXT))
-        AND i.work=json_extract(CAST(b.bytes AS TEXT),'$.work') AND i.actor=json_extract(CAST(b.bytes AS TEXT),'$.owner')
-        AND i.id=json_extract(CAST(s.bytes AS TEXT),'$.invocation')")?;
-    let pairs = query.query_map([work], |r| {
-        let version: String = r.get(5)?;
-        let current = format!("work:{}@{}",r.get::<_,String>(2)?,r.get::<_,i64>(3)?);
-        Ok((format!("delivery:{}@{}",r.get::<_,String>(0)?,r.get::<_,i64>(1)?),
+        AND i.work=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.work') END
+        AND i.actor=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.owner') END
+        AND i.id=CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_extract(CAST(s.bytes AS TEXT),'$.invocation') END
+        AND CASE WHEN json_valid(CAST(s.bytes AS TEXT)) THEN json_type(CAST(s.bytes AS TEXT),'$.data.work.reference') END='text'")?;
+    let mut pairs = std::collections::BTreeMap::new();
+    let mut rows = query.query([work])?;
+    while let Some(r) = rows.next()? {
+        let Some(version) = r.get::<_, Option<String>>(5)?.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let current = format!("work:{}@{}", r.get::<_, String>(2)?, r.get::<_, i64>(3)?);
+        pairs.insert(
+            format!("delivery:{}@{}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?),
             json!({"delivered_under":version,"current_brief":current,"same_revision":version==current,
-                "original_input":format!("object:{}",r.get::<_,String>(4)?)})))
-    })?.collect::<std::result::Result<_,_>>()?;
+                "original_input":format!("object:{}",r.get::<_,String>(4)?)}),
+        );
+    }
     Ok(pairs)
 }
 
@@ -578,7 +710,6 @@ pub fn delivery_reviews(db: &Connection) -> Result<std::collections::BTreeMap<St
     delivery_reviews_inner(db, None)
 }
 
-#[allow(dead_code)]
 pub(super) fn delivery_reviews_for_work(
     db: &Connection,
     work: &str,
@@ -607,12 +738,73 @@ pub fn delivery_package_reviews(
     delivery_package_reviews_inner(db, None)
 }
 
-#[allow(dead_code)]
 pub(super) fn delivery_package_reviews_for_work(
     db: &Connection,
     work: &str,
 ) -> Result<std::collections::BTreeMap<String, Value>> {
     delivery_package_reviews_inner(db, Some(work))
+}
+
+pub(super) fn is_independent_package_review(
+    review_body: &Value,
+    delivery_owner: Option<&str>,
+) -> bool {
+    if review_body["reviewer_independent"].as_bool() == Some(false) {
+        return false;
+    }
+    let author = review_body["author"].as_str().filter(|s| !s.is_empty());
+    let author_kind = review_body["author_kind"].as_str();
+    if author_kind != Some("operator") {
+        if let Some(a) = author {
+            if delivery_owner.filter(|s| !s.is_empty()) == Some(a) {
+                return false;
+            }
+            if review_body["subject"]["members"]
+                .as_object()
+                .is_some_and(|m| m.values().any(|v| v["content_author"].as_str() == Some(a)))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn delivery_member_set(
+    db: &Connection,
+    delivery_body: &Value,
+) -> Option<std::collections::BTreeSet<(String, String)>> {
+    let artifacts = delivery_body["artifacts"].as_array()?;
+    if artifacts.is_empty() {
+        return None;
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for item in artifacts {
+        let reference = item.as_str().filter(|s| !s.is_empty())?;
+        let asset = exact(db, reference).ok()?;
+        if asset.reference.kind != "asset" || asset.reference.handle() != reference {
+            return None;
+        }
+        let blob = asset.body["blob"].as_str().filter(|s| !s.is_empty())?;
+        set.insert((reference.to_owned(), format!("object:{blob}")));
+    }
+    Some(set)
+}
+
+pub(super) fn review_member_set(
+    review_body: &Value,
+) -> Option<std::collections::BTreeSet<(String, String)>> {
+    let members = review_body["subject"]["members"].as_object()?;
+    if members.is_empty() {
+        return None;
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for member in members.values() {
+        let reference = member["reference"].as_str().filter(|s| !s.is_empty())?;
+        let content = member["content"].as_str().filter(|s| !s.is_empty())?;
+        set.insert((reference.to_owned(), content.to_owned()));
+    }
+    Some(set)
 }
 
 fn delivery_package_reviews_inner(
@@ -626,68 +818,6 @@ fn delivery_package_reviews_inner(
         concern: u64,
         inconclusive: u64,
         self_reviews: u64,
-    }
-
-    fn is_independent_review(
-        review_body: &Value,
-        delivery_owner: Option<&str>,
-    ) -> bool {
-        if review_body["reviewer_independent"].as_bool() == Some(false) {
-            return false;
-        }
-        let author = review_body["author"].as_str().filter(|s| !s.is_empty());
-        let author_kind = review_body["author_kind"].as_str();
-        if author_kind != Some("operator") {
-            if let Some(a) = author {
-                if delivery_owner.filter(|s| !s.is_empty()) == Some(a) {
-                    return false;
-                }
-                if review_body["subject"]["members"]
-                    .as_object()
-                    .is_some_and(|m| m.values().any(|v| v["content_author"].as_str() == Some(a)))
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn delivery_member_set(
-        db: &Connection,
-        delivery_body: &Value,
-    ) -> Option<std::collections::BTreeSet<(String, String)>> {
-        let artifacts = delivery_body["artifacts"].as_array()?;
-        if artifacts.is_empty() {
-            return None;
-        }
-        let mut set = std::collections::BTreeSet::new();
-        for item in artifacts {
-            let reference = item.as_str().filter(|s| !s.is_empty())?;
-            let asset = exact(db, reference).ok()?;
-            if asset.reference.kind != "asset" || asset.reference.handle() != reference {
-                return None;
-            }
-            let blob = asset.body["blob"].as_str().filter(|s| !s.is_empty())?;
-            set.insert((reference.to_owned(), format!("object:{blob}")));
-        }
-        Some(set)
-    }
-
-    fn review_member_set(
-        review_body: &Value,
-    ) -> Option<std::collections::BTreeSet<(String, String)>> {
-        let members = review_body["subject"]["members"].as_object()?;
-        if members.is_empty() {
-            return None;
-        }
-        let mut set = std::collections::BTreeSet::new();
-        for member in members.values() {
-            let reference = member["reference"].as_str().filter(|s| !s.is_empty())?;
-            let content = member["content"].as_str().filter(|s| !s.is_empty())?;
-            set.insert((reference.to_owned(), content.to_owned()));
-        }
-        Some(set)
     }
 
     fn add_verdict(
@@ -816,7 +946,7 @@ fn delivery_package_reviews_inner(
                     .ok()
                     .and_then(|rec| rec.body["owner"].as_str().map(str::to_owned)),
             };
-            let independent = is_independent_review(&review_body, owner_owned.as_deref());
+            let independent = is_independent_package_review(&review_body, owner_owned.as_deref());
             let review_ref = format!("package_review:{review_id}@{review_rev}");
             let verdict = review_body["verdict"].as_str();
             add_verdict(&mut counts, &mut seen, delivery, review_ref, verdict, independent);
@@ -890,7 +1020,7 @@ fn delivery_package_reviews_inner(
             if review_member_set(&review_body).as_ref() != Some(expected) {
                 continue;
             }
-            let independent = is_independent_review(&review_body, delivery_owner);
+            let independent = is_independent_package_review(&review_body, delivery_owner);
             let verdict = review_body["verdict"].as_str();
             add_verdict(&mut counts, &mut seen, key.0, key.1, verdict, independent);
         }
@@ -1411,6 +1541,7 @@ pub(super) fn snapshot_peer_revisions(
 
 /// Compare an invocation's retained objects to the record written when the
 /// provider completed. Adoption and read-only comparisons share this binding.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_completion(
     db: &Connection, call: &str, actor: &str, work: &str, snapshot: &str,
     response: &str, receipt: &str, disposition: &str,
@@ -1561,7 +1692,9 @@ pub fn in_work(db: &Connection, kind: &str, work: &str) -> Result<Vec<Record>> {
     let refs: Vec<Reference> = {
         let mut query = db.prepare_cached(
             "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
-             WHERE h.kind=?1 AND json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.work')=?2 ORDER BY h.id",
+             WHERE h.kind=?1 AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.work') END=?2
+             ORDER BY h.id",
         )?;
         let collected = query
             .query_map(params![kind, work], |row| {
@@ -2129,12 +2262,12 @@ pub(super) fn wait_event_matches(
     }
 }
 pub fn stopped(db: &Connection, work: &str, actor: &str) -> Result<Option<Value>> {
-    let ended: Option<(i64, String)> = {
+    let ended: Option<(i64, Option<String>)> = {
         let mut stmt = db.prepare_cached(
             "SELECT h.revision, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.last_dissolution') END
              FROM heads h JOIN objects o ON o.digest=h.digest WHERE h.kind='work' AND h.id=?1
              AND json_valid(CAST(o.bytes AS TEXT))
-             AND json_extract(CAST(o.bytes AS TEXT),'$.phase')='dissolved'",
+             AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.phase') END='dissolved'",
         )?;
         stmt.query_row([work], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
@@ -2518,6 +2651,7 @@ pub fn put_web_cache(
 
 /// Record indexed provenance and visibility (`"private"`, `"work"`, or `"public"`)
 /// for a retained content-addressed object.
+#[allow(clippy::too_many_arguments)]
 pub fn record_object_provenance(
     db: &Connection,
     digest: &str,
@@ -2562,8 +2696,8 @@ pub fn pre_delivery_package_reviews(db: &Connection, work: &str) -> Result<Vec<R
              JOIN objects o ON o.digest = h.digest
              WHERE h.kind = 'package_review'
                AND json_valid(CAST(o.bytes AS TEXT))
-               AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
-               AND json_extract(CAST(o.bytes AS TEXT), '$.subject.delivery') IS NULL
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.work') END = ?1
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.subject.delivery') END IS NULL
              ORDER BY v.rowid ASC",
         )?;
         let collected = query
@@ -2597,7 +2731,7 @@ pub fn latest_work_delivery_rowid(db: &Connection, work: &str) -> Result<Option<
          JOIN objects o ON o.digest = v.digest
          WHERE v.kind = 'delivery'
            AND json_valid(CAST(o.bytes AS TEXT))
-           AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1",
+           AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.work') END = ?1",
     )?;
     let rowid: Option<i64> = stmt.query_row([work], |r| r.get(0))?;
     Ok(rowid)
@@ -3142,5 +3276,197 @@ mod tests {
                 .is_none(),
             "provider_failover bookkeeping broadcast must not wake unfiltered on_events:[] waiters"
         );
+    }
+
+    #[test]
+    fn sqlite_uri_escapes_special_chars_and_opens_special_path_db() {
+        let special = Path::new("/tmp/dir with spaces/a?b#c%20/neural.sqlite");
+        let uri = sqlite_uri(special, "immutable=1");
+        assert_eq!(
+            uri,
+            "file:/tmp/dir%20with%20spaces/a%3Fb%23c%2520/neural.sqlite?immutable=1"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        let nested = dir.path().join("space dir?q#frag%20end");
+        #[cfg(not(unix))]
+        let nested = dir.path().join("space dir#frag%20end");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        let store = Store::create(&nested, |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store in special path");
+        store.checkpoint_truncate().expect("checkpoint");
+        drop(store);
+
+        let db_path = nested.join("neural.sqlite");
+        assert!(
+            !has_live_wal_sidecar(&db_path),
+            "cleanly closed checkpointed DB must have no live WAL sidecar"
+        );
+        let inspected = open_inspection(&nested).expect("open_inspection on special path");
+        assert!(head(&inspected, "work", "w1").expect("head").is_some());
+
+        let direct_uri = sqlite_uri(&db_path, "mode=ro");
+        let uri_conn = Connection::open_with_flags(
+            direct_uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect("open via escaped URI");
+        assert!(head(&uri_conn, "work", "w1").expect("uri head").is_some());
+    }
+
+    #[test]
+    fn open_inspection_never_falls_back_to_immutable_on_busy_or_live_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db_path = store.root.join("neural.sqlite");
+        // Live WAL store has active -shm (and -wal after writes).
+        write(&store.db, "work", "w2", 0, &json!({"id": "w2", "phase": "open"}), None)
+            .expect("write w2 into wal");
+        assert!(
+            has_live_wal_sidecar(&db_path),
+            "active WAL writer must be detected as live WAL sidecar"
+        );
+        let inspected = open_inspection(&store.root).expect("inspect live wal");
+        assert!(
+            head(&inspected, "work", "w2").expect("head w2").is_some(),
+            "inspection must see live WAL writes"
+        );
+
+        let busy_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(
+            !is_readonly_open_error(&busy_err),
+            "transient SQLITE_BUSY must never trigger immutable=1 fallback"
+        );
+        let ro_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            None,
+        );
+        assert!(is_readonly_open_error(&ro_err));
+    }
+
+    #[test]
+    fn synchronous_is_full_on_non_wal_modes_and_normal_only_on_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("sync_check.sqlite");
+        let db = Connection::open(&db_path).expect("open");
+
+        let is_wal = configure_synchronous_for_mode(&db, "delete").expect("delete mode");
+        assert!(!is_wal);
+        let sync_delete: i64 = db
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("pragma sync");
+        assert_eq!(sync_delete, 2, "rollback DELETE mode must enforce synchronous = FULL (2)");
+
+        let is_wal = configure_synchronous_for_mode(&db, "truncate").expect("truncate mode");
+        assert!(!is_wal);
+        let sync_trunc: i64 = db
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("pragma sync");
+        assert_eq!(sync_trunc, 2, "rollback TRUNCATE mode must enforce synchronous = FULL (2)");
+
+        let is_wal = configure_synchronous_for_mode(&db, "WAL").expect("wal mode");
+        assert!(is_wal);
+        let sync_wal: i64 = db
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("pragma sync");
+        assert_eq!(sync_wal, 1, "WAL mode may use synchronous = NORMAL (1)");
+    }
+
+    #[test]
+    fn delivery_mandates_skips_null_or_partial_snapshot_references_without_crashing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::create(dir.path(), |tx| {
+            write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        // Accepted delivery whose snapshot is missing $.data.work.reference (SQL NULL).
+        let partial_snap = put(
+            db,
+            &json!({"invocation": "inv-null", "data": {"work": {}}}),
+        )
+        .expect("partial snap");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-null','w1','alice','accepted',?1,1,1)",
+            params![partial_snap],
+        )
+        .expect("inv-null");
+        write(
+            db,
+            "delivery",
+            "d-null",
+            0,
+            &json!({"work": "w1", "owner": "alice", "title": "Legacy partial"}),
+            Some("inv-null"),
+        )
+        .expect("d-null");
+
+        // Valid accepted delivery alongside it.
+        let valid_snap = put(
+            db,
+            &json!({"invocation": "inv-ok", "data": {"work": {"reference": "work:w1@1"}}}),
+        )
+        .expect("valid snap");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-ok','w1','alice','accepted',?1,1,1)",
+            params![valid_snap],
+        )
+        .expect("inv-ok");
+        write(
+            db,
+            "delivery",
+            "d-ok",
+            0,
+            &json!({"work": "w1", "owner": "alice", "title": "Valid"}),
+            Some("inv-ok"),
+        )
+        .expect("d-ok");
+
+        let mandates = delivery_mandates(db, Some("w1")).expect("delivery_mandates must not fail on NULL");
+        assert!(!mandates.contains_key("delivery:d-null@1"));
+        assert_eq!(
+            mandates
+                .get("delivery:d-ok@1")
+                .and_then(|v| v["delivered_under"].as_str()),
+            Some("work:w1@1")
+        );
+    }
+
+    #[test]
+    fn delegated_tasks_migration_propagates_errors_and_handles_missing_columns() {
+        let db = Connection::open_in_memory().expect("in-memory db");
+        // Legacy DB without delegated_tasks table succeeds cleanly.
+        ensure_delegated_tasks_model_columns(&db).expect("no table ok");
+        ensure_delegated_tasks_execution_columns(&db).expect("no table ok");
+
+        // Legacy delegated_tasks table missing the new columns.
+        db.execute("CREATE TABLE delegated_tasks(task_id TEXT PRIMARY KEY)", [])
+            .expect("create legacy table");
+        // On a query_only connection, ALTER TABLE must fail instead of being swallowed.
+        db.execute_batch("PRAGMA query_only = ON;").expect("query_only on");
+        assert!(ensure_delegated_tasks_model_columns(&db).is_err());
+        assert!(ensure_delegated_tasks_execution_columns(&db).is_err());
+
+        // Re-enable writes: migrations succeed and are idempotent.
+        db.execute_batch("PRAGMA query_only = OFF;").expect("query_only off");
+        ensure_delegated_tasks_model_columns(&db).expect("migrate model cols");
+        ensure_delegated_tasks_execution_columns(&db).expect("migrate exec cols");
+        assert!(Store::delegated_tasks_has_model_columns(&db));
+        assert!(delegated_tasks_has_execution_columns(&db));
+        ensure_delegated_tasks_model_columns(&db).expect("idempotent model cols");
+        ensure_delegated_tasks_execution_columns(&db).expect("idempotent exec cols");
     }
 }

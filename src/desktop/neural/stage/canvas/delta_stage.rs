@@ -374,8 +374,11 @@ fn revision_visual_rank(rev: &FileRevision) -> u8 {
     }
 }
 
+type DeliveryRevRank = (bool, u8, bool, i64);
+type BestDeliveryRev<'a> = Option<(DeliveryRevRank, &'a FileRevision)>;
+
 fn consider_delivery_revision<'a>(
-    best: &mut Option<((bool, u8, bool, i64), &'a FileRevision)>,
+    best: &mut BestDeliveryRev<'a>,
     rev: &'a FileRevision,
     exact_match: bool,
 ) {
@@ -391,7 +394,7 @@ pub(super) fn match_delivery_revision<'a>(
     d: &DeliveryNode,
     ledger: &'a FileRevisionLedger,
 ) -> Option<&'a FileRevision> {
-    let mut best: Option<((bool, u8, bool, i64), &'a FileRevision)> = None;
+    let mut best: BestDeliveryRev<'_> = None;
 
     // 1. O(1) indexed direct delivery-ref matches
     if let Some(idxs) = ledger.by_delivery_ref.get(&d.reference) {
@@ -1312,6 +1315,33 @@ fn paint_unified_metric_pill(
 
 /// P0-1 Rich "Open at the Seams" Delta Inspector for metadata-only / byte-identical revisions:
 /// replaces the triple `"Unchanged"` nested box in 65% dead void with ONE crisp byte-identical
+fn format_revision_transition_labels(
+    source: &RevisionSource,
+    prev_asset_rev: Option<i64>,
+) -> (String, String) {
+    match source {
+        RevisionSource::Asset { revision, .. } => {
+            if *revision > 1 {
+                let prev_v = prev_asset_rev.unwrap_or_else(|| revision.saturating_sub(1).max(1));
+                (format!("v{prev_v}"), format!("v{revision}"))
+            } else {
+                ("none".to_owned(), format!("v{revision}"))
+            }
+        }
+        RevisionSource::Workspace { path_rev, .. } => {
+            if *path_rev > 1 {
+                (
+                    format!("#{}", path_rev.saturating_sub(1)),
+                    format!("#{path_rev}"),
+                )
+            } else {
+                ("none".to_owned(), format!("#{path_rev}"))
+            }
+        }
+    }
+}
+
+/// Paint the Open-at-Seams structured metadata inspector: format badge, single byte-identical
 /// badge, a structured `Before (v1) → After (v2)` metadata/scope transition table, path history
 /// quick-jumps, and the full artifact content preview seam below.
 #[allow(clippy::too_many_arguments)]
@@ -1340,31 +1370,14 @@ fn paint_open_at_seams_metadata_inspector(
     let prev_rev: Option<&FileRevision> = path_revs
         .iter()
         .copied()
-        .filter(|r| r.id != rev.id && r.sort_order <= rev.sort_order)
-        .last();
+        .rfind(|r| r.id != rev.id && r.sort_order <= rev.sort_order);
 
-    let (before_ver_lbl, after_ver_lbl) = match &rev.source {
-        RevisionSource::Asset { revision, .. } => {
-            let prev_v = prev_rev
-                .and_then(|pr| match &pr.source {
-                    RevisionSource::Asset { revision: r, .. } => Some(*r),
-                    _ => None,
-                })
-                .unwrap_or_else(|| (revision - 1).max(1));
-            if *revision > 1 {
-                (format!("v{prev_v}"), format!("v{revision}"))
-            } else {
-                ("none".to_owned(), format!("v{revision}"))
-            }
-        }
-        RevisionSource::Workspace { path_rev, .. } => {
-            if *path_rev > 1 {
-                (format!("#{}", path_rev - 1), format!("#{path_rev}"))
-            } else {
-                ("none".to_owned(), format!("#{path_rev}"))
-            }
-        }
-    };
+    let prev_asset_rev = prev_rev.and_then(|pr| match &pr.source {
+        RevisionSource::Asset { revision: r, .. } => Some(*r),
+        _ => None,
+    });
+    let (before_ver_lbl, after_ver_lbl) =
+        format_revision_transition_labels(&rev.source, prev_asset_rev);
 
     // 1. Single clean header row: [FMT] filename · v1→v2 · ONE crisp byte-identical badge | size
     ui.allocate_ui_with_layout(
@@ -2346,8 +2359,9 @@ fn paint_delta_micro_header(
                     p.muted,
                 );
 
-                if show_inline_persona_clear && ui.available_width() >= 22.0_f32 {
-                    if paint_delta_chip_btn(
+                if show_inline_persona_clear
+                    && ui.available_width() >= 22.0_f32
+                    && paint_delta_chip_btn(
                         ui,
                         "×",
                         "Clear persona filter and show all personas",
@@ -2357,9 +2371,9 @@ fn paint_delta_micro_header(
                         allow_tooltips,
                         p,
                         dark,
-                    ) {
-                        clear_persona_filter = true;
-                    }
+                    )
+                {
+                    clear_persona_filter = true;
                 }
             },
             |ui| {
@@ -4033,4 +4047,76 @@ fn paint_delta_empty_surface(
                 );
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_transition_labels_never_underflow_on_zero_or_min() {
+        let zero_asset = RevisionSource::Asset {
+            asset_id: "a1".to_owned(),
+            revision: 0,
+            tool: "asset.create".to_owned(),
+        };
+        assert_eq!(
+            format_revision_transition_labels(&zero_asset, None),
+            ("none".to_owned(), "v0".to_owned())
+        );
+
+        let min_asset = RevisionSource::Asset {
+            asset_id: "a1".to_owned(),
+            revision: i64::MIN,
+            tool: "asset.create".to_owned(),
+        };
+        assert_eq!(
+            format_revision_transition_labels(&min_asset, None),
+            ("none".to_owned(), format!("v{}", i64::MIN))
+        );
+
+        let rev1_asset = RevisionSource::Asset {
+            asset_id: "a1".to_owned(),
+            revision: 1,
+            tool: "asset.create".to_owned(),
+        };
+        assert_eq!(
+            format_revision_transition_labels(&rev1_asset, None),
+            ("none".to_owned(), "v1".to_owned())
+        );
+
+        let rev3_asset = RevisionSource::Asset {
+            asset_id: "a1".to_owned(),
+            revision: 3,
+            tool: "asset.update".to_owned(),
+        };
+        assert_eq!(
+            format_revision_transition_labels(&rev3_asset, None),
+            ("v2".to_owned(), "v3".to_owned())
+        );
+        assert_eq!(
+            format_revision_transition_labels(&rev3_asset, Some(1)),
+            ("v1".to_owned(), "v3".to_owned())
+        );
+
+        let zero_ws = RevisionSource::Workspace {
+            tool: "workspace.write".to_owned(),
+            path_rev: 0,
+            replacements: None,
+        };
+        assert_eq!(
+            format_revision_transition_labels(&zero_ws, None),
+            ("none".to_owned(), "#0".to_owned())
+        );
+
+        let rev2_ws = RevisionSource::Workspace {
+            tool: "workspace.edit".to_owned(),
+            path_rev: 2,
+            replacements: Some(1),
+        };
+        assert_eq!(
+            format_revision_transition_labels(&rev2_ws, None),
+            ("#1".to_owned(), "#2".to_owned())
+        );
+    }
 }

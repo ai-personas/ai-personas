@@ -340,6 +340,10 @@ pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
         "expected_model",
         "appraisal_selected",
         "model_changed",
+        "homeostasis.proposal",
+        "homeostasis.friction",
+        "model_numerical_digest",
+        "feature_contract_digest",
         "weight_digest",
         "named_parameters",
         "hidden_units",
@@ -414,6 +418,8 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
     if let Some(digest) = reference.strip_prefix("object:") {
         if store::object::<ModelPackage>(db, digest).is_ok()
             || store::object::<Evaluation>(db, digest).is_ok()
+            || store::object::<super::homeostasis::EvolutionProposal>(db, digest).is_ok()
+            || store::object::<super::homeostasis::FrictionSignal>(db, digest).is_ok()
         {
             return Ok(true);
         }
@@ -447,9 +453,9 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         }
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.kind IN ('appraisal_selected','model_changed','tool_result')
+             WHERE e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
-               AND (e.kind IN ('appraisal_selected','model_changed')
+               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction')
                  OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
@@ -478,8 +484,8 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
     {
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','tool_result')
-               AND (e.kind IN ('appraisal_selected','model_changed')
+             WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','tool_result')
+               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction')
                  OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
             [seq],
             |r| r.get(0),
@@ -693,7 +699,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             .ok_or_else(|| failure("A requested comparison arm is missing"))?;
         let mut case_temperature: Option<Option<f64>> = None;
         let mut case_presence_penalty: Option<Option<f64>> = None;
-        let mut case_instructions_sha256: Option<String> = None;
+        let mut case_instructions_sha256: Option<Option<String>> = None;
         for (arm, condition) in arms.iter().zip(ordered_conditions) {
             let name = condition.name();
             let model = condition.package(&body["predecessor"], subject.candidate().map(|r| &r.body["model"]))?.unwrap_or(&Value::Null);
@@ -734,16 +740,15 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             } else {
                 case_presence_penalty = Some(arm_presence_penalty);
             }
-            if let Some(instr_hash) = audit["instructions_sha256"].as_str() {
-                if let Some(prev_instr) = &case_instructions_sha256 {
-                    if prev_instr != instr_hash {
-                        return Err(failure(
-                            "Comparison arms in the same case used mismatched provider instructions",
-                        ));
-                    }
-                } else {
-                    case_instructions_sha256 = Some(instr_hash.to_owned());
+            let arm_instr = audit["instructions_sha256"].as_str().map(str::to_owned);
+            if let Some(prev_instr) = &case_instructions_sha256 {
+                if *prev_instr != arm_instr {
+                    return Err(failure(
+                        "Comparison arms in the same case used mismatched provider instructions",
+                    ));
                 }
+            } else {
+                case_instructions_sha256 = Some(arm_instr);
             }
             if !control::opt_f64_eq(fixed["temperature"].as_f64(), arm_temp) {
                 return Err(failure(
@@ -1250,4 +1255,129 @@ fn prepare_for_projection(
         origin,
         available_resources,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_twin_leak_filter_blocks_homeostasis_proposal_and_friction_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |_| Ok(())).expect("create store");
+        let db = &store.db;
+
+        let proposal_payload = json!({
+            "rfc_id": "rfc-abc-100",
+            "fingerprint": "abcdef0123456789",
+            "actor": "maya",
+            "trigger_kind": "workcell_failure",
+            "source_organ": "antigravity",
+            "proposed_action": "failover_and_harden",
+            "evidence_event_seqs": [1, 2, 3],
+            "feature_contract_digest": "contract-digest",
+            "input_axes": 18,
+            "output_axes": 12,
+            "model_digest": "deadbeef",
+            "model_numerical_digest": "cafebabe",
+            "organ_switch_invariant": true,
+            "created_unix": 100,
+            "rationale": "model identity embedded"
+        });
+        let proposal_digest = store::put(db, &proposal_payload).expect("put proposal");
+        let proposal_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "evolution_forge",
+            super::super::homeostasis::PROPOSAL_EVENT_KIND,
+            &proposal_payload,
+            None,
+        )
+        .expect("insert proposal event");
+
+        let friction_payload = json!({
+            "work": "w1",
+            "actor": "maya",
+            "target": "homeostasis_monitor",
+            "kind": "workcell_failure",
+            "organ": "antigravity",
+            "code": "workcell_failure",
+            "detail": "failed attempt",
+            "occurred_unix": 101
+        });
+        let friction_digest = store::put(db, &friction_payload).expect("put friction");
+        let friction_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "homeostasis_monitor",
+            super::super::homeostasis::FRICTION_EVENT_KIND,
+            &friction_payload,
+            None,
+        )
+        .expect("insert homeostasis.friction event");
+
+        let plain_friction_payload = json!({"note": "friction event"});
+        let plain_friction_digest = store::put(db, &plain_friction_payload).expect("put plain");
+        let plain_friction_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "runtime",
+            "friction",
+            &plain_friction_payload,
+            None,
+        )
+        .expect("insert friction event");
+
+        let normal_payload = json!({"text": "Hello from the user"});
+        let normal_digest = store::put(db, &normal_payload).expect("put normal");
+        let normal_seq = store::event(
+            db,
+            "w1",
+            "operator",
+            "maya",
+            "user_message",
+            &normal_payload,
+            None,
+        )
+        .expect("insert user_message");
+
+        // All homeostasis.proposal / homeostasis.friction / friction events & objects are blocked.
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{proposal_seq}@1"))
+                .expect("check proposal seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{proposal_digest}"))
+                .expect("check proposal obj")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{friction_seq}@1"))
+                .expect("check homeostasis.friction seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{friction_digest}"))
+                .expect("check homeostasis.friction obj")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{plain_friction_seq}@1"))
+                .expect("check friction seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{plain_friction_digest}"))
+                .expect("check friction obj")
+        );
+
+        // Normal user messages remain allowed.
+        assert!(
+            !is_isolated_leak_reference(db, &format!("experience:event-{normal_seq}@1"))
+                .expect("check normal seq")
+        );
+        assert!(
+            !is_isolated_leak_reference(db, &format!("object:{normal_digest}"))
+                .expect("check normal obj")
+        );
+    }
 }

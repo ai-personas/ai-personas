@@ -1714,13 +1714,52 @@ impl App {
     }
 
     pub(super) fn restore(&mut self, ctx: &egui::Context, archive: PathBuf, root: PathBuf, working_directory: Option<PathBuf>) {
-        self.busy = true;
-        self.cancellable = false;
+        if archive.as_os_str().is_empty() {
+            self.error = Some("Choose a workspace archive file to restore.".into());
+            return;
+        }
+        if root.as_os_str().is_empty() {
+            self.error = Some("Enter a workspace state folder path.".into());
+            return;
+        }
+        if root.is_file() {
+            self.error = Some("Workspace state path is an existing file. Choose an empty folder.".into());
+            return;
+        }
+        if let Some(wd) = &working_directory {
+            if wd.as_os_str().is_empty() {
+                self.error = Some("Enter a working folder path or leave it blank.".into());
+                return;
+            }
+            if wd.is_file() {
+                self.error = Some("Working folder path is an existing file. Choose a folder.".into());
+                return;
+            }
+            let norm_root = normalize_path_for_compare(&root);
+            let norm_wd = normalize_path_for_compare(wd);
+            if norm_root == norm_wd {
+                self.error = Some(
+                    "Workspace state folder and working folder must be different folders.".into(),
+                );
+                return;
+            }
+            if norm_root.starts_with(&norm_wd) || norm_wd.starts_with(&norm_root) {
+                self.error = Some(
+                    "Workspace state folder and working folder cannot be nested inside each other."
+                        .into(),
+                );
+                return;
+            }
+        }
+        let op_id = self.begin_op(false);
         self.error = None;
-        let (tx, ctx, operator) = (self.tx.clone(), ctx.clone(), self.operator.clone());
+        let operator = self.operator.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Workspace restore");
         std::thread::spawn(move || {
             let result = (|| {
-                tokio::runtime::Runtime::new()
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                     .map_err(|e| e.to_string())?
                     .block_on(cli::execute(
                         &root,
@@ -1734,8 +1773,7 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 ai_personas::platform::canonicalize(&root).map_err(|e| e.to_string())
             })();
-            let _ = tx.send(Update::Opened(result));
-            ctx.request_repaint();
+            guard.finish(Update::Opened { op_id, result });
         });
     }
 }
@@ -2580,8 +2618,10 @@ fn paint_studio_spotlight(
                 let info_w = (rect.right() - 12.0_f32 - info_x).max(60.0_f32);
                 let mut cur_y = rect.top() + top_bar_h + 10.0_f32;
 
-                let mut head_job = egui::text::LayoutJob::default();
-                head_job.wrap = egui::text::TextWrapping::truncate_at_width(info_w);
+                let mut head_job = egui::text::LayoutJob {
+                    wrap: egui::text::TextWrapping::truncate_at_width(info_w),
+                    ..Default::default()
+                };
                 let name_col = if is_hov {
                     p.ink_on(node.color, well_bg)
                 } else {
@@ -2655,12 +2695,14 @@ fn paint_studio_spotlight(
                         }
                     )
                 };
-                let mut brief_job = egui::text::LayoutJob::default();
-                brief_job.wrap = egui::text::TextWrapping {
-                    max_width: info_w,
-                    max_rows: 2,
-                    break_anywhere: false,
-                    overflow_character: Some('…'),
+                let mut brief_job = egui::text::LayoutJob {
+                    wrap: egui::text::TextWrapping {
+                        max_width: info_w,
+                        max_rows: 2,
+                        break_anywhere: false,
+                        overflow_character: Some('…'),
+                    },
+                    ..Default::default()
                 };
                 brief_job.append(
                     &brief_line,
@@ -2679,8 +2721,10 @@ fn paint_studio_spotlight(
                 if let Some(axes) = node.person.inclinations.as_ref() {
                     let top_axes = top_inclination_readout(axes);
                     if !top_axes.is_empty() && cur_y + 13.0_f32 <= rect.bottom() - 6.0_f32 {
-                        let mut ax_job = egui::text::LayoutJob::default();
-                        ax_job.wrap = egui::text::TextWrapping::truncate_at_width(info_w);
+                        let mut ax_job = egui::text::LayoutJob {
+                            wrap: egui::text::TextWrapping::truncate_at_width(info_w),
+                            ..Default::default()
+                        };
                         let ax_col = p.ink_on(node.color, well_bg);
                         ax_job.append(
                             &top_axes,
@@ -2697,8 +2741,10 @@ fn paint_studio_spotlight(
                 }
             } else {
                 let label_max_w = (slot_w - 6.0_f32).max(28.0_f32);
-                let mut label_job = egui::text::LayoutJob::default();
-                label_job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
+                let mut label_job = egui::text::LayoutJob {
+                    wrap: egui::text::TextWrapping::truncate_at_width(label_max_w),
+                    ..Default::default()
+                };
                 let name_col = if is_hov {
                     p.ink_on(node.color, well_bg)
                 } else {
@@ -3501,8 +3547,10 @@ fn workspace_tile(
         let brief_y = content_bottom + 4.0_f32;
         if brief_y + 16.0_f32 < divider_y - 22.0_f32 {
             let brief_galley = if entry.active_brief_is_social {
-                let mut job = egui::text::LayoutJob::default();
-                job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+                let mut job = egui::text::LayoutJob {
+                    wrap: egui::text::TextWrapping::truncate_at_width(inner_w),
+                    ..Default::default()
+                };
                 job.append(
                     "Evening Tea · ",
                     0.0_f32,
@@ -3535,12 +3583,14 @@ fn workspace_tile(
 
     // Row 4: Compact single-LayoutJob telemetry strip (`theme::CAPTION_TEXT` mono) that wraps
     // cleanly at metric boundaries so values like `"0 deliveries"` never clip mid-word.
-    let mut row4_job = egui::text::LayoutJob::default();
-    row4_job.wrap = egui::text::TextWrapping {
-        max_width: inner_w,
-        max_rows: 2,
-        break_anywhere: false,
-        overflow_character: Some('…'),
+    let mut row4_job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: inner_w,
+            max_rows: 2,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        },
+        ..Default::default()
     };
     let append_metric =
         |job: &mut egui::text::LayoutJob, idx: usize, label: &str, hue: Color32, is_active: bool| {
@@ -3667,8 +3717,10 @@ fn workspace_tile(
                 let fair_cap = ((inner_w - 48.0_f32) * 0.44_f32).clamp(82.0_f32, 140.0_f32);
                 (avail_for_chip - 40.0_f32).clamp(1.0_f32, fair_cap)
             };
-            let mut label_job = egui::text::LayoutJob::default();
-            label_job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+            let mut label_job = egui::text::LayoutJob {
+                wrap: egui::text::TextWrapping::truncate_at_width(max_text_w),
+                ..Default::default()
+            };
             label_job.append(
                 person.label.as_str(),
                 0.0_f32,

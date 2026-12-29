@@ -2056,10 +2056,10 @@ impl RenderedView for PdfDocView {
             if let Some(target_idx) = next_page_req {
                 self.set_page(target_idx);
                 if self.page_cache.peek(self.current_page).is_none()
-                    && !self
+                    && self
                         .page_error
                         .as_ref()
-                        .is_some_and(|(idx, _)| *idx == self.current_page)
+                        .is_none_or(|(idx, _)| *idx != self.current_page)
                 {
                     self.ensure_page_requested(
                         self.current_page,

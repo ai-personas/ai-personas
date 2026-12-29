@@ -137,9 +137,9 @@ fn regex_pill_toggle(ui: &mut Ui, enabled: &mut bool) -> bool {
 }
 
 enum HighlightAction {
-    OpenDecision(String),
-    OpenEpoch(String),
-    OpenCharacterLab,
+    Decision(String),
+    Epoch(String),
+    CharacterLab,
 }
 
 #[derive(Clone)]
@@ -297,7 +297,7 @@ struct IntelCache {
 #[derive(Clone)]
 struct IntelCountsMemo {
     generation: u64,
-    decisions_len: usize,
+    decisions_generation: u64,
     events_len: usize,
     decision_count: usize,
     latest_invocation: String,
@@ -848,8 +848,9 @@ fn load_persona_intel(
 
     // 2. Epoch history trajectory (E1 -> E2 -> ... -> En) from pre-filtered
     //    `model_changed` events already in RAM, backed by immutable model digest cache.
+    type PrevEpochModel = (String, Option<usize>, Option<BTreeMap<String, f64>>);
     let contract = fast_contract();
-    let mut prev_model: Option<(String, Option<usize>, Option<BTreeMap<String, f64>>)> = None;
+    let mut prev_model: Option<PrevEpochModel> = None;
     for ev in model_changed_events {
         let epoch = ev.epoch;
         let kind = if ev.choice_kind == "rollback" {
@@ -1498,7 +1499,7 @@ impl App {
                                             id,
                                             epoch,
                                             color,
-                                            &dossier,
+                                            dossier,
                                         );
                                     });
                                     ui.vertical(|ui| {
@@ -1519,7 +1520,7 @@ impl App {
                                     id,
                                     epoch,
                                     color,
-                                    &dossier,
+                                    dossier,
                                 );
                                 ui.add_space(4.0_f32);
                                 work_action =
@@ -2713,13 +2714,13 @@ impl App {
 
     fn apply_highlight_action(&mut self, ctx: &egui::Context, pid: &str, action: HighlightAction) {
         match action {
-            HighlightAction::OpenDecision(reference) => {
+            HighlightAction::Decision(reference) => {
                 self.open_choice_or_record(ctx, reference);
             }
-            HighlightAction::OpenEpoch(event_ref) => {
+            HighlightAction::Epoch(event_ref) => {
                 self.open_generation(ctx, pid.to_owned(), event_ref, None);
             }
-            HighlightAction::OpenCharacterLab => {
+            HighlightAction::CharacterLab => {
                 self.tool = Some(Tool::Character);
             }
         }
@@ -2735,7 +2736,7 @@ impl App {
     ) -> Option<Arc<PersonaIntel>> {
         let memo_id = persona_intel_counts_cache_id();
         let generation = self.home_index.generation;
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let events_len = self.events.len();
         let counts = if let Some(cached) = ui
             .data_mut(|d| {
@@ -2744,7 +2745,7 @@ impl App {
             })
             .filter(|m| {
                 m.generation == generation
-                    && m.decisions_len == decisions_len
+                    && m.decisions_generation == decisions_generation
                     && m.events_len == events_len
             }) {
             cached
@@ -2781,7 +2782,7 @@ impl App {
                 .count();
             let built = IntelCountsMemo {
                 generation,
-                decisions_len,
+                decisions_generation,
                 events_len,
                 decision_count,
                 latest_invocation,
@@ -3233,7 +3234,7 @@ impl App {
                             .on_hover_text(format!("Inspect decision {handle}"))
                             .clicked()
                         {
-                            action = Some(HighlightAction::OpenDecision(handle));
+                            action = Some(HighlightAction::Decision(handle));
                         }
                     } else {
                         ui.label(
@@ -4103,7 +4104,7 @@ impl App {
                                         )
                                         .clicked()
                                     {
-                                        action = Some(HighlightAction::OpenCharacterLab);
+                                        action = Some(HighlightAction::CharacterLab);
                                     }
                                 },
                             );
@@ -4119,7 +4120,7 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                action = Some(HighlightAction::OpenCharacterLab);
+                                action = Some(HighlightAction::CharacterLab);
                             }
                         });
                     }
@@ -4485,11 +4486,11 @@ fn paint_epoch_polarity_timeline_ribbon(
 
             if let Some(click_pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
                 if let Some(idx) = hit_epoch(click_pos) {
-                    *action = Some(HighlightAction::OpenEpoch(
+                    *action = Some(HighlightAction::Epoch(
                         epoch_positions[idx].1.event_ref.clone(),
                     ));
                 } else if let Some(idx) = hit_decision(click_pos) {
-                    *action = Some(HighlightAction::OpenDecision(
+                    *action = Some(HighlightAction::Decision(
                         decision_positions[idx].2.invocation.clone(),
                     ));
                 }

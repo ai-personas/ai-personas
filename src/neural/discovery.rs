@@ -378,8 +378,8 @@ pub fn catalog_for(db: &Connection, actor: Option<&str>, lookup: &Catalog) -> Re
         JOIN objects o ON o.digest=v.digest LEFT JOIN invocations i ON i.id=v.invocation
         WHERE v.kind='asset' AND (?1 OR v.revision=h.revision)
         AND (?2 IS NULL OR i.actor=?2) AND (?3 IS NULL OR i.work=?3)
-        AND (?4 IS NULL OR json_extract(CAST(o.bytes AS TEXT),'$.blob')=?4)
-        ORDER BY json_extract(CAST(o.bytes AS TEXT),'$.path'),v.id,v.revision DESC",
+        AND (?4 IS NULL OR (json_valid(CAST(o.bytes AS TEXT)) AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.blob') END=?4))
+        ORDER BY CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.path') END,v.id,v.revision DESC",
     )?;
     let mut rows = query.query(params![
         lookup.history,
@@ -433,9 +433,9 @@ pub fn catalog_for(db: &Connection, actor: Option<&str>, lookup: &Catalog) -> Re
                 fields.push(name);
             }
         }
-        if has_lineage && !pegboard_text.is_empty() && matches(&pegboard_text) {
-            fields.push("pegboard");
-        } else if has_pegboard && lookup.query.is_empty() {
+        if (has_lineage && !pegboard_text.is_empty() && matches(&pegboard_text))
+            || (has_pegboard && lookup.query.is_empty())
+        {
             fields.push("pegboard");
         }
         if fields.is_empty() {
@@ -498,8 +498,13 @@ pub fn catalog_for(db: &Connection, actor: Option<&str>, lookup: &Catalog) -> Re
 /// Metadata about other registrations of the bytes just read. Equal content alone
 /// establishes neither a preferred name nor the applicability of a peer's qualification.
 pub(super) fn other_registrations(db: &Connection, blob: &str, id: &str) -> Result<Option<Value>> {
-    let mut statement = db.prepare("SELECT h.id,h.revision,o.bytes FROM heads h JOIN objects o ON o.digest=h.digest
-        WHERE h.kind='asset' AND h.id<>?1 AND json_extract(CAST(o.bytes AS TEXT),'$.blob')=?2 ORDER BY h.id")?;
+    let mut statement = db.prepare(
+        "SELECT h.id,h.revision,o.bytes FROM heads h JOIN objects o ON o.digest=h.digest
+        WHERE h.kind='asset' AND h.id<>?1
+          AND json_valid(CAST(o.bytes AS TEXT))
+          AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.blob') END=?2
+        ORDER BY h.id",
+    )?;
     let mut rows = statement.query(params![id, blob])?;
     let mut count = 0;
     let mut registration = None;

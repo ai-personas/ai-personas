@@ -2,7 +2,7 @@
 //! A progress file is never part of an archive, decision, prompt or wake event.
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -144,7 +144,7 @@ fn lock_address(path: &Path) -> PathBuf {
 pub fn read(root: &Path, call: &str) -> Option<Progress> {
     let path = address(root, call);
     let file = File::open(&path).ok()?;
-    let mut progress: Progress = serde_json::from_reader(&file).ok()?;
+    let mut progress: Progress = serde_json::from_reader(BufReader::new(&file)).ok()?;
     #[cfg(unix)]
     let owned = session::locked_by_owner(&file).unwrap_or(false);
     #[cfg(not(unix))]
@@ -210,7 +210,7 @@ pub fn notify_studio_wakeup(root: &Path) {
 
 fn read_workcell_at(path: &Path) -> Option<Progress> {
     let file = File::open(path).ok()?;
-    serde_json::from_reader(&file).ok()
+    serde_json::from_reader(BufReader::new(file)).ok()
 }
 
 fn write_workcell_atomic(path: &Path, progress: &Progress) {

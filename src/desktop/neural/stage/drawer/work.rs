@@ -354,7 +354,7 @@ pub(super) fn work(
             .any(|m| model.persona_in_work(m, id).is_some_and(|pr| pr.state == NowState::Stopped));
         let est_composer_h = 148.0_f32 + if has_stopped { 54.0_f32 } else { 0.0_f32 };
         let composer_panel =
-            egui::TopBottomPanel::bottom(egui::Id::new(("drawer-work-composer", id)))
+            egui::TopBottomPanel::bottom("drawer-work-composer")
                 .resizable(false)
                 .default_height(est_composer_h)
                 .show_separator_line(false)

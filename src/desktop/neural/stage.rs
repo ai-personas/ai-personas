@@ -405,6 +405,13 @@ impl Stage {
             .map(|started| started.elapsed().as_secs())
     }
 
+    fn clear_inactive_colab_route_state(&mut self) {
+        self.booting_colab_state = None;
+        self.booting_colab_checked = None;
+        self.live_colab_state = None;
+        self.live_route_checked = None;
+    }
+
     /// Refresh the local managed-runtime liveness cache at most once every 2 seconds.
     /// Reads only local state JSON + `/proc/<pid>` (<0.2ms, zero network I/O, zero idle repaint).
     fn refresh_live_route_cache(&mut self) {
@@ -1207,8 +1214,8 @@ impl App {
                 })
                 .or_else(|| model.works.iter().find(|w| w.is_open()));
             active_work
-                .filter(|w| has_eligible_persona(*w))
-                .or_else(|| model.works.iter().find(|w| w.is_open() && has_eligible_persona(*w)))
+                .filter(|w| has_eligible_persona(w))
+                .or_else(|| model.works.iter().find(|w| w.is_open() && has_eligible_persona(w)))
                 .map(|w| w.id.clone())
         } else {
             None
@@ -1253,14 +1260,15 @@ impl App {
             self.stage.refresh_booting_colab_cache();
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         } else {
-            self.stage.booting_colab_state = None;
-            self.stage.booting_colab_checked = None;
+            self.stage.clear_inactive_colab_route_state();
         }
-        let live_colab_bootstrapping = self
-            .stage
-            .live_colab_state
-            .as_ref()
-            .is_some_and(|ms| ms.status.eq_ignore_ascii_case("bootstrapping"));
+        let live_colab_bootstrapping = colab_idle_repaint_needed(
+            featured_route_is_colab,
+            self.stage
+                .live_colab_state
+                .as_ref()
+                .map(|ms| ms.status.as_str()),
+        );
         if live_colab_bootstrapping {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -1383,9 +1391,9 @@ impl App {
                         && !colab_merged_in_tracker
                         && active_route_label.is_some_and(is_featured_route);
                     let has_active_acp = ready && !self.stage.model.active_workcells.is_empty();
-                    let primary_model_info = ready
+                    let primary_model_label = ready
                         .then(|| {
-                            primary_model_pill_info(
+                            primary_model_pill_label(
                                 &self.stage.model,
                                 self.stage.scope_work.as_deref(),
                             )
@@ -1407,7 +1415,7 @@ impl App {
                                 0.0_f32
                             }
                             + if has_route_pill { 90.0_f32 } else { 0.0_f32 }
-                            + if primary_model_info.is_some() && !has_route_pill {
+                            + if primary_model_label.is_some() && !has_route_pill {
                                 95.0_f32
                             } else {
                                 0.0_f32
@@ -1477,7 +1485,7 @@ impl App {
                                 // Quiet work scope switcher (only when multiple works exist).
                                 if model.works.len() > 1 && ui.available_width() >= 96.0_f32 {
                                     let downstream_zone1_min = 210.0_f32
-                                        + if has_route_pill || primary_model_info.is_some() {
+                                        + if has_route_pill || primary_model_label.is_some() {
                                             110.0_f32
                                         } else {
                                             0.0_f32
@@ -1583,7 +1591,7 @@ impl App {
                                     }
                                 }
                                 if !route_showed_model {
-                                    if let Some((ref short_lbl, ref tip)) = primary_model_info {
+                                    if let Some(ref short_lbl) = primary_model_label {
                                         let model_budget =
                                             (ui.available_width() - zone2_reserve - 8.0_f32)
                                                 .max(0.0_f32);
@@ -1591,7 +1599,8 @@ impl App {
                                             && paint_primary_model_pill(
                                                 ui,
                                                 short_lbl,
-                                                tip,
+                                                &self.stage.model,
+                                                self.stage.scope_work.as_deref(),
                                                 model_budget,
                                                 p,
                                                 dark,
@@ -1775,8 +1784,8 @@ impl App {
                             dismiss = true;
                         }
                         if matches!(alert, TopAlert::Quota { .. }) {
-                            if viewport_w >= 720.0_f32 {
-                                if ui
+                            if viewport_w >= 720.0_f32
+                                && ui
                                     .add(
                                         egui::Button::new(
                                             design::medium("Switch provider", 11.5_f32)
@@ -1789,9 +1798,8 @@ impl App {
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
-                                {
-                                    actions.push(Action::Settings);
-                                }
+                            {
+                                actions.push(Action::Settings);
                             }
                             let btn_bg = strip_bg.lerp_to_gamma(p.coral, 0.18_f32);
                             let btn_ink = p.ink_on(p.coral, btn_bg);
@@ -2041,13 +2049,12 @@ impl App {
                     self.align_profile_activity();
                 }
             }
-            Tool::Character => {
+            Tool::Character
                 if self.persona.is_empty()
-                    || self.stage.model.persona(&self.persona).is_none()
-                {
-                    if let Some(first) = self.stage.model.personas.first() {
-                        self.persona = first.id.clone();
-                    }
+                    || self.stage.model.persona(&self.persona).is_none() =>
+            {
+                if let Some(first) = self.stage.model.personas.first() {
+                    self.persona = first.id.clone();
                 }
             }
             Tool::Inbox => {
@@ -2438,7 +2445,7 @@ impl App {
                                 .scope_work
                                 .as_deref()
                                 .filter(|wid| {
-                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                    self.stage.model.work(wid).is_some_and(|w| w.is_open())
                                 })
                                 .map(str::to_owned)
                         })
@@ -2446,7 +2453,7 @@ impl App {
                             self.focus
                                 .work(&self.stage.model)
                                 .filter(|wid| {
-                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                    self.stage.model.work(wid).is_some_and(|w| w.is_open())
                                 })
                                 .map(str::to_owned)
                         })
@@ -2454,7 +2461,7 @@ impl App {
                             (!self.work.is_empty())
                                 .then_some(self.work.as_str())
                                 .filter(|wid| {
-                                    self.stage.model.work(*wid).is_some_and(|w| w.is_open())
+                                    self.stage.model.work(wid).is_some_and(|w| w.is_open())
                                 })
                                 .map(str::to_owned)
                         })
@@ -5029,7 +5036,7 @@ fn paint_scope_switcher(
             actions.push(Action::SetScope(None));
         }
         main_resp = main_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if !popup_open {
+        if !popup_open && main_resp.hovered() {
             main_resp = main_resp.on_hover_text(format!(
                 "Scoped to: {full_title}\nClick to switch work · Esc or × to show all works"
             ));
@@ -5225,23 +5232,35 @@ fn paint_live_status_beacon(
                 }
             }
         }
-        let mut live_elsewhere_ids: BTreeSet<&str> = BTreeSet::new();
-        for (other_wid, list) in &model.personas_by_work {
-            if other_wid.as_str() == wid {
-                continue;
+        let live_elsewhere = if pulse.live == 0 && pulse.calls == 0 && pulse.tools == 0 {
+            0usize
+        } else {
+            let mut live_elsewhere_ids: BTreeSet<&str> = BTreeSet::new();
+            for (other_wid, list) in &model.personas_by_work {
+                if other_wid.as_str() == wid {
+                    continue;
+                }
+                for pr in list {
+                    if pr.state.is_live() {
+                        live_elsewhere_ids.insert(pr.id.as_str());
+                    }
+                }
             }
-            for pr in list {
-                if pr.state.is_live() {
+            for pr in &model.personas {
+                if pr.state.is_live() && pr.work.as_deref() != Some(wid) {
                     live_elsewhere_ids.insert(pr.id.as_str());
                 }
             }
-        }
-        for pr in &model.personas {
-            if pr.state.is_live() && pr.work.as_deref() != Some(wid) {
-                live_elsewhere_ids.insert(pr.id.as_str());
-            }
-        }
-        let scoped_ctrl_paused = model.pulse_for_scope(Some(wid)).paused > 0;
+            live_elsewhere_ids.len()
+        };
+        let scoped_ctrl_paused = paused > 0
+            || (model.work(wid).is_some_and(model::WorkNode::is_open)
+                && model.needs.iter().any(|n| {
+                    n.kind == model::NeedKind::Paused
+                        && (n.reference == "global"
+                            || n.reference == "admission"
+                            || n.work.as_deref() == Some(wid))
+                }));
         (
             total,
             live,
@@ -5253,7 +5272,7 @@ fn paint_live_status_beacon(
             stopped,
             quiet,
             retired,
-            live_elsewhere_ids.len(),
+            live_elsewhere,
             sum_bps,
             sum_bytes,
             streaming,
@@ -5857,7 +5876,7 @@ fn format_ctx_size(ctx_size: u32) -> Option<String> {
     if ctx_size == 0 {
         None
     } else if ctx_size >= 1024 {
-        if ctx_size % 1024 == 0 {
+        if ctx_size.is_multiple_of(1024) {
             Some(format!("{}K ctx", ctx_size / 1024))
         } else {
             Some(format!("{:.1}K ctx", f64::from(ctx_size) / 1024.0_f64))
@@ -6820,11 +6839,21 @@ fn build_colab_starting_tooltip(
     tip
 }
 
-/// Compute the workspace's compact primary persona model badge + full breakdown tooltip.
-fn primary_model_pill_info(
-    model: &StageModel,
+/// Whether the topbar should keep requesting 1 Hz repaints for a bootstrapping Colab VM.
+/// Must be false once the workspace leaves the Colab route so idle settles cleanly to 0.0 Hz.
+fn colab_idle_repaint_needed(
+    featured_route_is_colab: Option<bool>,
+    live_colab_status: Option<&str>,
+) -> bool {
+    featured_route_is_colab == Some(true)
+        && live_colab_status.is_some_and(|st| st.eq_ignore_ascii_case("bootstrapping"))
+}
+
+/// Rank active (or non-retired) persona models by count for the topbar primary-model pill.
+fn ranked_primary_models<'a>(
+    model: &'a StageModel,
     scope_work: Option<&str>,
-) -> Option<(String, String)> {
+) -> Vec<(&'a str, usize, &'a str)> {
     let scoped = model.personas_for_scope(scope_work);
     let pool: Vec<&model::PersonaNow> = if scoped.is_empty() {
         model.personas.iter().collect()
@@ -6867,7 +6896,7 @@ fn primary_model_pill_info(
             .collect()
     };
     if source.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut counts: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     for (raw, route) in source {
@@ -6882,16 +6911,27 @@ fn primary_model_pill_info(
         .map(|(raw, (n, route))| (raw, n, route))
         .collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked
+}
 
-    let first_badge = design::short_model_badge(ranked[0].0);
+/// Compute only the workspace's compact primary persona model badge (tooltip is built lazily on hover).
+fn primary_model_pill_label(model: &StageModel, scope_work: Option<&str>) -> Option<String> {
+    let ranked = ranked_primary_models(model, scope_work);
+    let first = ranked.first()?;
+    let first_badge = design::short_model_badge(first.0);
     if first_badge.is_empty() {
         return None;
     }
-    let label = if ranked.len() > 1 {
-        format!("{first_badge} +{}", ranked.len() - 1)
+    if ranked.len() > 1 {
+        Some(format!("{first_badge} +{}", ranked.len() - 1))
     } else {
-        first_badge
-    };
+        Some(first_badge)
+    }
+}
+
+/// Build the full multi-line breakdown tooltip for the primary persona model pill lazily on hover.
+fn primary_model_pill_tooltip(model: &StageModel, scope_work: Option<&str>) -> String {
+    let ranked = ranked_primary_models(model, scope_work);
     let mut tip = if ranked.len() > 1 {
         String::from("Primary Persona Models")
     } else {
@@ -6909,14 +6949,15 @@ fn primary_model_pill_info(
         }
     }
     tip.push_str("\nClick to open Workspace & model settings");
-    Some((label, tip))
+    tip
 }
 
 /// Clean, compact primary model pill in the topbar status strip.
 fn paint_primary_model_pill(
     ui: &mut Ui,
     short_label: &str,
-    tooltip: &str,
+    model: &StageModel,
+    scope_work: Option<&str>,
     max_w: f32,
     p: theme::Palette,
     dark: bool,
@@ -6987,7 +7028,7 @@ fn paint_primary_model_pill(
         );
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        resp = resp.on_hover_text(tooltip);
+        resp = resp.on_hover_text(primary_model_pill_tooltip(model, scope_work));
     }
     resp.clicked()
 }
@@ -7804,8 +7845,8 @@ fn paint_transport_capsule(
     let mut clicked_action: Option<Action> = None;
     for (idx, ((seg, (galley, _)), mut resp)) in segs
         .into_iter()
-        .zip(measured.into_iter())
-        .zip(responses.into_iter())
+        .zip(measured)
+        .zip(responses)
         .enumerate()
     {
         let sr = seg_rects[idx];
@@ -9376,7 +9417,7 @@ fn compact_event_count(n: usize) -> String {
         format!("{}k", n / 1_000)
     } else if n >= 1_000 {
         let tenths = (n + 50) / 100;
-        if tenths % 10 == 0 {
+        if tenths.is_multiple_of(10) {
             format!("{}k", tenths / 10)
         } else {
             format!("{:.1}k", tenths as f64 / 10.0)
@@ -9447,4 +9488,73 @@ pub(super) fn workspace_name(path: &std::path::Path) -> String {
         }
     }
     leaf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colab_idle_repaint_stops_after_leaving_colab_route() {
+        assert!(colab_idle_repaint_needed(Some(true), Some("bootstrapping")));
+        assert!(colab_idle_repaint_needed(Some(true), Some("Bootstrapping")));
+        assert!(!colab_idle_repaint_needed(Some(true), Some("running")));
+        assert!(!colab_idle_repaint_needed(Some(true), None));
+        // Leaving Colab for Local LLM (`Some(false)`) or non-featured routes (`None`)
+        // must never schedule a 1 Hz idle repaint even if stale status said bootstrapping.
+        assert!(!colab_idle_repaint_needed(Some(false), Some("bootstrapping")));
+        assert!(!colab_idle_repaint_needed(None, Some("bootstrapping")));
+
+        let mut stage = Stage {
+            live_route_checked: Some(std::time::Instant::now()),
+            booting_colab_checked: Some(std::time::Instant::now()),
+            ..Stage::default()
+        };
+        stage.clear_inactive_colab_route_state();
+        assert!(stage.live_colab_state.is_none());
+        assert!(stage.live_route_checked.is_none());
+        assert!(stage.booting_colab_state.is_none());
+        assert!(stage.booting_colab_checked.is_none());
+    }
+
+    #[test]
+    fn colab_progress_parsers_and_label_clipper() {
+        assert_eq!(
+            detect_colab_progress_accel("Allocating T4 GPU on Colab"),
+            Some("T4 16GB")
+        );
+        assert_eq!(
+            detect_colab_progress_accel("Retrying on L4 24GB after T4 GPU unavailable"),
+            Some("L4 24GB")
+        );
+        assert_eq!(
+            extract_colab_progress_timer("Loading weights (647s)"),
+            Some("(647s)".to_owned())
+        );
+        assert_eq!(
+            extract_colab_progress_timer("Starting server (20s/150s)"),
+            Some("(20s/150s)".to_owned())
+        );
+        assert_eq!(
+            extract_colab_progress_timer("Connecting (attempt 2/3)"),
+            Some("(2/3)".to_owned())
+        );
+        assert_eq!(
+            extract_colab_progress_timer("Downloading model shard (31GB)"),
+            None
+        );
+        assert_eq!(
+            extract_colab_progress_model("Loading Qwen2.5-72B-Instruct (45s)"),
+            Some(design::short_model_badge("Qwen2.5-72B-Instruct"))
+        );
+        assert_eq!(extract_colab_progress_model("Loading weights (12s)"), None);
+
+        let clipped = clip_colab_progress_pill_label(
+            "Starting very long Colab runtime bootstrap sequence",
+            Some("(647s)"),
+            28,
+        );
+        assert!(clipped.ends_with("(647s)"));
+        assert!(clipped.chars().count() <= 28);
+    }
 }

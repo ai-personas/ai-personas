@@ -78,6 +78,7 @@ fn clip_painter(painter: &egui::Painter, rect: Rect) -> egui::Painter {
     painter.with_clip_rect(rect.intersect(painter.clip_rect()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_line_left(
     painter: &egui::Painter,
     x: f32,
@@ -105,6 +106,7 @@ fn paint_line_left(
     gsz.x.min(max_w)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_line_right(
     painter: &egui::Painter,
     right_x: f32,
@@ -556,9 +558,7 @@ fn compact_archive_stat(
     let n_add = a.added.len();
     let n_mod = a.modified.len();
     let n_del = a.removed.len();
-    if is_new && n_add > 0 {
-        (format!("+{n_add}"), None, theme::GREEN)
-    } else if n_add > 0 && n_mod == 0 && n_del == 0 {
+    if n_add > 0 && (is_new || (n_mod == 0 && n_del == 0)) {
         (format!("+{n_add}"), None, theme::GREEN)
     } else if n_del > 0 && n_add == 0 && n_mod == 0 {
         (format!("\u{2212}{n_del}"), None, theme::CORAL)
@@ -1059,10 +1059,10 @@ fn paint_markdown_outline_card(
 // Tier M & L Archetype 2: Jupyter Notebook Cell Execution Strip
 // ---------------------------------------------------------------------------
 
-fn parse_notebook_cell_label<'a>(
-    raw: &'a str,
+fn parse_notebook_cell_label(
+    raw: &str,
     p: theme::Palette,
-) -> (&'static str, Color32, &'a str, bool) {
+) -> (&'static str, Color32, &str, bool) {
     let trimmed = raw.trim();
     let has_out = trimmed.ends_with("(+output)") || trimmed.ends_with("(output)");
     let body = trimmed
@@ -2855,8 +2855,7 @@ fn paint_binary_fingerprint_card(
     // Row 2: short hash transition (`a9f2 → c41d`) — or tinted delta when mid-width + hash on row 3.
     let cy1 = inner.top() + top_pad + 1.5_f32 * pitch;
     let need_delta_row = has_third
-        && content_w >= 88.0_f32
-        && content_w < 140.0_f32
+        && (88.0_f32..140.0_f32).contains(&content_w)
         && rev.previous.is_some()
         && rev.byte_delta().is_some();
 

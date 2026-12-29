@@ -1316,7 +1316,7 @@ impl Bench {
             if wide_cards {
                 ui.columns(3, |cols| {
                     for (col, (engine, title, kicker, desc, tone)) in
-                        cols.iter_mut().zip(cards.into_iter())
+                        cols.iter_mut().zip(cards)
                     {
                         paint_engine_card(col, engine, title, kicker, desc, tone, &mut pick_engine);
                     }

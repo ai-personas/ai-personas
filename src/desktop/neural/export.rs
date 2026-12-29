@@ -867,7 +867,7 @@ impl App {
         if let Some(id) = reopen {
             self.export_dialog = None;
             self.show_human_request(&id);
-            self.last_poll = Instant::now() - Duration::from_secs(3);
+            self.mark_poll_stale();
             return;
         }
         if cancel {

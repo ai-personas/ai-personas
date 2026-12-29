@@ -35,8 +35,7 @@ pub(super) const VISIBLE: &str = "((e.actor=?1 AND e.invocation IS NOT NULL) OR 
     (SELECT 1 FROM events notice JOIN objects body ON body.digest=notice.digest
      WHERE notice.target=?1 AND notice.actor=e.actor AND notice.invocation=e.invocation
      AND notice.kind IN ('request_joined','request_declined','request_left')
-     AND json_valid(CAST(body.bytes AS TEXT))
-     AND json_extract(CAST(body.bytes AS TEXT),'$.source')='experience:event-'||e.seq||'@1')))";
+     AND CASE WHEN json_valid(CAST(body.bytes AS TEXT)) THEN json_extract(CAST(body.bytes AS TEXT),'$.source') END='experience:event-'||e.seq||'@1')))";
 const DECISIONS: &str =
     "SELECT i.id,i.work,i.actor,i.actor,'accepted_decision',i.response,i.id,i.created
     FROM invocations i WHERE i.state='accepted'";
@@ -268,7 +267,6 @@ fn lookup(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Optio
 
 /// Lightweight indexed existence and visibility check for an `experience:*@1` handle
 /// without loading bodies, running `character::verified_supply`, or scanning `responses_to_call`.
-#[allow(dead_code)]
 pub(super) fn exists(db: &Connection, actor: Option<&str>, reference: &str) -> Result<bool> {
     let Some(id) = reference
         .strip_prefix("experience:")

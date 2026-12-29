@@ -572,21 +572,21 @@ fn show_economics_verdict_ribbon(
             format!("Google Colab live balance{rate_note}"),
             colab_cu_balance_tone(bal_cu, is_free_plan, p),
         ))
-    } else if let Some(rem) = show_openrouter_credits
-        .then_some(r.openrouter_free.as_ref())
-        .flatten()
-        .and_then(|or| or.key_quota.as_ref())
-        .filter(|kq| !kq.is_free_tier)
-        .and_then(|kq| kq.limit_remaining_usd)
-    {
-        Some((
-            "API KEY CREDITS LEFT",
-            fmt_usd(rem),
-            "OpenRouter prepaid key balance".to_owned(),
-            p.teal,
-        ))
     } else {
-        None
+        show_openrouter_credits
+            .then_some(r.openrouter_free.as_ref())
+            .flatten()
+            .and_then(|or| or.key_quota.as_ref())
+            .filter(|kq| !kq.is_free_tier)
+            .and_then(|kq| kq.limit_remaining_usd)
+            .map(|rem| {
+                (
+                    "API KEY CREDITS LEFT",
+                    fmt_usd(rem),
+                    "OpenRouter prepaid key balance".to_owned(),
+                    p.teal,
+                )
+            })
     };
 
     let self_hosted_tokens = cs
@@ -2090,8 +2090,8 @@ fn show_econ_colab_section(
             let gap_x = 6.0_f32;
             // Pre-build rows explicitly so framed badges always wrap cleanly within `avail_w`
             // (preventing horizontal blowout of sibling cards in the scroll area).
-            let mut rows: Vec<Vec<(usize, String, Color32, RemoteAcceleratorKind, f64)>> =
-                Vec::new();
+            type ColabPresetBadge = (usize, String, Color32, RemoteAcceleratorKind, f64);
+            let mut rows: Vec<Vec<ColabPresetBadge>> = Vec::new();
             let mut cur_row = Vec::new();
             let mut cur_w = 0.0_f32;
             for (idx, preset) in COLAB_ACCELERATOR_PRESETS.iter().enumerate() {

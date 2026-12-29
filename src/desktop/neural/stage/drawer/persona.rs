@@ -617,10 +617,10 @@ pub(super) fn persona(
                             {
                                 actions.push(Action::CancelPersona(id.to_owned()));
                             }
-                        } else if matches!(person.state, NowState::Waiting | NowState::Stopped) {
-                            if compact_action_button(ui, "Wake", TEAL, !view.busy).clicked() {
-                                actions.push(Action::ResumePersona);
-                            }
+                        } else if matches!(person.state, NowState::Waiting | NowState::Stopped)
+                            && compact_action_button(ui, "Wake", TEAL, !view.busy).clicked()
+                        {
+                            actions.push(Action::ResumePersona);
                         }
                     });
                 });
@@ -762,7 +762,7 @@ pub(super) fn persona(
             116.0_f32
         };
         let composer_panel =
-            egui::TopBottomPanel::bottom(egui::Id::new(("drawer-persona-composer", id)))
+            egui::TopBottomPanel::bottom("drawer-persona-composer")
                 .resizable(false)
                 .default_height(est_composer_h)
                 .show_separator_line(false)
@@ -1466,7 +1466,8 @@ fn paint_persona_chapter_bar(
             );
         }
 
-        let resp = if tab == PersonaChapter::WorkDeltas
+        let resp = if resp.hovered()
+            && tab == PersonaChapter::WorkDeltas
             && (delta_count > 0 || outcomes_count > 0 || deliveries_count > 0)
         {
             let mut tip_parts = Vec::with_capacity(3);
@@ -1535,14 +1536,16 @@ fn paint_persona_workcell_entry(
         }
         ui.painter().circle_filled(dot_r.center(), 2.2_f32, dot_col);
         mono_badge(ui, tag, tag_tone);
-        ui.add(
+        let surf_resp = ui.add(
             egui::Label::new(
                 design::semibold(surface, 12.0_f32)
                     .color(if wc.is_active { p.ink(TEAL) } else { p.text }),
             )
             .selectable(false),
-        )
-        .on_hover_text(workcell_hover_tooltip(wc, Some(owner_label)));
+        );
+        if surf_resp.hovered() {
+            surf_resp.on_hover_text(workcell_hover_tooltip(wc, Some(owner_label)));
+        }
         status_pill(ui, &status_lbl, st_tone, wc.is_active);
     });
 
@@ -1791,11 +1794,9 @@ fn paint_persona_chapter_voice_now(
     let phase_detail = person.active_phase_detail.as_deref().and_then(non_empty);
     let tool_target = person.tool_target.as_deref().and_then(non_empty);
     let live_draft = person
-        .state
-        .is_live()
-        .then(|| person.live_draft.as_deref())
-        .flatten()
-        .filter(|t| !t.trim().is_empty());
+        .live_draft
+        .as_deref()
+        .filter(|t| person.state.is_live() && !t.trim().is_empty());
 
     // When paused, the PAUSED reason card already lives cleanly in the pinned
     // top header above the tab strip. Only show a compact supplemental card here
@@ -3445,10 +3446,9 @@ fn preview_response_prose(text: &str, max_lines: usize, max_chars: usize) -> (St
         return (String::new(), false);
     }
     let mut out = String::new();
-    let mut line_count = 0usize;
     let mut char_count = 0usize;
     let mut truncated = false;
-    for raw_line in trimmed.lines() {
+    for (line_count, raw_line) in trimmed.lines().enumerate() {
         if line_count >= max_lines {
             truncated = true;
             break;
@@ -3477,7 +3477,6 @@ fn preview_response_prose(text: &str, max_lines: usize, max_chars: usize) -> (St
         }
         out.push_str(raw_line);
         char_count += line_chars;
-        line_count += 1;
     }
     (out, truncated)
 }
@@ -6217,7 +6216,7 @@ fn paint_compact_radar(
     } else {
         live
     };
-    let n = display_pts.len().min(MAX_SPOKES).max(1);
+    let n = display_pts.len().clamp(1, MAX_SPOKES);
 
     // Subtle recessed optical plinth
     painter.circle_filled(center, radius + 3.5_f32, p.plinth);
@@ -6236,7 +6235,12 @@ fn paint_compact_radar(
 
     let point_for = |i: usize, val: f32| -> Pos2 {
         let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-        let norm = (val.clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+        let clamped = if val.is_finite() {
+            val.clamp(-1.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        let norm = (clamped + 1.0_f32) * 0.5_f32;
         let r = radius * (0.14_f32 + 0.86_f32 * norm);
         center + vec2(angle.cos() * r, angle.sin() * r)
     };
@@ -6315,7 +6319,7 @@ fn paint_compact_radar(
             rect.shrink(1.0_f32),
             &label_items,
         );
-        for ((i, galley), lr) in label_galleys.into_iter().zip(label_rects.into_iter()) {
+        for ((i, galley), lr) in label_galleys.into_iter().zip(label_rects) {
             let is_hot = hovered_idx == Some(i);
             painter.galley(
                 lr.min,
@@ -6346,18 +6350,19 @@ fn paint_compact_radar(
     );
 
     let paint_fan_fill = |pts: &[Pos2], fill: Color32| {
-        let mut mesh = egui::Mesh::default();
-        mesh.vertices.reserve(pts.len() + 1);
-        mesh.indices.reserve(pts.len() * 3);
-        mesh.colored_vertex(center, fill);
-        for &pt in pts {
-            mesh.colored_vertex(pt, fill);
+        if pts.len() < 3 || !center.is_finite() || !pts.iter().all(|pt| pt.is_finite()) {
+            return;
         }
-        for i in 0..pts.len() {
-            let next = (i + 1) % pts.len();
-            mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        design::paint_pooled_mesh(&painter, pts.len() + 1, pts.len() * 3, |mesh| {
+            mesh.colored_vertex(center, fill);
+            for &pt in pts {
+                mesh.colored_vertex(pt, fill);
+            }
+            for i in 0..pts.len() {
+                let next = (i + 1) % pts.len();
+                mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
+            }
+        });
     };
 
     if is_contextual {

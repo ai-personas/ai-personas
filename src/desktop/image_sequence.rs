@@ -129,11 +129,13 @@ impl Player {
     }
 }
 
+type DecodedFrames = (Vec<(egui::ColorImage, Duration)>, String, bool);
+
 fn decode_frames(
     bytes: &[u8],
     ext: &str,
     cancel: &Cancellation,
-) -> Result<Option<(Vec<(egui::ColorImage, Duration)>, String, bool)>, String> {
+) -> Result<Option<DecodedFrames>, String> {
     let read = Cursor::new(bytes);
     let limits = animation_limits();
     let frames = match ext {
@@ -896,22 +898,20 @@ mod renderer_adapter {
             // Score above `builtin.image` (92) for GIF/APNG and probed animated PNG/WebP
             // sequences; skip static single-frame PNG/WebP files so they don't advertise
             // a redundant Animation view tab.
-            if fmt == "gif" || ext == "gif" || mime == "image/gif" {
-                Some(94)
-            } else if fmt == "apng" || ext == "apng" || mime == "image/apng" {
-                Some(94)
-            } else if probe.is_animated
-                && (fmt == "webp"
-                    || ext == "webp"
-                    || mime == "image/webp"
-                    || fmt == "png"
-                    || ext == "png"
-                    || mime == "image/png")
-            {
-                Some(94)
-            } else {
-                None
-            }
+            let is_animated_format = fmt == "gif"
+                || ext == "gif"
+                || mime == "image/gif"
+                || fmt == "apng"
+                || ext == "apng"
+                || mime == "image/apng"
+                || (probe.is_animated
+                    && (fmt == "webp"
+                        || ext == "webp"
+                        || mime == "image/webp"
+                        || fmt == "png"
+                        || ext == "png"
+                        || mime == "image/png"));
+            is_animated_format.then_some(94)
         }
 
         fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {

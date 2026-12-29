@@ -288,56 +288,52 @@ pub(crate) fn parse_ffprobe_json(json_bytes: &[u8]) -> Option<MediaProbeInfo> {
                 .and_then(json_parse_u64)
                 .is_some_and(|v| v != 0);
             match codec_type {
-                "video" if !attached_pic => {
-                    if !info.has_video {
-                        info.has_video = true;
-                        info.video_codec = stream
-                            .get("codec_name")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let w = stream
-                            .get("width")
-                            .and_then(json_parse_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .filter(|&n| n > 0);
-                        let h = stream
-                            .get("height")
-                            .and_then(json_parse_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .filter(|&n| n > 0);
-                        if let (Some(w), Some(h)) = (w, h) {
-                            info.video_dimensions = Some((w, h));
-                        }
-                        fallback_video_dur = stream.get("duration").and_then(json_parse_f64);
+                "video" if !attached_pic && !info.has_video => {
+                    info.has_video = true;
+                    info.video_codec = stream
+                        .get("codec_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let w = stream
+                        .get("width")
+                        .and_then(json_parse_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&n| n > 0);
+                    let h = stream
+                        .get("height")
+                        .and_then(json_parse_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&n| n > 0);
+                    if let (Some(w), Some(h)) = (w, h) {
+                        info.video_dimensions = Some((w, h));
                     }
+                    fallback_video_dur = stream.get("duration").and_then(json_parse_f64);
                 }
-                "audio" => {
-                    if !info.has_audio {
-                        info.has_audio = true;
-                        info.audio_codec = stream
-                            .get("codec_name")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        info.audio_sample_rate = stream
-                            .get("sample_rate")
-                            .and_then(json_parse_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .filter(|&sr| sr > 0);
-                        info.audio_channels = stream
-                            .get("channels")
-                            .and_then(json_parse_u64)
-                            .and_then(|v| u16::try_from(v).ok())
-                            .filter(|&ch| ch > 0);
-                        info.audio_bitrate_bps = stream
-                            .get("bit_rate")
-                            .and_then(json_parse_u64)
-                            .filter(|&b| b > 0);
-                        fallback_audio_dur = stream.get("duration").and_then(json_parse_f64);
-                    }
+                "audio" if !info.has_audio => {
+                    info.has_audio = true;
+                    info.audio_codec = stream
+                        .get("codec_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    info.audio_sample_rate = stream
+                        .get("sample_rate")
+                        .and_then(json_parse_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&sr| sr > 0);
+                    info.audio_channels = stream
+                        .get("channels")
+                        .and_then(json_parse_u64)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&ch| ch > 0);
+                    info.audio_bitrate_bps = stream
+                        .get("bit_rate")
+                        .and_then(json_parse_u64)
+                        .filter(|&b| b > 0);
+                    fallback_audio_dur = stream.get("duration").and_then(json_parse_f64);
                 }
                 _ => {}
             }
@@ -452,8 +448,10 @@ fn media_probe_cache_key(filename: &str, size: u64) -> Option<(String, u64)> {
     Some((base.to_ascii_lowercase(), size))
 }
 
-fn media_probe_cache() -> &'static Mutex<VecDeque<((String, u64), MediaProbeInfo)>> {
-    static CACHE: OnceLock<Mutex<VecDeque<((String, u64), MediaProbeInfo)>>> = OnceLock::new();
+type MediaProbeCache = Mutex<VecDeque<((String, u64), MediaProbeInfo)>>;
+
+fn media_probe_cache() -> &'static MediaProbeCache {
+    static CACHE: OnceLock<MediaProbeCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MEDIA_PROBE_CACHE_CAP)))
 }
 
@@ -2153,12 +2151,10 @@ impl RenderedView for PluginFallbackView {
                     ..
                 },
                 ViewCommand::Find(q),
-            ) => {
-                if *find != q {
-                    *find = q;
-                    recompute_text_matches(text, line_ranges, find, matched_lines);
-                    *wrapped_cols = 0;
-                }
+            ) if *find != q => {
+                *find = q;
+                recompute_text_matches(text, line_ranges, find, matched_lines);
+                *wrapped_cols = 0;
             }
             (FallbackPayload::Text { wrap, .. }, ViewCommand::ToggleWrap) => *wrap = !*wrap,
             (FallbackPayload::Text { text, .. }, ViewCommand::Copy)
@@ -2346,7 +2342,9 @@ impl RenderedView for PluginFallbackView {
                         let avail = ui.available_size();
                         let tex_size = tex.size_vec2().max(egui::vec2(1.0, 1.0));
                         let scale = if *fit {
-                            (avail.x / tex_size.x).min(avail.y / tex_size.y).min(1.0).max(0.05)
+                            (avail.x / tex_size.x)
+                                .min(avail.y / tex_size.y)
+                                .clamp(0.05, 1.0)
                         } else {
                             *zoom
                         };

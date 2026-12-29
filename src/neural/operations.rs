@@ -120,7 +120,7 @@ fn closest_supplied_object_hint(raw: &str, supplied_references: &[String]) -> St
     let mut tied = false;
     let hb = hex_lower.as_bytes();
     for &cand in &unique_objects {
-        let cb = cand[7..].as_bytes();
+        let cb = &cand.as_bytes()[7..];
         let pref = hb.iter().zip(cb.iter()).take_while(|(a, b)| a == b).count();
         let suff = hb
             .iter()
@@ -248,6 +248,45 @@ pub fn check_references(db: &Connection, refs: &[String]) -> Result<()> {
     check_references_with_supplied(db, None, refs, &[])
 }
 
+fn reference_unavailable_error(reference: &str) -> super::Error {
+    failure(format!(
+        "Reference {reference} is unavailable in this persona's read scope. Ask its author to share the exact record or the needed material explicitly."
+    ))
+}
+
+fn check_reference_in_scope(db: &Connection, actor: Option<&str>, r: &str) -> Result<()> {
+    if actor.is_none() {
+        return context::reference_exists(db, r);
+    }
+    if r.starts_with("package_review:") {
+        return super::package_review::check_reference(db, r);
+    }
+    if r.starts_with("experience:") {
+        return if super::experience::exists(db, actor, r)? {
+            Ok(())
+        } else {
+            Err(reference_unavailable_error(r))
+        };
+    }
+    if let Some(digest) = r.strip_prefix("object:") {
+        context::read_scope::object(db, actor, digest, r)?;
+        let mut stmt = db.prepare_cached("SELECT 1 FROM objects WHERE digest=?1")?;
+        if !stmt.exists([digest])? {
+            return Err(reference_unavailable_error(r));
+        }
+        return Ok(());
+    }
+    context::read_scope::lookup(db, actor, r)?;
+    let record = store::exact(db, r)?;
+    if record.reference.handle() != *r {
+        return Err(failure(
+            "Use the canonical exact reference handle returned by the workspace",
+        ));
+    }
+    context::read_scope::record(db, actor, &record)?;
+    Ok(())
+}
+
 pub(super) fn check_references_with_supplied(
     db: &Connection,
     actor: Option<&str>,
@@ -255,11 +294,13 @@ pub(super) fn check_references_with_supplied(
     supplied_references: &[String],
 ) -> Result<()> {
     for r in refs {
-        context::reference_exists(db, r).map_err(|error| {
+        check_reference_in_scope(db, actor, r).map_err(|error| {
             let persona_rev_hint = r
                 .strip_prefix("persona:")
                 .and_then(|rest| rest.rsplit_once('@'))
-                .filter(|(_, rev)| rev.parse::<i64>().is_ok_and(|n| n > 1))
+                .filter(|(pid, rev)| {
+                    actor.is_none_or(|a| a == *pid) && rev.parse::<i64>().is_ok_and(|n| n > 1)
+                })
                 .map(|(pid, _)| {
                     let latest_rev: Option<i64> = db
                         .query_row(
@@ -595,6 +636,7 @@ pub(super) const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
     "review_inputs",
     "delivery",
     "deliveries",
+    "from_edition",
     "evidence",
     "development",
     "agreement",
@@ -629,9 +671,7 @@ fn resolve_value(
         Value::Object(m) => {
             for (key, v) in m.iter_mut() {
                 if key == "parameters" { continue; }
-                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
-                    resolve_value(v, aliases, missing)?;
-                } else if v.is_object() {
+                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) || v.is_object() {
                     resolve_value(v, aliases, missing)?;
                 } else if let Value::Array(items) = v {
                     for item in items.iter_mut().filter(|item| item.is_object()) {
@@ -660,9 +700,7 @@ fn collect_value_alias_refs(value: &Value, out: &mut BTreeSet<String>) {
                 if key == "parameters" {
                     continue;
                 }
-                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) {
-                    collect_value_alias_refs(v, out);
-                } else if v.is_object() {
+                if RESOLVABLE_OBJECT_KEYS.contains(&key.as_str()) || v.is_object() {
                     collect_value_alias_refs(v, out);
                 } else if let Value::Array(items) = v {
                     for item in items.iter().filter(|item| item.is_object()) {
@@ -1191,7 +1229,7 @@ pub(in crate::neural) fn scan_text_hygiene(
     report.merge(userinfo);
 }
 
-fn scan_bytes_hygiene(
+pub(in crate::neural) fn scan_bytes_hygiene(
     location: &str,
     bytes: &[u8],
     live: &crate::secret_hygiene::LiveSecretSet,
@@ -1327,7 +1365,7 @@ fn check_active_asset_path_unique(
 ) -> Result<()> {
     let mut stmt = db.prepare_cached(
         "SELECT h.id, h.revision,
-                json_extract(CAST(o.bytes AS TEXT), '$.owner')
+                CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.owner') END
          FROM heads h
          JOIN objects o ON o.digest = h.digest
          WHERE h.kind = 'asset'
@@ -1357,6 +1395,7 @@ fn check_active_asset_path_unique(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn save_asset(
     db: &Connection,
     actor: &str,
@@ -1429,6 +1468,12 @@ fn save_asset_with_supplied(
         for (i, qual) in qualifications.iter().enumerate() {
             scan_text_hygiene(&format!("asset.qualifications[{i}]"), qual, &live, &mut report);
         }
+        if let Some(description) = resource {
+            scan_text_hygiene("asset.resource.kind", &description.kind, &live, &mut report);
+            for (i, src) in description.sources.iter().enumerate() {
+                scan_text_hygiene(&format!("asset.resource.sources[{i}]"), src, &live, &mut report);
+            }
+        }
         if let Some(meta) = pegboard {
             let meta_val = serde_json::to_value(meta)?;
             scan_json_hygiene("asset.pegboard", &meta_val, &live, &mut report);
@@ -1444,7 +1489,7 @@ fn save_asset_with_supplied(
     let auto_chained_base: Option<String> = if base.is_none() {
         let mut stmt = db.prepare_cached(
             "SELECT h.id, h.revision,
-                    json_extract(CAST(o.bytes AS TEXT), '$.owner')
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.owner') END
              FROM heads h
              JOIN objects o ON o.digest = h.digest
              WHERE h.kind = 'asset'
@@ -1806,7 +1851,10 @@ fn prepare_workspace_file_claim(
         let norm_path = super::workspace::normalize_relative_path(&w.path)?;
         let tracked = store::get_workspace_file(db, &norm_path)?;
         check_in_flight(&tracked, &norm_path)?;
-        let last_author = tracked.as_ref().map(|h| h.author.as_str());
+        let last_author = tracked
+            .as_ref()
+            .map(|h| h.author.as_str())
+            .filter(|a| !a.is_empty());
         let cross_peer = last_author.is_some_and(|a| a != snapshot.actor);
         let expected_sha = normalize_expected_sha256(w.expected_sha256.as_deref());
 
@@ -1814,7 +1862,10 @@ fn prepare_workspace_file_claim(
             match super::workspace::hash_file_streaming(dir, &norm_path) {
                 Ok((actual_sha256, actual_len)) => {
                     let actual_bytes = usize::try_from(actual_len).unwrap_or(usize::MAX);
-                    if (!w.overwrite || expected_sha.is_some() || cross_peer)
+                    let untracked_or_drifted = tracked
+                        .as_ref()
+                        .is_none_or(|head| head.sha256 != actual_sha256 || head.author.is_empty());
+                    if (!w.overwrite || expected_sha.is_some() || cross_peer || untracked_or_drifted)
                         && expected_sha != Some(actual_sha256.as_str())
                     {
                         return Err(workspace_occ_error(
@@ -1823,7 +1874,7 @@ fn prepare_workspace_file_claim(
                             expected_sha,
                             &actual_sha256,
                             actual_bytes,
-                            last_author,
+                            if untracked_or_drifted { None } else { last_author },
                             &snapshot.actor,
                         ));
                     }
@@ -1839,8 +1890,9 @@ fn prepare_workspace_file_claim(
                 }
                 Err(err) => return Err(err),
             }
-        } else if let Some(ref head) = tracked.as_ref().filter(|h| !h.sha256.is_empty()) {
-            if (!w.overwrite || expected_sha.is_some() || cross_peer)
+        } else if let Some(head) = tracked.as_ref().filter(|h| !h.sha256.is_empty()) {
+            let untracked_head = head.author.is_empty();
+            if (!w.overwrite || expected_sha.is_some() || cross_peer || untracked_head)
                 && expected_sha != Some(head.sha256.as_str())
             {
                 return Err(workspace_occ_error(
@@ -1849,7 +1901,7 @@ fn prepare_workspace_file_claim(
                     expected_sha,
                     &head.sha256,
                     head.bytes,
-                    last_author,
+                    if untracked_head { None } else { last_author },
                     &snapshot.actor,
                 ));
             }
@@ -1858,11 +1910,15 @@ fn prepare_workspace_file_claim(
             (String::new(), 0)
         };
 
+        let claimed_author = tracked
+            .as_ref()
+            .map(|h| h.author.clone())
+            .unwrap_or_default();
         return Ok(Some(store::WorkspaceFileHead {
             path: norm_path,
             sha256: existing_sha256,
             bytes: existing_bytes,
-            author: snapshot.actor.clone(),
+            author: claimed_author,
             work: snapshot.work.clone(),
             invocation: snapshot.invocation.clone(),
             operation: op.id.clone(),
@@ -1877,7 +1933,10 @@ fn prepare_workspace_file_claim(
     let norm_path = super::workspace::normalize_relative_path(&e.path)?;
     let tracked = store::get_workspace_file(db, &norm_path)?;
     check_in_flight(&tracked, &norm_path)?;
-    let last_author = tracked.as_ref().map(|h| h.author.as_str());
+    let last_author = tracked
+        .as_ref()
+        .map(|h| h.author.as_str())
+        .filter(|a| !a.is_empty());
     let cross_peer = last_author.is_some_and(|a| a != snapshot.actor);
     let expected_sha = normalize_expected_sha256(e.expected_sha256.as_deref());
 
@@ -1927,7 +1986,7 @@ fn prepare_workspace_file_claim(
         let actual_bytes = bytes.len();
         let untracked_or_drifted = tracked
             .as_ref()
-            .is_none_or(|head| head.sha256 != actual_sha256);
+            .is_none_or(|head| head.sha256 != actual_sha256 || head.author.is_empty());
         if (expected_sha.is_some() || cross_peer || untracked_or_drifted)
             && expected_sha != Some(actual_sha256.as_str())
         {
@@ -1952,8 +2011,9 @@ fn prepare_workspace_file_claim(
         // reconciliation can deterministically verify the post-edit file digest.
         store::put_bytes(db, "text/plain; charset=utf-8", &bytes)?;
         (actual_sha256, actual_bytes)
-    } else if let Some(ref head) = tracked.as_ref().filter(|h| !h.sha256.is_empty()) {
-        if (expected_sha.is_some() || cross_peer)
+    } else if let Some(head) = tracked.as_ref().filter(|h| !h.sha256.is_empty()) {
+        let untracked_head = head.author.is_empty();
+        if (expected_sha.is_some() || cross_peer || untracked_head)
             && expected_sha != Some(head.sha256.as_str())
         {
             return Err(workspace_occ_error(
@@ -1962,7 +2022,7 @@ fn prepare_workspace_file_claim(
                 expected_sha,
                 &head.sha256,
                 head.bytes,
-                last_author,
+                if untracked_head { None } else { last_author },
                 &snapshot.actor,
             ));
         }
@@ -1971,11 +2031,15 @@ fn prepare_workspace_file_claim(
         (String::new(), 0)
     };
 
+    let claimed_author = tracked
+        .as_ref()
+        .map(|h| h.author.clone())
+        .unwrap_or_default();
     Ok(Some(store::WorkspaceFileHead {
         path: norm_path,
         sha256: existing_sha256,
         bytes: existing_bytes,
-        author: snapshot.actor.clone(),
+        author: claimed_author,
         work: snapshot.work.clone(),
         invocation: snapshot.invocation.clone(),
         operation: op.id.clone(),
@@ -2006,7 +2070,7 @@ fn trim_extracted_url(raw: &str) -> String {
         .replace("&amp;", "&");
     loop {
         let before = s.len();
-        while s.ends_with(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '*' | '\'' | '"')) {
+        while s.ends_with([',', '.', ';', ':', '!', '?', '*', '\'', '"']) {
             s.pop();
         }
         while s.ends_with(')') {
@@ -2225,12 +2289,14 @@ fn scan_object_digest_urls(
     }
 }
 
+type GroundedUrlSets = (BTreeSet<NormalizedUrl>, BTreeSet<(String, String)>);
+
 fn collect_grounded_work_urls(
     db: &Connection,
     work: &str,
     actor: &str,
     fully_read_archive_assets: &BTreeSet<String>,
-) -> Result<(BTreeSet<NormalizedUrl>, BTreeSet<(String, String)>)> {
+) -> Result<GroundedUrlSets> {
     let mut full_map = BTreeMap::<NormalizedUrl, String>::new();
     let mut base_set = BTreeSet::<(String, String)>::new();
     let mut seen_digests = BTreeSet::<String>::new();
@@ -2295,7 +2361,8 @@ fn collect_grounded_work_urls(
         }
     }
 
-    // 3. Completed web.search / web.browse / web.fetch / command.local receipts & retained objects in this work.
+    // 3. Completed web.search / web.browse / web.fetch / command.local / command.run /
+    //    workspace.open / asset.import receipts & retained objects in this work.
     {
         let mut stmt = db.prepare_cached(
             "SELECT op.bytes, res.bytes
@@ -2318,57 +2385,29 @@ fn collect_grounded_work_urls(
             let Some(tool) = op_val["tool"].as_str() else {
                 continue;
             };
-            if !matches!(tool, "web.search" | "web.browse" | "web.fetch" | "command.local") {
+            if !matches!(
+                tool,
+                "web.search"
+                    | "web.browse"
+                    | "web.fetch"
+                    | "command.local"
+                    | "command.run"
+                    | "workspace.open"
+                    | "asset.import"
+            ) {
                 continue;
             }
             let Ok(res_val) = serde_json::from_slice::<Value>(&res_bytes) else {
                 continue;
             };
-            if matches!(tool, "web.search" | "web.browse" | "web.fetch") {
-                if res_val["success"] != true {
-                    continue;
-                }
-                collect_urls_from_json(&res_val, None, &mut full_map, &mut base_set);
-                for key in ["reference", "links_reference"] {
-                    if let Some(r) = res_val[key].as_str() {
-                        scan_object_digest_urls(
-                            db,
-                            r,
-                            &mut seen_digests,
-                            &mut remaining_budget,
-                            &mut full_map,
-                            &mut base_set,
-                        );
+            match tool {
+                "web.search" | "web.browse" | "web.fetch" => {
+                    if res_val["success"] != true {
+                        continue;
                     }
-                }
-            } else {
-                // `command.local`
-                if res_val["result"]["process_started"] != true
-                    && res_val["process_started"] != true
-                {
-                    continue;
-                }
-                collect_urls_from_json(&res_val, Some("intent"), &mut full_map, &mut base_set);
-                for stream in [
-                    &res_val["result"]["stdout"],
-                    &res_val["result"]["stderr"],
-                    &res_val["stdout"],
-                    &res_val["stderr"],
-                ] {
-                    if let Some(r) = stream["object"].as_str().or_else(|| stream["reference"].as_str()) {
-                        scan_object_digest_urls(
-                            db,
-                            r,
-                            &mut seen_digests,
-                            &mut remaining_budget,
-                            &mut full_map,
-                            &mut base_set,
-                        );
-                    }
-                }
-                if let Some(outputs) = res_val["result"]["outputs"].as_object() {
-                    for entry in outputs.values() {
-                        if let Some(r) = entry["object"].as_str() {
+                    collect_urls_from_json(&res_val, None, &mut full_map, &mut base_set);
+                    for key in ["reference", "links_reference"] {
+                        if let Some(r) = res_val[key].as_str() {
                             scan_object_digest_urls(
                                 db,
                                 r,
@@ -2380,6 +2419,112 @@ fn collect_grounded_work_urls(
                         }
                     }
                 }
+                "workspace.open" => {
+                    if res_val["success"] == false {
+                        continue;
+                    }
+                    if let Some(files) = res_val["files"].as_array() {
+                        for file in files {
+                            if let Some(r) = file["reference"]
+                                .as_str()
+                                .or_else(|| file["sha256"].as_str())
+                            {
+                                scan_object_digest_urls(
+                                    db,
+                                    r,
+                                    &mut seen_digests,
+                                    &mut remaining_budget,
+                                    &mut full_map,
+                                    &mut base_set,
+                                );
+                            }
+                        }
+                    }
+                }
+                "asset.import" => {
+                    if !res_val["error"].is_null() {
+                        continue;
+                    }
+                    if let Some(blob) = res_val["blob"].as_str() {
+                        scan_object_digest_urls(
+                            db,
+                            blob,
+                            &mut seen_digests,
+                            &mut remaining_budget,
+                            &mut full_map,
+                            &mut base_set,
+                        );
+                    } else if let Some(blob) = res_val["reference"]
+                        .as_str()
+                        .filter(|r| r.starts_with("asset:"))
+                        .and_then(|asset_ref| store::exact(db, asset_ref).ok())
+                        .and_then(|rec| rec.body["blob"].as_str().map(str::to_owned))
+                    {
+                        scan_object_digest_urls(
+                            db,
+                            &blob,
+                            &mut seen_digests,
+                            &mut remaining_budget,
+                            &mut full_map,
+                            &mut base_set,
+                        );
+                    }
+                }
+                "command.local" | "command.run" => {
+                    let ran = if tool == "command.local" {
+                        res_val["result"]["process_started"] == true
+                            || res_val["process_started"] == true
+                    } else {
+                        !res_val["result"]["exit_code"].is_null()
+                            || !res_val["exit_code"].is_null()
+                            || res_val["result"]["process_succeeded"] == true
+                            || res_val["process_succeeded"] == true
+                    };
+                    if !ran {
+                        continue;
+                    }
+                    collect_urls_from_json(&res_val, Some("intent"), &mut full_map, &mut base_set);
+                    for stream in [
+                        &res_val["result"]["stdout"],
+                        &res_val["result"]["stderr"],
+                        &res_val["stdout"],
+                        &res_val["stderr"],
+                    ] {
+                        if let Some(r) = stream["object"]
+                            .as_str()
+                            .or_else(|| stream["reference"].as_str())
+                        {
+                            scan_object_digest_urls(
+                                db,
+                                r,
+                                &mut seen_digests,
+                                &mut remaining_budget,
+                                &mut full_map,
+                                &mut base_set,
+                            );
+                        }
+                    }
+                    for outputs_val in [&res_val["result"]["outputs"], &res_val["outputs"]] {
+                        if let Some(outputs) = outputs_val.as_object() {
+                            for entry in outputs.values() {
+                                if let Some(r) = entry["object"]
+                                    .as_str()
+                                    .or_else(|| entry["reference"].as_str())
+                                {
+                                    scan_object_digest_urls(
+                                        db,
+                                        r,
+                                        &mut seen_digests,
+                                        &mut remaining_budget,
+                                        &mut full_map,
+                                        &mut base_set,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2483,16 +2628,24 @@ struct PreloadedGroundedUrls {
     base_set: BTreeSet<(String, String)>,
 }
 
+struct SnapshotObservationSets<'a> {
+    fully_observed: &'a mut BTreeSet<String>,
+    lead_only_seen: &'a mut BTreeSet<String>,
+    fully_read_assets: &'a mut BTreeSet<String>,
+    lead_only_promotable: &'a mut Vec<(String, String)>,
+}
+
 fn scan_snapshot_observations(
     actor: &str,
     snap_invocation: &str,
     has_model: bool,
     data: &Value,
-    fully_observed: &mut BTreeSet<String>,
-    lead_only_seen: &mut BTreeSet<String>,
-    fully_read_assets: &mut BTreeSet<String>,
-    lead_only_promotable: &mut Vec<(String, String)>,
+    out: &mut SnapshotObservationSets<'_>,
 ) {
+    let fully_observed = &mut *out.fully_observed;
+    let lead_only_seen = &mut *out.lead_only_seen;
+    let fully_read_assets = &mut *out.fully_read_assets;
+    let lead_only_promotable = &mut *out.lead_only_promotable;
     if !has_model || tray::has_context_recovery(data) {
         return;
     }
@@ -2814,15 +2967,18 @@ fn preload_prior_snapshot_observations(
             max_accepted_rowid = rowid;
         }
         let snap: Value = store::object(db, &digest)?;
+        let mut obs = SnapshotObservationSets {
+            fully_observed: &mut fully_observed,
+            lead_only_seen: &mut lead_only_seen,
+            fully_read_assets: &mut fully_read_assets,
+            lead_only_promotable: &mut lead_only_promotable,
+        };
         scan_snapshot_observations(
             actor,
             &snap_call,
             !snap["model"].is_null(),
             &snap["data"],
-            &mut fully_observed,
-            &mut lead_only_seen,
-            &mut fully_read_assets,
-            &mut lead_only_promotable,
+            &mut obs,
         );
     }
 
@@ -2859,15 +3015,18 @@ fn preload_grounded_work_urls(
     let mut cur_observed = BTreeSet::new();
     let mut cur_lead_only = BTreeSet::new();
     let mut cur_promotable = Vec::new();
+    let mut obs = SnapshotObservationSets {
+        fully_observed: &mut cur_observed,
+        lead_only_seen: &mut cur_lead_only,
+        fully_read_assets: &mut fully_read_archive_assets,
+        lead_only_promotable: &mut cur_promotable,
+    };
     scan_snapshot_observations(
         actor,
         &snapshot.invocation,
         snapshot.model.is_some(),
         &snapshot.data,
-        &mut cur_observed,
-        &mut cur_lead_only,
-        &mut fully_read_archive_assets,
-        &mut cur_promotable,
+        &mut obs,
     );
     let (full_set, base_set) =
         collect_grounded_work_urls(db, work, actor, &fully_read_archive_assets)?;
@@ -2923,6 +3082,13 @@ pub(super) fn is_imported_or_registered_asset(db: &Connection, body: &Value) -> 
     Ok(registered)
 }
 
+type ObservedEvidenceSets = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+);
+
 fn collect_actor_observed_evidence(
     db: &Connection,
     work: &str,
@@ -2930,12 +3096,7 @@ fn collect_actor_observed_evidence(
     call: &str,
     current_snapshot: &Snapshot,
     preloaded_prior: Option<&PreloadedSnapshotObservations>,
-) -> Result<(
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeMap<String, String>,
-)> {
+) -> Result<ObservedEvidenceSets> {
     let mut fully_observed = BTreeSet::<String>::new();
     let mut lead_only_seen = BTreeSet::<String>::new();
     let mut fully_read_assets = BTreeSet::<String>::new();
@@ -3061,15 +3222,18 @@ fn collect_actor_observed_evidence(
         fully_read_assets.extend(extra.fully_read_assets);
         lead_only_promotable.extend(extra.lead_only_promotable);
     }
+    let mut obs = SnapshotObservationSets {
+        fully_observed: &mut fully_observed,
+        lead_only_seen: &mut lead_only_seen,
+        fully_read_assets: &mut fully_read_assets,
+        lead_only_promotable: &mut lead_only_promotable,
+    };
     scan_snapshot_observations(
         actor,
         &current_snapshot.invocation,
         current_snapshot.model.is_some(),
         &current_snapshot.data,
-        &mut fully_observed,
-        &mut lead_only_seen,
-        &mut fully_read_assets,
-        &mut lead_only_promotable,
+        &mut obs,
     );
 
     let mut lead_only_targets = BTreeMap::<String, String>::new();
@@ -5102,6 +5266,7 @@ fn internal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_activity(
     db: &Connection,
     kind: ActivityKind,
@@ -5464,20 +5629,25 @@ fn switch_model(
                     rows.iter()
                         .any(|a| a["model"] == expected_norm && a["epoch"] == prior_epoch)
                 }) {
-                    if !question.body["rollbacks"].is_array() {
-                        question.body["rollbacks"] = json!([]);
+                    let rollback_entry = json!({
+                        "decision": snapshot.invocation,
+                        "from": expected_norm,
+                        "to": target_model,
+                        "work": snapshot.work,
+                        "reason": reason,
+                        "evidence": evidence,
+                    });
+                    if let Some(rollbacks) = question
+                        .body
+                        .get_mut("rollbacks")
+                        .and_then(Value::as_array_mut)
+                    {
+                        rollbacks.push(rollback_entry);
+                    } else if let Some(obj) = question.body.as_object_mut() {
+                        obj.insert("rollbacks".to_owned(), json!([rollback_entry]));
+                    } else {
+                        return Err(failure("Development record body is not a JSON object"));
                     }
-                    question.body["rollbacks"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!({
-                            "decision": snapshot.invocation,
-                            "from": expected_norm,
-                            "to": target_model,
-                            "work": snapshot.work,
-                            "reason": reason,
-                            "evidence": evidence,
-                        }));
                     changed = true;
                 }
                 if let Some(prev) = question.body["adoptions"]
@@ -5518,7 +5688,7 @@ fn switch_model(
             if restored_from_epoch.is_none() {
                 restored_from_epoch = db
                     .query_row(
-                        "SELECT json_extract(CAST(o.bytes AS TEXT), '$.epoch')
+                        "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.epoch') END
                          FROM events e
                          JOIN objects o ON o.digest = e.digest
                          WHERE e.actor = ?1
@@ -5853,7 +6023,9 @@ fn ensure_prompt_5grams<'a>(
     if cache.is_none() {
         *cache = Some(collect_work_prompt_5grams(db, work, actor, work_body)?);
     }
-    Ok(cache.as_ref().expect("prompt_5grams initialized"))
+    cache
+        .as_ref()
+        .ok_or_else(|| failure("prompt 5-gram cache unavailable"))
 }
 
 fn is_unicode_echo_or_near_duplicate(
@@ -5909,7 +6081,7 @@ fn check_duplicate_user_reply(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     let reply_targets_user = if has_nonblank_reply {
-        let base_is_user = origin.as_ref().map_or(true, |o| o.requester == "user");
+        let base_is_user = origin.as_ref().is_none_or(|o| o.requester == "user");
         base_is_user
             || decision.reply_to.as_deref().is_some_and(|parent| {
                 super::experience::check_reply(
@@ -6410,9 +6582,11 @@ fn read_body_satisfies_request(
     }
 }
 
+type TurnReadEntry = (String, String, Option<usize>, Option<usize>, Value);
+
 fn find_already_supplied_read(
     data: &Value,
-    seen_in_this_turn: &[(String, String, Option<usize>, Option<usize>, Value)],
+    seen_in_this_turn: &[TurnReadEntry],
     reference: &str,
     req_start: Option<usize>,
     req_end: Option<usize>,
@@ -7348,9 +7522,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             ));
         }
         let mut aliases=BTreeMap::new();
+        let mut context_read_aliases = BTreeMap::new();
         let mut written_workspace_paths: HashSet<String> = HashSet::new();
-        let mut seen_reads_this_turn: Vec<(String, String, Option<usize>, Option<usize>, Value)> =
-            Vec::new();
+        let mut seen_reads_this_turn: Vec<TurnReadEntry> = Vec::new();
         for &orig_ordinal in &execution_order {
             let raw = &decision.operations[orig_ordinal];
             let mut op=raw.clone();
@@ -7431,6 +7605,11 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                     })?;
                 if matches!(op.tool.as_str(), "asset.read" | "persona.read") {
                     if let Ok(read_req) = decode::<tools::Read>(&op.input) {
+                        if !read_req.reference.trim().is_empty() {
+                            context_read_aliases
+                                .entry(op.id.clone())
+                                .or_insert_with(|| read_req.reference.clone());
+                        }
                         seen_reads_this_turn.push((
                             op.id.clone(),
                             read_req.reference,
@@ -7505,16 +7684,8 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         if !initial_activation {
             let mut refs = serde_json::to_value(&decision.next_context.references)?;
             let mut context_aliases = aliases.clone();
-            for op in &decision.operations {
-                if matches!(op.tool.as_str(), "asset.read" | "persona.read") {
-                    if let Some(r) = op.input.get("reference").and_then(Value::as_str) {
-                        if !r.trim().is_empty() {
-                            context_aliases
-                                .entry(op.id.clone())
-                                .or_insert_with(|| r.to_owned());
-                        }
-                    }
-                }
+            for (op_id, resolved_ref) in context_read_aliases {
+                context_aliases.entry(op_id).or_insert(resolved_ref);
             }
             resolve_with_diagnostics(&mut refs, &context_aliases, &decision.operations, None)?;
             const NEXT_CONTEXT_REFERENCE_HINT: &str = "next_context.references pins plain \"kind:id@rev\" (or \"object:<sha256>\") strings, or byte ranges {\"reference\":\"...\",\"start\":0,\"end\":4000}; {\"reference\":\"experience:call-...\",\"considered\":\"experience:event-N@1\"} is ONLY for recalling a previously considered snippet on an earlier decision.";
@@ -7830,9 +8001,23 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
             if x.host_path.trim().is_empty() {
                 return Err(failure("Choose the workspace file to import"));
             }
-            if let Some(r) = x.base {
-                let base = store::exact(db, &r)?;
-                if base.reference.kind != "asset" {
+            let norm_host = super::workspace::normalize_relative_path(&x.host_path)?;
+            if crate::secret_hygiene::is_sensitive_workspace_filename(&norm_host) {
+                return Err(failure(format!(
+                    "Refusing to import sensitive workspace file {norm_host:?}"
+                )));
+            }
+            if let Some(description) = &x.resource {
+                if description.kind.trim().is_empty() {
+                    return Err(failure(
+                        "Give the resource a type or omit its classification",
+                    ));
+                }
+                check_references_with_supplied(db, Some(&persona.id), &description.sources, &[])?;
+            }
+            if let Some(r) = &x.base {
+                let base = store::exact(db, r)?;
+                if base.reference.kind != "asset" || base.reference.handle() != *r {
                     return Err(failure("invalid import base"));
                 }
                 let head = store::required(db, "asset", &base.reference.id)?;
@@ -7846,12 +8031,23 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
             if x.path.trim().is_empty() {
                 return Err(failure("image path is empty"));
             }
+            let norm_path = super::workspace::normalize_relative_path(&x.path)?;
+            if crate::secret_hygiene::is_sensitive_workspace_filename(&norm_path) {
+                return Err(failure(format!(
+                    "Refusing to read sensitive workspace file {norm_path:?}"
+                )));
+            }
         }
         "image.render_svg" => {
             let x: tools::RenderSvg = decode(&op.input)?;
-            if store::exact(db, &x.reference)?.reference.kind != "asset" {
+            if !x.reference.starts_with("asset:") {
                 return Err(failure("Choose an exact SVG asset revision"));
             }
+            let record = store::exact(db, &x.reference)?;
+            if record.reference.kind != "asset" || record.reference.handle() != x.reference {
+                return Err(failure("Choose a canonical exact SVG asset revision"));
+            }
+            context::byte_resource_for(db, Some(&persona.id), &x.reference)?;
         }
         "document.render_pdf" => {
             let x: tools::RenderPdf = decode(&op.input)?;
@@ -7861,6 +8057,10 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
         }
         "document.print_html" => {
             let x: super::html_print::PrintHtml = decode(&op.input)?;
+            context::byte_resource_for(db, Some(&persona.id), &x.reference)?;
+            for resource in &x.resources {
+                context::byte_resource_for(db, Some(&persona.id), &resource.reference)?;
+            }
             x.validate(db)?;
         }
         "persona.assess" => {
@@ -8012,6 +8212,7 @@ mod tests {
         .expect("create adopt test store")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_decision_with_references(
         store: &mut Store,
         dir: &Path,
@@ -9480,6 +9681,855 @@ mod tests {
             closest_object_hint(&store.db, Some("alice"), &snap_trunc, &[]),
             "",
             "snap-field+json internal objects must never be hinted"
+        );
+    }
+
+    #[test]
+    fn validate_external_enforces_read_scope_on_print_html_and_render_svg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bob_dev_digest = String::new();
+        let store = setup_adopt_store(dir.path(), false, |tx| {
+            let bob_dev = store::write(
+                tx,
+                "development",
+                "dev-bob-secret",
+                0,
+                &json!({
+                    "owner": "bob",
+                    "work": "w1",
+                    "question": "Bob private vault reflection",
+                    "state": "open"
+                }),
+                None,
+            )?;
+            bob_dev_digest = bob_dev.digest.clone();
+            let html_blob = store::put_bytes(tx, "text/html; charset=utf-8", b"<html><body>ok</body></html>")?;
+            store::write(
+                tx,
+                "asset",
+                "asset-htmlpub0001",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "path": "reports/index.html",
+                    "blob": html_blob,
+                    "cues": ["html"],
+                    "qualifications": []
+                }),
+                None,
+            )?;
+            let svg_blob = store::put_bytes(
+                tx,
+                "image/svg+xml",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#,
+            )?;
+            store::write(
+                tx,
+                "asset",
+                "asset-svgpub0001",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "path": "figures/ok.svg",
+                    "blob": svg_blob,
+                    "cues": ["svg"],
+                    "qualifications": []
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "asset",
+                "asset-svgpriv001",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "bob",
+                    "last_content_author": "bob",
+                    "path": "figures/leak.svg",
+                    "blob": bob_dev_digest,
+                    "cues": ["svg"],
+                    "qualifications": []
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+
+        let alice = test_persona("alice", "Alice");
+        let bob_obj = format!("object:{bob_dev_digest}");
+
+        // Direct cross-persona private object in document.print_html must be rejected.
+        let print_direct_err = validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "p1".to_owned(),
+                tool: "document.print_html".to_owned(),
+                input: json!({
+                    "reference": bob_obj,
+                    "resources": []
+                }),
+            },
+        )
+        .expect_err("document.print_html must reject cross-persona private object")
+        .to_string();
+        assert!(
+            print_direct_err.contains("read scope"),
+            "expected read scope rejection, got: {print_direct_err}"
+        );
+
+        // Cross-persona private object smuggled via document.print_html.resources must be rejected.
+        let print_res_err = validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "p2".to_owned(),
+                tool: "document.print_html".to_owned(),
+                input: json!({
+                    "reference": "asset:asset-htmlpub0001@1",
+                    "resources": [
+                        {"path": "style.css", "reference": format!("object:{bob_dev_digest}")}
+                    ]
+                }),
+            },
+        )
+        .expect_err("document.print_html must reject cross-persona private resource")
+        .to_string();
+        assert!(
+            print_res_err.contains("read scope"),
+            "expected read scope rejection, got: {print_res_err}"
+        );
+
+        // In-scope HTML asset succeeds.
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "p3".to_owned(),
+                tool: "document.print_html".to_owned(),
+                input: json!({
+                    "reference": "asset:asset-htmlpub0001@1",
+                    "resources": []
+                }),
+            },
+        )
+        .expect("in-scope document.print_html must succeed");
+
+        // Cross-persona private blob behind an asset in image.render_svg must be rejected.
+        let svg_priv_err = validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "s1".to_owned(),
+                tool: "image.render_svg".to_owned(),
+                input: json!({
+                    "reference": "asset:asset-svgpriv001@1"
+                }),
+            },
+        )
+        .expect_err("image.render_svg must enforce read_scope on referenced blob")
+        .to_string();
+        assert!(
+            svg_priv_err.contains("read scope"),
+            "expected read scope rejection, got: {svg_priv_err}"
+        );
+
+        // Non-canonical handle on image.render_svg must be rejected.
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "s2".to_owned(),
+                tool: "image.render_svg".to_owned(),
+                input: json!({
+                    "reference": "asset:asset-svgpub0001@01"
+                }),
+            },
+        )
+        .expect_err("image.render_svg must reject non-canonical asset handle");
+
+        // In-scope canonical SVG asset succeeds.
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "s3".to_owned(),
+                tool: "image.render_svg".to_owned(),
+                input: json!({
+                    "reference": "asset:asset-svgpub0001@1"
+                }),
+            },
+        )
+        .expect("in-scope canonical image.render_svg must succeed");
+    }
+
+    #[test]
+    fn check_references_with_supplied_enforces_read_scope_without_oracle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut bob_dev_digest = String::new();
+        let mut bob_private_event_seq = 0i64;
+        let store = setup_adopt_store(dir.path(), false, |tx| {
+            store::write(
+                tx,
+                "development",
+                "dev-alice",
+                0,
+                &json!({"owner": "alice", "work": "w1", "question": "own"}),
+                None,
+            )?;
+            let bob_dev = store::write(
+                tx,
+                "development",
+                "dev-bob",
+                0,
+                &json!({"owner": "bob", "work": "w1", "question": "private"}),
+                None,
+            )?;
+            bob_dev_digest = bob_dev.digest;
+            bob_private_event_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "bob",
+                "tool_result",
+                &json!({"operation": "op1", "tool": "persona.read", "result": "object:deadbeef"}),
+                Some("call-bob-priv"),
+            )?;
+            Ok(())
+        });
+
+        // Alice can cite her own development and persona record.
+        check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            &[
+                "development:dev-alice@1".to_owned(),
+                "persona:alice@1".to_owned(),
+            ],
+            &[],
+        )
+        .expect("own development and persona handles must be allowed");
+
+        // Bob's private development vs nonexistent development must fail with indistinguishable read-scope errors.
+        let bob_dev_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            &["development:dev-bob@1".to_owned()],
+            &[],
+        )
+        .expect_err("cross-persona development must be rejected")
+        .to_string();
+        let missing_dev_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            &["development:dev-missing@1".to_owned()],
+            &[],
+        )
+        .expect_err("missing development must be rejected")
+        .to_string();
+        assert!(bob_dev_err.contains("read scope"), "got: {bob_dev_err}");
+        assert!(missing_dev_err.contains("read scope"), "got: {missing_dev_err}");
+        assert_eq!(
+            bob_dev_err.replace("development:dev-bob@1", "<REF>"),
+            missing_dev_err.replace("development:dev-missing@1", "<REF>"),
+            "existing cross-persona and missing development errors must be indistinguishable"
+        );
+
+        // Bob's private object vs nonexistent 64-hex object must both fail with read-scope errors.
+        let bob_obj = format!("object:{bob_dev_digest}");
+        let missing_obj = format!("object:{}", "a".repeat(64));
+        let bob_obj_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            std::slice::from_ref(&bob_obj),
+            &[],
+        )
+        .expect_err("cross-persona object must be rejected")
+        .to_string();
+        let missing_obj_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            std::slice::from_ref(&missing_obj),
+            &[],
+        )
+        .expect_err("missing object must be rejected")
+        .to_string();
+        assert_eq!(
+            bob_obj_err.replace(&bob_obj, "<REF>"),
+            missing_obj_err.replace(&missing_obj, "<REF>"),
+            "existing cross-persona and missing object errors must be indistinguishable"
+        );
+
+        // Bob's private experience event must be rejected for Alice.
+        let bob_exp = format!("experience:event-{bob_private_event_seq}@1");
+        let bob_exp_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            std::slice::from_ref(&bob_exp),
+            &[],
+        )
+        .expect_err("cross-persona private experience must be rejected")
+        .to_string();
+        assert!(bob_exp_err.contains("read scope"), "got: {bob_exp_err}");
+
+        // Bob's persona record (and revision hint probe) must not leak revision counts to Alice.
+        let bob_persona_err = check_references_with_supplied(
+            &store.db,
+            Some("alice"),
+            &["persona:bob@2".to_owned()],
+            &[],
+        )
+        .expect_err("cross-persona persona handle must be rejected")
+        .to_string();
+        assert!(
+            !bob_persona_err.contains("latest character record")
+                && !bob_persona_err.contains("only character record revision"),
+            "persona_rev_hint must not leak another persona's revisions: {bob_persona_err}"
+        );
+    }
+
+    #[test]
+    fn validate_external_rejects_traversal_and_sensitive_paths_on_import_and_image_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = setup_adopt_store(dir.path(), false, |tx| {
+            let blob = store::put_bytes(tx, "text/plain; charset=utf-8", b"seed")?;
+            store::write(
+                tx,
+                "asset",
+                "asset-base000001",
+                0,
+                &json!({
+                    "work": "w1",
+                    "owner": "alice",
+                    "last_content_author": "alice",
+                    "path": "notes/base.txt",
+                    "blob": blob,
+                    "cues": ["base"],
+                    "qualifications": []
+                }),
+                None,
+            )?;
+            Ok(())
+        });
+        let alice = test_persona("alice", "Alice");
+
+        for bad_host_path in ["../secret.txt", "/etc/passwd", ".env", ".ssh/id_rsa", ".git/config"] {
+            assert!(
+                validate_external(
+                    &store.db,
+                    &alice,
+                    &Operation {
+                        id: "imp-bad".to_owned(),
+                        tool: "asset.import".to_owned(),
+                        input: json!({
+                            "host_path": bad_host_path,
+                            "path": "notes/imported.txt",
+                            "cues": ["test"]
+                        }),
+                    },
+                )
+                .is_err(),
+                "asset.import must reject bad host_path {bad_host_path:?}"
+            );
+        }
+
+        // Empty resource.kind and non-canonical base must be rejected at adoption time.
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "imp-res".to_owned(),
+                tool: "asset.import".to_owned(),
+                input: json!({
+                    "host_path": "reports/ok.txt",
+                    "path": "notes/ok.txt",
+                    "cues": ["ok"],
+                    "resource": {"kind": "   ", "sources": []}
+                }),
+            },
+        )
+        .expect_err("asset.import must reject blank resource.kind");
+
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "imp-base".to_owned(),
+                tool: "asset.import".to_owned(),
+                input: json!({
+                    "host_path": "reports/ok.txt",
+                    "path": "notes/base.txt",
+                    "base": "asset:asset-base000001@01",
+                    "cues": ["ok"]
+                }),
+            },
+        )
+        .expect_err("asset.import must reject non-canonical base handle");
+
+        for bad_img_path in ["../escape.png", "/tmp/leak.png", ".env", ".aws/credentials"] {
+            assert!(
+                validate_external(
+                    &store.db,
+                    &alice,
+                    &Operation {
+                        id: "img-bad".to_owned(),
+                        tool: "image.read".to_owned(),
+                        input: json!({"path": bad_img_path}),
+                    },
+                )
+                .is_err(),
+                "image.read must reject bad path {bad_img_path:?}"
+            );
+        }
+
+        validate_external(
+            &store.db,
+            &alice,
+            &Operation {
+                id: "img-ok".to_owned(),
+                tool: "image.read".to_owned(),
+                input: json!({"path": "figures/chart.png"}),
+            },
+        )
+        .expect("relative non-sensitive image.read path must succeed");
+    }
+
+    #[test]
+    fn from_edition_resolves_same_turn_delivery_alias_and_reorders() {
+        assert!(
+            RESOLVABLE_OBJECT_KEYS.contains(&"from_edition"),
+            "from_edition must be in RESOLVABLE_OBJECT_KEYS"
+        );
+        let ops = vec![
+            Operation {
+                id: "req1".to_owned(),
+                tool: "work.request".to_owned(),
+                input: json!({
+                    "kind": "task",
+                    "need": "Follow up on edition",
+                    "invitees": ["bob"],
+                    "from_edition": "$d1"
+                }),
+            },
+            Operation {
+                id: "d1".to_owned(),
+                tool: "result.deliver".to_owned(),
+                input: json!({
+                    "title": "Edition 1",
+                    "scope": "complete",
+                    "supported_use": "Ready",
+                    "artifacts": []
+                }),
+            },
+        ];
+        let order = order_operations_for_aliases(&ops).expect("reordered from_edition must order");
+        assert_eq!(order, vec![1, 0], "result.deliver must run before work.request");
+
+        let mut req = ops[0].clone();
+        let mut aliases = BTreeMap::new();
+        aliases.insert("d1".to_owned(), "delivery:deliv-abc123@1".to_owned());
+        resolve_operation(&mut req, &aliases).expect("from_edition alias must resolve");
+        assert_eq!(req.input["from_edition"], json!("delivery:deliv-abc123@1"));
+
+        let raw_ops: Vec<Value> = ops
+            .iter()
+            .map(|o| serde_json::to_value(o).expect("serialize op"))
+            .collect();
+        let proof_order = crate::neural::accepted_choice::execution_order(&raw_ops)
+            .expect("accepted_choice::execution_order must match");
+        assert_eq!(proof_order, vec![1, 0]);
+    }
+
+    #[test]
+    fn chained_same_turn_alias_resolves_in_next_context_references() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+
+        // Forward order: asset.save(a1) -> asset.read(r1, reference:"$a1") -> next_context.references:["$r1"]
+        stage_decision_with_references(
+            &mut store,
+            dir.path(),
+            "call-chained-forward",
+            json!({}),
+            json!([
+                {
+                    "id": "a1",
+                    "tool": "asset.save",
+                    "input": {
+                        "path": "notes/chain-forward.md",
+                        "base": null,
+                        "text": "Forward chained content",
+                        "cues": ["chain"]
+                    }
+                },
+                {
+                    "id": "r1",
+                    "tool": "asset.read",
+                    "input": {
+                        "reference": "$a1"
+                    }
+                }
+            ]),
+            json!(["$r1"]),
+            json!({"kind": "ready", "purpose": "keep newly saved asset pinned"}),
+            None,
+        );
+        adopt(&mut store, "call-chained-forward")
+            .expect("chained same-turn asset.save -> asset.read -> next_context.references must adopt");
+        let part_rec = store::required(&store.db, "participation", "w1/alice").expect("part");
+        let part: Participation = decode(&part_rec.body).expect("decode part");
+        assert_eq!(part.context.len(), 1);
+        match &part.context[0] {
+            ContextResource::Full(r) => {
+                assert!(
+                    r.starts_with("asset:") && r.ends_with("@1"),
+                    "expected resolved asset handle, got {r:?}"
+                );
+            }
+            other => panic!("expected ContextResource::Full, got {other:?}"),
+        }
+
+        // Reversed operation order: asset.read(r2, reference:"$a2") listed before asset.save(a2).
+        stage_decision_with_references(
+            &mut store,
+            dir.path(),
+            "call-chained-reversed",
+            json!({}),
+            json!([
+                {
+                    "id": "r2",
+                    "tool": "asset.read",
+                    "input": {
+                        "reference": "$a2"
+                    }
+                },
+                {
+                    "id": "a2",
+                    "tool": "asset.save",
+                    "input": {
+                        "path": "notes/chain-reversed.md",
+                        "base": null,
+                        "text": "Reversed chained content",
+                        "cues": ["chain"]
+                    }
+                }
+            ]),
+            json!(["$r2"]),
+            json!({"kind": "ready", "purpose": "keep reordered asset pinned"}),
+            None,
+        );
+        adopt(&mut store, "call-chained-reversed")
+            .expect("reordered chained asset.read($a2) + asset.save(a2) -> next_context.references must adopt");
+        let part_rec = store::required(&store.db, "participation", "w1/alice").expect("part");
+        let part: Participation = decode(&part_rec.body).expect("decode part");
+        assert_eq!(part.context.len(), 1);
+        match &part.context[0] {
+            ContextResource::Full(r) => {
+                assert!(
+                    r.starts_with("asset:") && r.ends_with("@1"),
+                    "expected resolved asset handle, got {r:?}"
+                );
+            }
+            other => panic!("expected ContextResource::Full, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_write_enforces_occ_on_untracked_disk_file_without_misattributing_author() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("notes")).expect("mkdir notes");
+        let initial_bytes = b"pre-existing untracked host file";
+        std::fs::write(dir.path().join("notes/external.md"), initial_bytes)
+            .expect("write untracked file");
+        let actual_sha = crate::store::sha256_bytes(initial_bytes);
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+
+        // overwrite:true with expected_sha256:null must NOT silently clobber an untracked disk file.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-write-untracked-no-occ",
+            json!({}),
+            json!([{
+                "id": "w1",
+                "tool": "workspace.write",
+                "input": {
+                    "path": "notes/external.md",
+                    "text": "clobbered",
+                    "overwrite": true,
+                    "expected_sha256": null
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "overwrite"}),
+            None,
+        );
+        let err = adopt(&mut store, "call-write-untracked-no-occ")
+            .expect_err("workspace.write must reject untracked disk file without expected_sha256")
+            .to_string();
+        assert!(
+            err.contains("optimistic-concurrency conflict"),
+            "expected OCC error, got: {err}"
+        );
+
+        // Passing the matching expected_sha256 succeeds and does NOT stamp author before completion.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-write-untracked-with-occ",
+            json!({}),
+            json!([{
+                "id": "w2",
+                "tool": "workspace.write",
+                "input": {
+                    "path": "notes/external.md",
+                    "text": "intentional update",
+                    "overwrite": true,
+                    "expected_sha256": actual_sha
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "overwrite with occ"}),
+            None,
+        );
+        adopt(&mut store, "call-write-untracked-with-occ")
+            .expect("workspace.write with matching expected_sha256 must adopt");
+
+        let head = store::get_workspace_file(&store.db, "notes/external.md")
+            .expect("get workspace file")
+            .expect("pending claim row");
+        assert_eq!(head.author, "", "untracked pending claim must not misattribute author");
+        assert_eq!(head.pending_author.as_deref(), Some("alice"));
+        let outbox_id = head.outbox_id.expect("pending outbox id");
+
+        // Simulating outbox failure clears pending claim without stamping author = "alice".
+        store::clear_workspace_file_outbox(&store.db, "notes/external.md", &outbox_id, None, 1001)
+            .expect("clear failed outbox");
+        let after_fail = store::get_workspace_file(&store.db, "notes/external.md")
+            .expect("get workspace file")
+            .expect("retained row");
+        assert_eq!(
+            after_fail.author, "",
+            "failed write must leave untouched file unattributed"
+        );
+        assert!(after_fail.outbox_id.is_none());
+    }
+
+    #[test]
+    fn collect_grounded_work_urls_covers_workspace_open_asset_import_and_command_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = setup_adopt_store(dir.path(), false, |tx| {
+            let snap_d = store::put(tx, &json!({"invocation": "call-ground-1"}))?;
+            let resp_d = store::put(tx, &json!({}))?;
+            let rec_d = store::put(tx, &json!({}))?;
+            tx.execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                 VALUES('call-ground-1','w1','alice','accepted',?1,?2,?3,1000,1000)",
+                params![snap_d, resp_d, rec_d],
+            )?;
+
+            // 1. workspace.open outbox completion
+            let open_file_blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"See docs at https://open-grounding.org/docs/guide for details.",
+            )?;
+            let open_op = store::put(
+                tx,
+                &json!({"id": "op-open", "tool": "workspace.open", "input": {"paths": ["README.md"]}}),
+            )?;
+            let open_res = store::put(
+                tx,
+                &json!({
+                    "view": "project_view:w1/alice@1",
+                    "files": [{"path": "README.md", "reference": format!("object:{open_file_blob}"), "sha256": open_file_blob}],
+                    "host_files_written": false
+                }),
+            )?;
+            tx.execute(
+                "INSERT INTO outbox VALUES('eff-open','call-ground-1',0,'w1','alice',?1,'completed',?2)",
+                params![open_op, open_res],
+            )?;
+
+            // 2. asset.import outbox completion
+            let import_blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"Spec lives at https://import-grounding.org/spec/v2.",
+            )?;
+            let import_op = store::put(
+                tx,
+                &json!({"id": "op-imp", "tool": "asset.import", "input": {"host_path": "SPEC.md", "path": "docs/spec.md"}}),
+            )?;
+            let import_res = store::put(
+                tx,
+                &json!({"reference": "asset:asset-imp00001@1", "blob": import_blob, "bytes": 51, "source": "SPEC.md"}),
+            )?;
+            tx.execute(
+                "INSERT INTO outbox VALUES('eff-imp','call-ground-1',1,'w1','alice',?1,'completed',?2)",
+                params![import_op, import_res],
+            )?;
+
+            // 3. command.run (WASI) outbox completion (intent URLs must NOT self-ground)
+            let stdout_blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"Computed link: https://wasi-stdout.grounding-test.org/output",
+            )?;
+            let file_out_blob = store::put_bytes(
+                tx,
+                "text/plain; charset=utf-8",
+                b"Artifact URL: https://wasi-file.grounding-test.org/artifact",
+            )?;
+            let run_op = store::put(
+                tx,
+                &json!({"id": "op-run", "tool": "command.run", "input": {"installation": "inst-1"}}),
+            )?;
+            let run_res = store::put(
+                tx,
+                &json!({
+                    "receipt": "command_run:cmd-1@1",
+                    "result": {
+                        "exit_code": 0,
+                        "process_succeeded": true,
+                        "intent": {
+                            "arguments": ["https://intent-only.grounding-test.org/should-not-ground"]
+                        },
+                        "stdout": {"object": format!("object:{stdout_blob}")},
+                        "outputs": {
+                            "out.txt": {"object": format!("object:{file_out_blob}")}
+                        }
+                    }
+                }),
+            )?;
+            tx.execute(
+                "INSERT INTO outbox VALUES('eff-run','call-ground-1',2,'w1','alice',?1,'completed',?2)",
+                params![run_op, run_res],
+            )?;
+            Ok(())
+        });
+
+        let (full_set, _base_set) =
+            collect_grounded_work_urls(&store.db, "w1", "alice", &BTreeSet::new())
+                .expect("collect grounded URLs");
+        let has_url = |raw: &str| {
+            let (norm, _) = normalize_external_url(raw).expect("valid test url");
+            full_set.contains(&norm)
+        };
+        assert!(
+            has_url("https://open-grounding.org/docs/guide"),
+            "workspace.open file URL must be grounded"
+        );
+        assert!(
+            has_url("https://import-grounding.org/spec/v2"),
+            "asset.import file URL must be grounded"
+        );
+        assert!(
+            has_url("https://wasi-stdout.grounding-test.org/output"),
+            "command.run stdout URL must be grounded"
+        );
+        assert!(
+            has_url("https://wasi-file.grounding-test.org/artifact"),
+            "command.run output file URL must be grounded"
+        );
+        assert!(
+            !has_url("https://intent-only.grounding-test.org/should-not-ground"),
+            "command.run intent argument URL must not self-ground"
+        );
+    }
+
+    #[test]
+    fn asset_save_and_human_withdraw_block_secrets_in_resource_kind_and_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |_| Ok(()));
+
+        // 1. asset.save with secret URL userinfo in resource.kind must be blocked.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-save-secret-kind",
+            json!({}),
+            json!([{
+                "id": "a1",
+                "tool": "asset.save",
+                "input": {
+                    "path": "notes/clean.md",
+                    "base": null,
+                    "text": "Clean body text",
+                    "cues": ["clean"],
+                    "resource": {
+                        "kind": "guide https://tok_live_987654321@git.acme-corp.org/repo",
+                        "sources": []
+                    }
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "save"}),
+            None,
+        );
+        let save_err = adopt(&mut store, "call-save-secret-kind")
+            .expect_err("asset.save must block secret in resource.kind")
+            .to_string();
+        assert!(
+            save_err.contains("asset.resource.kind"),
+            "expected asset.resource.kind finding, got: {save_err}"
+        );
+
+        // 2. Create a valid human request, then attempt human.withdraw with a secret in reason.
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-open-hr",
+            json!({}),
+            json!([{
+                "id": "hr1",
+                "tool": "human.request",
+                "input": {
+                    "title": "Check hardware",
+                    "action": "Confirm LED blinks",
+                    "return_requested": "Status note",
+                    "artifacts": [],
+                    "deliveries": []
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "opened request"}),
+            None,
+        );
+        adopt(&mut store, "call-open-hr").expect("human.request must adopt");
+        let hr_id: String = store
+            .db
+            .query_row(
+                "SELECT id FROM heads WHERE kind='human_request' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("human_request head");
+        let hr_handle = format!("human_request:{hr_id}@1");
+
+        stage_decision(
+            &mut store,
+            dir.path(),
+            "call-withdraw-secret",
+            json!({}),
+            json!([{
+                "id": "w1",
+                "tool": "human.withdraw",
+                "input": {
+                    "request": hr_handle,
+                    "reason": "Cancelled via https://tok_live_987654321@git.acme-corp.org/cancel"
+                }
+            }]),
+            json!({"kind": "ready", "purpose": "withdraw"}),
+            None,
+        );
+        let withdraw_err = adopt(&mut store, "call-withdraw-secret")
+            .expect_err("human.withdraw must block secret in reason")
+            .to_string();
+        assert!(
+            withdraw_err.contains("human.withdraw.reason"),
+            "expected human.withdraw.reason finding, got: {withdraw_err}"
         );
     }
 }

@@ -283,12 +283,10 @@ fn archive_maintenance_of(d: &Value) -> Option<&Value> {
         d.get("archive_maintenance"),
         d["maintenance"].get("archive"),
     ];
-    for cand in candidates.into_iter().flatten() {
-        if cand.is_object() && cand["kind"].as_str().is_some_and(|k| k != "no_change") {
-            return Some(cand);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|&cand| cand.is_object() && cand["kind"].as_str().is_some_and(|k| k != "no_change"))
 }
 
 fn has_archive_maintenance(d: &Value) -> bool {
@@ -320,7 +318,16 @@ fn paint_causal_evolution_arc(
     p: theme::Palette,
 ) -> Option<usize> {
     let dark = p.dark;
-    let stages: [(&str, &str, &str, String, Option<usize>, usize, Color32); 4] = [
+    type EvolutionStageSpec<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        String,
+        Option<usize>,
+        usize,
+        Color32,
+    );
+    let stages: [EvolutionStageSpec<'_>; 4] = [
         (
             "01",
             "Epochs",
@@ -1128,7 +1135,7 @@ impl App {
                     continue;
                 }
                 if !active_epoch_eligible
-                    || !fu_epoch.is_some_and(|ep| ep > 1)
+                    || fu_epoch.is_none_or(|ep| ep <= 1)
                     || fu["observation"]["numerical_comparison"]["numerical_change"] == false
                 {
                     continue;
@@ -1832,9 +1839,9 @@ impl App {
             .collect();
         // Keep rollback-bearing questions first so Rollback Cords and follow-ups sit above the fold.
         questions.sort_by_key(|q| {
-            !q["body"]["rollbacks"]
+            q["body"]["rollbacks"]
                 .as_array()
-                .is_some_and(|a| !a.is_empty())
+                .is_none_or(Vec::is_empty)
         });
         section(ui, "Development questions", &format!("{}", questions.len()));
         if questions.is_empty() {

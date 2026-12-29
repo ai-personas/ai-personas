@@ -918,6 +918,7 @@ pub(super) struct FooterState {
 
 /// Some actions submit to a listener already in place. Saving an invitation
 /// never creates another executor or clears a pause.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_body(
     app: &App,
     ui: &mut Ui,

@@ -177,10 +177,13 @@ pub(in crate::neural) fn preceding_epoch(
     {
         return Err(failure("The recorded decision and its identity edition differ"));
     }
-    let mut q = db.prepare("SELECT e.seq FROM versions v JOIN events e ON e.invocation=v.invocation
+    let mut q = db.prepare_cached(
+        "SELECT e.seq FROM versions v JOIN events e ON e.invocation=v.invocation
         JOIN objects o ON o.digest=e.digest WHERE v.kind='persona' AND v.id=?1 AND v.revision<=?2
         AND e.kind='model_changed' AND e.actor=?1 AND e.target=?1
-        AND json_extract(CAST(o.bytes AS TEXT),'$.epoch')=?3 LIMIT 2")?;
+        AND json_valid(CAST(o.bytes AS TEXT))
+        AND CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.epoch') END=?3 LIMIT 2",
+    )?;
     let bound = i64::try_from(epoch).map_err(|_| failure("Recorded epoch is out of range"))?;
     let seqs = q.query_map(params![owner, r.revision, bound], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

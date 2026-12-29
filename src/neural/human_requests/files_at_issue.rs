@@ -45,15 +45,13 @@ impl<'db> Materials<'db> {
         let record = exact(db, reference)?;
         let first = exact(db, &format!("human_request:{}@1", record.reference.id))?;
         let origin = correspondence::issued_origin(db, &record)?;
-        let linked = record
-            .body
-            .get("deliveries")
-            .map(Vec::<String>::deserialize)
-            .transpose()?
-            .unwrap_or_default()
-            .iter()
-            .map(|r| Edition::open(db, r))
-            .collect::<Result<_>>()?;
+        let linked = match record.body.get("deliveries") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => Vec::<String>::deserialize(value)?,
+        }
+        .iter()
+        .map(|r| Edition::open(db, r))
+        .collect::<Result<_>>()?;
         Ok(Self(Selection::Request {
             db,
             record,
@@ -64,7 +62,10 @@ impl<'db> Materials<'db> {
     }
 
     pub fn members(&self) -> Result<Vec<String>> {
-        Ok(Vec::deserialize(&self.record().body["artifacts"])?)
+        match self.record().body.get("artifacts") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(value) => Ok(Vec::deserialize(value)?),
+        }
     }
 
     pub(super) fn record(&self) -> &store::Record {
@@ -84,12 +85,6 @@ impl<'db> Materials<'db> {
                 origin,
                 linked,
             } => {
-                let seq = origin
-                    .as_ref()
-                    .and_then(|o| o["sequence"].as_i64())
-                    .ok_or_else(|| {
-                        failure("Cannot verify the original request’s issuing decision")
-                    })?;
                 let contains = |r: &store::Record| {
                     r.body["artifacts"]
                         .as_array()
@@ -112,6 +107,12 @@ impl<'db> Materials<'db> {
                             "{file} is not a verified attachment of this request"
                         )));
                     }
+                    let seq = origin
+                        .as_ref()
+                        .and_then(|o| o["sequence"].as_i64())
+                        .ok_or_else(|| {
+                            failure("Cannot verify the original request’s issuing decision")
+                        })?;
                     let source = delivery::content_before(db, file, first, seq)?;
                     Ok(Member::Direct {
                         db,
@@ -148,5 +149,88 @@ impl<'db> Materials<'db> {
             digest: source.sha256,
             bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_request_handles_null_deliveries_and_defers_origin_check_to_direct_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "human_request",
+                "hr-legacy-null",
+                0,
+                &json!({
+                    "work": "w1",
+                    "requester": "alice",
+                    "title": "Legacy request",
+                    "action": "Inspect",
+                    "state": "open",
+                    "claimed_by": null,
+                    "deliveries": null,
+                    "artifacts": null
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "human_request",
+                "hr-legacy-direct",
+                0,
+                &json!({
+                    "work": "w1",
+                    "requester": "alice",
+                    "title": "Legacy direct",
+                    "action": "Inspect file",
+                    "state": "open",
+                    "claimed_by": null,
+                    "deliveries": null,
+                    "artifacts": ["asset:a-direct@1"]
+                }),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let null_mat =
+            Materials::open(&store.db, "human_request:hr-legacy-null@1").expect("open null legacy");
+        assert!(
+            null_mat.members().expect("members").is_empty(),
+            "null artifacts must yield empty members without crashing"
+        );
+
+        let direct_mat = Materials::open(&store.db, "human_request:hr-legacy-direct@1")
+            .expect("open direct legacy");
+        assert_eq!(
+            direct_mat.members().expect("members"),
+            vec!["asset:a-direct@1".to_owned()]
+        );
+
+        // Unattached file fails with attachment error BEFORE checking origin.
+        let unattached_err = direct_mat
+            .path_at_issue("asset:not-attached@1")
+            .expect_err("unattached file must fail")
+            .to_string();
+        assert!(
+            unattached_err.contains("is not attached"),
+            "expected attachment check before origin check, got: {unattached_err}"
+        );
+
+        // Direct attachment without origin fails cleanly inside direct branch.
+        let direct_err = direct_mat
+            .path_at_issue("asset:a-direct@1")
+            .expect_err("direct attachment without origin must fail")
+            .to_string();
+        assert!(
+            direct_err.contains("issuing decision"),
+            "expected origin error in direct branch, got: {direct_err}"
+        );
     }
 }

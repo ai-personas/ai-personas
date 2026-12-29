@@ -83,12 +83,14 @@ impl Read for WorkspaceEntry {
     }
 }
 
-const MAX_WALK_DEPTH: usize = 64;
+pub(crate) const MAX_WALK_DEPTH: usize = 64;
 const MAX_LIST_ENTRIES: usize = 10_000;
 const MAX_DIRECT_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FIND_EXCERPT_BYTES: usize = 240;
-const MAX_FIND_MATCHES: usize = 100;
+pub(crate) const MAX_FIND_MATCHES: usize = 100;
+const MAX_FIND_ENTRIES: usize = 10_000;
+const MAX_FIND_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORDED_WALK_ERRORS: usize = 32;
 
 fn push_walk_error(errors: &mut Vec<String>, total: &mut usize, message: String) {
@@ -98,9 +100,27 @@ fn push_walk_error(errors: &mut Vec<String>, total: &mut usize, message: String)
     }
 }
 
-/// Walk from the open workspace directory. A rename or symlink substitution
-/// cannot redirect a later path component to an unrelated host file.
-pub(super) fn read_file(directory: &Path, name: &str) -> Result<(PathBuf, Vec<u8>)> {
+/// Inspect the regular-file byte length of a workspace path via anchored descriptors
+/// without reading file contents into RAM.
+pub(super) fn stat_regular_file(directory: &Path, name: &str) -> Result<u64> {
+    let (_, file) = open_entry(directory, name)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(failure(
+            "The selected workspace entry is not a regular file",
+        ));
+    }
+    Ok(meta.len())
+}
+
+/// Walk from the open workspace directory and read at most `max_bytes` into RAM.
+/// A rename or symlink substitution cannot redirect a later path component to an
+/// unrelated host file.
+pub(super) fn read_file_capped(
+    directory: &Path,
+    name: &str,
+    max_bytes: u64,
+) -> Result<(PathBuf, Vec<u8>)> {
     let (path, file) = open_entry(directory, name)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -108,36 +128,45 @@ pub(super) fn read_file(directory: &Path, name: &str) -> Result<(PathBuf, Vec<u8
             "The selected workspace entry is not a regular file",
         ));
     }
-    if meta.len() > MAX_DIRECT_READ_BYTES {
+    if meta.len() > max_bytes {
+        if max_bytes == MAX_DIRECT_READ_BYTES {
+            return Err(failure(format!(
+                "Workspace file {name:?} is {} bytes, exceeding the {} MiB direct-read cap ({} bytes); inspect it in bounded ranges or via command.local",
+                meta.len(),
+                MAX_DIRECT_READ_BYTES / (1024 * 1024),
+                MAX_DIRECT_READ_BYTES
+            )));
+        }
         return Err(failure(format!(
-            "Workspace file {name:?} is {} bytes, exceeding the {} MiB direct-read cap ({} bytes); inspect it in bounded ranges or via command.local",
-            meta.len(),
-            MAX_DIRECT_READ_BYTES / (1024 * 1024),
-            MAX_DIRECT_READ_BYTES
+            "Workspace file {name:?} is {} bytes, exceeding the {max_bytes} B read cap",
+            meta.len()
         )));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_DIRECT_READ_BYTES + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_DIRECT_READ_BYTES {
+    if bytes.len() as u64 > max_bytes {
+        if max_bytes == MAX_DIRECT_READ_BYTES {
+            return Err(failure(format!(
+                "Workspace file {name:?} exceeded the {} MiB direct-read cap ({} bytes) while reading; inspect it in bounded ranges or via command.local",
+                MAX_DIRECT_READ_BYTES / (1024 * 1024),
+                MAX_DIRECT_READ_BYTES
+            )));
+        }
         return Err(failure(format!(
-            "Workspace file {name:?} exceeded the {} MiB direct-read cap ({} bytes) while reading; inspect it in bounded ranges or via command.local",
-            MAX_DIRECT_READ_BYTES / (1024 * 1024),
-            MAX_DIRECT_READ_BYTES
+            "Workspace file {name:?} exceeded the {max_bytes} B read cap while reading"
         )));
     }
     Ok((path, bytes))
 }
 
-/// Stream SHA-256 and byte length of a regular workspace file through anchored descriptors
-/// without reading the entire file into RAM.
-pub(super) fn hash_file_streaming(directory: &Path, name: &str) -> Result<(String, u64)> {
-    let (_, mut file) = open_entry(directory, name)?;
-    if !file.metadata()?.is_file() {
-        return Err(failure(
-            "The selected workspace entry is not a regular file",
-        ));
-    }
+/// Walk from the open workspace directory. A rename or symlink substitution
+/// cannot redirect a later path component to an unrelated host file.
+pub(super) fn read_file(directory: &Path, name: &str) -> Result<(PathBuf, Vec<u8>)> {
+    read_file_capped(directory, name, MAX_DIRECT_READ_BYTES)
+}
+
+fn hash_open_file_streaming(file: &mut WorkspaceEntry) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -150,6 +179,18 @@ pub(super) fn hash_file_streaming(directory: &Path, name: &str) -> Result<(Strin
         total = total.saturating_add(n as u64);
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Stream SHA-256 and byte length of a regular workspace file through anchored descriptors
+/// without reading the entire file into RAM.
+pub(super) fn hash_file_streaming(directory: &Path, name: &str) -> Result<(String, u64)> {
+    let (_, mut file) = open_entry(directory, name)?;
+    if !file.metadata()?.is_file() {
+        return Err(failure(
+            "The selected workspace entry is not a regular file",
+        ));
+    }
+    hash_open_file_streaming(&mut file)
 }
 
 fn open_entry(directory: &Path, name: &str) -> Result<(PathBuf, WorkspaceEntry)> {
@@ -336,12 +377,9 @@ pub(super) fn directory_entries(opened: &WorkspaceEntry) -> io::Result<Vec<DirEn
         }
     }
 
-    let dup_fd = unsafe { libc::dup(opened.as_raw_fd()) };
+    let dup_fd = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
         return Err(io::Error::last_os_error());
-    }
-    unsafe {
-        libc::fcntl(dup_fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
     let dir = unsafe { libc::fdopendir(dup_fd) };
     if dir.is_null() {
@@ -797,6 +835,37 @@ pub fn normalize_relative_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Validate a workspace-relative directory or file subpath (accepting `""` or `"."`
+/// for the workspace root) and reject absolute paths, `..`, backslashes, and NUL bytes.
+pub(crate) fn validate_relative_subpath(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw == "." {
+        return Ok(String::new());
+    }
+    if raw.contains(['\0', '\\']) || Path::new(raw).is_absolute() {
+        return Err(failure(format!(
+            "Choose a relative path inside the workspace: {raw:?}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| failure("Workspace path must be valid UTF-8"))?;
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(failure(format!(
+                    "Choose a relative path inside the workspace: {raw:?}"
+                )));
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
 fn validate_relative_file_path(path: &str) -> Result<()> {
     let _ = normalize_relative_path(path)?;
     Ok(())
@@ -1160,10 +1229,7 @@ pub fn write_file(
                     ));
                 }
                 if !overwrite || expected_sha256.is_some() {
-                    let mut current = Vec::new();
-                    file.read_to_end(&mut current)?;
-                    let actual_sha256 = crate::store::sha256_bytes(&current);
-                    let actual_bytes = current.len();
+                    let (actual_sha256, actual_bytes) = hash_open_file_streaming(&mut file)?;
                     match expected_sha256 {
                         Some(expected) if expected == actual_sha256 => {}
                         Some(expected) => {
@@ -1229,13 +1295,12 @@ pub fn write_file(
         // Persist content-addressed bytes into SQLite (with bounded SQLITE_BUSY retry)
         // BEFORE the final atomic disk swap so DB errors never leave disk out of sync.
         let digest = put_bytes_retry_busy(db, "text/plain; charset=utf-8", bytes)?;
-        if let Err(err) = staged.commit(OsStr::new(leaf), existed) {
-            if !existed && err.kind() == io::ErrorKind::AlreadyExists {
-                if let Ok((_, disk)) = read_file(root, path) {
-                    let actual_sha256 = crate::store::sha256_bytes(&disk);
+        let allow_replace = existed || overwrite;
+        if let Err(err) = staged.commit(OsStr::new(leaf), allow_replace) {
+            if !allow_replace && err.kind() == io::ErrorKind::AlreadyExists {
+                if let Ok((actual_sha256, actual_bytes)) = hash_file_streaming(root, path) {
                     return Err(failure(format!(
-                        "Optimistic concurrency conflict on {path:?}: file was created concurrently on disk (expected_sha256=none, actual_sha256={actual_sha256}, actual_bytes={})",
-                        disk.len()
+                        "Optimistic concurrency conflict on {path:?}: file was created concurrently on disk (expected_sha256=none, actual_sha256={actual_sha256}, actual_bytes={actual_bytes})"
                     )));
                 }
             }
@@ -1323,21 +1388,37 @@ pub fn edit_file(
                 return Err(failure(format!("Not a directory: {part:?}")));
             }
         }
-        let mut file = open_relative(&parent, Path::new(leaf))?;
+        let file = open_relative(&parent, Path::new(leaf))?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(failure(
                 "The selected workspace entry is not a regular file",
             ));
         }
+        if meta.len() > MAX_DIRECT_READ_BYTES {
+            return Err(failure(format!(
+                "Workspace file {path:?} is {} bytes, exceeding the {} MiB direct-edit cap ({} bytes)",
+                meta.len(),
+                MAX_DIRECT_READ_BYTES / (1024 * 1024),
+                MAX_DIRECT_READ_BYTES
+            )));
+        }
         #[cfg(unix)]
         let mode = Some(meta.permissions().mode() & 0o777);
         #[cfg(not(unix))]
         let mode: Option<u32> = None;
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw)?;
+        let mut capped = file.take(MAX_DIRECT_READ_BYTES + 1);
+        capped.read_to_end(&mut raw)?;
         // Drop the open read handle before replacing the file (required on Windows).
-        drop(file);
+        drop(capped);
+        if raw.len() as u64 > MAX_DIRECT_READ_BYTES {
+            return Err(failure(format!(
+                "Workspace file {path:?} exceeded the {} MiB direct-edit cap ({} bytes) while reading",
+                MAX_DIRECT_READ_BYTES / (1024 * 1024),
+                MAX_DIRECT_READ_BYTES
+            )));
+        }
         let actual_sha256 = crate::store::sha256_bytes(&raw);
         let actual_bytes = raw.len();
         if let Some(expected) = expected_sha256 {
@@ -1417,8 +1498,11 @@ struct FindCtx<'a> {
     compiled: Option<&'a regex::Regex>,
     include_hidden: bool,
     limit: usize,
+    max_entries: usize,
+    max_total_bytes: u64,
     matches: Vec<Value>,
     truncated: bool,
+    entries_visited: usize,
     files_searched: usize,
     bytes_searched: u64,
     skipped_oversized: usize,
@@ -1431,6 +1515,10 @@ struct FindCtx<'a> {
 }
 
 fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result<()> {
+    if ctx.bytes_searched >= ctx.max_total_bytes {
+        ctx.truncated = true;
+        return Ok(());
+    }
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(err) => {
@@ -1450,6 +1538,10 @@ fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result
         ctx.skipped_oversized += 1;
         return Ok(());
     }
+    if ctx.bytes_searched.saturating_add(meta.len()) > ctx.max_total_bytes {
+        ctx.truncated = true;
+        return Ok(());
+    }
     let mut buf = Vec::new();
     if let Err(err) = file.take(MAX_SEARCH_FILE_BYTES + 1).read_to_end(&mut buf) {
         ctx.skipped_unreadable += 1;
@@ -1462,6 +1554,10 @@ fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result
     }
     if buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
         ctx.skipped_oversized += 1;
+        return Ok(());
+    }
+    if ctx.bytes_searched.saturating_add(buf.len() as u64) > ctx.max_total_bytes {
+        ctx.truncated = true;
         return Ok(());
     }
     if buf.contains(&0) {
@@ -1508,6 +1604,13 @@ fn walk_find(
     depth: usize,
     ctx: &mut FindCtx<'_>,
 ) -> Result<()> {
+    if ctx.truncated {
+        return Ok(());
+    }
+    if depth > MAX_WALK_DEPTH {
+        ctx.skipped_depth_limit += 1;
+        return Ok(());
+    }
     let raw_entries = match directory_entries(dir_fd) {
         Ok(entries) => entries,
         Err(err) if depth > 0 => {
@@ -1542,6 +1645,11 @@ fn walk_find(
         if ctx.truncated {
             return Ok(());
         }
+        if ctx.entries_visited >= ctx.max_entries || ctx.bytes_searched >= ctx.max_total_bytes {
+            ctx.truncated = true;
+            return Ok(());
+        }
+        ctx.entries_visited += 1;
         let rel = if prefix.is_empty() {
             name.to_string_lossy().into_owned()
         } else {
@@ -1620,46 +1728,24 @@ pub fn find_text(
     let limit = max_matches;
     let root_fd = open_root_dir(root)?;
     let prefix_clean = match path_prefix {
-        None | Some("") | Some(".") => String::new(),
-        Some(raw) => {
-            if raw.contains(['\0', '\\']) || Path::new(raw).is_absolute() {
-                return Err(failure(format!(
-                    "Choose a relative path_prefix inside the workspace: {raw:?}"
-                )));
-            }
-            let mut parts = Vec::new();
-            for component in Path::new(raw).components() {
-                match component {
-                    Component::Normal(part) => {
-                        let part = part.to_str().ok_or_else(|| {
-                            failure("path_prefix must be valid UTF-8")
-                        })?;
-                        parts.push(part);
-                    }
-                    Component::CurDir => {}
-                    _ => {
-                        return Err(failure(format!(
-                            "Choose a relative path_prefix inside the workspace: {raw:?}"
-                        )));
-                    }
-                }
-            }
-            parts.join("/")
-        }
+        None => String::new(),
+        Some(raw) => validate_relative_subpath(raw)?,
     };
     let start_fd = if prefix_clean.is_empty() {
         root_fd
     } else {
         open_relative(&root_fd, Path::new(&prefix_clean))?
     };
-    let start_meta = start_fd.metadata()?;
     let mut ctx = FindCtx {
         query,
         compiled: compiled.as_ref(),
         include_hidden,
         limit,
+        max_entries: MAX_FIND_ENTRIES,
+        max_total_bytes: MAX_FIND_TOTAL_BYTES,
         matches: Vec::new(),
         truncated: false,
+        entries_visited: 0,
         files_searched: 0,
         bytes_searched: 0,
         skipped_oversized: 0,
@@ -1670,21 +1756,29 @@ pub fn find_text(
         errors: Vec::new(),
         walk_errors_total: 0,
     };
-    if start_meta.is_file() {
-        #[cfg(unix)]
-        let file = start_fd;
-        #[cfg(not(unix))]
-        let file = match start_fd {
-            WorkspaceEntry::File(file) => file,
-            WorkspaceEntry::Dir(_) => unreachable!(),
-        };
-        search_open_file(file, &prefix_clean, &mut ctx)?;
-    } else if start_meta.is_dir() {
-        walk_find(&start_fd, &prefix_clean, 0, &mut ctx)?;
-    } else {
-        return Err(failure(
-            "path_prefix must name a directory or regular file inside the workspace",
-        ));
+    #[cfg(unix)]
+    {
+        let start_meta = start_fd.metadata()?;
+        if start_meta.is_file() {
+            search_open_file(start_fd, &prefix_clean, &mut ctx)?;
+        } else if start_meta.is_dir() {
+            walk_find(&start_fd, &prefix_clean, 0, &mut ctx)?;
+        } else {
+            return Err(failure(
+                "path_prefix must name a directory or regular file inside the workspace",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match start_fd {
+            WorkspaceEntry::File(file) => {
+                search_open_file(file, &prefix_clean, &mut ctx)?;
+            }
+            WorkspaceEntry::Dir(_) => {
+                walk_find(&start_fd, &prefix_clean, 0, &mut ctx)?;
+            }
+        }
     }
     let errors_truncated = ctx.walk_errors_total > ctx.errors.len();
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1883,4 +1977,62 @@ pub(super) fn node_executable() -> Result<PathBuf> {
         .find(|p| crate::platform::is_executable_file(p))
         .ok_or_else(|| failure("A Node.js host with --permission is required on PATH"))?;
     crate::platform::canonicalize(&path).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_relative_subpath_and_read_file_capped_enforce_bounds() {
+        assert_eq!(validate_relative_subpath("").unwrap(), "");
+        assert_eq!(validate_relative_subpath(".").unwrap(), "");
+        assert_eq!(validate_relative_subpath("./src/lib.rs").unwrap(), "src/lib.rs");
+        assert!(validate_relative_subpath("../outside").is_err());
+        assert!(validate_relative_subpath("/etc/passwd").is_err());
+        assert!(validate_relative_subpath("a\\b").is_err());
+        assert!(validate_relative_subpath("a\0b").is_err());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("big.txt"), "x".repeat(256)).expect("write");
+        assert_eq!(stat_regular_file(tmp.path(), "big.txt").unwrap(), 256);
+        assert!(read_file_capped(tmp.path(), "big.txt", 100).is_err());
+        assert_eq!(read_file_capped(tmp.path(), "big.txt", 256).unwrap().1.len(), 256);
+    }
+
+    #[test]
+    fn walk_find_enforces_entry_and_byte_caps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for i in 0..8 {
+            std::fs::write(
+                tmp.path().join(format!("file_{i:02}.txt")),
+                format!("content line {i}\n"),
+            )
+            .expect("write");
+        }
+        let root_fd = open_root_dir(tmp.path()).expect("open root");
+        let mut ctx = FindCtx {
+            query: "nope",
+            compiled: None,
+            include_hidden: false,
+            limit: 10,
+            max_entries: 3,
+            max_total_bytes: 1024 * 1024,
+            matches: Vec::new(),
+            truncated: false,
+            entries_visited: 0,
+            files_searched: 0,
+            bytes_searched: 0,
+            skipped_oversized: 0,
+            skipped_binary_or_non_utf8: 0,
+            skipped_symlinks: 0,
+            skipped_depth_limit: 0,
+            skipped_unreadable: 0,
+            errors: Vec::new(),
+            walk_errors_total: 0,
+        };
+        walk_find(&root_fd, "", 0, &mut ctx).expect("walk_find");
+        assert!(ctx.truncated);
+        assert_eq!(ctx.entries_visited, 3);
+    }
 }

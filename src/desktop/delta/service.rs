@@ -738,14 +738,6 @@ impl DeltaService {
         self.ctx.request_repaint();
     }
 
-    /// Clears a cached transient/persistent error entry and resets its consecutive failure
-    /// count for `key` so the next lookup retries immediately.
-    #[allow(dead_code)]
-    pub fn retry_delta(&mut self, key: &DeltaKey) {
-        self.transient_errors.remove(key);
-        self.ctx.request_repaint();
-    }
-
     /// Advances the viewport epoch so stale scrolled-past `Visible`, `Prefetch`, and queued
     /// blob jobs are skipped before touching SQLite.
     pub fn bump_viewport_epoch(&self) {
@@ -925,10 +917,10 @@ fn enqueue_delta_request(
     if state.heap.len() >= MAX_QUEUE_LEN {
         compact_queue_heap(&mut state);
     }
-    if state.heap.len() >= MAX_QUEUE_LEN {
-        if priority == Priority::Prefetch || !evict_lower_priority(&mut state, priority) {
-            return;
-        }
+    if state.heap.len() >= MAX_QUEUE_LEN
+        && (priority == Priority::Prefetch || !evict_lower_priority(&mut state, priority))
+    {
+        return;
     }
 
     let seq = state.next_seq;

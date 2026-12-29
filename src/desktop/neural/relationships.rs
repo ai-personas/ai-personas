@@ -22,6 +22,7 @@ struct View {
     trace: Option<Value>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch(
     root: &Path,
     owner: &str,
@@ -1536,6 +1537,7 @@ impl App {
                 .then_some(self.stage.model.as_ref());
             let cache_key = (
                 self.home_index.generation,
+                self.snapshot_generation,
                 self.snapshot.active.len(),
                 self.snapshot.active_effects.len(),
                 runner_workers_sig(&self.runner_observation),

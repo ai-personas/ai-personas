@@ -2089,8 +2089,7 @@ fn before_choice(
                         .flatten()
                         .chain(
                             view.get("recent_personal_reminder")
-                                .filter(|v| v.is_object())
-                                .into_iter(),
+                                .filter(|v| v.is_object()),
                         )
                         .chain(view["personal_reminders"].as_array().into_iter().flatten())
                         .chain(view["revisit_cues"].as_array().into_iter().flatten())
@@ -2162,7 +2161,7 @@ fn before_choice(
         });
     }
     for result in scenario["local_command_results"].as_array().into_iter().flatten().filter(|r| !r["receiving"].is_object()) {
-        ui.push_id(&result["experience"].as_str(), |ui| {
+        ui.push_id(result["experience"].as_str(), |ui| {
             ui.collapsing(format!("Observed command · {} · exit {}", s(result,"argv0"), result["exit_code"]), |ui| {
                 feedback::streams(ui, result);
                 record_link(ui, "Original command result ↗", result["experience"].as_str(), inspect);

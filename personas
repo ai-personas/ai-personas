@@ -139,7 +139,21 @@ launch_terminal() {
     return 1
 }
 
+resolve_target_dir() {
+    src_dir=$1
+    if [ -n "${CARGO_TARGET_DIR-}" ]; then
+        case "$CARGO_TARGET_DIR" in
+            /)  printf '/\n' ;;
+            /*) printf '%s\n' "${CARGO_TARGET_DIR%/}" ;;
+            *)  printf '%s\n' "$src_dir/${CARGO_TARGET_DIR%/}" ;;
+        esac
+    else
+        printf '%s\n' "$src_dir/target"
+    fi
+}
+
 script_dir=$(resolve_script_dir "$0") || { printf '%s\n' 'Cannot locate this launcher.' >&2; exit 1; }
+target_dir=$(resolve_target_dir "$script_dir")
 
 mode=auto
 case "${1-}" in
@@ -154,15 +168,19 @@ case "${1-}" in
             cli_bin=$PERSONAS_BIN
         elif [ -f "$script_dir/ai-personas" ] && [ -x "$script_dir/ai-personas" ]; then
             cli_bin=$script_dir/ai-personas
-        elif [ -f "$script_dir/target/release/ai-personas" ] && [ -x "$script_dir/target/release/ai-personas" ]; then
-            cli_bin=$script_dir/target/release/ai-personas
-        elif [ -f "$script_dir/target/debug/ai-personas" ] && [ -x "$script_dir/target/debug/ai-personas" ]; then
-            cli_bin=$script_dir/target/debug/ai-personas
+        elif [ -f "$target_dir/release/ai-personas" ] && [ -x "$target_dir/release/ai-personas" ]; then
+            cli_bin=$target_dir/release/ai-personas
+        elif [ -f "$target_dir/debug/ai-personas" ] && [ -x "$target_dir/debug/ai-personas" ]; then
+            cli_bin=$target_dir/debug/ai-personas
         elif cli_bin=$(command -v ai-personas 2>/dev/null); then
             :
         elif [ -f "$script_dir/Cargo.toml" ]; then
             build_runtime "$script_dir"
-            cli_bin=$script_dir/target/release/ai-personas
+            cli_bin=$target_dir/release/ai-personas
+            if [ ! -f "$cli_bin" ] || [ ! -x "$cli_bin" ]; then
+                printf '%s\n' 'ai-personas binary not found after build. Run: cargo build --locked --release --bin ai-personas' >&2
+                exit 127
+            fi
         else
             printf '%s\n' 'ai-personas binary not found. Run: cargo build --locked --release --bin ai-personas' >&2
             exit 127
@@ -199,7 +217,7 @@ if [ "$mode" = build ]; then
         exit 2
     fi
     build_studio "$script_dir"
-    studio_bin=$script_dir/target/release/personas-desktop
+    studio_bin=$target_dir/release/personas-desktop
     if [ ! -f "$studio_bin" ] || [ ! -x "$studio_bin" ]; then
         printf '%s\n' 'personas-desktop binary not found. Run: cargo build --locked --release --features desktop --bins' >&2
         exit 127
@@ -209,15 +227,19 @@ elif [ "${PERSONAS_DESKTOP_BIN+x}" = x ]; then
     studio_bin=$PERSONAS_DESKTOP_BIN
 elif [ -f "$script_dir/personas-desktop" ] && [ -x "$script_dir/personas-desktop" ]; then
     studio_bin=$script_dir/personas-desktop
-elif [ -f "$script_dir/target/release/personas-desktop" ] && [ -x "$script_dir/target/release/personas-desktop" ]; then
-    studio_bin=$script_dir/target/release/personas-desktop
-elif [ -f "$script_dir/target/debug/personas-desktop" ] && [ -x "$script_dir/target/debug/personas-desktop" ]; then
-    studio_bin=$script_dir/target/debug/personas-desktop
+elif [ -f "$target_dir/release/personas-desktop" ] && [ -x "$target_dir/release/personas-desktop" ]; then
+    studio_bin=$target_dir/release/personas-desktop
+elif [ -f "$target_dir/debug/personas-desktop" ] && [ -x "$target_dir/debug/personas-desktop" ]; then
+    studio_bin=$target_dir/debug/personas-desktop
 elif studio_bin=$(command -v personas-desktop 2>/dev/null); then
     :
 elif [ -f "$script_dir/Cargo.toml" ]; then
     build_studio "$script_dir"
-    studio_bin=$script_dir/target/release/personas-desktop
+    studio_bin=$target_dir/release/personas-desktop
+    if [ ! -f "$studio_bin" ] || [ ! -x "$studio_bin" ]; then
+        printf '%s\n' 'personas-desktop binary not found after build. Run: cargo build --locked --release --features desktop --bins' >&2
+        exit 127
+    fi
 else
     printf '%s\n' 'personas-desktop binary not found. Run: cargo build --locked --release --features desktop --bins' >&2
     exit 127

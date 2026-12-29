@@ -213,6 +213,10 @@ pub fn dispatch_task(
 
     let brief_payload = json!({
         "surface": input.surface,
+        "mode": input.mode,
+        "model": input.model,
+        "title": input.title,
+        "parent_task_id": input.parent_task_id,
         "brief": input.brief,
         "expected_output": input.expected_output,
         "actor": actor,
@@ -749,6 +753,18 @@ struct VerifiedTaskRow {
     revision: i64,
 }
 
+struct RawVerifiedTaskRow {
+    task_id: String,
+    work: String,
+    actor: String,
+    surface: String,
+    status: String,
+    brief_digest: String,
+    stored_hash: String,
+    expires_at: i64,
+    revision: i64,
+}
+
 fn verify_task_lease_row(
     tx: &Connection,
     task_id: Option<&str>,
@@ -762,24 +778,24 @@ fn verify_task_lease_row(
     }
     let provided_hash = hash_lease_token(trimmed);
 
-    let row: Option<(String, String, String, String, String, String, String, i64, i64)> =
+    let row: Option<RawVerifiedTaskRow> =
         if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
             tx.query_row(
                 "SELECT task_id, work, actor, surface, status, brief_digest, lease_token_hash, lease_expires_at, revision
                  FROM delegated_tasks WHERE task_id=?1",
                 params![tid],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))
+                    Ok(RawVerifiedTaskRow {
+                        task_id: r.get(0)?,
+                        work: r.get(1)?,
+                        actor: r.get(2)?,
+                        surface: r.get(3)?,
+                        status: r.get(4)?,
+                        brief_digest: r.get(5)?,
+                        stored_hash: r.get(6)?,
+                        expires_at: r.get(7)?,
+                        revision: r.get(8)?,
+                    })
                 },
             )
             .optional()?
@@ -792,21 +808,22 @@ fn verify_task_lease_row(
             )?;
             let mut matched = None;
             let iter = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                ))
+                Ok(RawVerifiedTaskRow {
+                    task_id: r.get(0)?,
+                    work: r.get(1)?,
+                    actor: r.get(2)?,
+                    surface: r.get(3)?,
+                    status: r.get(4)?,
+                    brief_digest: r.get(5)?,
+                    stored_hash: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    revision: r.get(8)?,
+                })
             })?;
             for entry in iter {
                 let candidate = entry?;
-                if (gateway_verified || ct_eq(provided_hash.as_bytes(), candidate.6.as_bytes()))
+                if (gateway_verified
+                    || ct_eq(provided_hash.as_bytes(), candidate.stored_hash.as_bytes()))
                     && matched.is_none()
                 {
                     matched = Some(candidate);
@@ -815,8 +832,17 @@ fn verify_task_lease_row(
             matched
         };
 
-    let Some((tid, work, actor, surface, status, brief_digest, stored_hash, expires_at, revision)) =
-        row
+    let Some(RawVerifiedTaskRow {
+        task_id: tid,
+        work,
+        actor,
+        surface,
+        status,
+        brief_digest,
+        stored_hash,
+        expires_at,
+        revision,
+    }) = row
     else {
         return Err(match task_id {
             Some(tid) => failure(format!("unknown delegated task '{tid}'")),
@@ -1115,7 +1141,8 @@ pub fn update_task_effective_model(
          SET effective_model=?2,
              effective_model_name=COALESCE(?3, effective_model_name),
              updated=?4
-         WHERE task_id=?1",
+         WHERE task_id=?1
+           AND status IN ('queued', 'running', 'waiting_consultation')",
         params![task_id, trimmed, clean_name, now()],
     );
 }
@@ -1144,7 +1171,8 @@ pub fn update_task_execution_provenance(
              execution_transport = COALESCE(?3, execution_transport),
              failover_reason = COALESCE(?4, failover_reason),
              updated = ?5
-         WHERE task_id = ?1",
+         WHERE task_id = ?1
+           AND status IN ('queued', 'running', 'waiting_consultation')",
         params![task_id, clean_surface, clean_transport, clean_reason, now()],
     );
 }
@@ -1305,10 +1333,8 @@ fn register_active_workcell(
     };
     if let Ok(mut map) = active_workcells().lock() {
         if let Some(prev) = map.insert(task_id.to_owned(), entry) {
-            if !prev.is_in_process_execution {
-                prev.cancel_flag
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
+            prev.cancel_flag
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
     RegisteredWorkcell {
@@ -1442,7 +1468,7 @@ pub fn has_active_in_process_workcells(root: &std::path::Path) -> bool {
 /// groups, settling open in-process rows to `'cancelled'` with `delegated_task_completed` wake
 /// events and zero homeostasis friction, and removing `.stream-wc-*` files.
 pub fn shutdown_active_workcells(
-    mut store: Option<&mut store::Store>,
+    store: Option<&mut store::Store>,
     root: &std::path::Path,
     reason: &str,
 ) -> usize {
@@ -1544,25 +1570,41 @@ pub fn shutdown_active_workcells(
                  FROM delegated_tasks
                  WHERE status IN ('queued','running','waiting_consultation')"
             };
-            let rows: Vec<(String, String, String, String, Option<i64>, Option<String>)> = {
+            struct ShutdownTaskRow {
+                task_id: String,
+                work: String,
+                actor: String,
+                surface: String,
+                pid: Option<i64>,
+                execution_transport: Option<String>,
+            }
+            let rows: Vec<ShutdownTaskRow> = {
                 let mut stmt = tx.prepare(sql)?;
                 let collected = stmt
                     .query_map([], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
+                        Ok(ShutdownTaskRow {
+                            task_id: r.get(0)?,
+                            work: r.get(1)?,
+                            actor: r.get(2)?,
+                            surface: r.get(3)?,
+                            pid: r.get(4)?,
+                            execution_transport: r.get(5)?,
+                        })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 collected
             };
 
             let mut settled = Vec::new();
-            for (tid, row_work, row_actor, surface, pid_opt, exec_transport) in rows {
+            for ShutdownTaskRow {
+                task_id: tid,
+                work: row_work,
+                actor: row_actor,
+                surface,
+                pid: pid_opt,
+                execution_transport: exec_transport,
+            } in rows
+            {
                 let transport = exec_transport.as_deref().map(str::trim).unwrap_or("");
                 let is_in_process_row = in_process_ids.iter().any(|id| id == &tid)
                     || matches!(
@@ -1639,7 +1681,7 @@ pub fn shutdown_active_workcells(
         .unwrap_or_default()
     };
 
-    let settled_ids = if let Some(st) = store.as_deref_mut() {
+    let settled_ids = if let Some(st) = store {
         settle_on_store(st)
     } else if let Ok(mut st) = super::store::Store::open_lightweight(root) {
         settle_on_store(&mut st)
@@ -1680,19 +1722,13 @@ fn enrich_and_ingest_workcell_artifacts(
     artifacts: &[Value],
 ) -> Vec<Value> {
     const MAX_INGEST_BYTES: u64 = 2 * 1024 * 1024;
-    let working_dir = store::head(tx, "config", "runtime")
-        .ok()
-        .flatten()
-        .and_then(|c| c.body["working_directory"].as_str().map(std::path::PathBuf::from));
-    let state_root = workspace_root_from_conn(tx);
-    let mut allowed_roots: Vec<std::path::PathBuf> = Vec::new();
-    for candidate_root in [working_dir, state_root].into_iter().flatten() {
-        if let Ok(canon) = std::fs::canonicalize(&candidate_root) {
-            if !allowed_roots.contains(&canon) {
-                allowed_roots.push(canon);
-            }
-        }
-    }
+    let confined_root = resolve_task_workdir_from_conn(tx)
+        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    let live_secrets = if artifacts.is_empty() {
+        crate::secret_hygiene::LiveSecretSet::default()
+    } else {
+        crate::secret_hygiene::collect_live_secrets_for_db(tx, &[])
+    };
 
     let mut out = Vec::with_capacity(artifacts.len());
     for item in artifacts {
@@ -1708,64 +1744,105 @@ fn enrich_and_ingest_workcell_artifacts(
         };
         if let Some(obj) = cloned.as_object_mut() {
             if obj.get("content_reference").is_none() {
-                if let Some(path_str) = obj
-                    .get("path")
-                    .or_else(|| obj.get("file"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.contains('\0'))
-                {
+                if let (Some(root), Some(path_str)) = (
+                    confined_root.as_ref(),
+                    obj.get("path")
+                        .or_else(|| obj.get("file"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.contains('\0')),
+                ) {
                     let raw_path = std::path::Path::new(path_str);
-                    let mut ingested: Option<(String, usize)> = None;
-                    for root in &allowed_roots {
+                    if !raw_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
                         let candidate = if raw_path.is_absolute() {
                             raw_path.to_path_buf()
                         } else {
                             root.join(raw_path)
                         };
-                        let Ok(canon) = std::fs::canonicalize(&candidate) else {
-                            continue;
-                        };
-                        let Ok(rel) = canon.strip_prefix(root) else {
-                            continue;
-                        };
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if rel_str.is_empty()
-                            || crate::secret_hygiene::is_sensitive_workspace_filename(&rel_str)
-                        {
-                            continue;
-                        }
-                        if let Ok(meta) = std::fs::metadata(&canon) {
-                            if meta.is_file() && meta.len() <= MAX_INGEST_BYTES {
-                                if let Ok(bytes) = std::fs::read(&canon) {
-                                    let mime = if rel_str.ends_with(".md") {
-                                        "text/markdown"
-                                    } else if rel_str.ends_with(".json") {
-                                        "application/json"
-                                    } else {
-                                        "text/plain"
-                                    };
-                                    if let Ok(digest) = store::put_bytes(tx, mime, &bytes) {
-                                        let _ = store::record_object_provenance(
-                                            tx,
-                                            &digest,
-                                            work,
-                                            actor,
-                                            "tool_output",
-                                            Some("workcell.dispatch"),
-                                            "work",
-                                            event_seq,
-                                        );
-                                        ingested = Some((format!("object:{digest}"), bytes.len()));
-                                        break;
+                        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                            if let Ok(rel) = canon.strip_prefix(root) {
+                                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                let has_hidden = rel.components().any(|c| {
+                                    matches!(
+                                        c,
+                                        std::path::Component::Normal(s)
+                                            if s.to_string_lossy().starts_with('.')
+                                    )
+                                });
+                                if !rel_str.is_empty()
+                                    && !has_hidden
+                                    && !crate::secret_hygiene::is_sensitive_workspace_filename(
+                                        &rel_str,
+                                    )
+                                {
+                                    use std::io::Read;
+                                    let mut opts = std::fs::OpenOptions::new();
+                                    opts.read(true);
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::OpenOptionsExt;
+                                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                                    }
+                                    if let Ok(file) = opts.open(&canon) {
+                                        if let Ok(meta) = file.metadata() {
+                                            if meta.is_file() && meta.len() <= MAX_INGEST_BYTES {
+                                                let mut bytes = Vec::new();
+                                                if file
+                                                    .take(MAX_INGEST_BYTES + 1)
+                                                    .read_to_end(&mut bytes)
+                                                    .is_ok()
+                                                    && (bytes.len() as u64) <= MAX_INGEST_BYTES
+                                                    && !bytes.iter().take(1024).any(|&b| b == 0)
+                                                {
+                                                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                                                        let redacted =
+                                                            crate::secret_hygiene::redact_text(
+                                                                text,
+                                                                &live_secrets,
+                                                            )
+                                                            .text;
+                                                        let mime = if rel_str.ends_with(".md") {
+                                                            "text/markdown"
+                                                        } else if rel_str.ends_with(".json") {
+                                                            "application/json"
+                                                        } else {
+                                                            "text/plain"
+                                                        };
+                                                        if let Ok(digest) = store::put_bytes(
+                                                            tx,
+                                                            mime,
+                                                            redacted.as_bytes(),
+                                                        ) {
+                                                            let _ = store::record_object_provenance(
+                                                                tx,
+                                                                &digest,
+                                                                work,
+                                                                actor,
+                                                                "tool_output",
+                                                                Some("workcell.dispatch"),
+                                                                "work",
+                                                                event_seq,
+                                                            );
+                                                            obj.insert(
+                                                                "content_reference".to_owned(),
+                                                                json!(format!("object:{digest}")),
+                                                            );
+                                                            obj.insert(
+                                                                "bytes".to_owned(),
+                                                                json!(redacted.len()),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if let Some((content_ref, bytes_len)) = ingested {
-                        obj.insert("content_reference".to_owned(), json!(content_ref));
-                        obj.insert("bytes".to_owned(), json!(bytes_len));
                     }
                 }
             }
@@ -1889,40 +1966,26 @@ fn complete_task_inner(
     }
     let ts = now();
     let row = if ignore_lease_expiry && gateway_verified {
-        let found: Option<(String, String, String, String, String, String, i64, i64)> = tx
+        let found: Option<VerifiedTaskRow> = tx
             .query_row(
                 "SELECT task_id, work, actor, surface, status, brief_digest, lease_expires_at, revision
                  FROM delegated_tasks WHERE task_id=?1",
                 params![task_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
+                    Ok(VerifiedTaskRow {
+                        task_id: r.get(0)?,
+                        work: r.get(1)?,
+                        actor: r.get(2)?,
+                        surface: r.get(3)?,
+                        status: r.get(4)?,
+                        brief_digest: r.get(5)?,
+                        lease_expires_at: r.get(6)?,
+                        revision: r.get(7)?,
+                    })
                 },
             )
             .optional()?;
-        let Some((tid, work, actor, surface, status, brief_digest, lease_expires_at, revision)) =
-            found
-        else {
-            return Err(failure(format!("unknown delegated task '{task_id}'")));
-        };
-        VerifiedTaskRow {
-            task_id: tid,
-            work,
-            actor,
-            surface,
-            status,
-            brief_digest,
-            lease_expires_at,
-            revision,
-        }
+        found.ok_or_else(|| failure(format!("unknown delegated task '{task_id}'")))?
     } else {
         verify_task_lease_row(tx, Some(task_id), lease_token, gateway_verified, ts)?
     };
@@ -1993,10 +2056,18 @@ fn complete_task_inner(
     }
     let result_digest =
         store::put_bytes(tx, "application/json", &serde_json::to_vec(&result_payload)?)?;
-    tx.execute(
-        "UPDATE delegated_tasks SET status=?4, result_digest=?2, revision=revision+1, updated=?3 WHERE task_id=?1",
+    let changed = tx.execute(
+        "UPDATE delegated_tasks
+         SET status=?4, result_digest=?2, revision=revision+1, updated=?3
+         WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')",
         params![row.task_id, result_digest, ts, terminal_status],
     )?;
+    if changed == 0 {
+        return Err(failure(format!(
+            "cannot complete task '{}' (already transitioned concurrently)",
+            row.task_id
+        )));
+    }
     // Expire any unanswered consultations belonging to this now-terminal workcell so the owning
     // persona never wastes a turn answering a dead consultation or sleeping on a finished task.
     tx.execute(
@@ -2181,7 +2252,7 @@ fn is_loopback_mcp_url_alive(mcp_url: &str) -> bool {
         return false;
     };
     if !ip.is_loopback() {
-        return true;
+        return false;
     }
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), timeout).is_ok()
 }
@@ -2192,6 +2263,9 @@ fn is_http_cdp_json_version_alive(cdp_http_url: &str) -> bool {
         return false;
     };
     if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -2207,6 +2281,9 @@ fn is_http_cdp_json_version_alive(cdp_http_url: &str) -> bool {
             std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
         ]
     } else if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if !ip.is_loopback() {
+            return false;
+        }
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
         return false;
@@ -2522,11 +2599,6 @@ pub(crate) fn browser_inter_task_cooldown_secs_in(
     }
 }
 
-pub(crate) fn browser_inter_task_cooldown_secs() -> u64 {
-    let reg = crate::fabric::FabricRegistry::open_default().ok();
-    browser_inter_task_cooldown_secs_in(reg.as_ref())
-}
-
 pub(crate) fn browser_inter_task_cooldown_with_jitter_secs_in(
     reg: Option<&crate::fabric::FabricRegistry>,
 ) -> u64 {
@@ -2642,7 +2714,7 @@ fn resolve_auto_workcell_surface_in(
 
     let now_u = ts.max(0) as u64;
     let cooldown_secs = browser_inter_task_cooldown_secs_in(fabric_reg);
-    let browser_fabric_ready = fabric_reg.map_or(true, |reg| {
+    let browser_fabric_ready = fabric_reg.is_none_or(|reg| {
         if reg.is_surface_explicitly_disabled("gemini_web_tasks") {
             return false;
         }
@@ -2795,7 +2867,7 @@ fn resolve_auto_workcell_surface_in(
                         .is_some()
             })
     }) {
-        let claude_routable = fabric_reg.map_or(true, |r| {
+        let claude_routable = fabric_reg.is_none_or(|r| {
             r.surface_safety_snapshot(
                 crate::fabric::PoolSurfaceKind::ClaudeSubscription,
                 None,
@@ -3913,6 +3985,34 @@ fn acquire_workcell_surface_lease_blocking(
     .map(Some)
 }
 
+fn ingest_claude_ndjson_line(
+    report: &mut crate::protocol::acp::ClaudeHeadlessReport,
+    val: &Value,
+) {
+    if let Some(m) = crate::protocol::acp::extract_claude_stream_model(val) {
+        report.resolved_model = Some(m);
+    }
+    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+        report.is_error = true;
+    }
+    let event_type = val.get("type").and_then(Value::as_str);
+    if event_type == Some("system")
+        && val.get("subtype").and_then(Value::as_str) == Some("init")
+    {
+        if let Some(errs) = val.get("mcp_server_errors").and_then(Value::as_array) {
+            for e in errs {
+                if report.mcp_server_errors.len() < 64 {
+                    report.mcp_server_errors.push(e.to_string());
+                }
+            }
+        }
+    } else if event_type == Some("result") {
+        if let Some(res) = val.get("result").and_then(Value::as_str) {
+            report.final_result = Some(res.to_owned());
+        }
+    }
+}
+
 struct AcpStreamState {
     total_bytes: u64,
     reasoning_buf: String,
@@ -3920,21 +4020,27 @@ struct AcpStreamState {
     message_buf: String,
     clean_output_buf: String,
     last_flush: std::time::Instant,
+    last_lease_renew: std::time::Instant,
 }
 
 impl AcpStreamState {
     const MAX_CLEAN_OUTPUT_BYTES: usize = 64 * 1024;
+    const LEASE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn new() -> Self {
+        let now_inst = std::time::Instant::now();
         Self {
             total_bytes: 0,
             reasoning_buf: String::new(),
             clean_reasoning_buf: String::new(),
             message_buf: String::new(),
             clean_output_buf: String::new(),
-            last_flush: std::time::Instant::now()
+            last_flush: now_inst
                 .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now),
+                .unwrap_or(now_inst),
+            last_lease_renew: now_inst
+                .checked_sub(Self::LEASE_RENEW_INTERVAL)
+                .unwrap_or(now_inst),
         }
     }
 
@@ -4032,6 +4138,12 @@ impl AcpStreamState {
                         Some(exec_transport.to_owned()),
                         clean_reason,
                     );
+                }
+            }
+            if self.last_lease_renew.elapsed() >= Self::LEASE_RENEW_INTERVAL {
+                self.last_lease_renew = std::time::Instant::now();
+                if let Ok(st) = super::store::Store::open_lightweight(root) {
+                    renew_active_task_lease(&st.db, task_id, 600, 7200);
                 }
             }
         }
@@ -4307,6 +4419,7 @@ pub(crate) fn spawn_browser_cli_acp_failover(
                 &spec.reason,
                 false,
                 spec.already_claimed_in_db,
+                Some("chrome_extension"),
                 reg.cancel_flag,
                 reg.completed_flag,
                 reg.child_pid,
@@ -4334,6 +4447,7 @@ fn run_honest_cli_acp_failover_hop(
     reason: &str,
     require_queued: bool,
     already_claimed_in_db: bool,
+    expected_source_transport: Option<&str>,
     cancel_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
     completed_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
     child_pid_fb: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -4354,27 +4468,79 @@ fn run_honest_cli_acp_failover_hop(
             match super::store::Store::open_lightweight(root_fb).and_then(|mut st| {
                 st.transaction(|tx| {
                     let ts_fb = now();
-                    let sql = if require_queued {
-                        "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
-                         WHERE task_id=?1 AND status='queued'"
+                    let has_exec_cols =
+                        store::Store::delegated_tasks_has_execution_columns(tx);
+                    let changed = if has_exec_cols {
+                        match (require_queued, expected_source_transport) {
+                            (true, Some(expected_tr)) => tx.execute(
+                                "UPDATE delegated_tasks
+                                 SET status='running',
+                                     execution_surface=?3,
+                                     execution_transport='cli_acp_failover',
+                                     failover_reason=?4,
+                                     revision=revision+1,
+                                     updated=?2
+                                 WHERE task_id=?1
+                                   AND status='queued'
+                                   AND (execution_transport IS NULL OR TRIM(execution_transport) IN ('', ?5))",
+                                params![task_id_fb, ts_fb, &desc.id, reason, expected_tr],
+                            )?,
+                            (false, Some(expected_tr)) => tx.execute(
+                                "UPDATE delegated_tasks
+                                 SET status='running',
+                                     execution_surface=?3,
+                                     execution_transport='cli_acp_failover',
+                                     failover_reason=?4,
+                                     revision=revision+1,
+                                     updated=?2
+                                 WHERE task_id=?1
+                                   AND status IN ('queued','running','waiting_consultation')
+                                   AND (execution_transport IS NULL OR TRIM(execution_transport) IN ('', ?5))",
+                                params![task_id_fb, ts_fb, &desc.id, reason, expected_tr],
+                            )?,
+                            (true, None) => tx.execute(
+                                "UPDATE delegated_tasks
+                                 SET status='running',
+                                     execution_surface=?3,
+                                     execution_transport='cli_acp_failover',
+                                     failover_reason=?4,
+                                     revision=revision+1,
+                                     updated=?2
+                                 WHERE task_id=?1 AND status='queued'",
+                                params![task_id_fb, ts_fb, &desc.id, reason],
+                            )?,
+                            (false, None) => tx.execute(
+                                "UPDATE delegated_tasks
+                                 SET status='running',
+                                     execution_surface=?3,
+                                     execution_transport='cli_acp_failover',
+                                     failover_reason=?4,
+                                     revision=revision+1,
+                                     updated=?2
+                                 WHERE task_id=?1
+                                   AND status IN ('queued','running','waiting_consultation')",
+                                params![task_id_fb, ts_fb, &desc.id, reason],
+                            )?,
+                        }
+                    } else if require_queued {
+                        tx.execute(
+                            "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                             WHERE task_id=?1 AND status='queued'",
+                            params![task_id_fb, ts_fb],
+                        )?
                     } else {
-                        "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
-                         WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')"
+                        tx.execute(
+                            "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
+                             WHERE task_id=?1 AND status IN ('queued','running','waiting_consultation')",
+                            params![task_id_fb, ts_fb],
+                        )?
                     };
-                    let changed = tx.execute(sql, params![task_id_fb, ts_fb])?;
                     let mut expired_consultations = 0usize;
                     if changed > 0 {
                         expired_consultations = tx.execute(
                             "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
                             params![task_id_fb],
                         )?;
-                        update_task_execution_provenance(
-                            tx,
-                            task_id_fb,
-                            Some(&desc.id),
-                            Some("cli_acp_failover"),
-                            Some(reason),
-                        );
                         let failover_payload = json!({
                             "task_id": task_id_fb,
                             "milestone": reason,
@@ -4505,11 +4671,13 @@ fn run_honest_cli_acp_failover_hop(
                 }
             };
             if lease_denied_err.is_none() {
-                let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
-                cfg.prompt_timeout = acp_workcell_prompt_timeout();
-                cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_fb));
-                cfg.completed_flag = Some(std::sync::Arc::clone(&completed_fb));
-                cfg.active_child_pid = Some(std::sync::Arc::clone(&child_pid_fb));
+                let cfg = crate::protocol::acp::StdioAcpSessionConfig {
+                    prompt_timeout: acp_workcell_prompt_timeout(),
+                    cancel_flag: Some(std::sync::Arc::clone(&cancel_fb)),
+                    completed_flag: Some(std::sync::Arc::clone(&completed_fb)),
+                    active_child_pid: Some(std::sync::Arc::clone(&child_pid_fb)),
+                    ..Default::default()
+                };
 
                 if desc.transport == crate::protocol::acp::AcpTransport::CodexAppServer {
                     let am_cb = std::sync::Arc::clone(&active_model);
@@ -4855,6 +5023,7 @@ fn run_honest_cli_acp_failover(
     reason: &str,
     require_queued: bool,
     already_claimed_in_db: bool,
+    expected_source_transport: Option<&str>,
     cancel_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
     completed_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
     child_pid_fb: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -4867,6 +5036,7 @@ fn run_honest_cli_acp_failover(
     let mut current_reason = reason.to_owned();
     let mut current_require_queued = require_queued;
     let mut current_already_claimed = already_claimed_in_db;
+    let mut current_expected_transport: Option<&str> = expected_source_transport;
     let mut final_failure: Option<String> = None;
 
     for hop in 1..=MAX_ACP_FAILOVER_HOPS {
@@ -4886,6 +5056,7 @@ fn run_honest_cli_acp_failover(
             &current_reason,
             current_require_queued,
             current_already_claimed,
+            current_expected_transport,
             std::sync::Arc::clone(&cancel_fb),
             std::sync::Arc::clone(&completed_fb),
             std::sync::Arc::clone(&child_pid_fb),
@@ -4926,6 +5097,7 @@ fn run_honest_cli_acp_failover(
                 current_desc = next_desc;
                 current_require_queued = false;
                 current_already_claimed = false;
+                current_expected_transport = Some("cli_acp_failover");
             }
             AcpFailoverHopOutcome::Failed { error } => {
                 record_acp_surface_outcome(&current_desc.id, Some(&error));
@@ -4955,6 +5127,7 @@ fn run_honest_cli_acp_failover(
                 current_desc = next_desc;
                 current_require_queued = false;
                 current_already_claimed = false;
+                current_expected_transport = Some("cli_acp_failover");
             }
         }
     }
@@ -5301,6 +5474,7 @@ fn spawn_browser_watchdog(spec: BrowserWatchdogSpec) {
                         &reason,
                         false,
                         false,
+                        Some("chrome_extension"),
                         cancel_fb,
                         completed_fb,
                         child_pid_fb,
@@ -5364,6 +5538,7 @@ fn spawn_browser_watchdog(spec: BrowserWatchdogSpec) {
                 &reason,
                 true,
                 false,
+                Some("chrome_extension"),
                 cancel_fb,
                 completed_fb,
                 child_pid_fb,
@@ -5681,7 +5856,7 @@ fn mcp_config_has_non_empty_bearer(path: &std::path::Path) -> bool {
 }
 
 fn execute_workcell_actuation_with_store(
-    mut store_opt: Option<&mut store::Store>,
+    store_opt: Option<&mut store::Store>,
     db_opt: Option<&Connection>,
     item: &StagedWorkcellActuation,
 ) -> (Option<String>, &'static str, Value) {
@@ -5910,7 +6085,7 @@ fn execute_workcell_actuation_with_store(
                 Some("chrome_cdp".to_owned()),
                 None,
             );
-            if let Some(st) = store_opt.as_deref_mut() {
+            if let Some(st) = store_opt {
                 let _ = st.transaction(|tx| {
                     tx.execute(
                         "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
@@ -5971,12 +6146,14 @@ fn execute_workcell_actuation_with_store(
                         }
                     };
                     if acp_err.is_none() {
-                        let mut cfg = crate::protocol::acp::StdioAcpSessionConfig::default();
-                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
-                        cfg.first_progress_timeout = std::time::Duration::from_secs(90);
-                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
-                        cfg.completed_flag = Some(std::sync::Arc::clone(&completed_flag));
-                        cfg.active_child_pid = Some(std::sync::Arc::clone(&child_pid));
+                        let cfg = crate::protocol::acp::StdioAcpSessionConfig {
+                            prompt_timeout: acp_workcell_prompt_timeout(),
+                            first_progress_timeout: std::time::Duration::from_secs(90),
+                            cancel_flag: Some(std::sync::Arc::clone(&cancel_flag)),
+                            completed_flag: Some(std::sync::Arc::clone(&completed_flag)),
+                            active_child_pid: Some(std::sync::Arc::clone(&child_pid)),
+                            ..Default::default()
+                        };
                         let run_res = rt.block_on(
                             crate::protocol::acp::StdioAcpSession::run_single_turn_with_callbacks(
                                 &desc,
@@ -6189,6 +6366,7 @@ fn execute_workcell_actuation_with_store(
                             &reason,
                             false,
                             false,
+                            Some("chrome_cdp"),
                             cancel_flag,
                             completed_flag,
                             child_pid,
@@ -6501,7 +6679,7 @@ fn execute_workcell_actuation_with_store(
                     None,
                 );
                 // Mark running BEFORE spawning the thread so fast MCP completions cannot be overwritten.
-                if let Some(st) = store_opt.as_deref_mut() {
+                if let Some(st) = store_opt {
                     let _ = st.transaction(|tx| {
                         tx.execute(
                             "UPDATE delegated_tasks SET status='running', revision=revision+1, updated=?2
@@ -6708,10 +6886,16 @@ fn execute_workcell_actuation_with_store(
                                                 }
                                             })
                                         });
-                                        let mut raw_ndjson = String::new();
+                                        let mut report =
+                                            crate::protocol::acp::ClaudeHeadlessReport::default();
                                         let started_at = std::time::Instant::now();
                                         let mut last_activity = std::time::Instant::now();
+                                        let mut completed_seen_at: Option<std::time::Instant> =
+                                            None;
+                                        const CLAUDE_COMPLETED_WRAPUP: std::time::Duration =
+                                            std::time::Duration::from_secs(5);
                                         let mut terminated_early = false;
+                                        let mut killed_after_completion = false;
                                         if stdout_handle.is_some() {
                                             loop {
                                                 if cancel_flag
@@ -6723,6 +6907,22 @@ fn execute_workcell_actuation_with_store(
                                                     );
                                                     terminated_early = true;
                                                     break;
+                                                }
+                                                if completed_flag
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                {
+                                                    let since = *completed_seen_at
+                                                        .get_or_insert_with(
+                                                            std::time::Instant::now,
+                                                        );
+                                                    if since.elapsed() >= CLAUDE_COMPLETED_WRAPUP {
+                                                        crate::platform::kill_process_tree(
+                                                            &mut child,
+                                                        );
+                                                        terminated_early = true;
+                                                        killed_after_completion = true;
+                                                        break;
+                                                    }
                                                 }
                                                 if started_at.elapsed() >= CLAUDE_TOTAL_TIMEOUT {
                                                     crate::platform::kill_process_tree(&mut child);
@@ -6745,33 +6945,38 @@ fn execute_workcell_actuation_with_store(
                                                 match line_rx.recv_timeout(CLAUDE_POLL_INTERVAL) {
                                                     Ok(line) => {
                                                         last_activity = std::time::Instant::now();
-                                                        if raw_ndjson.len() < 128 * 1024 {
-                                                            raw_ndjson.push_str(&line);
-                                                            raw_ndjson.push('\n');
-                                                        }
-                                                        if let Ok(val) =
-                                                            serde_json::from_str::<Value>(&line)
-                                                        {
-                                                            if let Some(m) = crate::protocol::acp::extract_claude_stream_model(&val) {
-                                                                record_active_model(&m, None);
-                                                            }
-                                                            if let Some(chunk) = crate::protocol::acp::extract_claude_stream_chunk(&val) {
-                                                                let mp = active_model_state
-                                                                    .lock()
-                                                                    .ok()
-                                                                    .map(|g| g.clone())
-                                                                    .unwrap_or((None, None));
-                                                                stream.emit_chunk(
-                                                                    &chunk,
-                                                                    false,
-                                                                    &cancel_flag,
-                                                                    &completed_flag,
-                                                                    &root_owned,
-                                                                    &task_id_owned,
-                                                                    &surface_owned,
-                                                                    mp,
-                                                                    None,
+                                                        let trimmed_line = line.trim();
+                                                        if !trimmed_line.is_empty() {
+                                                            if let Ok(val) =
+                                                                serde_json::from_str::<Value>(
+                                                                    trimmed_line,
+                                                                )
+                                                            {
+                                                                ingest_claude_ndjson_line(
+                                                                    &mut report,
+                                                                    &val,
                                                                 );
+                                                                if let Some(m) = crate::protocol::acp::extract_claude_stream_model(&val) {
+                                                                    record_active_model(&m, None);
+                                                                }
+                                                                if let Some(chunk) = crate::protocol::acp::extract_claude_stream_chunk(&val) {
+                                                                    let mp = active_model_state
+                                                                        .lock()
+                                                                        .ok()
+                                                                        .map(|g| g.clone())
+                                                                        .unwrap_or((None, None));
+                                                                    stream.emit_chunk(
+                                                                        &chunk,
+                                                                        false,
+                                                                        &cancel_flag,
+                                                                        &completed_flag,
+                                                                        &root_owned,
+                                                                        &task_id_owned,
+                                                                        &surface_owned,
+                                                                        mp,
+                                                                        None,
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -6803,6 +7008,23 @@ fn execute_workcell_actuation_with_store(
                                                                     .to_owned(),
                                                             );
                                                             break child.wait().ok();
+                                                        }
+                                                        if completed_flag.load(
+                                                            std::sync::atomic::Ordering::Acquire,
+                                                        ) {
+                                                            let since = *completed_seen_at
+                                                                .get_or_insert_with(
+                                                                    std::time::Instant::now,
+                                                                );
+                                                            if since.elapsed()
+                                                                >= CLAUDE_COMPLETED_WRAPUP
+                                                            {
+                                                                crate::platform::kill_process_tree(
+                                                                    &mut child,
+                                                                );
+                                                                killed_after_completion = true;
+                                                                break child.wait().ok();
+                                                            }
                                                         }
                                                         if started_at.elapsed()
                                                             >= CLAUDE_TOTAL_TIMEOUT
@@ -6841,13 +7063,21 @@ fn execute_workcell_actuation_with_store(
                                         if let Some(h) = stderr_handle {
                                             let _ = h.join();
                                         }
-                                        let report = crate::protocol::acp::parse_claude_stream_json(
-                                            &raw_ndjson,
-                                        );
                                         if let Some(ref rm) = report.resolved_model {
                                             record_active_model(rm, None);
                                         }
+                                        if stream.clean_output_buf.trim().is_empty()
+                                            && !report.is_error
+                                        {
+                                            if let Some(ref final_res) = report.final_result {
+                                                stream.absorb_fallback_text(final_res);
+                                            }
+                                        }
+                                        let completed_cleanly = killed_after_completion
+                                            || completed_flag
+                                                .load(std::sync::atomic::Ordering::Acquire);
                                         if acp_err.is_none()
+                                            && !completed_cleanly
                                             && (report.is_error
                                                 || !report.mcp_server_errors.is_empty())
                                         {
@@ -6861,7 +7091,10 @@ fn execute_workcell_actuation_with_store(
                                             };
                                             acp_err = Some(err_detail);
                                         } else if let Some(st) = exit_status {
-                                            if !st.success() && acp_err.is_none() {
+                                            if !st.success()
+                                                && acp_err.is_none()
+                                                && !completed_cleanly
+                                            {
                                                 let serr = stderr_tail
                                                     .lock()
                                                     .ok()
@@ -6914,14 +7147,17 @@ fn execute_workcell_actuation_with_store(
                                         }
                                     };
                                     if acp_err.is_none() {
-                                        let mut cfg =
-                                            crate::protocol::acp::StdioAcpSessionConfig::default();
-                                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
-                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
-                                        cfg.completed_flag =
-                                            Some(std::sync::Arc::clone(&completed_flag));
-                                        cfg.active_child_pid =
-                                            Some(std::sync::Arc::clone(&child_pid));
+                                        let cfg = crate::protocol::acp::StdioAcpSessionConfig {
+                                            prompt_timeout: acp_workcell_prompt_timeout(),
+                                            cancel_flag: Some(std::sync::Arc::clone(&cancel_flag)),
+                                            completed_flag: Some(std::sync::Arc::clone(
+                                                &completed_flag,
+                                            )),
+                                            active_child_pid: Some(std::sync::Arc::clone(
+                                                &child_pid,
+                                            )),
+                                            ..Default::default()
+                                        };
                                         let run_res = rt.block_on(
                                             crate::protocol::acp::CodexAppServerSession::run_single_turn_with_callbacks(
                                                 &desc,
@@ -7032,14 +7268,17 @@ fn execute_workcell_actuation_with_store(
                                         }
                                     };
                                     if acp_err.is_none() {
-                                        let mut cfg =
-                                            crate::protocol::acp::StdioAcpSessionConfig::default();
-                                        cfg.prompt_timeout = acp_workcell_prompt_timeout();
-                                        cfg.cancel_flag = Some(std::sync::Arc::clone(&cancel_flag));
-                                        cfg.completed_flag =
-                                            Some(std::sync::Arc::clone(&completed_flag));
-                                        cfg.active_child_pid =
-                                            Some(std::sync::Arc::clone(&child_pid));
+                                        let cfg = crate::protocol::acp::StdioAcpSessionConfig {
+                                            prompt_timeout: acp_workcell_prompt_timeout(),
+                                            cancel_flag: Some(std::sync::Arc::clone(&cancel_flag)),
+                                            completed_flag: Some(std::sync::Arc::clone(
+                                                &completed_flag,
+                                            )),
+                                            active_child_pid: Some(std::sync::Arc::clone(
+                                                &child_pid,
+                                            )),
+                                            ..Default::default()
+                                        };
                                         let blocks = [json!({ "type": "text", "text": agent_prompt })];
                                         let run_res = rt.block_on(async {
                                             let (mut session, mut outcome) =
@@ -7351,6 +7590,11 @@ fn execute_workcell_actuation_with_store(
                                             fb_desc.id,
                                         );
                                         tried_surfaces.push(fb_desc.id.clone());
+                                        let expected_src = if hop == 1 {
+                                            Some(direct_transport)
+                                        } else {
+                                            Some("cli_acp_failover")
+                                        };
                                         match run_honest_cli_acp_failover_hop(
                                             &root_owned,
                                             &workdir_owned,
@@ -7367,6 +7611,7 @@ fn execute_workcell_actuation_with_store(
                                             &hop_reason,
                                             false,
                                             false,
+                                            expected_src,
                                             std::sync::Arc::clone(&cancel_flag),
                                             std::sync::Arc::clone(&completed_flag),
                                             std::sync::Arc::clone(&child_pid),
@@ -7691,43 +7936,45 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
                AND lease_expires_at >= ?1
              ORDER BY created ASC"
         };
+        struct ActiveTaskOccupancyRow {
+            task_id: String,
+            work: String,
+            actor: String,
+            surface: String,
+            execution_surface: Option<String>,
+            execution_transport: Option<String>,
+        }
         let mut occ_stmt = db.prepare(active_sql)?;
-        let active_rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-        )> = occ_stmt
+        let active_rows: Vec<ActiveTaskOccupancyRow> = occ_stmt
             .query_map(params![ts], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                Ok(ActiveTaskOccupancyRow {
+                    task_id: r.get(0)?,
+                    work: r.get(1)?,
+                    actor: r.get(2)?,
+                    surface: r.get(3)?,
+                    execution_surface: r.get(4)?,
+                    execution_transport: r.get(5)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let active_gemini_rows: Vec<(String, String, String, String)> = active_rows
             .into_iter()
-            .filter(|(_, _, _, surf, exec_surf, exec_tr)| {
+            .filter(|row| {
                 row_occupies_gemini_browser_tab(
-                    surf,
-                    exec_surf.as_deref(),
-                    exec_tr.as_deref(),
+                    &row.surface,
+                    row.execution_surface.as_deref(),
+                    row.execution_transport.as_deref(),
                 )
             })
-            .map(|(tid, w, act, surf, exec_surf, _)| {
-                let effective_surf = exec_surf
+            .map(|row| {
+                let effective_surf = row
+                    .execution_surface
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && is_gemini_browser_surface(s))
                     .map(ToOwned::to_owned)
-                    .unwrap_or(surf);
-                (tid, w, act, effective_surf)
+                    .unwrap_or(row.surface);
+                (row.task_id, row.work, row.actor, effective_surf)
             })
             .collect();
 
@@ -8009,12 +8256,17 @@ fn answer_consultation_conn_inner(
         "answered_at": ts,
     });
     let ans_digest = store::put_bytes(db, "application/json", &serde_json::to_vec(&ans_payload)?)?;
-    db.execute(
+    let changed = db.execute(
         "UPDATE delegated_consultations
          SET answer_digest=?2, answer_invocation=?3, status='answered', answered_at=?4
-         WHERE consultation_id=?1",
+         WHERE consultation_id=?1 AND status='pending' AND expires_at >= ?4",
         params![consultation_id, ans_digest, answer_invocation, ts],
     )?;
+    if changed == 0 {
+        return Err(failure(format!(
+            "consultation '{consultation_id}' was already answered or expired"
+        )));
+    }
     db.execute(
         "UPDATE delegated_tasks
          SET status='running', revision=revision+1, updated=?2
@@ -8228,16 +8480,51 @@ pub fn list_tasks_and_consultations(db: &Connection, work: Option<&str>) -> Resu
     } else {
         "SELECT consultation_id, task_id, work, target_actor, question_digest, answer_digest, status, created, answered_at, expires_at FROM delegated_consultations ORDER BY created DESC, consultation_id ASC"
     };
+    struct ConsultationListRow {
+        consultation_id: String,
+        task_id: String,
+        work: String,
+        target_actor: String,
+        question_digest: String,
+        answer_digest: Option<String>,
+        status: String,
+        created: i64,
+        answered_at: Option<i64>,
+        expires_at: i64,
+    }
     let mut cstmt = db.prepare(sql_cons)?;
-    let map_cons = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String, String, Option<String>, String, i64, Option<i64>, i64)> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+    let map_cons = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ConsultationListRow> {
+        Ok(ConsultationListRow {
+            consultation_id: r.get(0)?,
+            task_id: r.get(1)?,
+            work: r.get(2)?,
+            target_actor: r.get(3)?,
+            question_digest: r.get(4)?,
+            answer_digest: r.get(5)?,
+            status: r.get(6)?,
+            created: r.get(7)?,
+            answered_at: r.get(8)?,
+            expires_at: r.get(9)?,
+        })
     };
-    let crows: Vec<_> = if let Some(w) = work_filter {
+    let crows: Vec<ConsultationListRow> = if let Some(w) = work_filter {
         cstmt.query_map(params![w], map_cons)?.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         cstmt.query_map([], map_cons)?.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (cid, tid, w, target, qd, ad, st, cr, ans_at, exp) in crows {
+    for ConsultationListRow {
+        consultation_id: cid,
+        task_id: tid,
+        work: w,
+        target_actor: target,
+        question_digest: qd,
+        answer_digest: ad,
+        status: st,
+        created: cr,
+        answered_at: ans_at,
+        expires_at: exp,
+    } in crows
+    {
         let effective = if st == "pending" && ts > exp { "expired" } else { st.as_str() };
         let q_obj = load_json_object(db, &qd);
         let a_obj = ad.as_deref().and_then(|d| load_json_object(db, d));
@@ -9541,20 +9828,37 @@ mod custom_acp_surface_tests {
             "spillover should succeed when browser extension is live, idle, and non-confidential"
         );
 
-        let (status, exec_surf, exec_tr, reason, pid, ticks): (
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-        ) = store
+        struct SpilledTaskRow {
+            status: String,
+            exec_surf: Option<String>,
+            exec_tr: Option<String>,
+            reason: Option<String>,
+            pid: Option<i64>,
+            ticks: Option<i64>,
+        }
+        let SpilledTaskRow {
+            status,
+            exec_surf,
+            exec_tr,
+            reason,
+            pid,
+            ticks,
+        } = store
             .db
             .query_row(
                 "SELECT status, execution_surface, execution_transport, failover_reason, pid, proc_start_ticks
                  FROM delegated_tasks WHERE task_id=?1",
                 params![cli_receipt.task_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(SpilledTaskRow {
+                        status: r.get(0)?,
+                        exec_surf: r.get(1)?,
+                        exec_tr: r.get(2)?,
+                        reason: r.get(3)?,
+                        pid: r.get(4)?,
+                        ticks: r.get(5)?,
+                    })
+                },
             )
             .expect("query spilled-over row");
         assert_eq!(status, "queued");
@@ -10616,6 +10920,469 @@ mod custom_acp_surface_tests {
         assert!(
             capped_err.is_err(),
             "auto selection must fail closed once Power Ultra 12/hr browser ceiling is exhausted: {capped_err:?}"
+        );
+    }
+
+    #[test]
+    fn answer_consultation_conn_inner_rejects_double_answer_and_expired_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state_cons_guard");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_cons_guard" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_cg1', 'w_cons_guard', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_ans_1', 'w_cons_guard', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_ans_2', 'w_cons_guard', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let disp = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_cons_guard",
+                    "maya",
+                    "inv_cg1",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "antigravity".to_owned(),
+                        title: Some("Consultation double-answer guard".to_owned()),
+                        brief: "Check consultation single-answer atomicity".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch_task");
+
+        let (cid, _seq) = store
+            .transaction(|tx| {
+                open_consultation_with_auth(
+                    tx,
+                    &disp.task_id,
+                    &disp.lease_token,
+                    false,
+                    "maya",
+                    "Which serialization format?",
+                    &[],
+                )
+            })
+            .expect("open consultation");
+
+        // First answer succeeds.
+        let first = answer_consultation_conn_inner(
+            &store.db,
+            Some("w_cons_guard"),
+            Some("maya"),
+            &cid,
+            "inv_ans_1",
+            "Use canonical JSON.",
+        )
+        .expect("first answer must succeed");
+        assert_eq!(first["status"], "answered");
+
+        // Second answer must be rejected and must NOT overwrite the original reply.
+        let second = answer_consultation_conn_inner(
+            &store.db,
+            Some("w_cons_guard"),
+            Some("maya"),
+            &cid,
+            "inv_ans_2",
+            "Overwritten reply",
+        );
+        assert!(second.is_err(), "second answer to already-answered consultation must fail");
+
+        let (stored_inv, ans_digest): (Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT answer_invocation, answer_digest FROM delegated_consultations WHERE consultation_id=?1",
+                params![&cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query consultation");
+        assert_eq!(stored_inv.as_deref(), Some("inv_ans_1"));
+        let ans_obj = ans_digest
+            .as_deref()
+            .and_then(|d| load_json_object(&store.db, d))
+            .expect("answer object");
+        assert_eq!(ans_obj["reply"], "Use canonical JSON.");
+    }
+
+    #[test]
+    fn non_terminal_guards_protect_model_and_provenance_and_artifact_ingestion_redacts_confines() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state_art");
+        let workdir = tmp.path().join("project_art");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+
+        // Place a file inside working_directory containing a secret, and another in state_dir outside working_directory.
+        let secret_key = "sk-proj-Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWx";
+        std::fs::write(
+            workdir.join("report.md"),
+            format!("# Report\nkey={secret_key}\n"),
+        )
+        .expect("write workdir report");
+        std::fs::write(state_dir.join("state_only.txt"), "STATE_ROOT_ONLY_DATA\n")
+            .expect("write state_dir file");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                state_dir.join("state_only.txt"),
+                workdir.join("escape_symlink.txt"),
+            )
+            .expect("create escape symlink");
+        }
+
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        let mut store = store::Store::create(&state_dir, |tx| {
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({ "working_directory": workdir_str }),
+                None,
+            )?;
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_art" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_art', 'w_art', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let disp = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_art",
+                    "maya",
+                    "inv_art",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "gemini_web_tasks".to_owned(),
+                        title: Some("Artifact and terminal guard test".to_owned()),
+                        brief: "Produce report.md".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch_task");
+
+        update_task_effective_model(&store.db, &disp.task_id, "gemini-3.1-pro", Some("Gemini 3.1 Pro"));
+        update_task_execution_provenance(
+            &store.db,
+            &disp.task_id,
+            Some("gemini_web_tasks"),
+            Some("chrome_extension"),
+            None,
+        );
+
+        let artifacts_in = vec![
+            json!({ "path": "report.md" }),
+            json!({ "path": state_dir.join("state_only.txt").to_string_lossy().into_owned() }),
+            json!({ "path": "escape_symlink.txt" }),
+        ];
+        let receipt = store
+            .transaction(|tx| {
+                complete_task_via_mcp_with_auth(
+                    tx,
+                    &disp.task_id,
+                    &disp.lease_token,
+                    false,
+                    "Finished report",
+                    &artifacts_in,
+                )
+            })
+            .expect("complete task with artifacts");
+
+        let res_obj = load_json_object(&store.db, &receipt.result_digest).expect("result obj");
+        let res_arts = res_obj["artifacts"].as_array().expect("artifacts array");
+        assert_eq!(res_arts.len(), 3);
+        let ingested_ref = res_arts[0]["content_reference"]
+            .as_str()
+            .expect("workdir report.md must be ingested");
+        let digest = ingested_ref
+            .strip_prefix("object:")
+            .expect("object: prefix");
+        let stored_bytes: Vec<u8> = store
+            .db
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest=?1",
+                params![digest],
+                |r| r.get(0),
+            )
+            .expect("read ingested artifact");
+        let stored_text = String::from_utf8(stored_bytes).expect("utf8 artifact");
+        assert!(
+            !stored_text.contains(secret_key),
+            "ingested artifact must redact secrets: {stored_text}"
+        );
+        assert!(
+            res_arts[1].get("content_reference").is_none(),
+            "file in state_dir outside working_directory must NOT be ingested"
+        );
+        assert!(
+            res_arts[2].get("content_reference").is_none(),
+            "symlink escaping working_directory must NOT be ingested"
+        );
+
+        // Terminal task must reject late updates to effective_model and execution_provenance.
+        update_task_effective_model(&store.db, &disp.task_id, "stale-model", Some("Stale Model"));
+        update_task_execution_provenance(
+            &store.db,
+            &disp.task_id,
+            Some("stale_surface"),
+            Some("stale_transport"),
+            Some("late overwrite"),
+        );
+        let (eff_m, exec_s, exec_t): (Option<String>, Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT effective_model, execution_surface, execution_transport
+                 FROM delegated_tasks WHERE task_id=?1",
+                params![&disp.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("query terminal task");
+        assert_eq!(eff_m.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(exec_s.as_deref(), Some("gemini_web_tasks"));
+        assert_eq!(exec_t.as_deref(), Some("chrome_extension"));
+    }
+
+    #[test]
+    fn cdp_liveness_helpers_enforce_loopback_only() {
+        assert!(!is_http_cdp_json_version_alive("http://169.254.169.254:9222"));
+        assert!(!is_http_cdp_json_version_alive("http://8.8.8.8:9222"));
+        assert!(!is_http_cdp_json_version_alive("http://example.com:9222"));
+        assert!(!is_http_cdp_json_version_alive("http://user:pass@127.0.0.1:9222"));
+        assert!(!is_loopback_mcp_url_alive("ws://169.254.169.254:9222/devtools/browser/1"));
+        assert!(!is_loopback_mcp_url_alive("https://8.8.8.8:443/mcp"));
+    }
+
+    #[test]
+    fn acp_stream_state_renews_short_ttl_lease_and_claude_ndjson_handles_large_streams() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state_stream_renew");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_renew" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_rn', 'w_renew', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let disp = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_renew",
+                    "maya",
+                    "inv_rn",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "antigravity".to_owned(),
+                        title: Some("Short lease streaming renewal".to_owned()),
+                        brief: "Stream long workcell".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(60),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch_task");
+
+        let before_exp: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id=?1",
+                params![&disp.task_id],
+                |r| r.get(0),
+            )
+            .expect("before exp");
+
+        let mut stream = AcpStreamState::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let completed = std::sync::atomic::AtomicBool::new(false);
+        stream.emit_chunk(
+            &crate::protocol::acp::AcpPreviewChunk {
+                is_thought: false,
+                is_tool_status: false,
+                text: "Streaming analysis chunk".to_owned(),
+            },
+            true,
+            &cancel,
+            &completed,
+            &state_dir,
+            &disp.task_id,
+            "antigravity",
+            (None, None),
+            None,
+        );
+
+        let after_exp: i64 = store
+            .db
+            .query_row(
+                "SELECT lease_expires_at FROM delegated_tasks WHERE task_id=?1",
+                params![&disp.task_id],
+                |r| r.get(0),
+            )
+            .expect("after exp");
+        assert!(
+            after_exp >= before_exp + 500,
+            "AcpStreamState::emit_chunk must extend short-TTL lease (before={before_exp}, after={after_exp})"
+        );
+
+        // Incremental Claude NDJSON line ingestion handles >128 KiB streams without dropping trailing result.
+        let mut report = crate::protocol::acp::ClaudeHeadlessReport::default();
+        let pad = "x".repeat(4096);
+        for _ in 0..40 {
+            let chunk_val = json!({
+                "type": "assistant",
+                "message": { "model": "claude-sonnet-4-5", "content": [{ "type": "text", "text": pad }] }
+            });
+            ingest_claude_ndjson_line(&mut report, &chunk_val);
+        }
+        let trailing_result = json!({
+            "type": "result",
+            "is_error": true,
+            "result": "trailing error beyond 128 KiB",
+            "modelUsage": { "claude-opus-4-6": { "inputTokens": 100 } }
+        });
+        ingest_claude_ndjson_line(&mut report, &trailing_result);
+        assert!(report.is_error);
+        assert_eq!(
+            report.final_result.as_deref(),
+            Some("trailing error beyond 128 KiB")
+        );
+        assert_eq!(report.resolved_model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn watchdog_failover_cas_rejects_concurrent_failover_once_transport_claimed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state_cas");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_cas" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_cas', 'w_cas', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let disp = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_cas",
+                    "maya",
+                    "inv_cas",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "gemini_web_tasks".to_owned(),
+                        title: Some("CAS failover guard".to_owned()),
+                        brief: "Ensure single failover winner".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("task".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch_task");
+
+        // Simulate handle_browser_fail having already transitioned execution_transport to cli_acp_failover.
+        store
+            .db
+            .execute(
+                "UPDATE delegated_tasks
+                 SET status='running', execution_surface='antigravity', execution_transport='cli_acp_failover'
+                 WHERE task_id=?1",
+                params![&disp.task_id],
+            )
+            .expect("mark already failed over");
+
+        let desc = make_installed_stdio_desc("gemini_cli", false);
+        let outcome = run_honest_cli_acp_failover_hop(
+            &state_dir,
+            &state_dir,
+            &disp.task_id,
+            "w_cas",
+            "maya",
+            "gemini_web_tasks",
+            "task",
+            "Ensure single failover winner",
+            None,
+            &disp.lease_token,
+            "http://127.0.0.1:18090/mcp",
+            &desc,
+            "concurrent watchdog failover attempt",
+            false,
+            false,
+            Some("chrome_extension"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        );
+        assert!(
+            matches!(outcome, AcpFailoverHopOutcome::CancelledOrAlreadyTerminal),
+            "watchdog failover hop must bail out when execution_transport is already cli_acp_failover"
+        );
+        let exec_surf: Option<String> = store
+            .db
+            .query_row(
+                "SELECT execution_surface FROM delegated_tasks WHERE task_id=?1",
+                params![&disp.task_id],
+                |r| r.get(0),
+            )
+            .expect("query execution_surface");
+        assert_eq!(
+            exec_surf.as_deref(),
+            Some("antigravity"),
+            "losing failover CAS must not overwrite winning execution_surface"
         );
     }
 }

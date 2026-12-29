@@ -21,6 +21,69 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  test:
+    name: Test Suite (Offline)
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux test and desktop validation dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            desktop-file-utils \
+            python3-pytest
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and test artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-linux-x86_64
+
+      - name: Run Rust offline test suite (desktop + core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo test --locked --release --features desktop
+
+      - name: Run Chrome extension tests (Node.js)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node --test extensions/gemini-acp-bridge/bridge.test.mjs
+
+      - name: Run Python Browser ACP bridge tests (pytest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest -q scripts/test_*.py
+
+      - name: Validate shell scripts and desktop entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n personas scripts/*.sh
+          if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate packaging/linux/org.ai-personas.desktop.desktop
+          fi
+
   build:
     name: Build (${{ matrix.platform }})
     if: >-
@@ -148,7 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-cache/appimage-runtime
-          curl -fsSL --retry 3 \
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
             "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${ARCH}" \
             -o ".ci-cache/appimage-runtime/runtime-${ARCH}"
           chmod 755 ".ci-cache/appimage-runtime/runtime-${ARCH}"
@@ -175,13 +238,19 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
+          trap 'rm -rf target/release/document-printer' EXIT
           rm -rf target/release/document-printer dist
           cp -RP .ci-cache/document-printer target/release/document-printer
           mkdir -p dist
           bundle_dir="dist/ai-personas-${PLATFORM}"
-          sh scripts/package-desktop.sh target/release "$bundle_dir"
+          bundle_version=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            bundle_version="${GITHUB_REF_NAME#v}"
+          fi
+          sh scripts/package-desktop.sh target/release "$bundle_dir" "${bundle_version}"
           # Remove document-printer from target/release so rust-cache does not duplicate it.
           rm -rf target/release/document-printer
+          trap - EXIT
 
       - name: Package native Persona Studio bundle (Windows)
         if: runner.os == 'Windows'
@@ -203,14 +272,26 @@ jobs:
         run: |
           set -euo pipefail
           bundle_dir="dist/ai-personas-${PLATFORM}"
+          test -f "${bundle_dir}/LICENSE"
+          test -f "${bundle_dir}/NOTICE"
           if [ "${RUNNER_OS}" = "macOS" ]; then
             bin_dir="${bundle_dir}/Personas.app/Contents/MacOS"
             test -f "${bundle_dir}/Personas.app/Contents/Info.plist"
+            test -f "${bundle_dir}/Personas.app/Contents/Resources/LICENSE"
+            test -f "${bundle_dir}/Personas.app/Contents/Resources/NOTICE"
+            test -f "${bundle_dir}/Personas.app/Contents/Resources/licenses/fonts/Inter-OFL.txt"
           else
             bin_dir="${bundle_dir}/bin"
             test -x "${bundle_dir}/Personas"
             test -f "${bundle_dir}/share/applications/org.ai-personas.desktop.desktop"
+            if command -v desktop-file-validate >/dev/null 2>&1; then
+              desktop-file-validate "${bundle_dir}/share/applications/org.ai-personas.desktop.desktop"
+            fi
           fi
+
+          test -f "${bin_dir}/scripts/browser_acp_bridge.py"
+          test -f "${bin_dir}/extensions/gemini-acp-bridge/manifest.json"
+          test ! -e "${bin_dir}/extensions/gemini-acp-bridge/bridge.test.mjs"
 
           for bin in ai-personas personas-auth personas-provider; do
             test -x "${bin_dir}/${bin}"
@@ -242,6 +323,11 @@ jobs:
           $bundleDir = "dist\ai-personas-$env:PLATFORM"
           $binDir = Join-Path $bundleDir "bin"
           if (-not (Test-Path (Join-Path $bundleDir "Personas.cmd"))) { throw "Missing Personas.cmd" }
+          if (-not (Test-Path (Join-Path $bundleDir "LICENSE"))) { throw "Missing LICENSE" }
+          if (-not (Test-Path (Join-Path $bundleDir "NOTICE"))) { throw "Missing NOTICE" }
+          if (-not (Test-Path (Join-Path $binDir "scripts\browser_acp_bridge.py"))) { throw "Missing bundled scripts\browser_acp_bridge.py" }
+          if (-not (Test-Path (Join-Path $binDir "extensions\gemini-acp-bridge\manifest.json"))) { throw "Missing bundled Chrome extension manifest.json" }
+          if (Test-Path (Join-Path $binDir "extensions\gemini-acp-bridge\bridge.test.mjs")) { throw "bridge.test.mjs must not be bundled" }
           foreach ($bin in @("ai-personas.exe", "personas-auth.exe", "personas-provider.exe")) {
             $exe = Join-Path $binDir $bin
             if (-not (Test-Path $exe)) { throw "Missing $exe" }
@@ -274,6 +360,7 @@ jobs:
 
           if [ "${RUNNER_OS}" = "Linux" ]; then
             crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            [ -n "${crate_version}" ] || crate_version="0.4.0"
             short_sha="$(git rev-parse --short HEAD)"
             if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
               deb_version="${GITHUB_REF_NAME#v}"
@@ -287,19 +374,25 @@ jobs:
             dpkg-deb --info "artifacts/${deb}"
 
             # Real Ubuntu .deb installation smoke check.
-            cp "artifacts/${deb}" /tmp/ai-personas-ci-test.deb
-            chmod 644 /tmp/ai-personas-ci-test.deb
-            sudo apt-get install -y --no-install-recommends /tmp/ai-personas-ci-test.deb
+            deb_tmp="$(mktemp /tmp/ai-personas-ci-test.XXXXXX.deb)"
+            cp "artifacts/${deb}" "${deb_tmp}"
+            chmod 644 "${deb_tmp}"
+            sudo apt-get install -y --no-install-recommends "${deb_tmp}"
             /usr/bin/ai-personas --help >/dev/null
             /usr/bin/ai-personas neural --help >/dev/null
             /opt/ai-personas/bin/personas-auth --help >/dev/null
             /opt/ai-personas/bin/personas-provider --help >/dev/null
             test -x /usr/bin/personas-desktop
             test -f /usr/share/applications/org.ai-personas.desktop.desktop
+            desktop-file-validate /usr/share/applications/org.ai-personas.desktop.desktop
             test -f /usr/share/icons/hicolor/scalable/apps/org.ai-personas.desktop.svg
+            test -f /usr/share/doc/ai-personas/NOTICE
+            test -f /opt/ai-personas/bin/scripts/browser_acp_bridge.py
+            test -f /opt/ai-personas/bin/extensions/gemini-acp-bridge/manifest.json
+            test ! -e /opt/ai-personas/bin/extensions/gemini-acp-bridge/bridge.test.mjs
             /opt/ai-personas/bin/document-printer/bin/python3 -I -B -c 'import weasyprint'
             sudo apt-get remove -y ai-personas >/dev/null
-            rm -f /tmp/ai-personas-ci-test.deb
+            rm -f "${deb_tmp}"
 
             appimage="ai-personas-${PLATFORM}.AppImage"
             sh scripts/package-appimage.sh \
@@ -312,12 +405,16 @@ jobs:
             dmg="ai-personas-${PLATFORM}.dmg"
             sh scripts/package-dmg.sh "dist/ai-personas-${PLATFORM}" "artifacts/${dmg}" "Persona Studio"
             hdiutil verify "artifacts/${dmg}"
-            mount_dir="/tmp/personas-dmg-test"
-            rm -rf "${mount_dir}"
-            mkdir -p "${mount_dir}"
+            mount_dir="$(mktemp -d /tmp/personas-dmg-test.XXXXXX)"
             hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" "artifacts/${dmg}" >/dev/null
-            trap 'hdiutil detach "${mount_dir}" -force >/dev/null 2>&1 || true' EXIT
+            trap 'hdiutil detach "${mount_dir}" -force >/dev/null 2>&1 || true; rmdir "${mount_dir}" 2>/dev/null || true' EXIT
             test -x "${mount_dir}/Personas.app/Contents/MacOS/personas-desktop"
+            test -f "${mount_dir}/Personas.app/Contents/MacOS/scripts/browser_acp_bridge.py"
+            test -f "${mount_dir}/Personas.app/Contents/MacOS/extensions/gemini-acp-bridge/manifest.json"
+            test ! -e "${mount_dir}/Personas.app/Contents/MacOS/extensions/gemini-acp-bridge/bridge.test.mjs"
+            test -f "${mount_dir}/Personas.app/Contents/Resources/NOTICE"
+            test -f "${mount_dir}/Personas.app/Contents/Resources/licenses/fonts/Inter-OFL.txt"
+            test -f "${mount_dir}/NOTICE"
             test "$(readlink "${mount_dir}/Applications")" = "/Applications"
             "${mount_dir}/Personas.app/Contents/MacOS/ai-personas" --help >/dev/null
             "${mount_dir}/Personas.app/Contents/MacOS/ai-personas" neural --help >/dev/null
@@ -363,7 +460,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup via Chocolatey" }
           }
 
-          $version = "0.3.0"
+          $version = "0.4.0"
           foreach ($line in (Get-Content "Cargo.toml")) {
             if ($line -match '^version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
           }
@@ -387,6 +484,18 @@ jobs:
           if ($installProc.ExitCode -ne 0) { throw "Silent installer exited with $($installProc.ExitCode)" }
           if (-not (Test-Path (Join-Path $testDir "bin\personas-desktop.exe"))) {
             throw "Installed personas-desktop.exe missing in $testDir"
+          }
+          if (-not (Test-Path (Join-Path $testDir "NOTICE"))) {
+            throw "Installed NOTICE missing in $testDir"
+          }
+          if (-not (Test-Path (Join-Path $testDir "bin\scripts\browser_acp_bridge.py"))) {
+            throw "Installed browser_acp_bridge.py missing in $testDir"
+          }
+          if (-not (Test-Path (Join-Path $testDir "bin\extensions\gemini-acp-bridge\manifest.json"))) {
+            throw "Installed Chrome extension manifest.json missing in $testDir"
+          }
+          if (Test-Path (Join-Path $testDir "bin\extensions\gemini-acp-bridge\bridge.test.mjs")) {
+            throw "bridge.test.mjs must not be installed in $testDir"
           }
           & (Join-Path $testDir "bin\ai-personas.exe") --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Installed ai-personas.exe --help exited with $LASTEXITCODE" }
@@ -424,7 +533,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build
+    needs: [test, build]
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -514,7 +623,7 @@ jobs:
               echo "- **Linux portable (AppImage)**: download \`ai-personas-linux-<arch>.AppImage\` (static FUSE 3 runtime — no \`libfuse2\` needed), enable *Executable as Program* (or \`chmod +x\`), and double-click to launch."
               echo "- **Linux / macOS one-command install (no browser warning)**:"
               echo '  ```sh'
-              echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | AI_PERSONAS_RELEASE=${tag} sh"
+              echo "  curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY:-ai-personas/ai-personas}/${tag}/scripts/install.sh | AI_PERSONAS_RELEASE=${tag} sh"
               echo '  ```'
               echo "- **macOS (\`arm64\` / \`x86_64\`)**: open \`ai-personas-macos-<arch>.dmg\` and drag \`Personas.app\` to \`Applications\` (or unpack \`.tar.gz\`)."
               echo "- **Windows (\`x86_64\`)**: run \`ai-personas-windows-x86_64-setup.exe\` (or extract portable \`.zip\` and run \`Personas.cmd\`)."
@@ -562,7 +671,7 @@ jobs:
               echo "- **Linux portable (AppImage)**: download \`ai-personas-linux-<arch>.AppImage\` (static FUSE 3 runtime — no \`libfuse2\` needed), enable *Executable as Program* (or \`chmod +x\`), and double-click to launch."
               echo "- **Linux / macOS one-command install (no browser warning)**:"
               echo '  ```sh'
-              echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | sh"
+              echo "  curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY:-ai-personas/ai-personas}/main/scripts/install.sh | sh"
               echo '  ```'
               echo "- **macOS (\`arm64\` / \`x86_64\`)**: open \`ai-personas-macos-<arch>.dmg\` and drag \`Personas.app\` to \`Applications\` (or unpack \`.tar.gz\`)."
               echo "- **Windows (\`x86_64\`)**: run \`ai-personas-windows-x86_64-setup.exe\` (or extract portable \`.zip\` and run \`Personas.cmd\`)."

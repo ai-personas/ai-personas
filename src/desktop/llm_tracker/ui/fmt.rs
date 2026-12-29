@@ -50,10 +50,10 @@ pub fn fmt_usd_rate(usd: f64) -> String {
 pub(super) fn fmt_tok_s(measured: Option<f64>, effective: Option<f64>) -> Option<String> {
     if let Some(m) = measured.filter(|v| v.is_finite() && *v > 0.0) {
         Some(format!("{m:.1} tok/s"))
-    } else if let Some(e) = effective.filter(|v| v.is_finite() && *v > 0.0) {
-        Some(format!("~{e:.1} out/s"))
     } else {
-        None
+        effective
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|e| format!("~{e:.1} out/s"))
     }
 }
 
@@ -904,13 +904,15 @@ pub(super) fn frameless_link(ui: &mut Ui, text: &str, tone: Color32, p: theme::P
     .clicked()
 }
 
+pub(super) type TaggedTabItem<'a, T> = (T, &'a str, Option<(&'a str, Option<Color32>)>);
+
 /// Swiss segmented tab rail matching `design::segmented_tabs` with explicit text badges
 /// (e.g. `"2 err"` instead of ambiguous bare `"2"`).
 pub(super) fn segmented_tabs_tagged<T: PartialEq + Copy>(
     ui: &mut Ui,
     id: impl std::hash::Hash,
     current: &mut T,
-    items: &[(T, &str, Option<(&str, Option<Color32>)>)],
+    items: &[TaggedTabItem<'_, T>],
     tone: Option<Color32>,
 ) -> bool {
     let p = theme::palette(ui);

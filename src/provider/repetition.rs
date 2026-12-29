@@ -1,6 +1,11 @@
 //! Bounded, zero-false-positive five-signal detector for degenerate streaming
 //! repetition loops shared across Chat Completions, Responses, and Messages
 //! SSE collectors.
+use std::cell::RefCell;
+
+thread_local! {
+    static SHINGLE_HASH_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Minimum accumulated bytes before running early streaming repetition checks.
 const RUNAWAY_REPETITION_MIN_BYTES: usize = 512;
@@ -187,24 +192,31 @@ pub(super) fn detect_runaway_repetition(text: &str) -> bool {
         }
         if collapsed_len >= RUNAWAY_SHINGLE_MIN_COLLAPSED_BYTES {
             let total = collapsed_len - RUNAWAY_SHINGLE_LEN + 1;
-            let mut hashes = Vec::with_capacity(total);
-            let mut h: u64 = 0;
-            for &b in &collapsed[..RUNAWAY_SHINGLE_LEN] {
-                h = h.wrapping_mul(ROLLING_BASE).wrapping_add(u64::from(b));
-            }
-            hashes.push(h);
-            for i in RUNAWAY_SHINGLE_LEN..collapsed_len {
-                let out_b = u64::from(collapsed[i - RUNAWAY_SHINGLE_LEN]);
-                let in_b = u64::from(collapsed[i]);
-                h = h
-                    .wrapping_mul(ROLLING_BASE)
-                    .wrapping_add(in_b)
-                    .wrapping_sub(out_b.wrapping_mul(ROLLING_BASE_POW_24));
+            let low_novelty = SHINGLE_HASH_SCRATCH.with(|cell| {
+                let mut hashes = cell.borrow_mut();
+                hashes.clear();
+                hashes.reserve(total);
+                let mut h: u64 = 0;
+                for &b in &collapsed[..RUNAWAY_SHINGLE_LEN] {
+                    h = h.wrapping_mul(ROLLING_BASE).wrapping_add(u64::from(b));
+                }
                 hashes.push(h);
-            }
-            hashes.sort_unstable();
-            hashes.dedup();
-            if hashes.len() * 100 < total * RUNAWAY_SHINGLE_MAX_UNIQUE_PCT {
+                for i in RUNAWAY_SHINGLE_LEN..collapsed_len {
+                    let out_b = u64::from(collapsed[i - RUNAWAY_SHINGLE_LEN]);
+                    let in_b = u64::from(collapsed[i]);
+                    h = h
+                        .wrapping_mul(ROLLING_BASE)
+                        .wrapping_add(in_b)
+                        .wrapping_sub(out_b.wrapping_mul(ROLLING_BASE_POW_24));
+                    hashes.push(h);
+                }
+                hashes.sort_unstable();
+                hashes.dedup();
+                let unique = hashes.len();
+                hashes.clear();
+                unique * 100 < total * RUNAWAY_SHINGLE_MAX_UNIQUE_PCT
+            });
+            if low_novelty {
                 return true;
             }
         }
@@ -244,4 +256,77 @@ pub(super) fn check_runaway_repetition(text: &str, last_checked_len: &mut usize)
     }
     *last_checked_len = text.len();
     detect_runaway_repetition(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_signals_detect_loops_without_false_positives() {
+        // Negative: 64-char SHA-256 hex and normal diverse prose (varied vocabulary/structure).
+        let sha = "a".repeat(64);
+        assert!(!detect_runaway_repetition(&sha));
+        let subjects = [
+            "scheduler", "parser", "database", "renderer", "gateway", "sandbox", "verifier",
+            "manifest", "workcell", "registry", "browser", "terminal", "protocol", "cache",
+            "archive", "watchdog", "circuit", "tokenizer", "planner", "inspector",
+        ];
+        let actions = [
+            "validates", "compacts", "isolates", "normalizes", "reconciles", "streams", "guards",
+            "truncates", "indexes", "bounds", "rotates", "publishes", "hydrates", "probes",
+            "cancels", "replays", "merges",
+        ];
+        let objects = [
+            "stale lock files", "streaming chunks", "quota windows", "bezier curves",
+            "worktree symlinks", "redirect chains", "markdown tables", "sqlite journals",
+            "json envelopes", "oauth callbacks", "header tokens", "zip ratios", "glyph atlases",
+        ];
+        let mut prose = String::new();
+        for i in 0..160 {
+            let s = subjects[i % subjects.len()];
+            let a = actions[(i * 7 + 3) % actions.len()];
+            let o = objects[(i * 11 + 5) % objects.len()];
+            prose.push_str(&format!(
+                "The {s} subsystem reliably {a} {o} before committing revision tag r{i:x}. "
+            ));
+        }
+        assert!(prose.len() >= RUNAWAY_SHINGLE_MIN_BYTES);
+        assert!(!detect_runaway_repetition(&prose));
+
+        // Signal 1: trailing whitespace / escaped newline flood.
+        let ws_flood = format!("prefix{}", "\\n".repeat(300));
+        assert!(detect_runaway_repetition(&ws_flood));
+
+        // Signal 2: unbroken 1024-byte hex flood.
+        let hex_flood = "0123456789abcdef".repeat(64);
+        assert!(detect_runaway_repetition(&hex_flood));
+
+        // Signal 3: exact periodicity over trailing 2048 bytes (len >= 3072).
+        let exact = "The quick brown fox jumps over the lazy dog! ".repeat(80);
+        assert!(exact.len() >= RUNAWAY_EXACT_MIN_BYTES);
+        assert!(detect_runaway_repetition(&exact));
+
+        // Signal 4: numbered-list normalized periodicity.
+        let mut numbered = String::new();
+        for i in 1..=120 {
+            numbered.push_str(&format!("Item {i}: verify invariant across persona runtime.\n"));
+        }
+        assert!(numbered.len() >= RUNAWAY_NORM_MIN_BYTES);
+        assert!(detect_runaway_repetition(&numbered));
+
+        // Signal 5: near-repetition low 24-gram shingle novelty (exercises reused scratch Vec).
+        let mut near_rep = String::new();
+        let variants = [
+            "We should now check the exact same configuration path again and confirm no change occurred. ",
+            "We should now check the exact same configuration path again and confirm no change happened. ",
+        ];
+        for i in 0..60 {
+            near_rep.push_str(variants[i % 2]);
+        }
+        assert!(near_rep.len() >= RUNAWAY_SHINGLE_MIN_BYTES);
+        assert!(detect_runaway_repetition(&near_rep));
+        // Second call verifies scratch Vec reuse remains clean across invocations.
+        assert!(!detect_runaway_repetition(&prose));
+    }
 }

@@ -4075,7 +4075,7 @@ impl App {
 
     fn request_materials(&mut self, ui: &mut Ui, reference: &str, body: &Value) {
         let files = body["artifacts"].as_array().map_or(0, Vec::len);
-        if files == 0 && !body["deliveries"].as_array().is_some_and(|d| !d.is_empty()) {
+        if files == 0 && body["deliveries"].as_array().is_none_or(Vec::is_empty) {
             return;
         }
         ui.add_space(10.0_f32);

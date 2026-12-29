@@ -39,6 +39,7 @@ pub(crate) struct CodexCredentialSource<S> {
     source: S,
     expected_account_sha256: String,
     cached: std::sync::Mutex<Option<CachedCodexBundle>>,
+    refresh_lock: std::sync::Mutex<()>,
 }
 
 impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
@@ -54,6 +55,7 @@ impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
             source,
             expected_account_sha256,
             cached: std::sync::Mutex::new(None),
+            refresh_lock: std::sync::Mutex::new(()),
         })
     }
 }
@@ -153,97 +155,6 @@ fn open_codex_rpc<E>(
     .map(super::codex_jsonrpc::AuthOnlyJsonRpc::new)
 }
 
-fn rpc_send(
-    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
-    value: serde_json::Value,
-) -> Result<(), super::codex_jsonrpc::RpcError> {
-    let mut bytes =
-        serde_json::to_vec(&value).map_err(|_| super::codex_jsonrpc::RpcError::MalformedFrame)?;
-    bytes.push(b'\n');
-    peer.write_frame(&bytes)
-}
-
-fn rpc_response(
-    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
-    expected_id: u64,
-) -> Result<serde_json::Value, super::codex_jsonrpc::RpcError> {
-    use super::codex_jsonrpc::RpcError;
-    use serde_json::Value;
-    loop {
-        let bytes = peer.read_frame()?;
-        if bytes.is_empty() || !bytes.ends_with(b"\n") {
-            return Err(RpcError::MalformedFrame);
-        }
-        let value = parse_json(&bytes[..bytes.len() - 1]).map_err(|_| RpcError::MalformedFrame)?;
-        let object = value.as_object().ok_or(RpcError::MalformedFrame)?;
-        if object.get("jsonrpc").is_some_and(|v| v.as_str() != Some("2.0")) {
-            return Err(RpcError::MalformedFrame);
-        }
-        let has_id = object.contains_key("id");
-        let has_method = object.contains_key("method");
-        let has_result = object.contains_key("result");
-        let has_error = object.contains_key("error");
-        if has_method && has_id {
-            return Err(RpcError::MalformedFrame);
-        }
-        if !has_id {
-            if object.get("method").and_then(Value::as_str).is_none() || has_result || has_error {
-                return Err(RpcError::MalformedFrame);
-            }
-            continue;
-        }
-        if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
-            return Err(RpcError::OutOfOrderResponse);
-        }
-        if has_result == has_error {
-            return Err(RpcError::MalformedFrame);
-        }
-        if has_error {
-            return Err(RpcError::RemoteError);
-        }
-        return object.get("result").cloned().ok_or(RpcError::InvalidResponse);
-    }
-}
-
-fn rpc_initialize(
-    peer: &mut impl super::codex_jsonrpc::JsonRpcPeer,
-) -> Result<(), super::codex_jsonrpc::RpcError> {
-    use super::codex_jsonrpc::RpcError;
-    rpc_send(
-        peer,
-        serde_json::json!({
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "ai-personas-runtime",
-                    "title": "Personas account and model setup",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {}
-            }
-        }),
-    )?;
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct InitializeResponse {
-        user_agent: String,
-        codex_home: String,
-        platform_family: String,
-        platform_os: String,
-    }
-    let initialized: InitializeResponse =
-        serde_json::from_value(rpc_response(peer, 1)?).map_err(|_| RpcError::InvalidResponse)?;
-    if initialized.user_agent.is_empty()
-        || !std::path::Path::new(&initialized.codex_home).is_absolute()
-        || initialized.platform_family.is_empty()
-        || initialized.platform_os.is_empty()
-    {
-        return Err(RpcError::InvalidResponse);
-    }
-    rpc_send(peer, serde_json::json!({"method": "initialized"}))
-}
-
 /// Graphical account status/sign-in. All output is a deliberate metadata
 /// projection; bearer tokens never cross this helper boundary.
 pub fn codex_account(
@@ -278,7 +189,9 @@ pub fn codex_account_snapshot(
     codex_home: &std::path::Path,
     cancellation: p::Cancellation,
 ) -> Result<serde_json::Value, super::onboarding::Code> {
-    use super::codex_jsonrpc::{JsonRpcPeer, JsonRpcPeerFactory, RpcError};
+    use super::codex_jsonrpc::{
+        rpc_initialize, rpc_response, rpc_send, JsonRpcPeer, JsonRpcPeerFactory, RpcError,
+    };
     use super::onboarding::Code;
     let map_error = |error| match error {
         RpcError::Cancelled => Code::Cancelled,
@@ -463,29 +376,44 @@ pub fn configure_codex_cancellable(
 }
 
 impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
-    fn acquire_bundle(&self) -> Result<p::CredentialBundle, p::Failure> {
-        if let Ok(now_unix) = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+    fn try_cached_bundle(&self, now_unix: Option<u64>) -> Option<p::CredentialBundle> {
+        let now_unix = now_unix?;
+        let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = guard.as_ref()?;
+        if hit.fetched_at.elapsed() <= std::time::Duration::from_secs(45)
+            && hit.expires_at_unix > now_unix.saturating_add(120)
         {
-            let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = guard.as_ref() {
-                if hit.fetched_at.elapsed() <= std::time::Duration::from_secs(45)
-                    && hit.expires_at_unix > now_unix.saturating_add(120)
-                {
-                    let account = hit.account_id.clone();
-                    return Ok(p::CredentialBundle {
-                        credential: p::Credential::OAuth {
-                            grant: p::OAuthGrant::TraditionalChatgpt,
-                            bearer: hit.token.clone(),
-                            account: account.clone(),
-                            expires_at_unix: hit.expires_at_unix,
-                        },
-                        evidence_account: account,
-                    });
-                }
-            }
+            let account = hit.account_id.clone();
+            return Some(p::CredentialBundle {
+                credential: p::Credential::OAuth {
+                    grant: p::OAuthGrant::TraditionalChatgpt,
+                    bearer: hit.token.clone(),
+                    account: account.clone(),
+                    expires_at_unix: hit.expires_at_unix,
+                },
+                evidence_account: account,
+            });
         }
+        None
+    }
+
+    fn acquire_bundle(&self) -> Result<p::CredentialBundle, p::Failure> {
+        let current_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs())
+        };
+        if let Some(bundle) = self.try_cached_bundle(current_now()) {
+            return Ok(bundle);
+        }
+        // Serialize refreshes so concurrent callers coalesce onto a single app-server
+        // invocation and a slower earlier refresh can never overwrite a fresher token.
+        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bundle) = self.try_cached_bundle(current_now()) {
+            return Ok(bundle);
+        }
+
         let status = self.source.acquire()?;
         if status.auth_method != Some(CodexAuthMethod::Chatgpt) {
             return Err(p::Failure::GrantMismatch);
@@ -498,13 +426,24 @@ impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
         let bearer = p::Secret::new(token);
         let account = p::Secret::new(account_id);
         {
+            let now_unix = current_now().unwrap_or(0);
             let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(CachedCodexBundle {
-                fetched_at: std::time::Instant::now(),
-                token: bearer.clone(),
-                account_id: account.clone(),
-                expires_at_unix,
-            });
+            let should_replace = match guard.as_ref() {
+                None => true,
+                Some(existing) => {
+                    existing.fetched_at.elapsed() > std::time::Duration::from_secs(45)
+                        || existing.expires_at_unix <= now_unix.saturating_add(120)
+                        || expires_at_unix >= existing.expires_at_unix
+                }
+            };
+            if should_replace {
+                *guard = Some(CachedCodexBundle {
+                    fetched_at: std::time::Instant::now(),
+                    token: bearer.clone(),
+                    account_id: account.clone(),
+                    expires_at_unix,
+                });
+            }
         }
         Ok(p::CredentialBundle {
             credential: p::Credential::OAuth {
@@ -568,5 +507,82 @@ impl<S: AuthorizedAuthStatusSource> p::CredentialSource for CodexCredentialSourc
         // Saved expiry is a snapshot. Return the fresh token's actual expiry;
         // DirectProvider enforces it against the injected clock before dispatch.
         self.acquire_bundle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::CredentialSource;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn fake_jwt(account_id: &str, exp: u64) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload_json = serde_json::json!({
+            "exp": exp,
+            "https://api.openai.com/auth": { "chatgpt_account_id": account_id }
+        })
+        .to_string();
+        let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    struct SlowCountingSource {
+        calls: AtomicUsize,
+        token: String,
+    }
+
+    impl AuthorizedAuthStatusSource for SlowCountingSource {
+        fn acquire(&self) -> Result<AuthStatusSnapshot, p::Failure> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Ok(AuthStatusSnapshot {
+                auth_method: Some(CodexAuthMethod::Chatgpt),
+                auth_token: Some(self.token.clone()),
+            })
+        }
+    }
+
+    #[test]
+    fn concurrent_refresh_is_serialized_singleflight() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        let exp = now.saturating_add(3600);
+        let account = "acct-singleflight";
+        let expected_sha = account_digest(account);
+        let source = Arc::new(
+            CodexCredentialSource::new(
+                SlowCountingSource {
+                    calls: AtomicUsize::new(0),
+                    token: fake_jwt(account, exp),
+                },
+                expected_sha.clone(),
+            )
+            .expect("valid credential source"),
+        );
+
+        let reference = p::CredentialReference::EphemeralAuthOnly {
+            grant: p::OAuthGrant::TraditionalChatgpt,
+            expires_at_unix: exp,
+        };
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let src = Arc::clone(&source);
+            let ref_clone = reference.clone();
+            let sha = expected_sha.clone();
+            handles.push(std::thread::spawn(move || {
+                src.load_ephemeral(&ref_clone, &sha)
+            }));
+        }
+        for h in handles {
+            let bundle = h.join().expect("thread joined").expect("bundle loaded");
+            assert_eq!(bundle.evidence_account.expose(), account);
+        }
+        assert_eq!(source.source.calls.load(Ordering::Acquire), 1);
     }
 }

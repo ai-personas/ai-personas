@@ -675,6 +675,22 @@ pub struct ScoredPool {
     pub utility: f64,
 }
 
+fn sanitize_min_headroom(v: f64) -> f64 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+fn sanitize_weight(w: f64) -> f64 {
+    if w.is_finite() {
+        w.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn compute_pool_utility_with_headroom(
     window: &QuotaWindow,
     headroom: f64,
@@ -696,12 +712,21 @@ fn compute_pool_utility_with_headroom(
     } else {
         default_ewma_ms()
     };
-    let l_ref = weights.l_ref_ms.max(1.0);
+    let l_ref = if weights.l_ref_ms.is_finite() {
+        weights.l_ref_ms.max(1.0)
+    } else {
+        2500.0
+    };
 
-    (weights.w_cost / (1.0 + marginal))
-        + (weights.w_head * headroom)
-        + (weights.w_queue / (1.0 + queue))
-        + (weights.w_lat / (1.0 + (ewma / l_ref)))
+    let u = (sanitize_weight(weights.w_cost) / (1.0 + marginal))
+        + (sanitize_weight(weights.w_head) * headroom)
+        + (sanitize_weight(weights.w_queue) / (1.0 + queue))
+        + (sanitize_weight(weights.w_lat) / (1.0 + (ewma / l_ref)));
+    if u.is_finite() {
+        u
+    } else {
+        0.0
+    }
 }
 
 /// Score a single candidate pool with the Elastic Utility function.
@@ -746,7 +771,11 @@ pub fn rank_pools(
             }
         })
         .map(|c| {
-            let mut u = compute_pool_utility(&c.window, weights);
+            let mut u = compute_pool_utility_with_headroom(
+                &c.window,
+                c.window.effective_headroom_at(now_unix),
+                weights,
+            );
             if req.require_structured_schema {
                 if let Some(cap) = &c.capability {
                     if cap.structured_output_mode == StructuredOutputMode::JsonObjectOnly {
@@ -756,14 +785,13 @@ pub fn rank_pools(
             }
             ScoredPool {
                 pool_id: c.pool.pool_id.clone(),
-                utility: u,
+                utility: if u.is_finite() { u } else { 0.0 },
             }
         })
         .collect();
     scored.sort_by(|a, b| {
         b.utility
-            .partial_cmp(&a.utility)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.utility)
             .then_with(|| a.pool_id.cmp(&b.pool_id))
     });
     scored
@@ -797,7 +825,10 @@ pub fn parse_passive_quota_observation(
 
     let server_date_unix = get_ci("date").and_then(parse_imf_fixdate_unix);
     let skew = server_date_unix
-        .map(|srv| local_now_unix as i64 - srv as i64)
+        .map(|srv| {
+            let diff = i128::from(local_now_unix) - i128::from(srv);
+            diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        })
         .unwrap_or(0);
 
     let mut obs = PassiveQuotaObservation {
@@ -805,25 +836,87 @@ pub fn parse_passive_quota_observation(
         ..Default::default()
     };
 
-    let remaining = get_ci("x-ratelimit-remaining-requests")
-        .or_else(|| get_ci("x-ratelimit-remaining-tokens"))
-        .or_else(|| get_ci("x-ratelimit-remaining"))
-        .or_else(|| get_ci("anthropic-ratelimit-requests-remaining"))
-        .or_else(|| get_ci("anthropic-ratelimit-tokens-remaining"))
-        .and_then(|v| v.parse::<f64>().ok());
-    let limit = get_ci("x-ratelimit-limit-requests")
-        .or_else(|| get_ci("x-ratelimit-limit-tokens"))
-        .or_else(|| get_ci("x-ratelimit-limit"))
-        .or_else(|| get_ci("anthropic-ratelimit-requests-limit"))
-        .or_else(|| get_ci("anthropic-ratelimit-tokens-limit"))
-        .and_then(|v| v.parse::<f64>().ok());
+    let parse_nonneg_f64 = |raw: &str| -> Option<f64> {
+        raw.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
 
-    obs.remaining_units = remaining;
-    obs.total_units = limit;
-    if let (Some(rem), Some(lim)) = (remaining, limit) {
-        if lim > 0.0 {
-            obs.headroom = Some((rem / lim).clamp(0.0, 1.0));
+    struct BucketReading {
+        remaining: Option<f64>,
+        limit: Option<f64>,
+        headroom: Option<f64>,
+        reset_unix: Option<u64>,
+    }
+
+    let bucket_defs: [(&str, &str, &str); 5] = [
+        (
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-reset-requests",
+        ),
+        (
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-reset-tokens",
+        ),
+        (
+            "x-ratelimit-remaining",
+            "x-ratelimit-limit",
+            "x-ratelimit-reset",
+        ),
+        (
+            "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-reset",
+        ),
+        (
+            "anthropic-ratelimit-tokens-remaining",
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-tokens-reset",
+        ),
+    ];
+
+    let mut buckets: Vec<BucketReading> = Vec::new();
+    for (rem_key, lim_key, reset_key) in bucket_defs {
+        let remaining = get_ci(rem_key).and_then(parse_nonneg_f64);
+        let limit = get_ci(lim_key).and_then(parse_nonneg_f64);
+        let reset_unix =
+            get_ci(reset_key).and_then(|raw| parse_duration_or_unix(raw, local_now_unix, skew));
+        if remaining.is_none() && limit.is_none() && reset_unix.is_none() {
+            continue;
         }
+        let headroom = match (remaining, limit) {
+            (Some(rem), Some(lim)) if lim > 0.0 => Some((rem / lim).clamp(0.0, 1.0)),
+            (Some(rem), _) if rem <= 0.0 => Some(0.0),
+            _ => None,
+        };
+        buckets.push(BucketReading {
+            remaining,
+            limit,
+            headroom,
+            reset_unix,
+        });
+    }
+
+    // Select the most constrained matched bucket without cross-contaminating mismatched
+    // request vs token headers (e.g. `remaining-requests` paired with `limit-tokens`).
+    let binding_bucket = buckets
+        .iter()
+        .filter(|b| b.headroom.is_some())
+        .min_by(|a, b| {
+            let ah = a.headroom.unwrap_or(1.0);
+            let bh = b.headroom.unwrap_or(1.0);
+            ah.total_cmp(&bh)
+                .then_with(|| b.reset_unix.unwrap_or(0).cmp(&a.reset_unix.unwrap_or(0)))
+        })
+        .or_else(|| buckets.iter().find(|b| b.remaining.is_some()))
+        .or_else(|| buckets.iter().find(|b| b.limit.is_some()));
+
+    if let Some(bucket) = binding_bucket {
+        obs.remaining_units = bucket.remaining;
+        obs.total_units = bucket.limit;
+        obs.headroom = bucket.headroom;
     }
 
     let retry_after_ms_unix = get_ci("retry-after-ms")
@@ -847,12 +940,19 @@ pub fn parse_passive_quota_observation(
         }
     });
 
-    let reset_header_unix = get_ci("x-ratelimit-reset-requests")
-        .or_else(|| get_ci("x-ratelimit-reset-tokens"))
-        .or_else(|| get_ci("x-ratelimit-reset"))
-        .or_else(|| get_ci("anthropic-ratelimit-requests-reset"))
-        .or_else(|| get_ci("anthropic-ratelimit-tokens-reset"))
-        .and_then(|raw| parse_duration_or_unix(raw, local_now_unix, skew));
+    let reset_header_unix = if status == 429 {
+        buckets
+            .iter()
+            .filter(|b| b.remaining.is_some_and(|r| r <= 0.0))
+            .filter_map(|b| b.reset_unix)
+            .max()
+            .or_else(|| binding_bucket.and_then(|b| b.reset_unix))
+            .or_else(|| buckets.iter().filter_map(|b| b.reset_unix).max())
+    } else {
+        binding_bucket
+            .and_then(|b| b.reset_unix)
+            .or_else(|| buckets.iter().filter_map(|b| b.reset_unix).max())
+    };
 
     let body_retry_unix = body_text.and_then(|txt| parse_body_retry_unix(txt, local_now_unix, skew));
 
@@ -860,6 +960,10 @@ pub fn parse_passive_quota_observation(
         .or(retry_after_ms_unix)
         .or(reset_header_unix)
         .or(body_retry_unix);
+
+    let any_bucket_zero = buckets
+        .iter()
+        .any(|b| b.remaining.is_some_and(|r| r <= 0.0));
 
     obs.health = match status {
         200..=299 => Some(PoolHealthState::Healthy),
@@ -873,7 +977,7 @@ pub fn parse_passive_quota_observation(
             let until = obs
                 .reset_at_unix
                 .unwrap_or_else(|| local_now_unix.saturating_add(60));
-            if obs.remaining_units.is_some_and(|r| r <= 0.0) {
+            if any_bucket_zero || obs.remaining_units.is_some_and(|r| r <= 0.0) {
                 Some(PoolHealthState::Exhausted {
                     reset_at_unix: until,
                 })
@@ -883,7 +987,12 @@ pub fn parse_passive_quota_observation(
                 })
             }
         }
-        502 | 503 | 504 => Some(PoolHealthState::Disconnected {
+        529 => Some(PoolHealthState::RateLimited {
+            retry_after_unix: obs
+                .reset_at_unix
+                .unwrap_or_else(|| local_now_unix.saturating_add(60)),
+        }),
+        502..=504 => Some(PoolHealthState::Disconnected {
             since_unix: local_now_unix,
             reason: format!("HTTP {status}"),
         }),
@@ -1317,14 +1426,15 @@ pub fn parse_rfc3339_unix(raw: &str) -> Option<u64> {
     }
 
     let days = days_from_civil(year, month, day)?;
-    if days < 0 {
-        return None;
-    }
-    let local_secs = (days as i64)
+    let hms_secs = hour
+        .checked_mul(3600)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    let local_secs = days
         .checked_mul(86_400)?
-        .checked_add((hour * 3600 + min * 60 + sec) as i64)?;
+        .checked_add(i64::try_from(hms_secs).ok()?)?;
     let utc_secs = local_secs.checked_sub(offset_secs)?;
-    (utc_secs >= 0).then_some(utc_secs as u64)
+    u64::try_from(utc_secs).ok()
 }
 
 /// Parse an RFC 7231 IMF-fixdate (e.g., `Mon, 21 Dec 2026 19:37:47 GMT`) into UTC unix seconds.
@@ -1361,20 +1471,45 @@ pub fn parse_imf_fixdate_unix(raw: &str) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(year, month, day)?;
-    if days < 0 {
-        return None;
+    let days_u64 = u64::try_from(days).ok()?;
+    let hms_secs = hour
+        .checked_mul(3600)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    days_u64.checked_mul(86_400)?.checked_add(hms_secs)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0) || year.rem_euclid(400) == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
     }
-    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    if !(1..=9_999).contains(&year) {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let y = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
+    let doe_i64 = i64::try_from(doe).ok()?;
+    era.checked_mul(146_097)?
+        .checked_add(doe_i64)?
+        .checked_sub(719_468)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -1392,7 +1527,7 @@ pub fn now_unix_ms() -> u64 {
 }
 
 fn u64_to_sql_i64(v: u64) -> i64 {
-    v.min(i64::MAX as u64) as i64
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 fn parse_health_json_fail_closed(health_raw: &str) -> PoolHealthState {
@@ -2055,16 +2190,28 @@ pub fn detect_abuse_or_tos_signal(
     {
         return Some("policy_violation");
     }
-    if http_status == Some(403)
-        && (has_ascii_word_prefix(&low, "lock")
-            || has_ascii_word_prefix(&low, "suspend")
+    if http_status == Some(403) {
+        let strong_403_abuse = has_ascii_word_prefix(&low, "suspend")
             || has_ascii_word_token(&low, "ban")
             || has_ascii_word_prefix(&low, "bann")
-            || has_ascii_word_prefix(&low, "verif")
-            || has_ascii_word_prefix(&low, "restrict")
-            || has_ascii_word_prefix(&low, "disabl"))
-    {
-        return Some("http_403_account_restriction");
+            || has_ascii_word_prefix(&low, "terminat")
+            || has_ascii_word_prefix(&low, "abuse");
+        let has_account_context = has_ascii_word_token(&low, "account")
+            || has_ascii_word_token(&low, "user")
+            || has_ascii_word_token(&low, "organization")
+            || has_ascii_word_token(&low, "org")
+            || has_ascii_word_token(&low, "profile")
+            || has_ascii_word_token(&low, "identity")
+            || has_ascii_word_token(&low, "human")
+            || has_ascii_word_token(&low, "phone");
+        let contextual_403_restriction = has_account_context
+            && (has_ascii_word_prefix(&low, "lock")
+                || has_ascii_word_prefix(&low, "verif")
+                || has_ascii_word_prefix(&low, "restrict")
+                || has_ascii_word_prefix(&low, "disabl"));
+        if strong_403_abuse || contextual_403_restriction {
+            return Some("http_403_account_restriction");
+        }
     }
 
     None
@@ -2309,26 +2456,36 @@ impl SurfaceLeaseGuard {
     pub fn complete(mut self, outcome: &str, http_status: Option<u16>, detail: Option<&str>) {
         self.completed = true;
         let now_ms = now_unix_ms();
+        let clean_detail = detail
+            .map(|d| redact_and_truncate(d, 400))
+            .filter(|s| !s.is_empty());
         if let Ok(reg) = FabricRegistry::open(&self.db_path) {
-            let _ = reg.db.execute(
-                "DELETE FROM surface_leases WHERE lease_id=?1",
-                params![self.lease_id],
-            );
-            let _ = reg.db.execute(
-                "UPDATE surface_usage_events
-                 SET outcome=?2,
-                     completed_unix_ms=?3,
-                     http_status=COALESCE(?4, http_status),
-                     detail=COALESCE(?5, detail)
-                 WHERE event_id=?1",
-                params![
-                    self.event_id,
-                    outcome,
-                    u64_to_sql_i64(now_ms),
-                    http_status.map(i64::from),
-                    detail,
-                ],
-            );
+            let _ = reg.with_immediate_tx(|| {
+                reg.db
+                    .execute(
+                        "DELETE FROM surface_leases WHERE lease_id=?1",
+                        params![self.lease_id],
+                    )
+                    .map_err(|e| format!("delete surface_leases on complete failed: {e}"))?;
+                reg.db
+                    .execute(
+                        "UPDATE surface_usage_events
+                         SET outcome=?2,
+                             completed_unix_ms=?3,
+                             http_status=COALESCE(?4, http_status),
+                             detail=COALESCE(?5, detail)
+                         WHERE event_id=?1",
+                        params![
+                            self.event_id,
+                            outcome,
+                            u64_to_sql_i64(now_ms),
+                            http_status.map(i64::from),
+                            clean_detail.as_deref(),
+                        ],
+                    )
+                    .map_err(|e| format!("update surface_usage_events on complete failed: {e}"))?;
+                Ok(())
+            });
         }
     }
 }
@@ -2340,16 +2497,23 @@ impl Drop for SurfaceLeaseGuard {
         }
         let now_ms = now_unix_ms();
         if let Ok(reg) = FabricRegistry::open(&self.db_path) {
-            let _ = reg.db.execute(
-                "DELETE FROM surface_leases WHERE lease_id=?1",
-                params![self.lease_id],
-            );
-            let _ = reg.db.execute(
-                "UPDATE surface_usage_events
-                 SET outcome='released', completed_unix_ms=?2
-                 WHERE event_id=?1 AND completed_unix_ms IS NULL",
-                params![self.event_id, u64_to_sql_i64(now_ms)],
-            );
+            let _ = reg.with_immediate_tx(|| {
+                reg.db
+                    .execute(
+                        "DELETE FROM surface_leases WHERE lease_id=?1",
+                        params![self.lease_id],
+                    )
+                    .map_err(|e| format!("delete surface_leases on drop failed: {e}"))?;
+                reg.db
+                    .execute(
+                        "UPDATE surface_usage_events
+                         SET outcome='released', completed_unix_ms=?2
+                         WHERE event_id=?1 AND completed_unix_ms IS NULL",
+                        params![self.event_id, u64_to_sql_i64(now_ms)],
+                    )
+                    .map_err(|e| format!("update surface_usage_events on drop failed: {e}"))?;
+                Ok(())
+            });
         }
     }
 }
@@ -2366,12 +2530,20 @@ pub async fn acquire_surface_lease_or_wait(
     max_wait_ms: u64,
 ) -> Result<SurfaceLeaseGuard, SurfaceLeaseDenied> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    let mut attempt_num: u64 = 0;
     loop {
-        let attempt = {
+        attempt_num = attempt_num.saturating_add(1);
+        let path_clone = db_path.clone();
+        let owner_clone = owner_label.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
             let reg =
-                FabricRegistry::open(&db_path).map_err(SurfaceLeaseDenied::RegistryError)?;
-            reg.try_acquire_surface_lease(surface, lane_kind, &owner_label, ttl_secs)
-        };
+                FabricRegistry::open(&path_clone).map_err(SurfaceLeaseDenied::RegistryError)?;
+            reg.try_acquire_surface_lease(surface, lane_kind, &owner_clone, ttl_secs)
+        })
+        .await
+        .map_err(|e| {
+            SurfaceLeaseDenied::RegistryError(format!("lease acquire task join failed: {e}"))
+        })?;
         match attempt {
             Ok(guard) => return Ok(guard),
             Err(SurfaceLeaseDenied::LaunchSpacingWait { surface, wait_ms }) => {
@@ -2401,7 +2573,10 @@ pub async fn acquire_surface_lease_or_wait(
                         max,
                     });
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(200.min(rem_ms))).await;
+                let jitter_ms =
+                    (attempt_num.wrapping_mul(37).wrapping_add(u64::from(std::process::id()))) % 60;
+                let sleep_ms = 180u64.saturating_add(jitter_ms).min(rem_ms);
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
             }
             Err(SurfaceLeaseDenied::VelocityBudgetExhausted {
                 surface,
@@ -2679,23 +2854,34 @@ fn is_unix_pid_dead(_pid: u32) -> bool {
 
 struct TxRollbackGuard<'a> {
     db: &'a Connection,
+    owns_tx: bool,
     committed: bool,
 }
 
 impl<'a> TxRollbackGuard<'a> {
     fn begin_immediate(db: &'a Connection) -> Result<Self, String> {
+        if !db.is_autocommit() {
+            return Ok(Self {
+                db,
+                owns_tx: false,
+                committed: false,
+            });
+        }
         db.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("BEGIN IMMEDIATE failed: {e}"))?;
         Ok(Self {
             db,
+            owns_tx: true,
             committed: false,
         })
     }
 
     fn commit(mut self) -> Result<(), String> {
-        self.db
-            .execute_batch("COMMIT")
-            .map_err(|e| format!("COMMIT failed: {e}"))?;
+        if self.owns_tx {
+            self.db
+                .execute_batch("COMMIT")
+                .map_err(|e| format!("COMMIT failed: {e}"))?;
+        }
         self.committed = true;
         Ok(())
     }
@@ -2703,11 +2889,29 @@ impl<'a> TxRollbackGuard<'a> {
 
 impl Drop for TxRollbackGuard<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.owns_tx && !self.committed {
             let _ = self.db.execute_batch("ROLLBACK");
         }
     }
 }
+
+const FABRIC_SCHEMA_USER_VERSION: i32 = 2;
+
+#[cfg(unix)]
+fn tighten_sqlite_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(path, mode.clone());
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::set_permissions(Path::new(&wal), mode.clone());
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::set_permissions(Path::new(&shm), mode);
+}
+
+#[cfg(not(unix))]
+fn tighten_sqlite_file_permissions(_path: &Path) {}
 
 fn active_limit_severity(health: &PoolHealthState, now_unix: u64) -> Option<(u8, u64)> {
     match health {
@@ -2769,6 +2973,16 @@ pub struct FabricRegistry {
 }
 
 impl FabricRegistry {
+    fn with_immediate_tx<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        let tx = TxRollbackGuard::begin_immediate(&self.db)?;
+        let out = f()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn open_default() -> Result<Self, String> {
         let path = default_fabric_registry_path()
             .ok_or_else(|| "cannot resolve HOME or XDG_DATA_HOME for fabric.sqlite".to_owned())?;
@@ -2776,19 +2990,41 @@ impl FabricRegistry {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.exists()) {
             crate::platform::create_private_dir_all(parent)
                 .map_err(|e| format!("failed to create fabric dir {}: {e}", parent.display()))?;
         }
         let db = Connection::open(path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
         db.busy_timeout(std::time::Duration::from_secs(10))
             .map_err(|e| format!("busy_timeout failed: {e}"))?;
+        db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")
+            .map_err(|e| format!("failed to set connection pragmas: {e}"))?;
+
+        let current_version: i32 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if current_version >= FABRIC_SCHEMA_USER_VERSION {
+            let journal_mode: Option<String> = db
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .ok();
+            let sync_pragma = if journal_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("wal"))
+            {
+                "PRAGMA synchronous = NORMAL;"
+            } else {
+                "PRAGMA synchronous = FULL;"
+            };
+            db.execute_batch(sync_pragma)
+                .map_err(|e| format!("failed to set synchronous pragma: {e}"))?;
+            return Ok(Self {
+                path: path.to_path_buf(),
+                db,
+            });
+        }
+
+        tighten_sqlite_file_permissions(path);
         let journal_mode: Option<String> = db
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
             .ok();
@@ -2807,107 +3043,122 @@ impl FabricRegistry {
         };
         db.execute_batch(sync_pragma)
             .map_err(|e| format!("failed to set synchronous pragma: {e}"))?;
-        db.execute_batch(
-            "PRAGMA trusted_schema = OFF;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS fabric_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT OR IGNORE INTO fabric_metadata(key, value) VALUES('format', 'fabric-registry-v1');
-             CREATE TABLE IF NOT EXISTS enrolled_pools(
-                 pool_id TEXT PRIMARY KEY,
-                 vendor TEXT NOT NULL,
-                 surface TEXT NOT NULL,
-                 role TEXT NOT NULL,
-                 label TEXT NOT NULL,
-                 account_hint TEXT NOT NULL,
-                 endpoint TEXT,
-                 default_model TEXT,
-                 plan_slug TEXT,
-                 monthly_list_usd REAL,
-                 included_units REAL,
-                 enabled INTEGER NOT NULL DEFAULT 1,
-                 updated_unix INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS quota_windows(
-                 pool_id TEXT NOT NULL REFERENCES enrolled_pools(pool_id) ON DELETE CASCADE,
-                 window_name TEXT NOT NULL,
-                 headroom REAL NOT NULL,
-                 remaining_units REAL,
-                 total_units REAL,
-                 reset_at_unix INTEGER,
-                 server_clock_skew_secs INTEGER NOT NULL DEFAULT 0,
-                 health_json TEXT NOT NULL,
-                 queue_depth INTEGER NOT NULL DEFAULT 0,
-                 ewma_latency_ms REAL NOT NULL DEFAULT 1500.0,
-                 marginal_usd REAL NOT NULL DEFAULT 0.0,
-                 updated_unix INTEGER NOT NULL,
-                 PRIMARY KEY(pool_id, window_name)
-             );
-             CREATE TABLE IF NOT EXISTS probed_capabilities(
-                 wire_profile_id TEXT NOT NULL,
-                 endpoint_sha256 TEXT NOT NULL,
-                 model_id TEXT NOT NULL,
-                 structured_output_mode TEXT NOT NULL,
-                 context_window INTEGER,
-                 max_output_tokens INTEGER,
-                 supports_thinking INTEGER NOT NULL DEFAULT 0,
-                 supports_vision INTEGER NOT NULL DEFAULT 0,
-                 is_llama_cpp INTEGER NOT NULL DEFAULT 0,
-                 probed_unix INTEGER NOT NULL,
-                 PRIMARY KEY(wire_profile_id, endpoint_sha256, model_id)
-             );
-             CREATE TABLE IF NOT EXISTS surface_preferences(
-                 surface TEXT PRIMARY KEY,
-                 enabled INTEGER NOT NULL,
-                 updated_unix INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS surface_model_preferences(
-                 surface TEXT PRIMARY KEY,
-                 model TEXT NOT NULL,
-                 updated_unix INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS surface_usage_events(
-                 event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 surface TEXT NOT NULL,
-                 pool_id TEXT,
-                 lane_kind TEXT NOT NULL,
-                 outcome TEXT NOT NULL,
-                 launched_unix_ms INTEGER NOT NULL,
-                 completed_unix_ms INTEGER,
-                 http_status INTEGER,
-                 retry_after_secs INTEGER,
-                 detail TEXT
-             );
-             CREATE INDEX IF NOT EXISTS idx_surface_usage_events_surface_launched
-                 ON surface_usage_events(surface, launched_unix_ms);
-             CREATE INDEX IF NOT EXISTS idx_surface_usage_events_pool_launched
-                 ON surface_usage_events(pool_id, launched_unix_ms);
-             CREATE TABLE IF NOT EXISTS surface_leases(
-                 lease_id TEXT PRIMARY KEY,
-                 surface TEXT NOT NULL,
-                 pool_id TEXT,
-                 lane_kind TEXT NOT NULL,
-                 owner_pid INTEGER NOT NULL,
-                 owner_label TEXT NOT NULL,
-                 acquired_unix_ms INTEGER NOT NULL,
-                 heartbeat_unix_ms INTEGER NOT NULL,
-                 expires_unix_ms INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_surface_leases_surface_expires
-                 ON surface_leases(surface, expires_unix_ms);
-             CREATE TABLE IF NOT EXISTS surface_circuit_breakers(
-                 surface TEXT PRIMARY KEY,
-                 pool_id TEXT,
-                 tripped_unix INTEGER NOT NULL,
-                 reset_at_unix INTEGER NOT NULL,
-                 trip_count INTEGER NOT NULL DEFAULT 1,
-                 requires_manual_reset INTEGER NOT NULL DEFAULT 1,
-                 reason TEXT NOT NULL,
-                 last_signal TEXT NOT NULL,
-                 cleared_unix INTEGER,
-                 updated_unix INTEGER NOT NULL
-             );",
-        )
-        .map_err(|e| format!("failed to initialize fabric.sqlite schema: {e}"))?;
+
+        {
+            let tx = TxRollbackGuard::begin_immediate(&db)?;
+            let locked_version: i32 = db
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if locked_version < FABRIC_SCHEMA_USER_VERSION {
+                db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS fabric_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT OR IGNORE INTO fabric_metadata(key, value) VALUES('format', 'fabric-registry-v1');
+                     CREATE TABLE IF NOT EXISTS enrolled_pools(
+                         pool_id TEXT PRIMARY KEY,
+                         vendor TEXT NOT NULL,
+                         surface TEXT NOT NULL,
+                         role TEXT NOT NULL,
+                         label TEXT NOT NULL,
+                         account_hint TEXT NOT NULL,
+                         endpoint TEXT,
+                         default_model TEXT,
+                         plan_slug TEXT,
+                         monthly_list_usd REAL,
+                         included_units REAL,
+                         enabled INTEGER NOT NULL DEFAULT 1,
+                         updated_unix INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS quota_windows(
+                         pool_id TEXT NOT NULL REFERENCES enrolled_pools(pool_id) ON DELETE CASCADE,
+                         window_name TEXT NOT NULL,
+                         headroom REAL NOT NULL,
+                         remaining_units REAL,
+                         total_units REAL,
+                         reset_at_unix INTEGER,
+                         server_clock_skew_secs INTEGER NOT NULL DEFAULT 0,
+                         health_json TEXT NOT NULL,
+                         queue_depth INTEGER NOT NULL DEFAULT 0,
+                         ewma_latency_ms REAL NOT NULL DEFAULT 1500.0,
+                         marginal_usd REAL NOT NULL DEFAULT 0.0,
+                         updated_unix INTEGER NOT NULL,
+                         PRIMARY KEY(pool_id, window_name)
+                     );
+                     CREATE TABLE IF NOT EXISTS probed_capabilities(
+                         wire_profile_id TEXT NOT NULL,
+                         endpoint_sha256 TEXT NOT NULL,
+                         model_id TEXT NOT NULL,
+                         structured_output_mode TEXT NOT NULL,
+                         context_window INTEGER,
+                         max_output_tokens INTEGER,
+                         supports_thinking INTEGER NOT NULL DEFAULT 0,
+                         supports_vision INTEGER NOT NULL DEFAULT 0,
+                         is_llama_cpp INTEGER NOT NULL DEFAULT 0,
+                         probed_unix INTEGER NOT NULL,
+                         PRIMARY KEY(wire_profile_id, endpoint_sha256, model_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_probed_capabilities_model_probed
+                         ON probed_capabilities(model_id, probed_unix DESC);
+                     CREATE TABLE IF NOT EXISTS surface_preferences(
+                         surface TEXT PRIMARY KEY,
+                         enabled INTEGER NOT NULL,
+                         updated_unix INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS surface_model_preferences(
+                         surface TEXT PRIMARY KEY,
+                         model TEXT NOT NULL,
+                         updated_unix INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS surface_usage_events(
+                         event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         surface TEXT NOT NULL,
+                         pool_id TEXT,
+                         lane_kind TEXT NOT NULL,
+                         outcome TEXT NOT NULL,
+                         launched_unix_ms INTEGER NOT NULL,
+                         completed_unix_ms INTEGER,
+                         http_status INTEGER,
+                         retry_after_secs INTEGER,
+                         detail TEXT
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_surface_usage_events_surface_launched
+                         ON surface_usage_events(surface, launched_unix_ms);
+                     CREATE INDEX IF NOT EXISTS idx_surface_usage_events_pool_launched
+                         ON surface_usage_events(pool_id, launched_unix_ms);
+                     CREATE INDEX IF NOT EXISTS idx_surface_usage_events_non_telemetry
+                         ON surface_usage_events(surface, launched_unix_ms)
+                         WHERE outcome NOT GLOB 'telemetry_*';
+                     CREATE TABLE IF NOT EXISTS surface_leases(
+                         lease_id TEXT PRIMARY KEY,
+                         surface TEXT NOT NULL,
+                         pool_id TEXT,
+                         lane_kind TEXT NOT NULL,
+                         owner_pid INTEGER NOT NULL,
+                         owner_label TEXT NOT NULL,
+                         acquired_unix_ms INTEGER NOT NULL,
+                         heartbeat_unix_ms INTEGER NOT NULL,
+                         expires_unix_ms INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_surface_leases_surface_expires
+                         ON surface_leases(surface, expires_unix_ms);
+                     CREATE TABLE IF NOT EXISTS surface_circuit_breakers(
+                         surface TEXT PRIMARY KEY,
+                         pool_id TEXT,
+                         tripped_unix INTEGER NOT NULL,
+                         reset_at_unix INTEGER NOT NULL,
+                         trip_count INTEGER NOT NULL DEFAULT 1,
+                         requires_manual_reset INTEGER NOT NULL DEFAULT 1,
+                         reason TEXT NOT NULL,
+                         last_signal TEXT NOT NULL,
+                         cleared_unix INTEGER,
+                         updated_unix INTEGER NOT NULL
+                     );
+                     PRAGMA user_version = 2;",
+                )
+                .map_err(|e| format!("failed to initialize fabric.sqlite schema: {e}"))?;
+            }
+            tx.commit()?;
+        }
+        tighten_sqlite_file_permissions(path);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -2916,92 +3167,96 @@ impl FabricRegistry {
     }
 
     pub fn upsert_pool(&self, pool: &EnrolledPool) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO enrolled_pools(
-                    pool_id, vendor, surface, role, label, account_hint, endpoint,
-                    default_model, plan_slug, monthly_list_usd, included_units, enabled, updated_unix
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-                 ON CONFLICT(pool_id) DO UPDATE SET
-                    vendor=excluded.vendor,
-                    surface=excluded.surface,
-                    role=excluded.role,
-                    label=excluded.label,
-                    account_hint=excluded.account_hint,
-                    endpoint=excluded.endpoint,
-                    default_model=excluded.default_model,
-                    plan_slug=excluded.plan_slug,
-                    monthly_list_usd=excluded.monthly_list_usd,
-                    included_units=excluded.included_units,
-                    enabled=excluded.enabled,
-                    updated_unix=excluded.updated_unix",
-                params![
-                    pool.pool_id.as_str(),
-                    pool.vendor,
-                    pool.surface,
-                    pool.role.as_str(),
-                    pool.label,
-                    pool.account_hint,
-                    pool.endpoint,
-                    pool.default_model,
-                    pool.plan_slug,
-                    pool.monthly_list_usd,
-                    pool.included_units,
-                    if pool.enabled { 1i64 } else { 0i64 },
-                    pool.updated_unix as i64,
-                ],
-            )
-            .map_err(|e| format!("upsert_pool failed: {e}"))?;
-        self.seed_default_quota_window_if_none(pool)?;
-        Ok(())
+        self.with_immediate_tx(|| {
+            self.db
+                .execute(
+                    "INSERT INTO enrolled_pools(
+                        pool_id, vendor, surface, role, label, account_hint, endpoint,
+                        default_model, plan_slug, monthly_list_usd, included_units, enabled, updated_unix
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                     ON CONFLICT(pool_id) DO UPDATE SET
+                        vendor=excluded.vendor,
+                        surface=excluded.surface,
+                        role=excluded.role,
+                        label=excluded.label,
+                        account_hint=excluded.account_hint,
+                        endpoint=excluded.endpoint,
+                        default_model=excluded.default_model,
+                        plan_slug=excluded.plan_slug,
+                        monthly_list_usd=excluded.monthly_list_usd,
+                        included_units=excluded.included_units,
+                        enabled=excluded.enabled,
+                        updated_unix=excluded.updated_unix",
+                    params![
+                        pool.pool_id.as_str(),
+                        pool.vendor,
+                        pool.surface,
+                        pool.role.as_str(),
+                        pool.label,
+                        pool.account_hint,
+                        pool.endpoint,
+                        pool.default_model,
+                        pool.plan_slug,
+                        pool.monthly_list_usd,
+                        pool.included_units,
+                        if pool.enabled { 1i64 } else { 0i64 },
+                        u64_to_sql_i64(pool.updated_unix),
+                    ],
+                )
+                .map_err(|e| format!("upsert_pool failed: {e}"))?;
+            self.seed_default_quota_window_if_none(pool)?;
+            Ok(())
+        })
     }
 
     pub fn upsert_discovered_pool(&self, pool: &EnrolledPool) -> Result<(), String> {
-        let initial_enabled = if pool.enabled && !self.is_surface_explicitly_disabled(&pool.surface)
-        {
-            1i64
-        } else {
-            0i64
-        };
-        let preferred_model = self
-            .preferred_surface_model(&pool.surface)
-            .or_else(|| pool.default_model.clone());
-        self.db
-            .execute(
-                "INSERT INTO enrolled_pools(
-                    pool_id, vendor, surface, role, label, account_hint, endpoint,
-                    default_model, plan_slug, monthly_list_usd, included_units, enabled, updated_unix
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-                 ON CONFLICT(pool_id) DO UPDATE SET
-                    vendor=excluded.vendor,
-                    surface=excluded.surface,
-                    role=excluded.role,
-                    label=excluded.label,
-                    account_hint=excluded.account_hint,
-                    endpoint=COALESCE(excluded.endpoint, enrolled_pools.endpoint),
-                    default_model=COALESCE(excluded.default_model, enrolled_pools.default_model),
-                    plan_slug=COALESCE(excluded.plan_slug, enrolled_pools.plan_slug),
-                    monthly_list_usd=COALESCE(excluded.monthly_list_usd, enrolled_pools.monthly_list_usd),
-                    included_units=COALESCE(excluded.included_units, enrolled_pools.included_units),
-                    updated_unix=excluded.updated_unix",
-                params![
-                    pool.pool_id.as_str(),
-                    pool.vendor,
-                    pool.surface,
-                    pool.role.as_str(),
-                    pool.label,
-                    pool.account_hint,
-                    pool.endpoint,
-                    preferred_model,
-                    pool.plan_slug,
-                    pool.monthly_list_usd,
-                    pool.included_units,
-                    initial_enabled,
-                    pool.updated_unix as i64,
-                ],
-            )
-            .map_err(|e| format!("upsert_discovered_pool failed: {e}"))?;
-        Ok(())
+        self.with_immediate_tx(|| {
+            let initial_enabled =
+                if pool.enabled && !self.is_surface_explicitly_disabled(&pool.surface) {
+                    1i64
+                } else {
+                    0i64
+                };
+            let preferred_model = self
+                .preferred_surface_model(&pool.surface)
+                .or_else(|| pool.default_model.clone());
+            self.db
+                .execute(
+                    "INSERT INTO enrolled_pools(
+                        pool_id, vendor, surface, role, label, account_hint, endpoint,
+                        default_model, plan_slug, monthly_list_usd, included_units, enabled, updated_unix
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                     ON CONFLICT(pool_id) DO UPDATE SET
+                        vendor=excluded.vendor,
+                        surface=excluded.surface,
+                        role=excluded.role,
+                        label=excluded.label,
+                        account_hint=excluded.account_hint,
+                        endpoint=COALESCE(excluded.endpoint, enrolled_pools.endpoint),
+                        default_model=COALESCE(excluded.default_model, enrolled_pools.default_model),
+                        plan_slug=COALESCE(excluded.plan_slug, enrolled_pools.plan_slug),
+                        monthly_list_usd=COALESCE(excluded.monthly_list_usd, enrolled_pools.monthly_list_usd),
+                        included_units=COALESCE(excluded.included_units, enrolled_pools.included_units),
+                        updated_unix=excluded.updated_unix",
+                    params![
+                        pool.pool_id.as_str(),
+                        pool.vendor,
+                        pool.surface,
+                        pool.role.as_str(),
+                        pool.label,
+                        pool.account_hint,
+                        pool.endpoint,
+                        preferred_model,
+                        pool.plan_slug,
+                        pool.monthly_list_usd,
+                        pool.included_units,
+                        initial_enabled,
+                        u64_to_sql_i64(pool.updated_unix),
+                    ],
+                )
+                .map_err(|e| format!("upsert_discovered_pool failed: {e}"))?;
+            Ok(())
+        })
     }
 
     fn get_metadata(&self, key: &str) -> Result<Option<String>, String> {
@@ -3119,12 +3374,14 @@ impl FabricRegistry {
     /// Persist a verified browser subscription plan tier into `fabric_metadata` without touching
     /// `quota_windows` or `surface_circuit_breakers`.
     pub fn record_detected_browser_plan(&self, plan_tier: BrowserPlanTier) -> Result<(), String> {
-        self.set_metadata(META_KEY_DETECTED_BROWSER_PLAN, plan_tier.as_str())?;
-        self.set_metadata(
-            META_KEY_DETECTED_BROWSER_PLAN_UNIX,
-            &now_unix_secs().to_string(),
-        )?;
-        Ok(())
+        self.with_immediate_tx(|| {
+            self.set_metadata(META_KEY_DETECTED_BROWSER_PLAN, plan_tier.as_str())?;
+            self.set_metadata(
+                META_KEY_DETECTED_BROWSER_PLAN_UNIX,
+                &now_unix_secs().to_string(),
+            )?;
+            Ok(())
+        })
     }
 
     /// Resolve the concrete effective browser budget preset (`Auto` mapped from detected plan tier,
@@ -3183,33 +3440,37 @@ impl FabricRegistry {
     ) -> Result<usize, String> {
         let canon = PoolSurfaceKind::canonical_preference_slug(surface);
         let raw = surface.trim().to_ascii_lowercase();
-        let now_ts = now_unix_secs() as i64;
+        let now_ts = u64_to_sql_i64(now_unix_secs());
         let clean = model.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(m) = clean {
-            self.db
+        self.with_immediate_tx(|| {
+            if let Some(m) = clean {
+                self.db
+                    .execute(
+                        "INSERT INTO surface_model_preferences(surface, model, updated_unix)
+                         VALUES(?1, ?2, ?3)
+                         ON CONFLICT(surface) DO UPDATE SET
+                            model=excluded.model,
+                            updated_unix=excluded.updated_unix",
+                        params![canon, m, now_ts],
+                    )
+                    .map_err(|e| format!("set_surface_default_model preference failed: {e}"))?;
+            } else {
+                self.db
+                    .execute(
+                        "DELETE FROM surface_model_preferences WHERE surface=?1",
+                        params![canon],
+                    )
+                    .map_err(|e| format!("delete surface_model_preferences failed: {e}"))?;
+            }
+            let updated = self
+                .db
                 .execute(
-                    "INSERT INTO surface_model_preferences(surface, model, updated_unix)
-                     VALUES(?1, ?2, ?3)
-                     ON CONFLICT(surface) DO UPDATE SET
-                        model=excluded.model,
-                        updated_unix=excluded.updated_unix",
-                    params![canon, m, now_ts],
+                    "UPDATE enrolled_pools SET default_model=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
+                    params![raw, clean, now_ts, canon],
                 )
-                .map_err(|e| format!("set_surface_default_model preference failed: {e}"))?;
-        } else {
-            let _ = self.db.execute(
-                "DELETE FROM surface_model_preferences WHERE surface=?1",
-                params![canon],
-            );
-        }
-        let updated = self
-            .db
-            .execute(
-                "UPDATE enrolled_pools SET default_model=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
-                params![raw, clean, now_ts, canon],
-            )
-            .map_err(|e| format!("set_surface_default_model failed: {e}"))?;
-        Ok(updated)
+                .map_err(|e| format!("set_surface_default_model failed: {e}"))?;
+            Ok(updated)
+        })
     }
 
     pub fn list_quota_windows(&self) -> Result<Vec<QuotaWindow>, String> {
@@ -3257,26 +3518,28 @@ impl FabricRegistry {
     pub fn set_surface_enabled(&self, surface: &str, enabled: bool) -> Result<usize, String> {
         let canon = PoolSurfaceKind::canonical_preference_slug(surface);
         let raw = surface.trim().to_ascii_lowercase();
-        let now_ts = now_unix_secs() as i64;
+        let now_ts = u64_to_sql_i64(now_unix_secs());
         let enabled_i = if enabled { 1i64 } else { 0i64 };
-        self.db
-            .execute(
-                "INSERT INTO surface_preferences(surface, enabled, updated_unix)
-                 VALUES(?1, ?2, ?3)
-                 ON CONFLICT(surface) DO UPDATE SET
-                    enabled=excluded.enabled,
-                    updated_unix=excluded.updated_unix",
-                params![canon, enabled_i, now_ts],
-            )
-            .map_err(|e| format!("set_surface_enabled preference failed: {e}"))?;
-        let updated = self
-            .db
-            .execute(
-                "UPDATE enrolled_pools SET enabled=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
-                params![raw, enabled_i, now_ts, canon],
-            )
-            .map_err(|e| format!("set_surface_enabled failed: {e}"))?;
-        Ok(updated)
+        self.with_immediate_tx(|| {
+            self.db
+                .execute(
+                    "INSERT INTO surface_preferences(surface, enabled, updated_unix)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(surface) DO UPDATE SET
+                        enabled=excluded.enabled,
+                        updated_unix=excluded.updated_unix",
+                    params![canon, enabled_i, now_ts],
+                )
+                .map_err(|e| format!("set_surface_enabled preference failed: {e}"))?;
+            let updated = self
+                .db
+                .execute(
+                    "UPDATE enrolled_pools SET enabled=?2, updated_unix=?3 WHERE surface=?1 OR surface=?4",
+                    params![raw, enabled_i, now_ts, canon],
+                )
+                .map_err(|e| format!("set_surface_enabled failed: {e}"))?;
+            Ok(updated)
+        })
     }
 
     /// Returns `true` when `surface` has been explicitly unselected via Studio preferences
@@ -3324,13 +3587,13 @@ impl FabricRegistry {
                     window.headroom,
                     window.remaining_units,
                     window.total_units,
-                    window.reset_at_unix.map(|v| v as i64),
+                    window.reset_at_unix.map(u64_to_sql_i64),
                     window.server_clock_skew_secs,
                     health_json,
-                    window.queue_depth as i64,
+                    i64::from(window.queue_depth),
                     window.ewma_latency_ms,
                     window.marginal_usd,
-                    window.updated_unix as i64,
+                    u64_to_sql_i64(window.updated_unix),
                 ],
             )
             .map_err(|e| format!("seed_quota_window_if_absent failed: {e}"))?;
@@ -3385,77 +3648,96 @@ impl FabricRegistry {
         window: &QuotaWindow,
         now_unix: u64,
     ) -> Result<(), String> {
-        let mut merged = window.clone();
+        self.with_immediate_tx(|| {
+            let mut merged = window.clone();
 
-        let existing: Option<(f64, Option<f64>, Option<u64>, PoolHealthState)> = self
-            .db
-            .query_row(
-                "SELECT headroom, remaining_units, reset_at_unix, health_json
-                 FROM quota_windows WHERE pool_id=?1 AND window_name=?2",
-                params![window.pool_id.as_str(), window.window_name],
-                |row| {
-                    let headroom: f64 = row.get(0)?;
-                    let remaining: Option<f64> = row.get(1)?;
-                    let reset: Option<i64> = row.get(2)?;
-                    let health_raw: String = row.get(3)?;
-                    Ok((
-                        headroom,
-                        remaining,
-                        reset.map(|v| v.max(0) as u64),
-                        parse_health_json_fail_closed(&health_raw),
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| format!("lookup existing quota_window failed: {e}"))?;
+            let existing: Option<(f64, Option<f64>, Option<u64>, PoolHealthState)> = self
+                .db
+                .query_row(
+                    "SELECT headroom, remaining_units, reset_at_unix, health_json
+                     FROM quota_windows WHERE pool_id=?1 AND window_name=?2",
+                    params![window.pool_id.as_str(), window.window_name],
+                    |row| {
+                        let headroom: f64 = row.get(0)?;
+                        let remaining: Option<f64> = row.get(1)?;
+                        let reset: Option<i64> = row.get(2)?;
+                        let health_raw: String = row.get(3)?;
+                        Ok((
+                            headroom,
+                            remaining,
+                            reset.map(|v| v.max(0) as u64),
+                            parse_health_json_fail_closed(&health_raw),
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("lookup existing quota_window failed: {e}"))?;
 
-        if let Some((existing_headroom, existing_remaining, existing_reset, existing_health)) =
-            existing
-        {
-            if let Some(existing_sev) = active_limit_severity(&existing_health, now_unix) {
-                let incoming_sev = active_limit_severity(&merged.health, now_unix);
-                let preserve_existing = match incoming_sev {
-                    None => true,
-                    Some(inc) => inc < existing_sev,
-                };
-                if preserve_existing {
-                    merged.health = existing_health;
-                    merged.reset_at_unix = existing_reset.or(Some(existing_sev.1));
-                    merged.remaining_units = existing_remaining;
-                    merged.headroom = if matches!(
-                        merged.health,
-                        PoolHealthState::CircuitOpen { .. }
-                            | PoolHealthState::Exhausted { .. }
-                            | PoolHealthState::RateLimited { .. }
-                    ) {
-                        0.0
-                    } else {
-                        existing_headroom.min(merged.headroom).clamp(0.0, 1.0)
+            if let Some((existing_headroom, existing_remaining, existing_reset, existing_health)) =
+                existing
+            {
+                if let Some(existing_sev) = active_limit_severity(&existing_health, now_unix) {
+                    let incoming_sev = active_limit_severity(&merged.health, now_unix);
+                    let preserve_existing = match incoming_sev {
+                        None => true,
+                        Some(inc) => inc < existing_sev,
                     };
+                    if preserve_existing {
+                        merged.health = existing_health;
+                        merged.reset_at_unix = existing_reset.or(Some(existing_sev.1));
+                        merged.remaining_units = existing_remaining;
+                        merged.headroom = if matches!(
+                            merged.health,
+                            PoolHealthState::CircuitOpen { .. }
+                                | PoolHealthState::Exhausted { .. }
+                                | PoolHealthState::RateLimited { .. }
+                        ) {
+                            0.0
+                        } else {
+                            let ex_hr = if existing_headroom.is_finite() {
+                                existing_headroom.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let in_hr = if merged.headroom.is_finite() {
+                                merged.headroom.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ex_hr.min(in_hr)
+                        };
+                    }
                 }
             }
-        }
 
-        if let Some(cb) = self.active_surface_circuit_breaker(window.pool_id.surface(), now_unix)? {
-            if !matches!(merged.health, PoolHealthState::CircuitOpen { .. }) {
-                merged.health = PoolHealthState::CircuitOpen {
-                    tripped_unix: cb.tripped_unix,
-                    reset_at_unix: cb.reset_at_unix,
-                    trip_count: cb.trip_count,
-                    requires_manual_reset: cb.requires_manual_reset,
-                    reason: cb.reason,
-                };
-                merged.headroom = 0.0;
-                merged.reset_at_unix = Some(cb.reset_at_unix);
+            if let Some(cb) =
+                self.active_surface_circuit_breaker(window.pool_id.surface(), now_unix)?
+            {
+                if !matches!(merged.health, PoolHealthState::CircuitOpen { .. }) {
+                    merged.health = PoolHealthState::CircuitOpen {
+                        tripped_unix: cb.tripped_unix,
+                        reset_at_unix: cb.reset_at_unix,
+                        trip_count: cb.trip_count,
+                        requires_manual_reset: cb.requires_manual_reset,
+                        reason: cb.reason,
+                    };
+                    merged.headroom = 0.0;
+                    merged.reset_at_unix = Some(cb.reset_at_unix);
+                }
             }
-        }
 
-        self.upsert_quota_window(&merged)
+            self.upsert_quota_window(&merged)
+        })
     }
 
     pub fn upsert_quota_window(&self, win: &QuotaWindow) -> Result<(), String> {
         let health_json = serde_json::to_string(&win.health)
             .map_err(|e| format!("serialize PoolHealthState failed: {e}"))?;
+        let clean_headroom = if win.headroom.is_finite() {
+            win.headroom.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.db
             .execute(
                 "INSERT INTO quota_windows(
@@ -3476,16 +3758,16 @@ impl FabricRegistry {
                 params![
                     win.pool_id.as_str(),
                     win.window_name,
-                    win.headroom,
+                    clean_headroom,
                     win.remaining_units,
                     win.total_units,
-                    win.reset_at_unix.map(|v| v as i64),
+                    win.reset_at_unix.map(u64_to_sql_i64),
                     win.server_clock_skew_secs,
                     health_json,
                     i64::from(win.queue_depth),
                     win.ewma_latency_ms,
                     win.marginal_usd,
-                    win.updated_unix as i64,
+                    u64_to_sql_i64(win.updated_unix),
                 ],
             )
             .map_err(|e| format!("upsert_quota_window failed: {e}"))?;
@@ -3552,12 +3834,12 @@ impl FabricRegistry {
                     cap.endpoint_sha256,
                     cap.model_id,
                     cap.structured_output_mode.as_str(),
-                    cap.context_window.map(|v| v as i64),
-                    cap.max_output_tokens.map(|v| v as i64),
+                    cap.context_window.map(u64_to_sql_i64),
+                    cap.max_output_tokens.map(u64_to_sql_i64),
                     if cap.supports_thinking { 1i64 } else { 0i64 },
                     if cap.supports_vision { 1i64 } else { 0i64 },
                     if cap.is_llama_cpp { 1i64 } else { 0i64 },
-                    cap.probed_unix as i64,
+                    u64_to_sql_i64(cap.probed_unix),
                 ],
             )
             .map_err(|e| format!("upsert_probed_capability failed: {e}"))?;
@@ -3567,37 +3849,39 @@ impl FabricRegistry {
     /// Seed a default healthy quota window for `pool` only when no quota window exists
     /// for that `pool_id` yet, preserving any existing telemetry or cooldown state.
     pub fn seed_default_quota_window_if_none(&self, pool: &EnrolledPool) -> Result<(), String> {
-        let existing: i64 = self
-            .db
-            .query_row(
-                "SELECT COUNT(*) FROM quota_windows WHERE pool_id=?1",
-                params![pool.pool_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("check quota_windows failed: {e}"))?;
-        if existing > 0 {
-            return Ok(());
-        }
-        let window_name = if pool.surface.trim().is_empty() {
-            "primary".to_owned()
-        } else {
-            pool.surface.clone()
-        };
-        let window = QuotaWindow {
-            pool_id: pool.pool_id.clone(),
-            window_name,
-            headroom: 1.0,
-            remaining_units: pool.included_units,
-            total_units: pool.included_units,
-            reset_at_unix: None,
-            server_clock_skew_secs: 0,
-            health: PoolHealthState::Healthy,
-            queue_depth: 0,
-            ewma_latency_ms: default_ewma_ms(),
-            marginal_usd: 0.0,
-            updated_unix: pool.updated_unix,
-        };
-        self.upsert_quota_window_preserving_active_limits(&window, pool.updated_unix)
+        self.with_immediate_tx(|| {
+            let existing: i64 = self
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_windows WHERE pool_id=?1",
+                    params![pool.pool_id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("check quota_windows failed: {e}"))?;
+            if existing > 0 {
+                return Ok(());
+            }
+            let window_name = if pool.surface.trim().is_empty() {
+                "primary".to_owned()
+            } else {
+                pool.surface.clone()
+            };
+            let window = QuotaWindow {
+                pool_id: pool.pool_id.clone(),
+                window_name,
+                headroom: 1.0,
+                remaining_units: pool.included_units,
+                total_units: pool.included_units,
+                reset_at_unix: None,
+                server_clock_skew_secs: 0,
+                health: PoolHealthState::Healthy,
+                queue_depth: 0,
+                ewma_latency_ms: default_ewma_ms(),
+                marginal_usd: 0.0,
+                updated_unix: pool.updated_unix,
+            };
+            self.upsert_quota_window_preserving_active_limits(&window, pool.updated_unix)
+        })
     }
 
     /// Load declarative provider manifests from `dir` (or `default_declarative_manifests_dir()`)
@@ -3606,12 +3890,14 @@ impl FabricRegistry {
     pub fn sync_declarative_manifests(&self, dir: Option<&Path>) -> Result<usize, String> {
         let manifests = load_declarative_manifests(dir)?;
         let now = now_unix_secs();
-        for manifest in &manifests {
-            let pool = manifest.to_enrolled_pool(now);
-            self.upsert_discovered_pool(&pool)?;
-            self.seed_default_quota_window_if_none(&pool)?;
-        }
-        Ok(manifests.len())
+        self.with_immediate_tx(|| {
+            for manifest in &manifests {
+                let pool = manifest.to_enrolled_pool(now);
+                self.upsert_discovered_pool(&pool)?;
+                self.seed_default_quota_window_if_none(&pool)?;
+            }
+            Ok(manifests.len())
+        })
     }
 }
 
@@ -3713,7 +3999,7 @@ pub fn rank_pools_for_needs(
     now_unix: u64,
 ) -> Vec<ScoredOrgan> {
     let is_confidential = req.is_confidential();
-    let min_headroom = req.min_headroom.clamp(0.0, 1.0);
+    let min_headroom = sanitize_min_headroom(req.min_headroom);
 
     let mut scored: Vec<ScoredOrgan> = candidates
         .iter()
@@ -3776,15 +4062,14 @@ pub fn rank_pools_for_needs(
                 surface,
                 privacy_tier,
                 role: c.pool.role,
-                utility: u,
+                utility: if u.is_finite() { u } else { 0.0 },
             }
         })
         .collect();
 
     scored.sort_by(|a, b| {
         b.utility
-            .partial_cmp(&a.utility)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.utility)
             .then_with(|| a.pool_id.cmp(&b.pool_id))
     });
     scored
@@ -3837,7 +4122,15 @@ impl<'a> FabricFailoverBroker<'a> {
         req: &OrganRoutingRequest,
         now_unix: u64,
     ) -> Result<Option<ScoredOrgan>, String> {
-        let retry_after_unix = now_unix.saturating_add(retry_after_secs);
+        let min_cooldown = parse_surface_kind(failed_pool_id.surface())
+            .map(|k| {
+                self.registry
+                    .resolve_surface_safety_envelope(k, None)
+                    .min_rate_limit_cooldown_secs
+            })
+            .unwrap_or(0);
+        let effective_retry_secs = retry_after_secs.max(min_cooldown);
+        let retry_after_unix = now_unix.saturating_add(effective_retry_secs);
         let mut failed_window = candidates
             .iter()
             .find(|c| &c.pool.pool_id == failed_pool_id)
@@ -3856,17 +4149,26 @@ impl<'a> FabricFailoverBroker<'a> {
                 marginal_usd: 0.0,
                 updated_unix: now_unix,
             });
+        failed_window.headroom = 0.0;
         failed_window.health = PoolHealthState::RateLimited { retry_after_unix };
         failed_window.reset_at_unix = Some(retry_after_unix);
         failed_window.updated_unix = now_unix;
-        self.registry.upsert_quota_window(&failed_window)?;
+        self.registry
+            .upsert_quota_window_preserving_active_limits(&failed_window, now_unix)?;
+
+        let mut effective_req = req.clone();
+        if self.registry.get_routing_strategy().unwrap_or_default()
+            == RoutingStrategy::StrictZeroRetention
+        {
+            effective_req.confidential_workspace = true;
+        }
 
         let remaining: Vec<PoolCandidate> = candidates
             .iter()
             .filter(|c| &c.pool.pool_id != failed_pool_id)
             .cloned()
             .collect();
-        Ok(select_best_organ(&remaining, req, now_unix))
+        Ok(select_best_organ(&remaining, &effective_req, now_unix))
     }
 
     /// Persist hard quota exhaustion (`PoolHealthState::Exhausted { reset_at_unix }`,
@@ -3881,179 +4183,199 @@ impl<'a> FabricFailoverBroker<'a> {
         confidential_workspace: bool,
         now_unix: u64,
     ) -> Result<Vec<EnrolledPool>, String> {
+        let effective_confidential = confidential_workspace
+            || self.registry.get_routing_strategy().unwrap_or_default()
+                == RoutingStrategy::StrictZeroRetention;
+        let surface_min_cooldown = failed_surface
+            .or_else(|| failed_pool_id.and_then(|id| parse_surface_kind(id.surface())))
+            .map(|surf| {
+                self.registry
+                    .resolve_surface_safety_envelope(surf, None)
+                    .min_exhaustion_cooldown_secs
+            })
+            .unwrap_or(0);
+        let floor_reset = now_unix.saturating_add(surface_min_cooldown);
         let reset_at_unix = resets_at_unix
             .filter(|&ts| ts > now_unix)
-            .unwrap_or_else(|| now_unix.saturating_add(DEFAULT_QUOTA_EXHAUSTION_COOLDOWN_SECS));
-
-        let pools = self.registry.list_pools()?;
-        let windows = self.registry.list_quota_windows()?;
-
-        // If `failed_pool_id` matches an enrolled pool directly, exhaust only that exact
-        // pool so distinct accounts/endpoints on the same surface stay eligible; otherwise
-        // fall back to matching enrolled DirectWire pools on `failed_surface`.
-        let mut exhausted_ids: std::collections::BTreeSet<QuotaPoolId> =
-            std::collections::BTreeSet::new();
-        let exact_match = failed_pool_id
-            .filter(|id| pools.iter().any(|p| &p.pool_id == *id))
-            .cloned();
-        if let Some(id) = exact_match {
-            exhausted_ids.insert(id);
-        } else if let Some(surf) = failed_surface {
-            for p in &pools {
-                if p.role == ConstitutionalRole::DirectWire
-                    && PoolSurfaceKind::from_slug(&p.surface) == Some(surf)
-                {
-                    exhausted_ids.insert(p.pool_id.clone());
-                }
-            }
-        }
-
-        for id in &exhausted_ids {
-            let matching_windows: Vec<&QuotaWindow> =
-                windows.iter().filter(|w| &w.pool_id == id).collect();
-            if matching_windows.is_empty() {
-                let surface_name = pools
-                    .iter()
-                    .find(|p| &p.pool_id == id)
-                    .map(|p| p.surface.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("primary")
-                    .to_owned();
-                let exhausted_win = QuotaWindow {
-                    pool_id: id.clone(),
-                    window_name: surface_name,
-                    headroom: 0.0,
-                    remaining_units: Some(0.0),
-                    total_units: None,
-                    reset_at_unix: Some(reset_at_unix),
-                    server_clock_skew_secs: 0,
-                    health: PoolHealthState::Exhausted { reset_at_unix },
-                    queue_depth: 0,
-                    ewma_latency_ms: default_ewma_ms(),
-                    marginal_usd: 0.0,
-                    updated_unix: now_unix,
-                };
-                self.registry
-                    .upsert_quota_window_preserving_active_limits(&exhausted_win, now_unix)?;
-            } else {
-                for existing in matching_windows {
-                    if matches!(existing.health, PoolHealthState::Unauthenticated) {
-                        continue;
-                    }
-                    let mut updated = (*existing).clone();
-                    updated.headroom = 0.0;
-                    updated.remaining_units = Some(0.0);
-                    updated.reset_at_unix = Some(reset_at_unix);
-                    updated.health = PoolHealthState::Exhausted { reset_at_unix };
-                    updated.updated_unix = now_unix;
-                    self.registry
-                        .upsert_quota_window_preserving_active_limits(&updated, now_unix)?;
-                }
-            }
-        }
-
-        let mut windows_by_pool: BTreeMap<QuotaPoolId, Vec<QuotaWindow>> = BTreeMap::new();
-        for w in windows {
-            windows_by_pool.entry(w.pool_id.clone()).or_default().push(w);
-        }
-
-        let mut pool_by_id: BTreeMap<QuotaPoolId, EnrolledPool> = BTreeMap::new();
-        let mut candidates: Vec<PoolCandidate> = Vec::new();
-        for pool in pools {
-            if !pool.enabled || pool.role != ConstitutionalRole::DirectWire {
-                continue;
-            }
-            if exhausted_ids.contains(&pool.pool_id) {
-                continue;
-            }
-            if exhausted_ids.is_empty()
-                && failed_surface.is_some()
-                && PoolSurfaceKind::from_slug(&pool.surface) == failed_surface
-            {
-                continue;
-            }
-            if self.registry.is_surface_explicitly_disabled(&pool.surface) {
-                continue;
-            }
-            if self
-                .registry
-                .active_surface_circuit_breaker(&pool.surface, now_unix)?
-                .is_some()
-            {
-                continue;
-            }
-            let mut window = windows_by_pool
-                .get(&pool.pool_id)
-                .and_then(|list| {
-                    list.iter()
-                        .min_by(|a, b| {
-                            let a_routable = a.health.is_routable_at(now_unix);
-                            let b_routable = b.health.is_routable_at(now_unix);
-                            a_routable.cmp(&b_routable).then_with(|| {
-                                a.effective_headroom_at(now_unix)
-                                    .total_cmp(&b.effective_headroom_at(now_unix))
-                            })
-                        })
-                        .cloned()
-                })
-                .unwrap_or_else(|| QuotaWindow {
-                    pool_id: pool.pool_id.clone(),
-                    window_name: if pool.surface.trim().is_empty() {
-                        "primary".to_owned()
-                    } else {
-                        pool.surface.clone()
-                    },
-                    headroom: 1.0,
-                    remaining_units: pool.included_units,
-                    total_units: pool.included_units,
-                    reset_at_unix: None,
-                    server_clock_skew_secs: 0,
-                    health: PoolHealthState::Healthy,
-                    queue_depth: 0,
-                    ewma_latency_ms: default_ewma_ms(),
-                    marginal_usd: 0.0,
-                    updated_unix: pool.updated_unix,
-                });
-            // Lift expired Exhausted/RateLimited/Healthy-past-reset windows to cautious
-            // probe headroom so fresh healthy pools still outrank them without deadlocking.
-            window.headroom = window.effective_headroom_at(now_unix);
-            let is_confidential_safe =
-                effective_privacy_tier(&pool).is_some_and(PrivacyTier::is_confidential_safe);
-            pool_by_id.insert(pool.pool_id.clone(), pool.clone());
-            candidates.push(PoolCandidate {
-                pool,
-                window,
-                capability: None,
-                is_confidential_safe,
+            .map(|ts| ts.max(floor_reset))
+            .unwrap_or_else(|| {
+                now_unix
+                    .saturating_add(DEFAULT_QUOTA_EXHAUSTION_COOLDOWN_SECS)
+                    .max(floor_reset)
             });
-        }
 
-        let req = OrganRoutingRequest {
-            needs: if confidential_workspace {
-                vec![
-                    ModalityAndToolNeed::FastPersonaAppraisal,
-                    ModalityAndToolNeed::PrivateConfidential,
-                ]
-            } else {
-                vec![ModalityAndToolNeed::FastPersonaAppraisal]
-            },
-            confidential_workspace,
-            require_direct_wire: true,
-            require_structured_schema: false,
-            min_context_tokens: 0,
-            min_headroom: 0.01,
-            max_queue_depth: None,
-            allow_expired_cooldown: true,
-        };
+        self.registry.with_immediate_tx(|| {
+            let pools = self.registry.list_pools()?;
+            let windows = self.registry.list_quota_windows()?;
 
-        let ranked = rank_pools_for_needs(&candidates, &req, UtilityWeights::default(), now_unix);
-        let mut ordered = Vec::with_capacity(ranked.len());
-        for scored in ranked {
-            if let Some(pool) = pool_by_id.remove(&scored.pool_id) {
-                ordered.push(pool);
+            // If `failed_pool_id` matches an enrolled pool directly, exhaust only that exact
+            // pool so distinct accounts/endpoints on the same surface stay eligible; otherwise
+            // fall back to matching enrolled DirectWire pools on `failed_surface`.
+            let mut exhausted_ids: std::collections::BTreeSet<QuotaPoolId> =
+                std::collections::BTreeSet::new();
+            let exact_match = failed_pool_id
+                .filter(|id| pools.iter().any(|p| &p.pool_id == *id))
+                .cloned();
+            if let Some(id) = exact_match {
+                exhausted_ids.insert(id);
+            } else if let Some(surf) = failed_surface {
+                for p in &pools {
+                    if p.role == ConstitutionalRole::DirectWire
+                        && PoolSurfaceKind::from_slug(&p.surface) == Some(surf)
+                    {
+                        exhausted_ids.insert(p.pool_id.clone());
+                    }
+                }
             }
-        }
-        Ok(ordered)
+
+            for id in &exhausted_ids {
+                let matching_windows: Vec<&QuotaWindow> =
+                    windows.iter().filter(|w| &w.pool_id == id).collect();
+                if matching_windows.is_empty() {
+                    let surface_name = pools
+                        .iter()
+                        .find(|p| &p.pool_id == id)
+                        .map(|p| p.surface.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("primary")
+                        .to_owned();
+                    let exhausted_win = QuotaWindow {
+                        pool_id: id.clone(),
+                        window_name: surface_name,
+                        headroom: 0.0,
+                        remaining_units: Some(0.0),
+                        total_units: None,
+                        reset_at_unix: Some(reset_at_unix),
+                        server_clock_skew_secs: 0,
+                        health: PoolHealthState::Exhausted { reset_at_unix },
+                        queue_depth: 0,
+                        ewma_latency_ms: default_ewma_ms(),
+                        marginal_usd: 0.0,
+                        updated_unix: now_unix,
+                    };
+                    self.registry
+                        .upsert_quota_window_preserving_active_limits(&exhausted_win, now_unix)?;
+                } else {
+                    for existing in matching_windows {
+                        if matches!(existing.health, PoolHealthState::Unauthenticated) {
+                            continue;
+                        }
+                        let mut updated = (*existing).clone();
+                        updated.headroom = 0.0;
+                        updated.remaining_units = Some(0.0);
+                        updated.reset_at_unix = Some(reset_at_unix);
+                        updated.health = PoolHealthState::Exhausted { reset_at_unix };
+                        updated.updated_unix = now_unix;
+                        self.registry
+                            .upsert_quota_window_preserving_active_limits(&updated, now_unix)?;
+                    }
+                }
+            }
+
+            let mut windows_by_pool: BTreeMap<QuotaPoolId, Vec<QuotaWindow>> = BTreeMap::new();
+            for w in windows {
+                windows_by_pool.entry(w.pool_id.clone()).or_default().push(w);
+            }
+
+            let mut pool_by_id: BTreeMap<QuotaPoolId, EnrolledPool> = BTreeMap::new();
+            let mut candidates: Vec<PoolCandidate> = Vec::new();
+            for pool in pools {
+                if !pool.enabled || pool.role != ConstitutionalRole::DirectWire {
+                    continue;
+                }
+                if exhausted_ids.contains(&pool.pool_id) {
+                    continue;
+                }
+                if exhausted_ids.is_empty()
+                    && failed_surface.is_some()
+                    && PoolSurfaceKind::from_slug(&pool.surface) == failed_surface
+                {
+                    continue;
+                }
+                if self.registry.is_surface_explicitly_disabled(&pool.surface) {
+                    continue;
+                }
+                if self
+                    .registry
+                    .active_surface_circuit_breaker(&pool.surface, now_unix)?
+                    .is_some()
+                {
+                    continue;
+                }
+                let mut window = windows_by_pool
+                    .get(&pool.pool_id)
+                    .and_then(|list| {
+                        list.iter()
+                            .min_by(|a, b| {
+                                let a_routable = a.health.is_routable_at(now_unix);
+                                let b_routable = b.health.is_routable_at(now_unix);
+                                a_routable.cmp(&b_routable).then_with(|| {
+                                    a.effective_headroom_at(now_unix)
+                                        .total_cmp(&b.effective_headroom_at(now_unix))
+                                })
+                            })
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| QuotaWindow {
+                        pool_id: pool.pool_id.clone(),
+                        window_name: if pool.surface.trim().is_empty() {
+                            "primary".to_owned()
+                        } else {
+                            pool.surface.clone()
+                        },
+                        headroom: 1.0,
+                        remaining_units: pool.included_units,
+                        total_units: pool.included_units,
+                        reset_at_unix: None,
+                        server_clock_skew_secs: 0,
+                        health: PoolHealthState::Healthy,
+                        queue_depth: 0,
+                        ewma_latency_ms: default_ewma_ms(),
+                        marginal_usd: 0.0,
+                        updated_unix: pool.updated_unix,
+                    });
+                // Lift expired Exhausted/RateLimited/Healthy-past-reset windows to cautious
+                // probe headroom so fresh healthy pools still outrank them without deadlocking.
+                window.headroom = window.effective_headroom_at(now_unix);
+                let is_confidential_safe =
+                    effective_privacy_tier(&pool).is_some_and(PrivacyTier::is_confidential_safe);
+                pool_by_id.insert(pool.pool_id.clone(), pool.clone());
+                candidates.push(PoolCandidate {
+                    pool,
+                    window,
+                    capability: None,
+                    is_confidential_safe,
+                });
+            }
+
+            let req = OrganRoutingRequest {
+                needs: if effective_confidential {
+                    vec![
+                        ModalityAndToolNeed::FastPersonaAppraisal,
+                        ModalityAndToolNeed::PrivateConfidential,
+                    ]
+                } else {
+                    vec![ModalityAndToolNeed::FastPersonaAppraisal]
+                },
+                confidential_workspace: effective_confidential,
+                require_direct_wire: true,
+                require_structured_schema: false,
+                min_context_tokens: 0,
+                min_headroom: 0.01,
+                max_queue_depth: None,
+                allow_expired_cooldown: true,
+            };
+
+            let ranked =
+                rank_pools_for_needs(&candidates, &req, UtilityWeights::default(), now_unix);
+            let mut ordered = Vec::with_capacity(ranked.len());
+            for scored in ranked {
+                if let Some(pool) = pool_by_id.remove(&scored.pool_id) {
+                    ordered.push(pool);
+                }
+            }
+            Ok(ordered)
+        })
     }
 }
 
@@ -4121,9 +4443,11 @@ pub fn sync_colab_cu_to_fabric_registry_in(
         marginal_usd: 0.0,
         updated_unix: now_unix,
     };
-    registry.upsert_discovered_pool(&pool)?;
-    registry.upsert_quota_window_preserving_active_limits(&window, now_unix)?;
-    Ok(pool_id)
+    registry.with_immediate_tx(|| {
+        registry.upsert_discovered_pool(&pool)?;
+        registry.upsert_quota_window_preserving_active_limits(&window, now_unix)?;
+        Ok(pool_id)
+    })
 }
 
 pub fn sync_colab_cu_to_fabric_registry(
@@ -4187,6 +4511,25 @@ impl ProviderManifest {
             || self.endpoint.trim().is_empty()
         {
             return Err("manifest required string fields must not be empty".to_owned());
+        }
+        let ep_trimmed = self.endpoint.trim();
+        if ep_trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!(
+                "manifest '{}': endpoint must not contain whitespace or control characters",
+                self.manifest_id
+            ));
+        }
+        let parsed_ep = url::Url::parse(ep_trimmed).map_err(|e| {
+            format!(
+                "manifest '{}': invalid endpoint URL '{}': {e}",
+                self.manifest_id, self.endpoint
+            )
+        })?;
+        if !matches!(parsed_ep.scheme(), "http" | "https") || parsed_ep.host_str().is_none() {
+            return Err(format!(
+                "manifest '{}': endpoint must use http:// or https:// with a host",
+                self.manifest_id
+            ));
         }
         if self.max_concurrency == 0 {
             return Err(format!(
@@ -4385,12 +4728,14 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
                 }
             }
         }
-        if current_section.as_deref() == Some("headers") {
-            let header_name = parse_toml_key(&key)
-                .map_err(|e| format!("{source_label}:{line_no}: header key: {e}"))?;
-            let header_val = parse_toml_string(&val)
-                .map_err(|e| format!("{source_label}:{line_no}: header '{header_name}': {e}"))?;
-            headers.insert(header_name, header_val);
+        if let Some(section) = current_section.as_deref() {
+            if section == "headers" {
+                let header_name = parse_toml_key(&key)
+                    .map_err(|e| format!("{source_label}:{line_no}: header key: {e}"))?;
+                let header_val = parse_toml_string(&val)
+                    .map_err(|e| format!("{source_label}:{line_no}: header '{header_name}': {e}"))?;
+                headers.insert(header_name, header_val);
+            }
             continue;
         }
         if let Some(rest) = key.strip_prefix("headers.") {
@@ -4450,7 +4795,15 @@ fn parse_manifest_toml(raw: &str, source_label: &str) -> Result<ProviderManifest
         None => 1,
     };
     let enabled = match kv.get("enabled") {
-        Some(v) => v.trim() != "false",
+        Some(v) => match v.trim() {
+            "true" => true,
+            "false" => false,
+            other => {
+                return Err(format!(
+                    "{source_label}: key 'enabled': expected boolean 'true' or 'false', got '{other}'"
+                ));
+            }
+        },
         None => true,
     };
     let api_key_env = opt_str("api_key_env")?;
@@ -4578,6 +4931,9 @@ fn parse_toml_inline_table(raw: &str) -> Result<BTreeMap<String, String>, String
             start = idx + 1;
         }
     }
+    if in_double || in_single {
+        return Err(format!("unterminated string inside inline table '{s}'"));
+    }
     parts.push(&inner[start..]);
     for part in parts {
         let trimmed = part.trim();
@@ -4596,10 +4952,40 @@ fn parse_toml_inline_table(raw: &str) -> Result<BTreeMap<String, String>, String
 fn parse_toml_string(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return Err(format!("unexpected single quote inside literal string '{s}'"));
+        }
         return Ok(inner.to_owned());
     }
     if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let Some(esc) = chars.next() else {
+                    return Err(format!("unterminated escape sequence in string '{s}'"));
+                };
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    other => {
+                        return Err(format!(
+                            "unsupported TOML escape '\\{other}' in string '{s}'"
+                        ));
+                    }
+                }
+            } else if ch == '"' {
+                return Err(format!("unescaped quote inside basic string '{s}'"));
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
     }
     Err(format!("expected quoted string, got '{s}'"))
 }
@@ -4609,8 +4995,39 @@ fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
     let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) else {
         return Err(format!("expected array '[...]', got '{s}'"));
     };
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == ',' {
+            parts.push(&inner[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if in_double || in_single {
+        return Err(format!("unterminated string inside array '{s}'"));
+    }
+    parts.push(&inner[start..]);
     let mut items = Vec::new();
-    for part in inner.split(',') {
+    for part in parts {
         let t = part.trim();
         if !t.is_empty() {
             items.push(parse_toml_string(t)?);
@@ -4673,11 +5090,8 @@ pub struct DiscoveredSubscriptionsReport {
     pub warnings: Vec<String>,
 }
 
-fn non_empty_env_var(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+fn has_non_empty_env_var(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 fn is_non_empty_regular_file(path: &Path) -> bool {
@@ -4718,7 +5132,7 @@ fn find_non_empty_keyfile(filenames: &[&str]) -> Option<PathBuf> {
 
 fn env_or_keyfile_present(env_vars: &[&str], keyfiles: &[&str]) -> Option<String> {
     for var in env_vars {
-        if non_empty_env_var(var).is_some() {
+        if has_non_empty_env_var(var) {
             return Some(format!("env:{var}"));
         }
     }
@@ -4979,6 +5393,7 @@ pub fn discover_and_enroll_logged_in_subscriptions(
         push_unique_model(&mut colab_models, active);
     }
 
+    let mut colab_enrolled = false;
     if crate::colab_cli::find_colab_binary(None).is_some() {
         let auth = crate::colab_cli::probe_auth(None, crate::colab_cli::ColabAuthMode::OAuth2);
         let auth = if auth.is_signed_in() {
@@ -5007,47 +5422,8 @@ pub fn discover_and_enroll_logged_in_subscriptions(
                     report
                         .warnings
                         .push(format!("colab usage probe unavailable: {err}"));
-                    (0.0, None, colab_live)
+                    (0.0, None, false)
                 }
-            };
-            let pool_id = match sync_colab_cu_to_fabric_registry_in(
-                registry,
-                &account_key,
-                balance_cu,
-                burn_rate,
-                usage_ok || colab_live,
-                now_unix,
-            ) {
-                Ok(id) => id,
-                Err(err) => {
-                    report
-                        .warnings
-                        .push(format!("failed to sync colab_cu pool: {err}"));
-                    QuotaPoolId::new(
-                        PoolSurfaceKind::ColabCu.vendor_slug(),
-                        PoolSurfaceKind::ColabCu.surface_slug(),
-                        &account_key,
-                    )
-                }
-            };
-            let colab_health = if colab_live || balance_cu > 0.0 {
-                PoolHealthState::Healthy
-            } else if !usage_ok {
-                PoolHealthState::Disconnected {
-                    since_unix: now_unix,
-                    reason: "colab usage offline".to_owned(),
-                }
-            } else {
-                PoolHealthState::Exhausted {
-                    reset_at_unix: now_unix.saturating_add(3600),
-                }
-            };
-            let colab_headroom = if balance_cu <= 0.0 {
-                Some(if colab_live { 1.0 } else { 0.0 })
-            } else if let Some(rate) = burn_rate.filter(|r| r.is_finite() && *r > 0.0) {
-                Some(((balance_cu / rate) / 10.0).clamp(0.0, 1.0))
-            } else {
-                Some(1.0)
             };
             if colab_models.is_empty() {
                 colab_models = default_models_for_surface(PoolSurfaceKind::ColabCu);
@@ -5056,22 +5432,92 @@ pub fn discover_and_enroll_logged_in_subscriptions(
                 .active_model
                 .clone()
                 .or_else(|| colab_models.first().cloned());
-            let pool = EnrolledPool {
-                pool_id: pool_id.clone(),
-                vendor: PoolSurfaceKind::ColabCu.vendor_slug().to_owned(),
-                surface: PoolSurfaceKind::ColabCu.surface_slug().to_owned(),
-                role: ConstitutionalRole::DirectWire,
-                label: format!("Colab CU ({account_key})"),
-                account_hint: account_key.clone(),
-                endpoint: Some(colab_endpoint.clone()),
-                default_model: default_colab_model.clone(),
-                plan_slug: Some(PoolSurfaceKind::ColabCu.privacy_tier().as_str().to_owned()),
-                monthly_list_usd: None,
-                included_units: None,
-                enabled: true,
-                updated_unix: now_unix,
+
+            let (pool_id, colab_health, colab_headroom) = if usage_ok {
+                let pool_id = match sync_colab_cu_to_fabric_registry_in(
+                    registry,
+                    &account_key,
+                    balance_cu,
+                    burn_rate,
+                    true,
+                    now_unix,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        report
+                            .warnings
+                            .push(format!("failed to sync colab_cu pool: {err}"));
+                        QuotaPoolId::new(
+                            PoolSurfaceKind::ColabCu.vendor_slug(),
+                            PoolSurfaceKind::ColabCu.surface_slug(),
+                            &account_key,
+                        )
+                    }
+                };
+                let health = if colab_live || balance_cu > 0.0 {
+                    PoolHealthState::Healthy
+                } else {
+                    PoolHealthState::Exhausted {
+                        reset_at_unix: now_unix.saturating_add(3600),
+                    }
+                };
+                let headroom = if balance_cu <= 0.0 {
+                    Some(if colab_live { 1.0 } else { 0.0 })
+                } else if let Some(rate) = burn_rate.filter(|r| r.is_finite() && *r > 0.0) {
+                    Some(((balance_cu / rate) / 10.0).clamp(0.0, 1.0))
+                } else {
+                    Some(1.0)
+                };
+                let pool = EnrolledPool {
+                    pool_id: pool_id.clone(),
+                    vendor: PoolSurfaceKind::ColabCu.vendor_slug().to_owned(),
+                    surface: PoolSurfaceKind::ColabCu.surface_slug().to_owned(),
+                    role: ConstitutionalRole::DirectWire,
+                    label: format!("Colab CU ({account_key})"),
+                    account_hint: account_key.clone(),
+                    endpoint: Some(colab_endpoint.clone()),
+                    default_model: default_colab_model.clone(),
+                    plan_slug: Some(PoolSurfaceKind::ColabCu.privacy_tier().as_str().to_owned()),
+                    monthly_list_usd: None,
+                    included_units: None,
+                    enabled: true,
+                    updated_unix: now_unix,
+                };
+                let _ = registry.upsert_discovered_pool(&pool);
+                (pool_id, health, headroom)
+            } else {
+                // Transient usage-probe failure: NEVER call `sync_colab_cu_to_fabric_registry_in`
+                // with balance_cu=0.0 (which would erroneously mark a live :18081 tunnel Exhausted!).
+                let health = if colab_live {
+                    PoolHealthState::Healthy
+                } else {
+                    PoolHealthState::Disconnected {
+                        since_unix: now_unix,
+                        reason: "colab usage offline".to_owned(),
+                    }
+                };
+                let headroom = if colab_live { Some(1.0) } else { Some(0.0) };
+                let sub_res = enroll_discovered_pool(
+                    registry,
+                    PoolSurfaceKind::ColabCu,
+                    &account_key,
+                    &account_key,
+                    format!("Colab CU ({account_key})"),
+                    "colab-cli:oauth2".to_owned(),
+                    Some(colab_endpoint.clone()),
+                    default_colab_model.clone(),
+                    colab_models.clone(),
+                    None,
+                    headroom,
+                    None,
+                    colab_live,
+                    health,
+                    now_unix,
+                    &mut report.warnings,
+                );
+                (sub_res.pool_id, sub_res.health, headroom)
             };
-            let _ = registry.upsert_discovered_pool(&pool);
+
             report.subscriptions.push(DiscoveredSubscription {
                 pool_id,
                 surface: PoolSurfaceKind::ColabCu,
@@ -5087,6 +5533,7 @@ pub fn discover_and_enroll_logged_in_subscriptions(
                 live_endpoint: colab_live,
                 health: colab_health,
             });
+            colab_enrolled = true;
 
             let web_sub = enroll_discovered_pool(
                 registry,
@@ -5113,7 +5560,8 @@ pub fn discover_and_enroll_logged_in_subscriptions(
             report.subscriptions.push(web_sub);
             gemini_web_enrolled = true;
         }
-    } else if colab_live {
+    }
+    if !colab_enrolled && colab_live {
         let sub = enroll_discovered_pool(
             registry,
             PoolSurfaceKind::ColabCu,
@@ -5678,6 +6126,14 @@ fn installed_cli_acp_failover_rank(kind: PoolSurfaceKind) -> Option<u8> {
     }
 }
 
+fn is_window_exhausted_until_future(win: &QuotaWindow, now_unix: u64) -> bool {
+    let zero_headroom = !win.headroom.is_finite() || win.headroom <= 0.0;
+    let zero_remaining = win
+        .remaining_units
+        .is_some_and(|r| !r.is_finite() || r <= 0.0);
+    (zero_headroom || zero_remaining) && win.reset_at_unix.is_some_and(|r| r > now_unix)
+}
+
 /// Select the healthiest enabled CLI `StdioAcp` fallback pool (`OpenCode`, `Antigravity`,
 /// `GeminiCli`, `ClaudeSubscription`, `CodexAcp`) and its default model, consulting
 /// `windows` health/headroom at `now_unix`. Strictly excludes `PrivacyTier::ConsumerPlan`
@@ -5716,37 +6172,36 @@ pub fn select_best_acp_fallback_surface_with_windows(
         }
 
         let mut matched_any = false;
-        let mut any_routable = false;
-        let mut any_explicitly_healthy = false;
-        let mut best_headroom = 0.0f64;
+        let mut all_routable = true;
+        let mut all_explicitly_healthy = true;
+        let mut min_headroom = 1.0f64;
 
         for win in windows {
             if win.pool_id != pool.pool_id {
                 continue;
             }
             matched_any = true;
-            if win.health.is_routable_at(now_unix) {
-                any_routable = true;
-                if matches!(win.health, PoolHealthState::Healthy) {
-                    any_explicitly_healthy = true;
-                }
-                let hr = if win.headroom.is_finite() {
-                    win.headroom.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                if hr > best_headroom {
-                    best_headroom = hr;
-                }
+            if !win.health.is_routable_at(now_unix)
+                || is_window_exhausted_until_future(win, now_unix)
+            {
+                all_routable = false;
+                break;
+            }
+            if !matches!(win.health, PoolHealthState::Healthy) {
+                all_explicitly_healthy = false;
+            }
+            let hr = win.effective_headroom_at(now_unix);
+            if hr.total_cmp(&min_headroom).is_lt() {
+                min_headroom = hr;
             }
         }
 
-        if matched_any && !any_routable {
+        if matched_any && !all_routable {
             continue;
         }
 
         let (explicitly_healthy, headroom) = if matched_any {
-            (any_explicitly_healthy, best_headroom)
+            (all_explicitly_healthy, min_headroom)
         } else {
             (true, 1.0)
         };
@@ -5928,7 +6383,13 @@ impl FabricRegistry {
 
             // Enforce hard hourly/daily velocity caps while explicitly ignoring transient
             // `active_inflight >= max_concurrent_inflight` and `spacing_wait_ms > 0`.
-            let Ok(snap) = self.surface_safety_snapshot(kind, None, now_unix_ms) else {
+            let Ok(snap) = self.surface_safety_snapshot_with_data(
+                kind,
+                None,
+                now_unix_ms,
+                &all_pools,
+                &all_windows,
+            ) else {
                 continue;
             };
             if snap.explicitly_disabled || snap.circuit_breaker.is_some() {
@@ -5990,10 +6451,9 @@ impl FabricRegistry {
                     let mut min_headroom = 1.0f64;
 
                     for win in &pool_windows {
-                        let window_exhausted_until_future = (win.headroom <= 0.0
-                            || win.remaining_units.is_some_and(|r| r <= 0.0))
-                            && win.reset_at_unix.is_some_and(|r| r > now_unix);
-                        if !win.health.is_routable_at(now_unix) || window_exhausted_until_future {
+                        if !win.health.is_routable_at(now_unix)
+                            || is_window_exhausted_until_future(win, now_unix)
+                        {
                             all_routable = false;
                             break;
                         }
@@ -6001,7 +6461,7 @@ impl FabricRegistry {
                             all_explicitly_healthy = false;
                         }
                         let hr = win.effective_headroom_at(now_unix);
-                        if hr < min_headroom {
+                        if hr.total_cmp(&min_headroom).is_lt() {
                             min_headroom = hr;
                         }
                     }
@@ -6191,7 +6651,9 @@ impl FabricRegistry {
         retry_after_secs: Option<u64>,
         detail: Option<&str>,
     ) {
-        let clean_detail = detail.map(|d| truncate_utf8(d.trim(), 400));
+        let clean_detail = detail
+            .map(|d| redact_and_truncate(d, 400))
+            .filter(|s| !s.is_empty());
         let _ = self.db.execute(
             "INSERT INTO surface_usage_events(
                 surface, pool_id, lane_kind, outcome, launched_unix_ms, completed_unix_ms,
@@ -6206,7 +6668,7 @@ impl FabricRegistry {
                 u64_to_sql_i64(now_unix_ms),
                 http_status.map(i64::from),
                 retry_after_secs.map(u64_to_sql_i64),
-                clean_detail,
+                clean_detail.as_deref(),
             ],
         );
     }
@@ -6258,193 +6720,165 @@ impl FabricRegistry {
         now_unix: u64,
     ) -> Result<(), String> {
         let slug = surface.surface_slug();
-        let pool_id = match self.resolve_pool_id(surface, endpoint, account_sha256) {
-            Some(pid) => pid,
-            None => {
-                let acct_key = account_sha256
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| endpoint.map(str::trim).filter(|s| !s.is_empty()))
-                    .unwrap_or("default");
-                let pid = QuotaPoolId::new(surface.vendor_slug(), slug, acct_key);
-                let pool = EnrolledPool {
-                    pool_id: pid.clone(),
-                    vendor: surface.vendor_slug().to_owned(),
-                    surface: slug.to_owned(),
-                    role: surface.constitutional_role(),
-                    label: format!("{slug} ({acct_key})"),
-                    account_hint: acct_key.to_owned(),
-                    endpoint: endpoint
+        self.with_immediate_tx(|| {
+            let pool_id = match self.resolve_pool_id(surface, endpoint, account_sha256) {
+                Some(pid) => pid,
+                None => {
+                    let acct_key = account_sha256
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned),
-                    default_model: None,
-                    plan_slug: Some(surface.privacy_tier().as_str().to_owned()),
-                    monthly_list_usd: None,
-                    included_units: None,
-                    enabled: true,
-                    updated_unix: now_unix,
-                };
-                self.upsert_discovered_pool(&pool)?;
-                pid
+                        .or_else(|| endpoint.map(str::trim).filter(|s| !s.is_empty()))
+                        .unwrap_or("default");
+                    let pid = QuotaPoolId::new(surface.vendor_slug(), slug, acct_key);
+                    let pool = EnrolledPool {
+                        pool_id: pid.clone(),
+                        vendor: surface.vendor_slug().to_owned(),
+                        surface: slug.to_owned(),
+                        role: surface.constitutional_role(),
+                        label: format!("{slug} ({acct_key})"),
+                        account_hint: acct_key.to_owned(),
+                        endpoint: endpoint
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        default_model: None,
+                        plan_slug: Some(surface.privacy_tier().as_str().to_owned()),
+                        monthly_list_usd: None,
+                        included_units: None,
+                        enabled: true,
+                        updated_unix: now_unix,
+                    };
+                    self.upsert_discovered_pool(&pool)?;
+                    pid
+                }
+            };
+
+            if let Some(err_txt) = obs.error_summary.as_deref() {
+                if let Some(signal) = detect_abuse_or_tos_signal(obs.http_status, err_txt) {
+                    let reason = format!("{signal}: {}", strip_partial_reasoning_excerpt(err_txt));
+                    self.record_surface_abuse_breaker_at(slug, Some(&pool_id), &reason, now_unix)?;
+                    return Ok(());
+                }
             }
-        };
 
-        if let Some(err_txt) = obs.error_summary.as_deref() {
-            if let Some(signal) = detect_abuse_or_tos_signal(obs.http_status, err_txt) {
-                let reason = format!("{signal}: {}", strip_partial_reasoning_excerpt(err_txt));
-                self.record_surface_abuse_breaker_at(slug, Some(&pool_id), &reason, now_unix)?;
-                return Ok(());
-            }
-        }
-
-        let env = self.resolve_surface_safety_envelope(surface, None);
-        let normalized_reset = obs.reset_at_unix.map(|ts| {
-            if ts > 1_000_000_000_000 {
-                ts / 1000
-            } else {
-                ts
-            }
-        });
-        let extracted_reset = normalized_reset
-            .or_else(|| obs.retry_after_secs.map(|s| now_unix.saturating_add(s)))
-            .or_else(|| {
-                obs.error_summary
-                    .as_deref()
-                    .and_then(|txt| extract_retry_unix_from_text(txt, now_unix, obs.server_clock_skew_secs.unwrap_or(0)))
-            });
-
-        let windows = self.windows_for_pool_or_default(&pool_id, slug, now_unix)?;
-        let active_breaker = self.active_surface_circuit_breaker(slug, now_unix)?;
-        // Passive HTTP 200 metadata/balance probes (which have no live inference latency,
-        // or report non-positive remaining quota/headroom) must never erase an active
-        // unexpired `Exhausted`/`RateLimited`/`Cooldown` window. A real successful live
-        // inference turn (`latency_ms: Some(ms > 0)`) can still recover non-breaker limits.
-        let is_ok_status = !obs.is_hard_quota
-            && obs.error_summary.is_none()
-            && (obs.http_status.is_some_and(|s| (200..=299).contains(&s))
-                || obs.http_status.is_none());
-        let is_passive_ok_probe = is_ok_status
-            && (obs.latency_ms.is_none()
-                || obs.remaining_units.is_some_and(|r| r <= 0.0)
-                || obs.headroom.is_some_and(|h| h <= 0.0));
-
-        for mut win in windows {
-            let preserve_hard_breaker = active_breaker.is_some()
-                || (win.health.is_hard_breaker() && !win.health.is_routable_at(now_unix));
-            let has_active_limit = active_limit_severity(&win.health, now_unix).is_some()
-                || (win.remaining_units.is_some_and(|r| r <= 0.0)
-                    && win.reset_at_unix.is_some_and(|r| r > now_unix));
-            let preserve_active_limit =
-                preserve_hard_breaker || (is_passive_ok_probe && has_active_limit);
-
-            if let Some(lat) = obs.latency_ms.filter(|v| v.is_finite() && *v > 0.0) {
-                let prev = if win.ewma_latency_ms.is_finite() && win.ewma_latency_ms > 0.0 {
-                    win.ewma_latency_ms
+            let env = self.resolve_surface_safety_envelope(surface, None);
+            let normalized_reset = obs.reset_at_unix.map(|ts| {
+                if ts > 1_000_000_000_000 {
+                    ts / 1000
                 } else {
-                    default_ewma_ms()
-                };
-                win.ewma_latency_ms = 0.7 * prev + 0.3 * lat;
-            }
-            if let Some(skew) = obs.server_clock_skew_secs {
-                win.server_clock_skew_secs = skew;
-            }
+                    ts
+                }
+            });
+            let extracted_reset = normalized_reset
+                .or_else(|| obs.retry_after_secs.map(|s| now_unix.saturating_add(s)))
+                .or_else(|| {
+                    obs.error_summary.as_deref().and_then(|txt| {
+                        extract_retry_unix_from_text(
+                            txt,
+                            now_unix,
+                            obs.server_clock_skew_secs.unwrap_or(0),
+                        )
+                    })
+                });
 
-            if !preserve_active_limit {
-                let mut units_updated = false;
-                if let Some(rem) = obs.remaining_units.filter(|v| v.is_finite()) {
-                    win.remaining_units = Some(rem.max(0.0));
-                    units_updated = true;
+            let windows = self.windows_for_pool_or_default(&pool_id, slug, now_unix)?;
+            let active_breaker = self.active_surface_circuit_breaker(slug, now_unix)?;
+            let has_err_summary = obs
+                .error_summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_valid_live_latency =
+                obs.latency_ms.is_some_and(|v| v.is_finite() && v > 0.0);
+            // Passive HTTP 200 metadata/balance probes (which have no positive finite live
+            // inference latency, or report non-positive/non-finite remaining quota/headroom)
+            // must never erase an active unexpired `Exhausted`/`RateLimited`/`Cooldown`
+            // window. A genuine live inference turn (`latency_ms: Some(ms > 0)`) can still
+            // recover non-breaker limits.
+            let is_ok_status = !obs.is_hard_quota
+                && !has_err_summary
+                && (obs.http_status.is_some_and(|s| (200..=299).contains(&s))
+                    || obs.http_status.is_none());
+            let is_passive_ok_probe = is_ok_status
+                && (!has_valid_live_latency
+                    || obs
+                        .remaining_units
+                        .is_some_and(|r| !r.is_finite() || r <= 0.0)
+                    || obs.headroom.is_some_and(|h| !h.is_finite() || h <= 0.0));
+
+            let err_header_low = obs
+                .error_summary
+                .as_deref()
+                .map(strip_partial_reasoning_excerpt)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let is_billing =
+                is_billing_exhaustion_error(obs.http_status, obs.error_summary.as_deref());
+            let is_text_exhaustion = err_header_low
+                .as_deref()
+                .is_some_and(|low| is_exhaustion_error_text(low, obs.http_status));
+
+            for mut win in windows {
+                let preserve_hard_breaker = active_breaker.is_some()
+                    || (win.health.is_hard_breaker() && !win.health.is_routable_at(now_unix));
+                let has_active_limit = active_limit_severity(&win.health, now_unix).is_some()
+                    || (win.remaining_units.is_some_and(|r| r <= 0.0)
+                        && win.reset_at_unix.is_some_and(|r| r > now_unix));
+                let preserve_active_limit =
+                    preserve_hard_breaker || (is_passive_ok_probe && has_active_limit);
+
+                if let Some(lat) = obs.latency_ms.filter(|v| v.is_finite() && *v > 0.0) {
+                    let prev = if win.ewma_latency_ms.is_finite() && win.ewma_latency_ms > 0.0 {
+                        win.ewma_latency_ms
+                    } else {
+                        default_ewma_ms()
+                    };
+                    win.ewma_latency_ms = 0.7 * prev + 0.3 * lat;
                 }
-                if let Some(tot) = obs.total_units.filter(|v| v.is_finite()) {
-                    win.total_units = Some(tot.max(0.0));
-                    units_updated = true;
+                if let Some(skew) = obs.server_clock_skew_secs {
+                    win.server_clock_skew_secs = skew;
                 }
-                if let Some(hr) = obs.headroom.filter(|v| v.is_finite()) {
-                    win.headroom = hr.clamp(0.0, 1.0);
-                } else if units_updated {
-                    if let (Some(rem), Some(tot)) = (win.remaining_units, win.total_units) {
-                        if tot > 0.0 {
-                            win.headroom = (rem / tot).clamp(0.0, 1.0);
+
+                if !preserve_active_limit {
+                    let mut units_updated = false;
+                    if let Some(rem) = obs.remaining_units.filter(|v| v.is_finite()) {
+                        win.remaining_units = Some(rem.max(0.0));
+                        units_updated = true;
+                    }
+                    if let Some(tot) = obs.total_units.filter(|v| v.is_finite()) {
+                        win.total_units = Some(tot.max(0.0));
+                        units_updated = true;
+                    }
+                    if let Some(hr) = obs.headroom.filter(|v| v.is_finite()) {
+                        win.headroom = hr.clamp(0.0, 1.0);
+                    } else if units_updated {
+                        if let (Some(rem), Some(tot)) = (win.remaining_units, win.total_units) {
+                            if tot > 0.0 {
+                                win.headroom = (rem / tot).clamp(0.0, 1.0);
+                            } else if rem <= 0.0 {
+                                win.headroom = 0.0;
+                            }
+                        } else if win.remaining_units.is_some_and(|r| r <= 0.0) {
+                            win.headroom = 0.0;
                         }
                     }
-                }
-
-                let is_billing = is_billing_exhaustion_error(
-                    obs.http_status,
-                    obs.error_summary.as_deref(),
-                );
-                let is_hard_quota = obs.is_hard_quota
-                    || is_billing
-                    || (obs.http_status == Some(429)
-                        && obs.remaining_units.is_some_and(|r| r <= 0.0));
-
-                if is_hard_quota {
-                    let min_cooldown = if is_billing {
-                        env.min_exhaustion_cooldown_secs
-                            .max(BILLING_EXHAUSTION_COOLDOWN_SECS)
-                    } else {
-                        env.min_exhaustion_cooldown_secs
-                    };
-                    let floor = now_unix.saturating_add(min_cooldown);
-                    let existing_until = win.health.active_limit_until(now_unix).unwrap_or(0);
-                    let reset_at = extracted_reset
-                        .filter(|&ts| ts > now_unix)
-                        .unwrap_or(floor)
-                        .max(floor)
-                        .max(existing_until);
-                    win.health = PoolHealthState::Exhausted {
-                        reset_at_unix: reset_at,
-                    };
-                    win.headroom = 0.0;
-                    win.remaining_units = Some(0.0);
-                    win.reset_at_unix = Some(reset_at);
-                } else if obs.http_status == Some(429) {
-                    let floor = now_unix.saturating_add(env.min_rate_limit_cooldown_secs);
-                    let retry_until = extracted_reset.filter(|&ts| ts > now_unix).unwrap_or(floor).max(floor);
-                    win.health = PoolHealthState::RateLimited {
-                        retry_after_unix: retry_until,
-                    };
-                    win.headroom = 0.0;
-                    win.reset_at_unix = Some(retry_until);
-                } else if matches!(obs.http_status, Some(401 | 403)) {
-                    win.health = PoolHealthState::Unauthenticated;
-                    win.headroom = 0.0;
-                    win.reset_at_unix = None;
-                } else if matches!(obs.http_status, Some(502 | 503 | 504)) {
-                    let default_cooldown_secs = env.min_rate_limit_cooldown_secs.clamp(10, 30);
-                    let reset_at_unix = extracted_reset
-                        .filter(|&ts| ts > now_unix)
-                        .unwrap_or_else(|| now_unix.saturating_add(default_cooldown_secs));
-                    win.health = PoolHealthState::Cooldown {
-                        reset_at_unix,
-                        reason: obs
-                            .error_summary
-                            .clone()
-                            .unwrap_or_else(|| format!("HTTP {}", obs.http_status.unwrap_or(503))),
-                    };
-                    win.reset_at_unix = Some(reset_at_unix);
-                } else if obs.http_status.is_some_and(|s| (200..=299).contains(&s))
-                    || (obs.http_status.is_none() && obs.error_summary.is_none())
-                {
-                    let recovering_from_limit = !matches!(win.health, PoolHealthState::Healthy)
-                        || (win.remaining_units.is_some_and(|r| r <= 0.0)
-                            && win.reset_at_unix.is_some_and(|r| now_unix >= r));
-                    win.health = PoolHealthState::Healthy;
-                    if recovering_from_limit && obs.remaining_units.is_none() {
-                        win.remaining_units = None;
-                    }
-                    if obs.headroom.is_none()
-                        && obs.remaining_units.is_none()
-                        && (!win.headroom.is_finite() || win.headroom <= 0.0)
+                    if obs
+                        .remaining_units
+                        .is_some_and(|r| r.is_finite() && r <= 0.0)
                     {
-                        win.headroom = 1.0;
+                        win.headroom = 0.0;
                     }
-                    win.reset_at_unix = normalized_reset;
-                } else if let Some(err_txt) = obs.error_summary.as_deref() {
-                    let header = strip_partial_reasoning_excerpt(err_txt);
-                    let low = header.to_ascii_lowercase();
-                    if is_exhaustion_error_text(&low, obs.http_status) {
+
+                    // Classify hard quota exhaustion (including HTTP 429 with exhaustion error
+                    // text like `insufficient_quota` / `daily limit`) BEFORE short 429 rate-limit.
+                    let is_hard_quota = obs.is_hard_quota
+                        || is_billing
+                        || is_text_exhaustion
+                        || (obs.http_status == Some(429)
+                            && obs
+                                .remaining_units
+                                .is_some_and(|r| r.is_finite() && r <= 0.0));
+
+                    if is_hard_quota {
                         let min_cooldown = if is_billing {
                             env.min_exhaustion_cooldown_secs
                                 .max(BILLING_EXHAUSTION_COOLDOWN_SECS)
@@ -6462,40 +6896,95 @@ impl FabricRegistry {
                             reset_at_unix: reset_at,
                         };
                         win.headroom = 0.0;
+                        win.remaining_units = Some(0.0);
                         win.reset_at_unix = Some(reset_at);
-                    } else if is_rate_limit_error_text(&low, obs.http_status) {
+                    } else if matches!(obs.http_status, Some(429 | 529)) {
                         let floor = now_unix.saturating_add(env.min_rate_limit_cooldown_secs);
-                        let retry_until = extracted_reset.filter(|&ts| ts > now_unix).unwrap_or(floor).max(floor);
+                        let retry_until = extracted_reset
+                            .filter(|&ts| ts > now_unix)
+                            .unwrap_or(floor)
+                            .max(floor);
                         win.health = PoolHealthState::RateLimited {
                             retry_after_unix: retry_until,
                         };
                         win.headroom = 0.0;
                         win.reset_at_unix = Some(retry_until);
-                    } else if is_auth_error_text(&low, obs.http_status) {
+                    } else if matches!(obs.http_status, Some(401 | 403)) {
                         win.health = PoolHealthState::Unauthenticated;
                         win.headroom = 0.0;
                         win.reset_at_unix = None;
-                    } else if matches!(win.health, PoolHealthState::Healthy) {
-                        let base = if win.headroom.is_finite() {
-                            win.headroom.clamp(0.0, 1.0)
-                        } else {
-                            1.0
+                    } else if matches!(obs.http_status, Some(502..=504)) {
+                        let default_cooldown_secs = env.min_rate_limit_cooldown_secs.clamp(10, 30);
+                        let reset_at_unix = extracted_reset
+                            .filter(|&ts| ts > now_unix)
+                            .unwrap_or_else(|| now_unix.saturating_add(default_cooldown_secs));
+                        let clean_reason = obs
+                            .error_summary
+                            .as_deref()
+                            .map(|s| redact_and_truncate(strip_partial_reasoning_excerpt(s), 400))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("HTTP {}", obs.http_status.unwrap_or(503)));
+                        win.health = PoolHealthState::Cooldown {
+                            reset_at_unix,
+                            reason: clean_reason,
                         };
-                        win.headroom = (base * 0.5).clamp(0.1, 0.5);
+                        win.reset_at_unix = Some(reset_at_unix);
+                    } else if !has_err_summary
+                        && (obs.http_status.is_some_and(|s| (200..=299).contains(&s))
+                            || obs.http_status.is_none())
+                    {
+                        let recovering_from_limit = !matches!(win.health, PoolHealthState::Healthy)
+                            || (win.remaining_units.is_some_and(|r| r <= 0.0)
+                                && win.reset_at_unix.is_some_and(|r| now_unix >= r));
+                        win.health = PoolHealthState::Healthy;
+                        if recovering_from_limit && obs.remaining_units.is_none() {
+                            win.remaining_units = None;
+                        }
+                        if obs.headroom.is_none()
+                            && obs.remaining_units.is_none()
+                            && (!win.headroom.is_finite() || win.headroom <= 0.0)
+                        {
+                            win.headroom = 1.0;
+                        }
+                        win.reset_at_unix = normalized_reset;
+                    } else if let Some(low) = err_header_low.as_deref() {
+                        if is_rate_limit_error_text(low, obs.http_status) {
+                            let floor = now_unix.saturating_add(env.min_rate_limit_cooldown_secs);
+                            let retry_until = extracted_reset
+                                .filter(|&ts| ts > now_unix)
+                                .unwrap_or(floor)
+                                .max(floor);
+                            win.health = PoolHealthState::RateLimited {
+                                retry_after_unix: retry_until,
+                            };
+                            win.headroom = 0.0;
+                            win.reset_at_unix = Some(retry_until);
+                        } else if is_auth_error_text(low, obs.http_status) {
+                            win.health = PoolHealthState::Unauthenticated;
+                            win.headroom = 0.0;
+                            win.reset_at_unix = None;
+                        } else if matches!(win.health, PoolHealthState::Healthy) {
+                            let base = if win.headroom.is_finite() {
+                                win.headroom.clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            win.headroom = (base * 0.5).clamp(0.1, 0.5);
+                        }
                     }
                 }
-            }
 
-            win.updated_unix = now_unix;
-            let allow_override_active_limits =
-                !preserve_hard_breaker && !is_passive_ok_probe && is_ok_status;
-            if allow_override_active_limits {
-                self.upsert_quota_window(&win)?;
-            } else {
-                self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
+                win.updated_unix = now_unix;
+                let allow_override_active_limits =
+                    !preserve_hard_breaker && !is_passive_ok_probe && is_ok_status;
+                if allow_override_active_limits {
+                    self.upsert_quota_window(&win)?;
+                } else {
+                    self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn record_surface_rate_limit(
@@ -6517,42 +7006,44 @@ impl FabricRegistry {
         now_unix: u64,
     ) -> Result<u64, String> {
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
-        let min_secs = parse_surface_kind(&canon)
-            .map(|k| self.resolve_surface_safety_envelope(k, None).min_rate_limit_cooldown_secs)
-            .unwrap_or(180);
-        let effective_secs = retry_after_secs.unwrap_or(min_secs).max(min_secs);
-        let mut reset_at_unix = now_unix.saturating_add(effective_secs);
+        self.with_immediate_tx(|| {
+            let min_secs = parse_surface_kind(&canon)
+                .map(|k| self.resolve_surface_safety_envelope(k, None).min_rate_limit_cooldown_secs)
+                .unwrap_or(180);
+            let effective_secs = retry_after_secs.unwrap_or(min_secs).max(min_secs);
+            let mut reset_at_unix = now_unix.saturating_add(effective_secs);
 
-        let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
-        for pid in &target_pools {
-            for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                if let Some(until) = win.health.active_limit_until(now_unix) {
-                    if until > reset_at_unix {
-                        reset_at_unix = until;
+            let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
+            for pid in &target_pools {
+                for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
+                    if let Some(until) = win.health.active_limit_until(now_unix) {
+                        if until > reset_at_unix {
+                            reset_at_unix = until;
+                        }
                     }
+                    win.health = PoolHealthState::RateLimited {
+                        retry_after_unix: reset_at_unix,
+                    };
+                    win.headroom = 0.0;
+                    win.reset_at_unix = Some(reset_at_unix);
+                    win.updated_unix = now_unix;
+                    self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
                 }
-                win.health = PoolHealthState::RateLimited {
-                    retry_after_unix: reset_at_unix,
-                };
-                win.headroom = 0.0;
-                win.reset_at_unix = Some(reset_at_unix);
-                win.updated_unix = now_unix;
-                self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
             }
-        }
 
-        let lane_kind = default_lane_for_slug(&canon);
-        self.insert_telemetry_usage_event(
-            &canon,
-            pool_id.or_else(|| target_pools.first()),
-            lane_kind,
-            "telemetry_rate_limited",
-            now_unix.saturating_mul(1000),
-            Some(429),
-            Some(reset_at_unix.saturating_sub(now_unix)),
-            Some(reason),
-        );
-        Ok(reset_at_unix)
+            let lane_kind = default_lane_for_slug(&canon);
+            self.insert_telemetry_usage_event(
+                &canon,
+                pool_id.or_else(|| target_pools.first()),
+                lane_kind,
+                "telemetry_rate_limited",
+                now_unix.saturating_mul(1000),
+                Some(429),
+                Some(reset_at_unix.saturating_sub(now_unix)),
+                Some(reason),
+            );
+            Ok(reset_at_unix)
+        })
     }
 
     pub fn record_surface_quota_exhausted(
@@ -6580,52 +7071,54 @@ impl FabricRegistry {
         now_unix: u64,
     ) -> Result<u64, String> {
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
-        let base_min_secs = parse_surface_kind(&canon)
-            .map(|k| self.resolve_surface_safety_envelope(k, None).min_exhaustion_cooldown_secs)
-            .unwrap_or(DEFAULT_QUOTA_EXHAUSTION_COOLDOWN_SECS);
-        let min_secs = if is_billing_exhaustion_error(None, Some(reason)) {
-            base_min_secs.max(BILLING_EXHAUSTION_COOLDOWN_SECS)
-        } else {
-            base_min_secs
-        };
-        let floor_reset = now_unix.saturating_add(min_secs);
-        let mut effective_reset = reset_at_unix
-            .map(|ts| if ts > 1_000_000_000_000 { ts / 1000 } else { ts })
-            .filter(|&ts| ts > now_unix)
-            .unwrap_or(floor_reset)
-            .max(floor_reset);
+        self.with_immediate_tx(|| {
+            let base_min_secs = parse_surface_kind(&canon)
+                .map(|k| self.resolve_surface_safety_envelope(k, None).min_exhaustion_cooldown_secs)
+                .unwrap_or(DEFAULT_QUOTA_EXHAUSTION_COOLDOWN_SECS);
+            let min_secs = if is_billing_exhaustion_error(None, Some(reason)) {
+                base_min_secs.max(BILLING_EXHAUSTION_COOLDOWN_SECS)
+            } else {
+                base_min_secs
+            };
+            let floor_reset = now_unix.saturating_add(min_secs);
+            let mut effective_reset = reset_at_unix
+                .map(|ts| if ts > 1_000_000_000_000 { ts / 1000 } else { ts })
+                .filter(|&ts| ts > now_unix)
+                .unwrap_or(floor_reset)
+                .max(floor_reset);
 
-        let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
-        for pid in &target_pools {
-            for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                if let Some(until) = win.health.active_limit_until(now_unix) {
-                    if until > effective_reset {
-                        effective_reset = until;
+            let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
+            for pid in &target_pools {
+                for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
+                    if let Some(until) = win.health.active_limit_until(now_unix) {
+                        if until > effective_reset {
+                            effective_reset = until;
+                        }
                     }
+                    win.health = PoolHealthState::Exhausted {
+                        reset_at_unix: effective_reset,
+                    };
+                    win.headroom = 0.0;
+                    win.remaining_units = Some(0.0);
+                    win.reset_at_unix = Some(effective_reset);
+                    win.updated_unix = now_unix;
+                    self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
                 }
-                win.health = PoolHealthState::Exhausted {
-                    reset_at_unix: effective_reset,
-                };
-                win.headroom = 0.0;
-                win.remaining_units = Some(0.0);
-                win.reset_at_unix = Some(effective_reset);
-                win.updated_unix = now_unix;
-                self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
             }
-        }
 
-        let lane_kind = default_lane_for_slug(&canon);
-        self.insert_telemetry_usage_event(
-            &canon,
-            pool_id.or_else(|| target_pools.first()),
-            lane_kind,
-            "telemetry_exhausted",
-            now_unix.saturating_mul(1000),
-            Some(429),
-            Some(effective_reset.saturating_sub(now_unix)),
-            Some(reason),
-        );
-        Ok(effective_reset)
+            let lane_kind = default_lane_for_slug(&canon);
+            self.insert_telemetry_usage_event(
+                &canon,
+                pool_id.or_else(|| target_pools.first()),
+                lane_kind,
+                "telemetry_exhausted",
+                now_unix.saturating_mul(1000),
+                Some(429),
+                Some(effective_reset.saturating_sub(now_unix)),
+                Some(reason),
+            );
+            Ok(effective_reset)
+        })
     }
 
     /// Trip the persistent escalating abuse/ToS circuit breaker (`6h -> 12h -> 24h` within 7d,
@@ -6649,109 +7142,113 @@ impl FabricRegistry {
         const SEVEN_DAYS_SECS: u64 = 7 * 86_400;
 
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
-        let env = parse_surface_kind(&canon).map(|k| self.resolve_surface_safety_envelope(k, None));
-        let base_secs = env.map(|e| e.abuse_breaker_base_secs).unwrap_or(21_600);
-        let max_secs = env.map(|e| e.abuse_breaker_max_secs).unwrap_or(86_400);
-
-        let prev: Option<(u64, u32)> = self
-            .db
-            .query_row(
-                "SELECT tripped_unix, trip_count FROM surface_circuit_breakers WHERE surface=?1",
-                params![canon],
-                |row| {
-                    let tripped: i64 = row.get(0)?;
-                    let count: i64 = row.get(1)?;
-                    Ok((tripped.max(0) as u64, count.max(0) as u32))
-                },
-            )
-            .optional()
-            .map_err(|e| format!("query surface_circuit_breakers failed: {e}"))?;
-
-        let trip_count = match prev {
-            Some((prev_tripped, prev_count))
-                if now_unix.saturating_sub(prev_tripped) <= SEVEN_DAYS_SECS =>
-            {
-                prev_count.saturating_add(1).max(1)
-            }
-            _ => 1,
-        };
-
-        let shift = trip_count.saturating_sub(1).min(10);
-        let duration_secs = base_secs.saturating_mul(1u64 << shift).min(max_secs);
-        let reset_at_unix = now_unix.saturating_add(duration_secs);
         let last_signal = detect_abuse_or_tos_signal(None, reason)
             .unwrap_or("abuse_signal")
             .to_owned();
-        let clean_reason = truncate_utf8(strip_partial_reasoning_excerpt(reason), 400);
-        let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
-        let effective_pool_id = pool_id.cloned().or_else(|| target_pools.first().cloned());
+        let clean_reason = redact_and_truncate(strip_partial_reasoning_excerpt(reason), 400);
 
-        self.db
-            .execute(
-                "INSERT INTO surface_circuit_breakers(
-                    surface, pool_id, tripped_unix, reset_at_unix, trip_count,
-                    requires_manual_reset, reason, last_signal, cleared_unix, updated_unix
-                 ) VALUES(?1,?2,?3,?4,?5,1,?6,?7,NULL,?8)
-                 ON CONFLICT(surface) DO UPDATE SET
-                    pool_id=COALESCE(excluded.pool_id, surface_circuit_breakers.pool_id),
-                    tripped_unix=excluded.tripped_unix,
-                    reset_at_unix=excluded.reset_at_unix,
-                    trip_count=excluded.trip_count,
-                    requires_manual_reset=1,
-                    reason=excluded.reason,
-                    last_signal=excluded.last_signal,
-                    cleared_unix=NULL,
-                    updated_unix=excluded.updated_unix",
-                params![
-                    canon,
-                    effective_pool_id.as_ref().map(QuotaPoolId::as_str),
-                    u64_to_sql_i64(now_unix),
-                    u64_to_sql_i64(reset_at_unix),
-                    i64::from(trip_count),
-                    clean_reason,
-                    last_signal,
-                    u64_to_sql_i64(now_unix),
-                ],
-            )
-            .map_err(|e| format!("upsert surface_circuit_breakers failed: {e}"))?;
+        self.with_immediate_tx(|| {
+            let env =
+                parse_surface_kind(&canon).map(|k| self.resolve_surface_safety_envelope(k, None));
+            let base_secs = env.map(|e| e.abuse_breaker_base_secs).unwrap_or(21_600);
+            let max_secs = env.map(|e| e.abuse_breaker_max_secs).unwrap_or(86_400);
 
-        for pid in &target_pools {
-            for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                win.health = PoolHealthState::CircuitOpen {
-                    tripped_unix: now_unix,
-                    reset_at_unix,
-                    trip_count,
-                    requires_manual_reset: true,
-                    reason: clean_reason.clone(),
-                };
-                win.headroom = 0.0;
-                win.reset_at_unix = Some(reset_at_unix);
-                win.updated_unix = now_unix;
-                self.upsert_quota_window(&win)?;
+            let prev: Option<(u64, u32)> = self
+                .db
+                .query_row(
+                    "SELECT tripped_unix, trip_count FROM surface_circuit_breakers WHERE surface=?1",
+                    params![canon],
+                    |row| {
+                        let tripped: i64 = row.get(0)?;
+                        let count: i64 = row.get(1)?;
+                        Ok((tripped.max(0) as u64, count.max(0) as u32))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("query surface_circuit_breakers failed: {e}"))?;
+
+            let trip_count = match prev {
+                Some((prev_tripped, prev_count))
+                    if now_unix.saturating_sub(prev_tripped) <= SEVEN_DAYS_SECS =>
+                {
+                    prev_count.saturating_add(1).max(1)
+                }
+                _ => 1,
+            };
+
+            let shift = trip_count.saturating_sub(1).min(10);
+            let duration_secs = base_secs.saturating_mul(1u64 << shift).min(max_secs);
+            let reset_at_unix = now_unix.saturating_add(duration_secs);
+            let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
+            let effective_pool_id = pool_id.cloned().or_else(|| target_pools.first().cloned());
+
+            self.db
+                .execute(
+                    "INSERT INTO surface_circuit_breakers(
+                        surface, pool_id, tripped_unix, reset_at_unix, trip_count,
+                        requires_manual_reset, reason, last_signal, cleared_unix, updated_unix
+                     ) VALUES(?1,?2,?3,?4,?5,1,?6,?7,NULL,?8)
+                     ON CONFLICT(surface) DO UPDATE SET
+                        pool_id=COALESCE(excluded.pool_id, surface_circuit_breakers.pool_id),
+                        tripped_unix=excluded.tripped_unix,
+                        reset_at_unix=excluded.reset_at_unix,
+                        trip_count=excluded.trip_count,
+                        requires_manual_reset=1,
+                        reason=excluded.reason,
+                        last_signal=excluded.last_signal,
+                        cleared_unix=NULL,
+                        updated_unix=excluded.updated_unix",
+                    params![
+                        canon,
+                        effective_pool_id.as_ref().map(QuotaPoolId::as_str),
+                        u64_to_sql_i64(now_unix),
+                        u64_to_sql_i64(reset_at_unix),
+                        i64::from(trip_count),
+                        clean_reason,
+                        last_signal,
+                        u64_to_sql_i64(now_unix),
+                    ],
+                )
+                .map_err(|e| format!("upsert surface_circuit_breakers failed: {e}"))?;
+
+            for pid in &target_pools {
+                for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
+                    win.health = PoolHealthState::CircuitOpen {
+                        tripped_unix: now_unix,
+                        reset_at_unix,
+                        trip_count,
+                        requires_manual_reset: true,
+                        reason: clean_reason.clone(),
+                    };
+                    win.headroom = 0.0;
+                    win.reset_at_unix = Some(reset_at_unix);
+                    win.updated_unix = now_unix;
+                    self.upsert_quota_window(&win)?;
+                }
             }
-        }
 
-        let lane_kind = default_lane_for_slug(&canon);
-        self.insert_telemetry_usage_event(
-            &canon,
-            effective_pool_id.as_ref(),
-            lane_kind,
-            "telemetry_circuit_open",
-            now_unix.saturating_mul(1000),
-            None,
-            Some(duration_secs),
-            Some(&clean_reason),
-        );
+            let lane_kind = default_lane_for_slug(&canon);
+            self.insert_telemetry_usage_event(
+                &canon,
+                effective_pool_id.as_ref(),
+                lane_kind,
+                "telemetry_circuit_open",
+                now_unix.saturating_mul(1000),
+                None,
+                Some(duration_secs),
+                Some(&clean_reason),
+            );
 
-        Ok(SurfaceCircuitBreakerState {
-            surface: canon,
-            pool_id: effective_pool_id,
-            tripped_unix: now_unix,
-            reset_at_unix,
-            trip_count,
-            requires_manual_reset: true,
-            reason: clean_reason,
-            last_signal,
+            Ok(SurfaceCircuitBreakerState {
+                surface: canon,
+                pool_id: effective_pool_id,
+                tripped_unix: now_unix,
+                reset_at_unix,
+                trip_count,
+                requires_manual_reset: true,
+                reason: clean_reason,
+                last_signal,
+            })
         })
     }
 
@@ -6763,17 +7260,19 @@ impl FabricRegistry {
         slug: &str,
         now_unix: u64,
     ) -> Result<Option<SurfaceCircuitBreakerState>, String> {
+        struct CircuitBreakerRow {
+            pool_id: Option<String>,
+            tripped_unix: i64,
+            reset_at_unix: i64,
+            trip_count: i64,
+            requires_manual_reset: i64,
+            reason: String,
+            last_signal: String,
+            cleared_unix: Option<i64>,
+        }
+
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
-        let row: Option<(
-            Option<String>,
-            i64,
-            i64,
-            i64,
-            i64,
-            String,
-            String,
-            Option<i64>,
-        )> = self
+        let row: Option<CircuitBreakerRow> = self
             .db
             .query_row(
                 "SELECT pool_id, tripped_unix, reset_at_unix, trip_count,
@@ -6781,54 +7280,44 @@ impl FabricRegistry {
                  FROM surface_circuit_breakers WHERE surface=?1",
                 params![canon],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
+                    Ok(CircuitBreakerRow {
+                        pool_id: r.get(0)?,
+                        tripped_unix: r.get(1)?,
+                        reset_at_unix: r.get(2)?,
+                        trip_count: r.get(3)?,
+                        requires_manual_reset: r.get(4)?,
+                        reason: r.get(5)?,
+                        last_signal: r.get(6)?,
+                        cleared_unix: r.get(7)?,
+                    })
                 },
             )
             .optional()
             .map_err(|e| format!("active_surface_circuit_breaker query failed: {e}"))?;
 
-        let Some((
-            raw_pool_id,
-            tripped,
-            reset_at,
-            trip_count,
-            manual_reset_i,
-            reason,
-            last_signal,
-            cleared_unix,
-        )) = row
-        else {
+        let Some(cb_row) = row else {
             return Ok(None);
         };
 
-        if cleared_unix.is_some() {
+        if cb_row.cleared_unix.is_some() {
             return Ok(None);
         }
 
-        let requires_manual_reset = manual_reset_i != 0;
-        let reset_at_u64 = reset_at.max(0) as u64;
+        let requires_manual_reset = cb_row.requires_manual_reset != 0;
+        let reset_at_u64 = cb_row.reset_at_unix.max(0) as u64;
         if !requires_manual_reset && now_unix >= reset_at_u64 {
             return Ok(None);
         }
 
         Ok(Some(SurfaceCircuitBreakerState {
             surface: canon,
-            pool_id: raw_pool_id.and_then(|s| QuotaPoolId::from_raw(s).ok()),
-            tripped_unix: tripped.max(0) as u64,
+            pool_id: cb_row.pool_id.and_then(|s| QuotaPoolId::from_raw(s).ok()),
+            tripped_unix: cb_row.tripped_unix.max(0) as u64,
             reset_at_unix: reset_at_u64,
-            trip_count: trip_count.max(1) as u32,
+            trip_count: cb_row.trip_count.max(1) as u32,
             requires_manual_reset,
-            reason,
-            last_signal,
+            reason: cb_row.reason,
+            last_signal: cb_row.last_signal,
         }))
     }
 
@@ -6840,48 +7329,50 @@ impl FabricRegistry {
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
         let now_unix = now_unix_secs();
 
-        let cb_cleared = self
-            .db
-            .execute(
-                "UPDATE surface_circuit_breakers
-                 SET cleared_unix=?2, updated_unix=?2
-                 WHERE surface=?1 AND cleared_unix IS NULL",
-                params![canon, u64_to_sql_i64(now_unix)],
-            )
-            .map_err(|e| format!("clear_surface_circuit_breaker update failed: {e}"))?;
+        self.with_immediate_tx(|| {
+            let cb_cleared = self
+                .db
+                .execute(
+                    "UPDATE surface_circuit_breakers
+                     SET cleared_unix=?2, updated_unix=?2
+                     WHERE surface=?1 AND cleared_unix IS NULL",
+                    params![canon, u64_to_sql_i64(now_unix)],
+                )
+                .map_err(|e| format!("clear_surface_circuit_breaker update failed: {e}"))?;
 
-        let mut changed = cb_cleared > 0;
-        let matching_pool_ids: BTreeSet<QuotaPoolId> = self
-            .list_pools()?
-            .into_iter()
-            .filter(|p| PoolSurfaceKind::canonical_preference_slug(&p.surface) == canon)
-            .map(|p| p.pool_id)
-            .collect();
+            let mut changed = cb_cleared > 0;
+            let matching_pool_ids: BTreeSet<QuotaPoolId> = self
+                .list_pools()?
+                .into_iter()
+                .filter(|p| PoolSurfaceKind::canonical_preference_slug(&p.surface) == canon)
+                .map(|p| p.pool_id)
+                .collect();
 
-        for mut win in self.list_quota_windows()? {
-            if !matching_pool_ids.contains(&win.pool_id) {
-                continue;
+            for mut win in self.list_quota_windows()? {
+                if !matching_pool_ids.contains(&win.pool_id) {
+                    continue;
+                }
+                if matches!(
+                    win.health,
+                    PoolHealthState::CircuitOpen { .. }
+                        | PoolHealthState::RateLimited { .. }
+                        | PoolHealthState::Cooldown { .. }
+                        | PoolHealthState::Exhausted { .. }
+                        | PoolHealthState::Disconnected { .. }
+                        | PoolHealthState::Unauthenticated
+                ) {
+                    win.health = PoolHealthState::Healthy;
+                    win.headroom = 1.0;
+                    win.remaining_units = None;
+                    win.reset_at_unix = None;
+                    win.updated_unix = now_unix;
+                    self.upsert_quota_window(&win)?;
+                    changed = true;
+                }
             }
-            if matches!(
-                win.health,
-                PoolHealthState::CircuitOpen { .. }
-                    | PoolHealthState::RateLimited { .. }
-                    | PoolHealthState::Cooldown { .. }
-                    | PoolHealthState::Exhausted { .. }
-                    | PoolHealthState::Disconnected { .. }
-                    | PoolHealthState::Unauthenticated
-            ) {
-                win.health = PoolHealthState::Healthy;
-                win.headroom = 1.0;
-                win.remaining_units = None;
-                win.reset_at_unix = None;
-                win.updated_unix = now_unix;
-                self.upsert_quota_window(&win)?;
-                changed = true;
-            }
-        }
 
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
     /// Classify and persist a surface execution outcome (healthy, rate limited, exhausted,
@@ -6920,112 +7411,144 @@ impl FabricRegistry {
         let canon = PoolSurfaceKind::canonical_preference_slug(slug);
         let trimmed_err = err.map(str::trim).filter(|s| !s.is_empty());
 
-        if trimmed_err.is_none() && http_status.is_none_or(|s| (200..=299).contains(&s)) {
-            if let Some(cb) = self.active_surface_circuit_breaker(&canon, now_unix)? {
-                return Ok(SurfaceOutcomeAction::AbuseBreakerTripped(cb));
-            }
-            let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
-            for pid in &target_pools {
-                for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                    if !win.health.is_hard_breaker() {
-                        if !matches!(win.health, PoolHealthState::Healthy)
-                            || win.remaining_units.is_some_and(|r| r <= 0.0)
-                        {
-                            win.remaining_units = None;
+        self.with_immediate_tx(|| {
+            if trimmed_err.is_none() && http_status.is_none_or(|s| (200..=299).contains(&s)) {
+                if let Some(cb) = self.active_surface_circuit_breaker(&canon, now_unix)? {
+                    return Ok(SurfaceOutcomeAction::AbuseBreakerTripped(cb));
+                }
+                let target_pools =
+                    self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
+                for pid in &target_pools {
+                    for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
+                        if !win.health.is_hard_breaker() {
+                            if !matches!(win.health, PoolHealthState::Healthy)
+                                || win.remaining_units.is_some_and(|r| r <= 0.0)
+                            {
+                                win.remaining_units = None;
+                            }
+                            win.health = PoolHealthState::Healthy;
+                            win.headroom = 1.0;
+                            win.reset_at_unix = None;
+                            win.updated_unix = now_unix;
+                            self.upsert_quota_window(&win)?;
                         }
-                        win.health = PoolHealthState::Healthy;
-                        win.headroom = 1.0;
-                        win.reset_at_unix = None;
-                        win.updated_unix = now_unix;
-                        self.upsert_quota_window(&win)?;
                     }
                 }
+                self.insert_telemetry_usage_event(
+                    &canon,
+                    pool_id.or_else(|| target_pools.first()),
+                    lane_kind,
+                    "telemetry_healthy",
+                    now_unix.saturating_mul(1000),
+                    http_status,
+                    None,
+                    None,
+                );
+                return Ok(SurfaceOutcomeAction::Healthy);
             }
-            self.insert_telemetry_usage_event(
-                &canon,
-                pool_id.or_else(|| target_pools.first()),
-                lane_kind,
-                "telemetry_healthy",
-                now_unix.saturating_mul(1000),
-                http_status,
-                None,
-                None,
-            );
-            return Ok(SurfaceOutcomeAction::Healthy);
-        }
 
-        let header = trimmed_err
-            .map(strip_partial_reasoning_excerpt)
-            .unwrap_or("");
-        if let Some(signal) = detect_abuse_or_tos_signal(http_status, header) {
-            let reason = if header.is_empty() {
-                format!("{signal} (HTTP {})", http_status.unwrap_or(403))
-            } else {
-                format!("{signal}: {header}")
-            };
-            let cb = self.record_surface_abuse_breaker_at(&canon, pool_id, &reason, now_unix)?;
-            return Ok(SurfaceOutcomeAction::AbuseBreakerTripped(cb));
-        }
+            let header = trimmed_err
+                .map(strip_partial_reasoning_excerpt)
+                .unwrap_or("");
+            if let Some(signal) = detect_abuse_or_tos_signal(http_status, header) {
+                let reason = if header.is_empty() {
+                    format!("{signal} (HTTP {})", http_status.unwrap_or(403))
+                } else {
+                    format!("{signal}: {header}")
+                };
+                let cb =
+                    self.record_surface_abuse_breaker_at(&canon, pool_id, &reason, now_unix)?;
+                return Ok(SurfaceOutcomeAction::AbuseBreakerTripped(cb));
+            }
 
-        let extracted_reset = (!header.is_empty())
-            .then(|| extract_retry_unix_from_text(header, now_unix, 0))
-            .flatten();
-        let effective_retry_secs = retry_after_secs.or_else(|| {
-            extracted_reset.and_then(|ts| (ts > now_unix).then_some(ts - now_unix))
-        });
+            let extracted_reset = (!header.is_empty())
+                .then(|| extract_retry_unix_from_text(header, now_unix, 0))
+                .flatten();
+            let effective_retry_secs = retry_after_secs.or_else(|| {
+                extracted_reset.and_then(|ts| (ts > now_unix).then_some(ts - now_unix))
+            });
 
-        let low = header.to_ascii_lowercase();
-        if is_exhaustion_error_text(&low, http_status) {
-            let is_billing = is_billing_exhaustion_error(http_status, Some(header));
-            let explicit_reset = extracted_reset
-                .or_else(|| retry_after_secs.map(|s| now_unix.saturating_add(s)));
-            let explicit_reset = if is_billing {
-                let billing_floor = now_unix.saturating_add(BILLING_EXHAUSTION_COOLDOWN_SECS);
-                Some(explicit_reset.map_or(billing_floor, |ts| ts.max(billing_floor)))
-            } else {
-                explicit_reset
-            };
-            let reset_at_unix = self.record_surface_quota_exhausted_at(
-                &canon,
-                pool_id,
-                explicit_reset,
-                if header.is_empty() {
-                    if is_billing {
-                        "HTTP 402 payment required"
+            let low = header.to_ascii_lowercase();
+            if is_exhaustion_error_text(&low, http_status) {
+                let is_billing = is_billing_exhaustion_error(http_status, Some(header));
+                let explicit_reset = extracted_reset
+                    .or_else(|| retry_after_secs.map(|s| now_unix.saturating_add(s)));
+                let explicit_reset = if is_billing {
+                    let billing_floor = now_unix.saturating_add(BILLING_EXHAUSTION_COOLDOWN_SECS);
+                    Some(explicit_reset.map_or(billing_floor, |ts| ts.max(billing_floor)))
+                } else {
+                    explicit_reset
+                };
+                let reset_at_unix = self.record_surface_quota_exhausted_at(
+                    &canon,
+                    pool_id,
+                    explicit_reset,
+                    if header.is_empty() {
+                        if is_billing {
+                            "HTTP 402 payment required"
+                        } else {
+                            "quota exhausted"
+                        }
                     } else {
-                        "quota exhausted"
+                        header
+                    },
+                    now_unix,
+                )?;
+                return Ok(SurfaceOutcomeAction::Exhausted { reset_at_unix });
+            }
+
+            if is_rate_limit_error_text(&low, http_status) {
+                let reset_at_unix = self.record_surface_rate_limit_at(
+                    &canon,
+                    pool_id,
+                    effective_retry_secs,
+                    if header.is_empty() {
+                        "rate limited"
+                    } else {
+                        header
+                    },
+                    now_unix,
+                )?;
+                return Ok(SurfaceOutcomeAction::RateLimited { reset_at_unix });
+            }
+
+            if is_auth_error_text(&low, http_status) {
+                let target_pools =
+                    self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
+                for pid in &target_pools {
+                    for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
+                        if !win.health.is_hard_breaker() {
+                            win.health = PoolHealthState::Unauthenticated;
+                            win.headroom = 0.0;
+                            win.reset_at_unix = None;
+                            win.updated_unix = now_unix;
+                            self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
+                        }
                     }
-                } else {
-                    header
-                },
-                now_unix,
-            )?;
-            return Ok(SurfaceOutcomeAction::Exhausted { reset_at_unix });
-        }
+                }
+                self.insert_telemetry_usage_event(
+                    &canon,
+                    pool_id.or_else(|| target_pools.first()),
+                    lane_kind,
+                    "telemetry_unauthenticated",
+                    now_unix.saturating_mul(1000),
+                    http_status,
+                    None,
+                    Some(header),
+                );
+                return Ok(SurfaceOutcomeAction::Unauthenticated);
+            }
 
-        if is_rate_limit_error_text(&low, http_status) {
-            let reset_at_unix = self.record_surface_rate_limit_at(
-                &canon,
-                pool_id,
-                effective_retry_secs,
-                if header.is_empty() {
-                    "rate limited"
-                } else {
-                    header
-                },
-                now_unix,
-            )?;
-            return Ok(SurfaceOutcomeAction::RateLimited { reset_at_unix });
-        }
-
-        if is_auth_error_text(&low, http_status) {
             let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
             for pid in &target_pools {
                 for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                    if !win.health.is_hard_breaker() {
-                        win.health = PoolHealthState::Unauthenticated;
-                        win.headroom = 0.0;
-                        win.reset_at_unix = None;
+                    if matches!(win.health, PoolHealthState::Healthy) {
+                        let base = if win.headroom.is_finite() {
+                            win.headroom.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        win.headroom = (base * 0.5).clamp(0.1, 0.5);
                         win.updated_unix = now_unix;
                         self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
                     }
@@ -7035,41 +7558,14 @@ impl FabricRegistry {
                 &canon,
                 pool_id.or_else(|| target_pools.first()),
                 lane_kind,
-                "telemetry_unauthenticated",
+                "telemetry_degraded",
                 now_unix.saturating_mul(1000),
                 http_status,
                 None,
                 Some(header),
             );
-            return Ok(SurfaceOutcomeAction::Unauthenticated);
-        }
-
-        let target_pools = self.ensure_target_pools_for_surface(&canon, pool_id, now_unix)?;
-        for pid in &target_pools {
-            for mut win in self.windows_for_pool_or_default(pid, &canon, now_unix)? {
-                if matches!(win.health, PoolHealthState::Healthy) {
-                    let base = if win.headroom.is_finite() {
-                        win.headroom.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    win.headroom = (base * 0.5).clamp(0.1, 0.5);
-                    win.updated_unix = now_unix;
-                    self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
-                }
-            }
-        }
-        self.insert_telemetry_usage_event(
-            &canon,
-            pool_id.or_else(|| target_pools.first()),
-            lane_kind,
-            "telemetry_degraded",
-            now_unix.saturating_mul(1000),
-            http_status,
-            None,
-            Some(header),
-        );
-        Ok(SurfaceOutcomeAction::Degraded)
+            Ok(SurfaceOutcomeAction::Degraded)
+        })
     }
 
     /// Persist a cross-process browser pacing cooldown for `"gemini_web_tasks"` respecting
@@ -7077,32 +7573,35 @@ impl FabricRegistry {
     /// `0s` only in `#[cfg(test)]` with `AI_PERSONAS_BROWSER_COOLDOWN_SECS=0`).
     pub fn record_browser_pacing(&self, cooldown_secs: u64, now_unix: u64) -> Result<u64, String> {
         let slug = PoolSurfaceKind::GeminiWebTasks.surface_slug();
-        let env = self.resolve_surface_safety_envelope(PoolSurfaceKind::GeminiWebTasks, None);
-        let floor_secs = env.min_launch_spacing_ms.div_ceil(1000);
-        let effective_secs = cooldown_secs.max(floor_secs);
-        if effective_secs == 0 {
-            return Ok(now_unix);
-        }
-
-        let mut next_allowed = now_unix.saturating_add(effective_secs);
-        let target_pools = self.ensure_target_pools_for_surface(slug, None, now_unix)?;
-        for pid in &target_pools {
-            for mut win in self.windows_for_pool_or_default(pid, slug, now_unix)? {
-                if let Some(until) = win.health.active_limit_until(now_unix) {
-                    if until > next_allowed {
-                        next_allowed = until;
-                    }
-                }
-                win.health = PoolHealthState::Cooldown {
-                    reset_at_unix: next_allowed,
-                    reason: "browser inter-task pacing cooldown".to_owned(),
-                };
-                win.reset_at_unix = Some(next_allowed);
-                win.updated_unix = now_unix;
-                self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
+        self.with_immediate_tx(|| {
+            let env =
+                self.resolve_surface_safety_envelope(PoolSurfaceKind::GeminiWebTasks, None);
+            let floor_secs = env.min_launch_spacing_ms.div_ceil(1000);
+            let effective_secs = cooldown_secs.max(floor_secs);
+            if effective_secs == 0 {
+                return Ok(now_unix);
             }
-        }
-        Ok(next_allowed)
+
+            let mut next_allowed = now_unix.saturating_add(effective_secs);
+            let target_pools = self.ensure_target_pools_for_surface(slug, None, now_unix)?;
+            for pid in &target_pools {
+                for mut win in self.windows_for_pool_or_default(pid, slug, now_unix)? {
+                    if let Some(until) = win.health.active_limit_until(now_unix) {
+                        if until > next_allowed {
+                            next_allowed = until;
+                        }
+                    }
+                    win.health = PoolHealthState::Cooldown {
+                        reset_at_unix: next_allowed,
+                        reason: "browser inter-task pacing cooldown".to_owned(),
+                    };
+                    win.reset_at_unix = Some(next_allowed);
+                    win.updated_unix = now_unix;
+                    self.upsert_quota_window_preserving_active_limits(&win, now_unix)?;
+                }
+            }
+            Ok(next_allowed)
+        })
     }
 
     /// Record a browser task dispatch into `surface_usage_events` for `"gemini_web_tasks"`
@@ -7154,7 +7653,7 @@ impl FabricRegistry {
             .db
             .prepare(
                 "SELECT launched_unix_ms FROM surface_usage_events
-                 WHERE surface=?1 AND outcome NOT LIKE 'telemetry_%' AND launched_unix_ms > ?2
+                 WHERE surface=?1 AND outcome NOT GLOB 'telemetry_*' AND launched_unix_ms > ?2
                  ORDER BY launched_unix_ms ASC",
             )
             .map_err(|e| format!("browser_budget_snapshot prepare failed: {e}"))?;
@@ -7178,29 +7677,38 @@ impl FabricRegistry {
         let mut next_budget_slot_unix: Option<u64> = None;
         if hourly_used >= hourly_cap && hourly_cap > 0 {
             let idx = hourly_ts.len().saturating_sub(hourly_cap as usize);
-            let slot = hourly_ts[idx].saturating_add(3_600_000).div_ceil(1000);
+            let slot = hourly_ts[idx]
+                .min(now_ms)
+                .saturating_add(3_600_000)
+                .div_ceil(1000);
             next_budget_slot_unix = Some(next_budget_slot_unix.map_or(slot, |cur| cur.max(slot)));
         }
         if daily_used >= daily_cap && daily_cap > 0 {
             let idx = daily_ts.len().saturating_sub(daily_cap as usize);
-            let slot = daily_ts[idx].saturating_add(86_400_000).div_ceil(1000);
+            let slot = daily_ts[idx]
+                .min(now_ms)
+                .saturating_add(86_400_000)
+                .div_ceil(1000);
             next_budget_slot_unix = Some(next_budget_slot_unix.map_or(slot, |cur| cur.max(slot)));
         }
 
         let mut next_allowed_unix: Option<u64> = next_budget_slot_unix;
 
         if env.min_launch_spacing_ms > 0 {
-            let last_launch_ms: Option<u64> = self
-                .db
-                .query_row(
-                    "SELECT MAX(launched_unix_ms) FROM surface_usage_events
-                     WHERE surface=?1 AND outcome NOT LIKE 'telemetry_%'",
-                    params![slug],
-                    |r| Ok(r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64)),
-                )
-                .map_err(|e| format!("browser_budget_snapshot last_launch failed: {e}"))?;
+            let last_launch_ms: Option<u64> = daily_ts.last().copied().or_else(|| {
+                self.db
+                    .query_row(
+                        "SELECT MAX(launched_unix_ms) FROM surface_usage_events
+                         WHERE surface=?1 AND outcome NOT GLOB 'telemetry_*'",
+                        params![slug],
+                        |r| Ok(r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64)),
+                    )
+                    .ok()
+                    .flatten()
+            });
             if let Some(last_ms) = last_launch_ms {
                 let spacing_until = last_ms
+                    .min(now_ms)
                     .saturating_add(env.min_launch_spacing_ms)
                     .div_ceil(1000);
                 if spacing_until > now_unix {
@@ -7380,7 +7888,7 @@ impl FabricRegistry {
             .db
             .prepare(
                 "SELECT launched_unix_ms FROM surface_usage_events
-                 WHERE surface=?1 AND outcome NOT LIKE 'telemetry_%' AND launched_unix_ms > ?2
+                 WHERE surface=?1 AND outcome NOT GLOB 'telemetry_*' AND launched_unix_ms > ?2
                  ORDER BY launched_unix_ms ASC",
             )
             .map_err(|e| format!("query_launch_timestamps prepare failed: {e}"))?;
@@ -7437,6 +7945,25 @@ impl FabricRegistry {
         ttl_secs: u64,
         now_unix_ms: u64,
     ) -> Result<SurfaceLeaseGuard, SurfaceLeaseDenied> {
+        self.try_acquire_surface_lease_for_pool_at(
+            surface,
+            lane_kind,
+            owner_label,
+            ttl_secs,
+            None,
+            now_unix_ms,
+        )
+    }
+
+    fn try_acquire_surface_lease_for_pool_at(
+        &self,
+        surface: PoolSurfaceKind,
+        lane_kind: SurfaceLaneKind,
+        owner_label: &str,
+        ttl_secs: u64,
+        preferred_pool_id: Option<&QuotaPoolId>,
+        now_unix_ms: u64,
+    ) -> Result<SurfaceLeaseGuard, SurfaceLeaseDenied> {
         let slug = surface.surface_slug();
         let now_unix = now_unix_ms / 1000;
 
@@ -7462,10 +7989,18 @@ impl FabricRegistry {
         let pools = self
             .list_pools()
             .map_err(SurfaceLeaseDenied::RegistryError)?;
-        let matching_pools: Vec<EnrolledPool> = pools
+        let all_surface_pools: Vec<EnrolledPool> = pools
             .into_iter()
-            .filter(|p| PoolSurfaceKind::from_slug(&p.surface) == Some(surface) && p.enabled)
+            .filter(|p| PoolSurfaceKind::from_slug(&p.surface) == Some(surface))
             .collect();
+        let matching_pools: Vec<EnrolledPool> = all_surface_pools
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect();
+        if !all_surface_pools.is_empty() && matching_pools.is_empty() {
+            return Err(SurfaceLeaseDenied::Disabled { surface });
+        }
         let windows = self
             .list_quota_windows()
             .map_err(SurfaceLeaseDenied::RegistryError)?;
@@ -7501,7 +8036,7 @@ impl FabricRegistry {
             }
             if pool_wins.is_empty() {
                 any_pool_routable = true;
-                if selected_pool_id.is_none() {
+                if selected_pool_id.is_none() || preferred_pool_id == Some(&pool.pool_id) {
                     selected_pool_id = Some(pool.pool_id.clone());
                 }
                 if let Some(u) = pool.included_units.filter(|u| u.is_finite() && *u >= 1.0) {
@@ -7509,10 +8044,13 @@ impl FabricRegistry {
                 }
             } else {
                 any_pool_has_window = true;
-                let pool_routable = pool_wins.iter().all(|w| w.health.is_routable_at(now_unix));
+                let pool_routable = pool_wins.iter().all(|w| {
+                    w.health.is_routable_at(now_unix)
+                        && !is_window_exhausted_until_future(w, now_unix)
+                });
                 if pool_routable {
                     any_pool_routable = true;
-                    if selected_pool_id.is_none() {
+                    if selected_pool_id.is_none() || preferred_pool_id == Some(&pool.pool_id) {
                         selected_pool_id = Some(pool.pool_id.clone());
                     }
                     if let Some(u) = pool.included_units.filter(|u| u.is_finite() && *u >= 1.0) {
@@ -7521,35 +8059,46 @@ impl FabricRegistry {
                 } else {
                     let mut pool_until: Option<(u64, String)> = None;
                     for w in &pool_wins {
-                        if w.health.is_routable_at(now_unix) {
+                        let exhausted_future = is_window_exhausted_until_future(w, now_unix);
+                        if w.health.is_routable_at(now_unix) && !exhausted_future {
                             continue;
                         }
-                        let (until, reason) = match &w.health {
-                            PoolHealthState::RateLimited { retry_after_unix } => {
-                                (*retry_after_unix, "rate limited (HTTP 429)".to_owned())
-                            }
-                            PoolHealthState::Cooldown {
-                                reset_at_unix,
-                                reason,
-                            } => (
-                                *reset_at_unix,
-                                if reason.is_empty() {
-                                    "cooldown active".to_owned()
-                                } else {
-                                    reason.clone()
-                                },
-                            ),
-                            PoolHealthState::Exhausted { reset_at_unix } => {
-                                (*reset_at_unix, "quota window exhausted".to_owned())
-                            }
-                            PoolHealthState::Unauthenticated => {
-                                (now_unix.saturating_add(300), "unauthenticated".to_owned())
-                            }
-                            PoolHealthState::Disconnected { reason, .. } => {
-                                (now_unix.saturating_add(60), reason.clone())
-                            }
-                            PoolHealthState::Healthy | PoolHealthState::CircuitOpen { .. } => {
-                                continue
+                        let (until, reason) = if exhausted_future
+                            && matches!(w.health, PoolHealthState::Healthy)
+                        {
+                            (
+                                w.reset_at_unix
+                                    .unwrap_or_else(|| now_unix.saturating_add(60)),
+                                "quota window exhausted".to_owned(),
+                            )
+                        } else {
+                            match &w.health {
+                                PoolHealthState::RateLimited { retry_after_unix } => {
+                                    (*retry_after_unix, "rate limited (HTTP 429)".to_owned())
+                                }
+                                PoolHealthState::Cooldown {
+                                    reset_at_unix,
+                                    reason,
+                                } => (
+                                    *reset_at_unix,
+                                    if reason.is_empty() {
+                                        "cooldown active".to_owned()
+                                    } else {
+                                        reason.clone()
+                                    },
+                                ),
+                                PoolHealthState::Exhausted { reset_at_unix } => {
+                                    (*reset_at_unix, "quota window exhausted".to_owned())
+                                }
+                                PoolHealthState::Unauthenticated => {
+                                    (now_unix.saturating_add(300), "unauthenticated".to_owned())
+                                }
+                                PoolHealthState::Disconnected { reason, .. } => {
+                                    (now_unix.saturating_add(60), reason.clone())
+                                }
+                                PoolHealthState::Healthy | PoolHealthState::CircuitOpen { .. } => {
+                                    continue
+                                }
                             }
                         };
                         match &pool_until {
@@ -7607,6 +8156,7 @@ impl FabricRegistry {
             if day_ts.len() as u32 >= limit && limit > 0 {
                 let idx = day_ts.len().saturating_sub(limit as usize);
                 let retry_after_ms = day_ts[idx]
+                    .min(now_unix_ms)
                     .saturating_add(86_400_000)
                     .saturating_sub(now_unix_ms)
                     .max(1);
@@ -7626,6 +8176,7 @@ impl FabricRegistry {
             if hour_ts.len() as u32 >= limit && limit > 0 {
                 let idx = hour_ts.len().saturating_sub(limit as usize);
                 let retry_after_ms = hour_ts[idx]
+                    .min(now_unix_ms)
                     .saturating_add(3_600_000)
                     .saturating_sub(now_unix_ms)
                     .max(1);
@@ -7644,7 +8195,7 @@ impl FabricRegistry {
                 self.db
                     .query_row(
                         "SELECT MAX(launched_unix_ms) FROM surface_usage_events
-                         WHERE surface=?1 AND outcome NOT LIKE 'telemetry_%'",
+                         WHERE surface=?1 AND outcome NOT GLOB 'telemetry_*'",
                         params![slug],
                         |r| Ok(r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64)),
                     )
@@ -7668,6 +8219,7 @@ impl FabricRegistry {
             if min_ts.len() as u32 >= limit && limit > 0 {
                 let idx = min_ts.len().saturating_sub(limit as usize);
                 let retry_after_ms = min_ts[idx]
+                    .min(now_unix_ms)
                     .saturating_add(60_000)
                     .saturating_sub(now_unix_ms)
                     .max(1);
@@ -7723,6 +8275,17 @@ impl FabricRegistry {
             })?;
         let event_id = self.db.last_insert_rowid();
 
+        // Periodically prune usage events older than 30 days inside the existing write transaction
+        // so `surface_usage_events` remains bounded without touching active windows or hot reads.
+        const USAGE_RETENTION_MS: u64 = 30 * 86_400_000;
+        if (LEASE_SEQUENCE.load(Ordering::Relaxed) & 63) == 0 && now_unix_ms > USAGE_RETENTION_MS {
+            let retention_cutoff_ms = now_unix_ms - USAGE_RETENTION_MS;
+            let _ = self.db.execute(
+                "DELETE FROM surface_usage_events WHERE surface=?1 AND launched_unix_ms < ?2",
+                params![slug, u64_to_sql_i64(retention_cutoff_ms)],
+            );
+        }
+
         tx.commit().map_err(SurfaceLeaseDenied::RegistryError)?;
 
         Ok(SurfaceLeaseGuard {
@@ -7736,21 +8299,39 @@ impl FabricRegistry {
         })
     }
 
-    /// Build a live safety snapshot (concurrency, rolling RPM/RPH/RPD, launch spacing wait,
-    /// health, headroom, circuit breaker, and disable status) for `surface`.
+    /// Build a live pure-read safety snapshot (concurrency, rolling RPM/RPH/RPD, launch spacing
+    /// wait, health, headroom, circuit breaker, and disable status) for `surface` without
+    /// acquiring any SQLite write lock.
     pub fn surface_safety_snapshot(
         &self,
         surface: PoolSurfaceKind,
         included_units: Option<f64>,
         now_unix_ms: u64,
     ) -> Result<SurfaceSafetySnapshot, String> {
+        let all_pools = self.list_pools()?;
+        let all_windows = self.list_quota_windows()?;
+        self.surface_safety_snapshot_with_data(
+            surface,
+            included_units,
+            now_unix_ms,
+            &all_pools,
+            &all_windows,
+        )
+    }
+
+    fn surface_safety_snapshot_with_data(
+        &self,
+        surface: PoolSurfaceKind,
+        included_units: Option<f64>,
+        now_unix_ms: u64,
+        all_pools: &[EnrolledPool],
+        all_windows: &[QuotaWindow],
+    ) -> Result<SurfaceSafetySnapshot, String> {
         let slug = surface.surface_slug();
         let now_unix = now_unix_ms / 1000;
-        let _ = self.reap_stale_surface_leases(Some(slug), now_unix_ms);
 
-        let pools: Vec<EnrolledPool> = self
-            .list_pools()?
-            .into_iter()
+        let pools: Vec<&EnrolledPool> = all_pools
+            .iter()
             .filter(|p| PoolSurfaceKind::from_slug(&p.surface) == Some(surface))
             .collect();
         let effective_included = included_units.or_else(|| {
@@ -7781,7 +8362,7 @@ impl FabricRegistry {
             self.db
                 .query_row(
                     "SELECT MAX(launched_unix_ms) FROM surface_usage_events
-                     WHERE surface=?1 AND outcome NOT LIKE 'telemetry_%'",
+                     WHERE surface=?1 AND outcome NOT GLOB 'telemetry_*'",
                     params![slug],
                     |r| Ok(r.get::<_, Option<i64>>(0)?.map(|v| v.max(0) as u64)),
                 )
@@ -7801,24 +8382,25 @@ impl FabricRegistry {
         };
 
         let circuit_breaker = self.active_surface_circuit_breaker(slug, now_unix)?;
-        let explicitly_disabled = self.is_surface_explicitly_disabled(slug);
+        let explicitly_disabled = self.is_surface_explicitly_disabled(slug)
+            || (!pools.is_empty() && pools.iter().all(|p| !p.enabled));
 
-        let pool_ids: BTreeSet<QuotaPoolId> = pools
+        let pool_ids: BTreeSet<&QuotaPoolId> = pools
             .iter()
             .filter(|p| p.enabled)
-            .map(|p| p.pool_id.clone())
+            .map(|p| &p.pool_id)
             .collect();
-        let mut windows_by_pool: BTreeMap<QuotaPoolId, Vec<QuotaWindow>> = BTreeMap::new();
-        for w in self.list_quota_windows()? {
+        let mut windows_by_pool: BTreeMap<&QuotaPoolId, Vec<&QuotaWindow>> = BTreeMap::new();
+        for w in all_windows {
             if pool_ids.contains(&w.pool_id) {
-                windows_by_pool.entry(w.pool_id.clone()).or_default().push(w);
+                windows_by_pool.entry(&w.pool_id).or_default().push(w);
             }
         }
 
         let worst_per_pool: Vec<&QuotaWindow> = windows_by_pool
             .values()
             .filter_map(|pool_wins| {
-                pool_wins.iter().min_by(|a, b| {
+                pool_wins.iter().copied().min_by(|a, b| {
                     let a_routable = a.health.is_routable_at(now_unix);
                     let b_routable = b.health.is_routable_at(now_unix);
                     a_routable
@@ -7907,12 +8489,99 @@ impl FabricRegistry {
         })
     }
 
+    fn lookup_probed_capability_for_pool(
+        &self,
+        model: &str,
+        endpoint: Option<&str>,
+    ) -> Option<ProbedCapability> {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ProbedCapability> {
+            let mode_s: String = row.get(2)?;
+            let ctx: Option<i64> = row.get(3)?;
+            let max_out: Option<i64> = row.get(4)?;
+            let thinking: i64 = row.get(5)?;
+            let vision: i64 = row.get(6)?;
+            let llama: i64 = row.get(7)?;
+            let probed: i64 = row.get(8)?;
+            Ok(ProbedCapability {
+                wire_profile_id: row.get(0)?,
+                endpoint_sha256: row.get(1)?,
+                model_id: model.to_owned(),
+                structured_output_mode: StructuredOutputMode::from_db_str(&mode_s),
+                context_window: ctx.map(|v| v.max(0) as u64),
+                max_output_tokens: max_out.map(|v| v.max(0) as u64),
+                supports_thinking: thinking != 0,
+                supports_vision: vision != 0,
+                is_llama_cpp: llama != 0,
+                probed_unix: probed.max(0) as u64,
+            })
+        };
+
+        if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            let hash_of = |s: &str| {
+                let mut hasher = Sha256::new();
+                hasher.update(s.as_bytes());
+                hex::encode(hasher.finalize())
+            };
+            let ep_exact = hash_of(ep);
+            let ep_trimmed = hash_of(ep.trim_end_matches('/'));
+            return self
+                .db
+                .query_row(
+                    "SELECT wire_profile_id, endpoint_sha256, structured_output_mode,
+                            context_window, max_output_tokens, supports_thinking,
+                            supports_vision, is_llama_cpp, probed_unix
+                     FROM probed_capabilities
+                     WHERE model_id=?1 AND (endpoint_sha256=?2 OR endpoint_sha256=?3)
+                     ORDER BY probed_unix DESC LIMIT 1",
+                    params![model, ep_exact, ep_trimmed],
+                    map_row,
+                )
+                .optional()
+                .ok()
+                .flatten();
+        }
+
+        self.db
+            .query_row(
+                "SELECT wire_profile_id, endpoint_sha256, structured_output_mode,
+                        context_window, max_output_tokens, supports_thinking,
+                        supports_vision, is_llama_cpp, probed_unix
+                 FROM probed_capabilities
+                 WHERE model_id=?1
+                 ORDER BY probed_unix DESC LIMIT 1",
+                params![model],
+                map_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     /// List safety snapshots for all surfaces referenced in `enrolled_pools`,
     /// `surface_circuit_breakers`, `surface_leases`, `surface_usage_events`, or `surface_preferences`.
     pub fn list_surface_safety(&self, now_unix_ms: u64) -> Result<Vec<SurfaceSafetySnapshot>, String> {
+        const ALL_POOL_SURFACES: [PoolSurfaceKind; 14] = [
+            PoolSurfaceKind::GeminiApiCredits,
+            PoolSurfaceKind::ColabCu,
+            PoolSurfaceKind::Antigravity,
+            PoolSurfaceKind::GeminiCli,
+            PoolSurfaceKind::GeminiWebTasks,
+            PoolSurfaceKind::ChatgptCodexResponses,
+            PoolSurfaceKind::CodexAcp,
+            PoolSurfaceKind::AnthropicApiKey,
+            PoolSurfaceKind::ClaudeSubscription,
+            PoolSurfaceKind::OpenCode,
+            PoolSurfaceKind::OpenRouterApi,
+            PoolSurfaceKind::PlatformApi,
+            PoolSurfaceKind::LocalLlm,
+            PoolSurfaceKind::RemoteEndpoint,
+        ];
+
+        let all_pools = self.list_pools()?;
+        let all_windows = self.list_quota_windows()?;
         let mut surfaces: BTreeSet<PoolSurfaceKind> = BTreeSet::new();
 
-        for pool in self.list_pools()? {
+        for pool in &all_pools {
             if let Some(kind) = PoolSurfaceKind::from_slug(&pool.surface) {
                 surfaces.insert(kind);
             }
@@ -7920,7 +8589,6 @@ impl FabricRegistry {
         for sql in [
             "SELECT DISTINCT surface FROM surface_circuit_breakers",
             "SELECT DISTINCT surface FROM surface_leases",
-            "SELECT DISTINCT surface FROM surface_usage_events",
             "SELECT DISTINCT surface FROM surface_preferences",
         ] {
             let mut stmt = self
@@ -7930,18 +8598,38 @@ impl FabricRegistry {
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("list_surface_safety query failed: {e}"))?;
-            for row in rows {
-                if let Ok(raw) = row {
-                    if let Some(kind) = PoolSurfaceKind::from_slug(&raw) {
-                        surfaces.insert(kind);
-                    }
+            for raw in rows.flatten() {
+                if let Some(kind) = PoolSurfaceKind::from_slug(&raw) {
+                    surfaces.insert(kind);
                 }
+            }
+        }
+        for kind in ALL_POOL_SURFACES {
+            if surfaces.contains(&kind) {
+                continue;
+            }
+            let has_events: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM surface_usage_events WHERE surface=?1 LIMIT 1)",
+                    params![kind.surface_slug()],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .map_err(|e| format!("list_surface_safety usage probe failed: {e}"))?;
+            if has_events {
+                surfaces.insert(kind);
             }
         }
 
         let mut out = Vec::with_capacity(surfaces.len());
         for kind in surfaces {
-            out.push(self.surface_safety_snapshot(kind, None, now_unix_ms)?);
+            out.push(self.surface_safety_snapshot_with_data(
+                kind,
+                None,
+                now_unix_ms,
+                &all_pools,
+                &all_windows,
+            )?);
         }
         Ok(out)
     }
@@ -7964,7 +8652,7 @@ impl FabricRegistry {
         };
         let is_confidential = req.is_confidential();
         let exclude_consumer = is_confidential || strategy == RoutingStrategy::StrictZeroRetention;
-        let min_headroom = req.min_headroom.clamp(0.0, 1.0);
+        let min_headroom = sanitize_min_headroom(req.min_headroom);
         let require_direct_wire =
             req.require_direct_wire || req.lane_kind == SurfaceLaneKind::BrainDirectWire;
         let browser_explicitly_requested = req.lane_kind == SurfaceLaneKind::WorkcellBrowser
@@ -7972,15 +8660,15 @@ impl FabricRegistry {
 
         let pools = self.list_pools()?;
         let windows = self.list_quota_windows()?;
-        let mut windows_by_pool: BTreeMap<QuotaPoolId, Vec<QuotaWindow>> = BTreeMap::new();
-        for w in windows {
-            windows_by_pool.entry(w.pool_id.clone()).or_default().push(w);
+        let mut windows_by_pool: BTreeMap<&QuotaPoolId, Vec<&QuotaWindow>> = BTreeMap::new();
+        for w in &windows {
+            windows_by_pool.entry(&w.pool_id).or_default().push(w);
         }
 
         let mut snapshot_cache: BTreeMap<PoolSurfaceKind, SurfaceSafetySnapshot> = BTreeMap::new();
         let mut ranked: Vec<SafeSurfaceSelection> = Vec::new();
 
-        for pool in pools {
+        for pool in &pools {
             if !pool.enabled {
                 continue;
             }
@@ -8017,7 +8705,7 @@ impl FabricRegistry {
                 continue;
             }
 
-            let Some(privacy_tier) = effective_privacy_tier(&pool) else {
+            let Some(privacy_tier) = effective_privacy_tier(pool) else {
                 continue;
             };
             if exclude_consumer && !privacy_tier.is_confidential_safe() {
@@ -8027,7 +8715,13 @@ impl FabricRegistry {
             let snap = if let Some(cached) = snapshot_cache.get(&surface) {
                 cached.clone()
             } else {
-                let s = self.surface_safety_snapshot(surface, None, now_unix_ms)?;
+                let s = self.surface_safety_snapshot_with_data(
+                    surface,
+                    None,
+                    now_unix_ms,
+                    &pools,
+                    &windows,
+                )?;
                 snapshot_cache.insert(surface, s.clone());
                 s
             };
@@ -8066,6 +8760,7 @@ impl FabricRegistry {
                 .get(&pool.pool_id)
                 .and_then(|list| {
                     list.iter()
+                        .copied()
                         .min_by(|a, b| {
                             let a_routable = a.health.is_routable_at(now_unix);
                             let b_routable = b.health.is_routable_at(now_unix);
@@ -8109,42 +8804,9 @@ impl FabricRegistry {
                         .map(ToOwned::to_owned)
                 });
 
-            let probed_cap: Option<ProbedCapability> = default_model.as_deref().and_then(|model| {
-                self.db
-                    .query_row(
-                        "SELECT wire_profile_id, endpoint_sha256, structured_output_mode,
-                                context_window, max_output_tokens, supports_thinking,
-                                supports_vision, is_llama_cpp, probed_unix
-                         FROM probed_capabilities
-                         WHERE model_id=?1
-                         ORDER BY probed_unix DESC LIMIT 1",
-                        params![model],
-                        |row| {
-                            let mode_s: String = row.get(2)?;
-                            let ctx: Option<i64> = row.get(3)?;
-                            let max_out: Option<i64> = row.get(4)?;
-                            let thinking: i64 = row.get(5)?;
-                            let vision: i64 = row.get(6)?;
-                            let llama: i64 = row.get(7)?;
-                            let probed: i64 = row.get(8)?;
-                            Ok(ProbedCapability {
-                                wire_profile_id: row.get(0)?,
-                                endpoint_sha256: row.get(1)?,
-                                model_id: model.to_owned(),
-                                structured_output_mode: StructuredOutputMode::from_db_str(&mode_s),
-                                context_window: ctx.map(|v| v.max(0) as u64),
-                                max_output_tokens: max_out.map(|v| v.max(0) as u64),
-                                supports_thinking: thinking != 0,
-                                supports_vision: vision != 0,
-                                is_llama_cpp: llama != 0,
-                                probed_unix: probed.max(0) as u64,
-                            })
-                        },
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-            });
+            let probed_cap: Option<ProbedCapability> = default_model
+                .as_deref()
+                .and_then(|model| self.lookup_probed_capability_for_pool(model, pool.endpoint.as_deref()));
 
             if req.min_context_tokens > 0 {
                 if let Some(ctx) = probed_cap.as_ref().and_then(|c| c.context_window) {
@@ -8228,6 +8890,11 @@ impl FabricRegistry {
                 * velocity_mult
                 * spacing_mult
                 * prefer_mult;
+            let effective_score = if effective_score.is_finite() {
+                effective_score
+            } else {
+                0.0
+            };
 
             let reason = format!(
                 "strategy={} workload={} tier={} inflight={}/{} spacing={}ms headroom={:.2}",
@@ -8241,13 +8908,13 @@ impl FabricRegistry {
             );
 
             ranked.push(SafeSurfaceSelection {
-                pool_id: pool.pool_id,
+                pool_id: pool.pool_id.clone(),
                 surface,
                 surface_slug: surface.surface_slug().to_owned(),
                 privacy_tier,
                 role: pool.role,
                 default_model,
-                endpoint: pool.endpoint,
+                endpoint: pool.endpoint.clone(),
                 utility: base_utility,
                 effective_score,
                 spacing_wait_ms: snap.spacing_wait_ms,
@@ -8302,13 +8969,13 @@ impl FabricRegistry {
         };
         let is_confidential = req.is_confidential();
         let exclude_consumer = is_confidential || strategy == RoutingStrategy::StrictZeroRetention;
-        let min_headroom = req.min_headroom.clamp(0.0, 1.0);
+        let min_headroom = sanitize_min_headroom(req.min_headroom);
 
         let pools = self.list_pools()?;
         let windows = self.list_quota_windows()?;
-        let mut windows_by_pool: BTreeMap<QuotaPoolId, Vec<QuotaWindow>> = BTreeMap::new();
-        for w in windows {
-            windows_by_pool.entry(w.pool_id.clone()).or_default().push(w);
+        let mut windows_by_pool: BTreeMap<&QuotaPoolId, Vec<&QuotaWindow>> = BTreeMap::new();
+        for w in &windows {
+            windows_by_pool.entry(&w.pool_id).or_default().push(w);
         }
 
         let mut snapshot_cache: BTreeMap<PoolSurfaceKind, SurfaceSafetySnapshot> = BTreeMap::new();
@@ -8323,7 +8990,13 @@ impl FabricRegistry {
             let snap = if let Some(cached) = snapshot_cache.get(&surface) {
                 cached.clone()
             } else {
-                let s = self.surface_safety_snapshot(surface, None, now_unix_ms)?;
+                let s = self.surface_safety_snapshot_with_data(
+                    surface,
+                    None,
+                    now_unix_ms,
+                    &pools,
+                    &windows,
+                )?;
                 snapshot_cache.insert(surface, s.clone());
                 s
             };
@@ -8368,7 +9041,7 @@ impl FabricRegistry {
 
         let mut candidates: Vec<RawPortfolioCandidate> = Vec::new();
 
-        for pool in pools {
+        for pool in &pools {
             if !pool.enabled {
                 continue;
             }
@@ -8397,7 +9070,7 @@ impl FabricRegistry {
                 continue;
             }
 
-            let Some(privacy_tier) = effective_privacy_tier(&pool) else {
+            let Some(privacy_tier) = effective_privacy_tier(pool) else {
                 continue;
             };
             if exclude_consumer && !privacy_tier.is_confidential_safe() {
@@ -8407,7 +9080,13 @@ impl FabricRegistry {
             let snap = if let Some(cached) = snapshot_cache.get(&surface) {
                 cached.clone()
             } else {
-                let s = self.surface_safety_snapshot(surface, None, now_unix_ms)?;
+                let s = self.surface_safety_snapshot_with_data(
+                    surface,
+                    None,
+                    now_unix_ms,
+                    &pools,
+                    &windows,
+                )?;
                 snapshot_cache.insert(surface, s.clone());
                 s
             };
@@ -8469,6 +9148,7 @@ impl FabricRegistry {
                 .get(&pool.pool_id)
                 .and_then(|list| {
                     list.iter()
+                        .copied()
                         .min_by(|a, b| {
                             let a_routable = a.health.is_routable_at(now_unix);
                             let b_routable = b.health.is_routable_at(now_unix);
@@ -8512,42 +9192,9 @@ impl FabricRegistry {
                         .map(ToOwned::to_owned)
                 });
 
-            let probed_cap: Option<ProbedCapability> = default_model.as_deref().and_then(|model| {
-                self.db
-                    .query_row(
-                        "SELECT wire_profile_id, endpoint_sha256, structured_output_mode,
-                                context_window, max_output_tokens, supports_thinking,
-                                supports_vision, is_llama_cpp, probed_unix
-                         FROM probed_capabilities
-                         WHERE model_id=?1
-                         ORDER BY probed_unix DESC LIMIT 1",
-                        params![model],
-                        |row| {
-                            let mode_s: String = row.get(2)?;
-                            let ctx: Option<i64> = row.get(3)?;
-                            let max_out: Option<i64> = row.get(4)?;
-                            let thinking: i64 = row.get(5)?;
-                            let vision: i64 = row.get(6)?;
-                            let llama: i64 = row.get(7)?;
-                            let probed: i64 = row.get(8)?;
-                            Ok(ProbedCapability {
-                                wire_profile_id: row.get(0)?,
-                                endpoint_sha256: row.get(1)?,
-                                model_id: model.to_owned(),
-                                structured_output_mode: StructuredOutputMode::from_db_str(&mode_s),
-                                context_window: ctx.map(|v| v.max(0) as u64),
-                                max_output_tokens: max_out.map(|v| v.max(0) as u64),
-                                supports_thinking: thinking != 0,
-                                supports_vision: vision != 0,
-                                is_llama_cpp: llama != 0,
-                                probed_unix: probed.max(0) as u64,
-                            })
-                        },
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-            });
+            let probed_cap: Option<ProbedCapability> = default_model
+                .as_deref()
+                .and_then(|model| self.lookup_probed_capability_for_pool(model, pool.endpoint.as_deref()));
 
             if req.min_context_tokens > 0 {
                 if let Some(ctx) = probed_cap.as_ref().and_then(|c| c.context_window) {
@@ -8651,17 +9298,22 @@ impl FabricRegistry {
                 * vendor_load_mult
                 * spacing_mult
                 * prefer_mult;
+            let effective_score = if effective_score.is_finite() {
+                effective_score
+            } else {
+                0.0
+            };
 
             candidates.push(RawPortfolioCandidate {
-                pool_id: pool.pool_id,
+                pool_id: pool.pool_id.clone(),
                 vendor,
                 surface,
                 privacy_tier,
                 role: pool.role,
                 lane_kind: portfolio_lane_for_surface(surface, req.workload_kind),
                 default_model,
-                endpoint: pool.endpoint,
-                plan_slug: pool.plan_slug,
+                endpoint: pool.endpoint.clone(),
+                plan_slug: pool.plan_slug.clone(),
                 monthly_list_usd: pool.monthly_list_usd,
                 utility: base_utility,
                 effective_score,
@@ -8818,12 +9470,17 @@ impl FabricRegistry {
         now_unix_ms: u64,
     ) -> Result<Option<(SafeSurfaceSelection, SurfaceLeaseGuard)>, String> {
         let ranked = self.rank_safe_surfaces(req, UtilityWeights::default(), now_unix_ms)?;
+        let mut attempted_surfaces: BTreeSet<PoolSurfaceKind> = BTreeSet::new();
         for selection in ranked {
-            match self.try_acquire_surface_lease_at(
+            if !attempted_surfaces.insert(selection.surface) {
+                continue;
+            }
+            match self.try_acquire_surface_lease_for_pool_at(
                 selection.surface,
                 req.lane_kind,
                 owner_label,
                 ttl_secs,
+                Some(&selection.pool_id),
                 now_unix_ms,
             ) {
                 Ok(guard) => return Ok(Some((selection, guard))),
@@ -8844,6 +9501,16 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
+}
+
+fn redact_and_truncate(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let live = crate::secret_hygiene::collect_live_secrets(&[]);
+    let redacted = crate::secret_hygiene::redact_text(trimmed, &live).text;
+    truncate_utf8(&redacted, max_bytes)
 }
 
 fn portfolio_lane_for_surface(
@@ -8949,8 +9616,18 @@ fn compute_surface_tier_multiplier(
                             .filter(|v| v.is_finite() && *v > 0.0)
                             .map(|usd| (usd / 250.0).clamp(0.0, 1.0))
                             .unwrap_or(0.0);
+                        let clean_headroom = if headroom.is_finite() {
+                            headroom.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let clean_pressure = if velocity_pressure.is_finite() {
+                            velocity_pressure.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
                         let underutilized =
-                            headroom.clamp(0.0, 1.0) * (1.0 - velocity_pressure).clamp(0.0, 1.0);
+                            clean_headroom * (1.0 - clean_pressure).clamp(0.0, 1.0);
                         let sub_value_mult = 1.0 + 0.12 * cost_weight * underutilized;
                         if is_browser {
                             if browser_bridge_live {
@@ -9016,6 +9693,7 @@ fn compute_next_velocity_slot_ms(
         if ts.len() as u32 >= limit {
             let idx = ts.len().saturating_sub(limit as usize);
             let expires_ms = ts[idx]
+                .min(now_unix_ms)
                 .saturating_add(window_ms)
                 .max(now_unix_ms.saturating_add(1));
             match best {
@@ -12847,5 +13525,989 @@ headers = { "X-Org" = "acme,inc", X-Region = "us-west" }
         ));
         assert!(is_exhaustion_error_text("daily free limit reached", None));
         assert!(is_exhaustion_error_text("compute_units_exhausted", None));
+    }
+
+    #[test]
+    fn apply_live_quota_observation_handles_429_hard_quota_529_zero_remaining_and_invalid_latency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let now = 1_790_000_000u64;
+
+        let or_pool = make_test_pool(
+            PoolSurfaceKind::OpenRouterApi,
+            "or-edge",
+            Some("https://openrouter.ai/api/v1"),
+            "openai/gpt-5.4",
+            Some("paid_api_zero_retention"),
+            None,
+            now,
+        );
+        reg.upsert_pool(&or_pool).expect("upsert openrouter");
+
+        let find_win = || {
+            reg.list_quota_windows()
+                .expect("list windows")
+                .into_iter()
+                .find(|w| w.pool_id == or_pool.pool_id)
+                .expect("openrouter window")
+        };
+
+        // 1. HTTP 429 with exhaustion text (is_hard_quota=false, remaining_units=None) MUST classify
+        //    as Exhausted (min_exhaustion_cooldown_secs), NOT short RateLimited!
+        reg.apply_live_quota_observation(
+            PoolSurfaceKind::OpenRouterApi,
+            Some("https://openrouter.ai/api/v1"),
+            Some("or-edge"),
+            &LiveQuotaObservation {
+                http_status: Some(429),
+                is_hard_quota: false,
+                remaining_units: None,
+                error_summary: Some("HTTP 429 insufficient_quota: You exceeded your current quota".to_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .expect("apply 429 hard quota");
+
+        let env = SurfaceSafetyEnvelope::default_for(PoolSurfaceKind::OpenRouterApi);
+        let after_429 = find_win();
+        let ex_reset = match after_429.health {
+            PoolHealthState::Exhausted { reset_at_unix } => reset_at_unix,
+            other => panic!("expected Exhausted on 429 insufficient_quota, got {other:?}"),
+        };
+        assert!(ex_reset >= now + env.min_exhaustion_cooldown_secs);
+        assert!((after_429.headroom - 0.0).abs() < f64::EPSILON);
+        assert_eq!(after_429.remaining_units, Some(0.0));
+
+        // 2. Non-positive or non-finite latency_ms on HTTP 200 MUST NOT wipe active Exhausted lock.
+        for bad_lat in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            reg.apply_live_quota_observation(
+                PoolSurfaceKind::OpenRouterApi,
+                Some("https://openrouter.ai/api/v1"),
+                Some("or-edge"),
+                &LiveQuotaObservation {
+                    http_status: Some(200),
+                    headroom: Some(1.0),
+                    remaining_units: Some(100.0),
+                    total_units: Some(100.0),
+                    latency_ms: Some(bad_lat),
+                    ..Default::default()
+                },
+                now + 20,
+            )
+            .expect("apply 200 bad latency");
+            let w = find_win();
+            assert_eq!(
+                w.health,
+                PoolHealthState::Exhausted {
+                    reset_at_unix: ex_reset
+                },
+                "latency_ms={bad_lat:?} must not clear active exhaustion"
+            );
+        }
+
+        // 3. Genuine live HTTP 200 (finite positive latency_ms) recovers Exhausted -> Healthy.
+        reg.apply_live_quota_observation(
+            PoolSurfaceKind::OpenRouterApi,
+            Some("https://openrouter.ai/api/v1"),
+            Some("or-edge"),
+            &LiveQuotaObservation {
+                http_status: Some(200),
+                latency_ms: Some(250.0),
+                ..Default::default()
+            },
+            now + 40,
+        )
+        .expect("apply live 200 recovery");
+        let recovered = find_win();
+        assert_eq!(recovered.health, PoolHealthState::Healthy);
+        assert!((recovered.headroom - 1.0).abs() < 1e-6);
+
+        // 4. remaining_units == Some(0.0) without total_units or headroom MUST clamp headroom to 0.0.
+        reg.apply_live_quota_observation(
+            PoolSurfaceKind::OpenRouterApi,
+            Some("https://openrouter.ai/api/v1"),
+            Some("or-edge"),
+            &LiveQuotaObservation {
+                http_status: Some(200),
+                remaining_units: Some(0.0),
+                total_units: None,
+                headroom: None,
+                ..Default::default()
+            },
+            now + 50,
+        )
+        .expect("apply remaining_units=0");
+        let zero_rem = find_win();
+        assert_eq!(zero_rem.remaining_units, Some(0.0));
+        assert!(
+            (zero_rem.headroom - 0.0).abs() < f64::EPSILON,
+            "remaining_units=0 must clamp headroom to 0.0, got {}",
+            zero_rem.headroom
+        );
+
+        // 5. HTTP 529 overloaded MUST set RateLimited even when error_summary is None or empty.
+        for err_opt in [None, Some(String::new())] {
+            reg.clear_surface_circuit_breaker("openrouter_api")
+                .expect("reset before 529");
+            reg.apply_live_quota_observation(
+                PoolSurfaceKind::OpenRouterApi,
+                Some("https://openrouter.ai/api/v1"),
+                Some("or-edge"),
+                &LiveQuotaObservation {
+                    http_status: Some(529),
+                    error_summary: err_opt,
+                    ..Default::default()
+                },
+                now + 60,
+            )
+            .expect("apply 529");
+            let w529 = find_win();
+            match w529.health {
+                PoolHealthState::RateLimited { retry_after_unix } => {
+                    assert!(retry_after_unix >= now + 60 + env.min_rate_limit_cooldown_secs);
+                }
+                other => panic!("expected RateLimited on HTTP 529, got {other:?}"),
+            }
+            assert!((w529.headroom - 0.0).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn select_best_acp_fallback_surface_with_windows_requires_all_windows_routable_and_uses_min_headroom() {
+        let now = 1_790_100_000u64;
+        let opencode = make_test_pool(
+            PoolSurfaceKind::OpenCode,
+            "oc-multi",
+            None,
+            "opencode-default",
+            Some("consumer_plan"),
+            None,
+            now,
+        );
+        let agy = make_test_pool(
+            PoolSurfaceKind::Antigravity,
+            "agy-multi",
+            None,
+            "gemini-4-neon",
+            Some("consumer_plan"),
+            None,
+            now,
+        );
+        let pools = vec![opencode.clone(), agy.clone()];
+
+        let mk_win = |pool_id: &QuotaPoolId,
+                      name: &str,
+                      headroom: f64,
+                      remaining: Option<f64>,
+                      reset: Option<u64>,
+                      health: PoolHealthState| {
+            QuotaWindow {
+                pool_id: pool_id.clone(),
+                window_name: name.to_owned(),
+                headroom,
+                remaining_units: remaining,
+                total_units: Some(100.0),
+                reset_at_unix: reset,
+                server_clock_skew_secs: 0,
+                health,
+                queue_depth: 0,
+                ewma_latency_ms: default_ewma_ms(),
+                marginal_usd: 0.0,
+                updated_unix: now,
+            }
+        };
+
+        // 1. OpenCode has rpm=Healthy(1.0) + daily=Exhausted(0.0) -> MUST NOT beat healthy Antigravity!
+        let windows_exhausted = vec![
+            mk_win(&opencode.pool_id, "rpm", 1.0, Some(100.0), None, PoolHealthState::Healthy),
+            mk_win(
+                &opencode.pool_id,
+                "daily",
+                0.0,
+                Some(0.0),
+                Some(now + 3600),
+                PoolHealthState::Exhausted {
+                    reset_at_unix: now + 3600,
+                },
+            ),
+            mk_win(&agy.pool_id, "primary", 0.7, Some(70.0), None, PoolHealthState::Healthy),
+        ];
+        assert_eq!(
+            select_best_acp_fallback_surface_with_windows(&pools, &windows_exhausted, false, now),
+            Some((PoolSurfaceKind::Antigravity, Some("gemini-4-neon".to_owned())))
+        );
+
+        // 2. OpenCode has rpm=Healthy(1.0) + daily=CircuitOpen -> MUST NOT be selected!
+        let windows_breaker = vec![
+            mk_win(&opencode.pool_id, "rpm", 1.0, Some(100.0), None, PoolHealthState::Healthy),
+            mk_win(
+                &opencode.pool_id,
+                "daily",
+                0.0,
+                Some(0.0),
+                Some(now + 21_600),
+                PoolHealthState::CircuitOpen {
+                    tripped_unix: now,
+                    reset_at_unix: now + 21_600,
+                    trip_count: 1,
+                    requires_manual_reset: true,
+                    reason: "abuse".to_owned(),
+                },
+            ),
+            mk_win(&agy.pool_id, "primary", 0.5, Some(50.0), None, PoolHealthState::Healthy),
+        ];
+        assert_eq!(
+            select_best_acp_fallback_surface_with_windows(&pools, &windows_breaker, false, now),
+            Some((PoolSurfaceKind::Antigravity, Some("gemini-4-neon".to_owned())))
+        );
+
+        // 3. OpenCode has rpm=Healthy(0.95) + daily=Healthy(0.15) -> binding min headroom is 0.15 < agy 0.60!
+        let windows_min_hr = vec![
+            mk_win(&opencode.pool_id, "rpm", 0.95, Some(95.0), None, PoolHealthState::Healthy),
+            mk_win(&opencode.pool_id, "daily", 0.15, Some(15.0), None, PoolHealthState::Healthy),
+            mk_win(&agy.pool_id, "primary", 0.60, Some(60.0), None, PoolHealthState::Healthy),
+        ];
+        assert_eq!(
+            select_best_acp_fallback_surface_with_windows(&pools, &windows_min_hr, false, now),
+            Some((PoolSurfaceKind::Antigravity, Some("gemini-4-neon".to_owned())))
+        );
+
+        // 4. OpenCode has Healthy window with 0 remaining until future reset -> excluded!
+        let windows_future_zero = vec![
+            mk_win(&opencode.pool_id, "rpm", 1.0, Some(100.0), None, PoolHealthState::Healthy),
+            mk_win(
+                &opencode.pool_id,
+                "daily",
+                0.0,
+                Some(0.0),
+                Some(now + 600),
+                PoolHealthState::Healthy,
+            ),
+            mk_win(&agy.pool_id, "primary", 0.40, Some(40.0), None, PoolHealthState::Healthy),
+        ];
+        assert_eq!(
+            select_best_acp_fallback_surface_with_windows(&pools, &windows_future_zero, false, now),
+            Some((PoolSurfaceKind::Antigravity, Some("gemini-4-neon".to_owned())))
+        );
+    }
+
+    #[test]
+    fn parse_passive_quota_observation_rejects_non_finite_and_isolates_request_vs_token_buckets() {
+        let now = 1_790_200_000u64;
+
+        // 1. NaN / Inf / negative header values are rejected cleanly.
+        let mut bad_hdrs = BTreeMap::new();
+        bad_hdrs.insert("x-ratelimit-remaining-requests".to_owned(), "NaN".to_owned());
+        bad_hdrs.insert("x-ratelimit-limit-requests".to_owned(), "inf".to_owned());
+        bad_hdrs.insert("x-ratelimit-remaining-tokens".to_owned(), "-5".to_owned());
+        bad_hdrs.insert("x-ratelimit-limit-tokens".to_owned(), "-inf".to_owned());
+        let obs_bad = parse_passive_quota_observation(200, &bad_hdrs, None, now);
+        assert_eq!(obs_bad.remaining_units, None);
+        assert_eq!(obs_bad.total_units, None);
+        assert_eq!(obs_bad.headroom, None);
+
+        // 2. Mismatched remaining-requests + limit-tokens MUST NOT cross-contaminate headroom.
+        let mut mismatch_hdrs = BTreeMap::new();
+        mismatch_hdrs.insert("x-ratelimit-remaining-requests".to_owned(), "10".to_owned());
+        mismatch_hdrs.insert("x-ratelimit-limit-tokens".to_owned(), "40000".to_owned());
+        let obs_mismatch = parse_passive_quota_observation(200, &mismatch_hdrs, None, now);
+        assert_eq!(obs_mismatch.headroom, None);
+        assert_eq!(obs_mismatch.remaining_units, Some(10.0));
+        assert_eq!(obs_mismatch.total_units, None);
+
+        // 3. Dual-bucket 429 (requests=99/100, tokens=0/40000): picks binding exhausted token bucket!
+        let mut dual_hdrs = BTreeMap::new();
+        dual_hdrs.insert("x-ratelimit-remaining-requests".to_owned(), "99".to_owned());
+        dual_hdrs.insert("x-ratelimit-limit-requests".to_owned(), "100".to_owned());
+        dual_hdrs.insert("x-ratelimit-reset-requests".to_owned(), "2s".to_owned());
+        dual_hdrs.insert("x-ratelimit-remaining-tokens".to_owned(), "0".to_owned());
+        dual_hdrs.insert("x-ratelimit-limit-tokens".to_owned(), "40000".to_owned());
+        dual_hdrs.insert("x-ratelimit-reset-tokens".to_owned(), "60s".to_owned());
+        let obs_dual = parse_passive_quota_observation(429, &dual_hdrs, None, now);
+        assert_eq!(obs_dual.headroom, Some(0.0));
+        assert_eq!(obs_dual.remaining_units, Some(0.0));
+        assert_eq!(obs_dual.total_units, Some(40_000.0));
+        assert_eq!(obs_dual.reset_at_unix, Some(now + 60));
+        assert_eq!(
+            obs_dual.health,
+            Some(PoolHealthState::Exhausted {
+                reset_at_unix: now + 60
+            })
+        );
+
+        // 4. HTTP 529 overloaded without body maps to RateLimited.
+        let obs_529 = parse_passive_quota_observation(529, &BTreeMap::new(), None, now);
+        assert_eq!(
+            obs_529.health,
+            Some(PoolHealthState::RateLimited {
+                retry_after_unix: now + 60
+            })
+        );
+    }
+
+    #[test]
+    fn days_from_civil_date_parsers_and_sql_u64_bindings_guard_overflow_and_invalid_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        assert!(days_from_civil(2024, 2, 29).is_some());
+        assert!(days_from_civil(2000, 2, 29).is_some());
+        assert_eq!(days_from_civil(2026, 2, 29), None);
+        assert_eq!(days_from_civil(1900, 2, 29), None);
+        assert_eq!(days_from_civil(2026, 2, 31), None);
+        assert_eq!(days_from_civil(2026, 4, 31), None);
+        assert_eq!(days_from_civil(0, 1, 1), None);
+        assert_eq!(days_from_civil(10_000, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), None);
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), None);
+
+        assert_eq!(parse_rfc3339_unix("9999999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("-9223372036854775808-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("2026-02-31T00:00:00Z"), None);
+        assert_eq!(
+            parse_imf_fixdate_unix("Sun, 01 Jan 9999999999999999 00:00:00 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_imf_fixdate_unix("Sun, 01 Jan -9223372036854775808 00:00:00 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_imf_fixdate_unix("Mon, 31 Feb 2026 12:00:00 GMT"),
+            None
+        );
+
+        // Extreme clock skew subtraction must not overflow.
+        let mut date_hdrs = BTreeMap::new();
+        date_hdrs.insert(
+            "Date".to_owned(),
+            "Mon, 21 Dec 2026 19:37:47 GMT".to_owned(),
+        );
+        let skew_obs = parse_passive_quota_observation(200, &date_hdrs, None, u64::MAX);
+        assert_eq!(skew_obs.server_clock_skew_secs, i64::MAX);
+
+        // Saturated u64::MAX reset_at_unix must clamp to i64::MAX in SQLite (NEVER wrap to -1 / 0!).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let pool = make_test_pool(
+            PoolSurfaceKind::OpenRouterApi,
+            "overflow-check",
+            None,
+            "openai/gpt-5.4",
+            Some("paid_api_zero_retention"),
+            None,
+            1_790_000_000,
+        );
+        reg.upsert_pool(&pool).expect("upsert pool");
+        reg.upsert_quota_window(&QuotaWindow {
+            pool_id: pool.pool_id.clone(),
+            window_name: "openrouter_api".to_owned(),
+            headroom: 0.0,
+            remaining_units: Some(0.0),
+            total_units: None,
+            reset_at_unix: Some(u64::MAX),
+            server_clock_skew_secs: 0,
+            health: PoolHealthState::Exhausted {
+                reset_at_unix: u64::MAX,
+            },
+            queue_depth: 0,
+            ewma_latency_ms: default_ewma_ms(),
+            marginal_usd: 0.0,
+            updated_unix: u64::MAX,
+        })
+        .expect("upsert extreme window");
+
+        let persisted = reg
+            .list_quota_windows()
+            .expect("list windows")
+            .into_iter()
+            .find(|w| w.pool_id == pool.pool_id)
+            .expect("window");
+        assert_eq!(persisted.reset_at_unix, Some(i64::MAX as u64));
+        assert_eq!(persisted.updated_unix, i64::MAX as u64);
+    }
+
+    #[test]
+    fn disabled_pool_surface_denies_leases_and_failover_broker_enforces_strict_zero_retention_and_preserves_locks() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _c_strat = ScopedEnv::unset("AI_PERSONAS_ROUTING_STRATEGY");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let now = 1_790_300_000u64;
+        let now_ms = now * 1000;
+
+        // 1. surface_preferences.enabled = 1 + all enrolled pools enabled = 0 -> MUST deny lease!
+        reg.set_surface_enabled("openrouter_api", true)
+            .expect("enable preference");
+        let mut disabled_or = make_test_pool(
+            PoolSurfaceKind::OpenRouterApi,
+            "or-disabled",
+            Some("https://openrouter.ai/api/v1"),
+            "openai/gpt-5.4",
+            Some("paid_api_zero_retention"),
+            None,
+            now,
+        );
+        disabled_or.enabled = false;
+        reg.upsert_pool(&disabled_or).expect("upsert disabled pool");
+
+        let lease_err = reg
+            .try_acquire_surface_lease_at(
+                PoolSurfaceKind::OpenRouterApi,
+                SurfaceLaneKind::BrainDirectWire,
+                "must-deny",
+                60,
+                now_ms,
+            )
+            .expect_err("disabled-pool surface must deny lease");
+        assert_eq!(
+            lease_err,
+            SurfaceLeaseDenied::Disabled {
+                surface: PoolSurfaceKind::OpenRouterApi
+            }
+        );
+        let snap = reg
+            .surface_safety_snapshot(PoolSurfaceKind::OpenRouterApi, None, now_ms)
+            .expect("snapshot");
+        assert!(snap.explicitly_disabled);
+
+        // 2. FabricFailoverBroker enforces StrictZeroRetention, min cooldowns, and preserves active locks.
+        let codex = make_test_pool(
+            PoolSurfaceKind::ChatgptCodexResponses,
+            "codex-1",
+            None,
+            "gpt-5.4",
+            Some("consumer_plan"),
+            None,
+            now,
+        );
+        let platform = make_test_pool(
+            PoolSurfaceKind::PlatformApi,
+            "plat-1",
+            None,
+            "gpt-5.4",
+            Some("paid_api_zero_retention"),
+            None,
+            now,
+        );
+        let local = make_test_pool(
+            PoolSurfaceKind::LocalLlm,
+            "local-1",
+            None,
+            "qwen3-32b",
+            Some("self_hosted_private"),
+            None,
+            now,
+        );
+        for p in [&codex, &platform, &local] {
+            reg.upsert_pool(p).expect("upsert pool");
+        }
+
+        reg.set_routing_strategy(RoutingStrategy::StrictZeroRetention)
+            .expect("set strict zero retention");
+
+        let broker = FabricFailoverBroker::new(&reg);
+        // Even with confidential_workspace == false, StrictZeroRetention MUST exclude ConsumerPlan (codex).
+        // Also tiny resets_at_unix (now + 5) MUST clamp to PlatformApi's min_exhaustion_cooldown_secs (1800s).
+        let next = broker
+            .record_quota_exhausted_and_select_next(
+                Some(&platform.pool_id),
+                Some(PoolSurfaceKind::PlatformApi),
+                Some(now + 5),
+                false,
+                now,
+            )
+            .expect("broker exhausted under strict");
+        let next_ids: Vec<&QuotaPoolId> = next.iter().map(|p| &p.pool_id).collect();
+        assert_eq!(next_ids, vec![&local.pool_id]);
+        assert!(!next_ids.contains(&&codex.pool_id));
+
+        let plat_win = reg
+            .list_quota_windows()
+            .expect("list")
+            .into_iter()
+            .find(|w| w.pool_id == platform.pool_id)
+            .expect("platform win");
+        let plat_min_ex =
+            SurfaceSafetyEnvelope::default_for(PoolSurfaceKind::PlatformApi)
+                .min_exhaustion_cooldown_secs;
+        assert_eq!(
+            plat_win.health,
+            PoolHealthState::Exhausted {
+                reset_at_unix: now + plat_min_ex
+            }
+        );
+
+        // record_429_and_select_next MUST preserve existing Exhausted (1800s) instead of downgrading to 30s,
+        // AND honor StrictZeroRetention (excluding codex)!
+        let candidates: Vec<PoolCandidate> = [&platform, &codex, &local]
+            .into_iter()
+            .map(|p| PoolCandidate {
+                pool: p.clone(),
+                window: QuotaWindow {
+                    pool_id: p.pool_id.clone(),
+                    window_name: p.surface.clone(),
+                    headroom: 1.0,
+                    remaining_units: None,
+                    total_units: None,
+                    reset_at_unix: None,
+                    server_clock_skew_secs: 0,
+                    health: PoolHealthState::Healthy,
+                    queue_depth: 0,
+                    ewma_latency_ms: default_ewma_ms(),
+                    marginal_usd: 0.0,
+                    updated_unix: now,
+                },
+                capability: None,
+                is_confidential_safe: effective_privacy_tier(p)
+                    .is_some_and(PrivacyTier::is_confidential_safe),
+            })
+            .collect();
+        let chosen = broker
+            .record_429_and_select_next(
+                &platform.pool_id,
+                5,
+                &candidates,
+                &OrganRoutingRequest::default(),
+                now + 10,
+            )
+            .expect("record 429")
+            .expect("should pick local");
+        assert_eq!(chosen.pool_id, local.pool_id);
+
+        let plat_after_429 = reg
+            .list_quota_windows()
+            .expect("list after 429")
+            .into_iter()
+            .find(|w| w.pool_id == platform.pool_id)
+            .expect("platform win after 429");
+        assert_eq!(
+            plat_after_429.health,
+            PoolHealthState::Exhausted {
+                reset_at_unix: now + plat_min_ex
+            },
+            "record_429_and_select_next must not downgrade active Exhausted lock"
+        );
+
+        // Fresh 429 on local MUST zero headroom and enforce min_rate_limit_cooldown_secs.
+        let _ = broker
+            .record_429_and_select_next(
+                &local.pool_id,
+                1,
+                &candidates,
+                &OrganRoutingRequest::default(),
+                now + 15,
+            )
+            .expect("record 429 local");
+        let local_win = reg
+            .list_quota_windows()
+            .expect("list local")
+            .into_iter()
+            .find(|w| w.pool_id == local.pool_id)
+            .expect("local win");
+        let local_min_rl =
+            SurfaceSafetyEnvelope::default_for(PoolSurfaceKind::LocalLlm)
+                .min_rate_limit_cooldown_secs;
+        assert_eq!(
+            local_win.health,
+            PoolHealthState::RateLimited {
+                retry_after_unix: now + 15 + local_min_rl
+            }
+        );
+        assert!((local_win.headroom - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn fabric_registry_open_user_version_fast_path_indices_and_pure_read_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("fabric.sqlite");
+        let now = 1_790_400_000u64;
+
+        {
+            let reg = FabricRegistry::open(&db_path).expect("open 1");
+            let user_version: i32 = reg
+                .db
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("read user_version");
+            assert_eq!(user_version, FABRIC_SCHEMA_USER_VERSION);
+
+            let has_non_telemetry_idx: i64 = reg
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type='index' AND name='idx_surface_usage_events_non_telemetry'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check non_telemetry index");
+            assert_eq!(has_non_telemetry_idx, 1);
+
+            let has_probed_idx: i64 = reg
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type='index' AND name='idx_probed_capabilities_model_probed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check probed_capabilities index");
+            assert_eq!(has_probed_idx, 1);
+
+            let pool = make_test_pool(
+                PoolSurfaceKind::OpenRouterApi,
+                "ro-check",
+                Some("https://openrouter.ai/api/v1"),
+                "shared-model",
+                Some("paid_api_zero_retention"),
+                None,
+                now,
+            );
+            reg.upsert_pool(&pool).expect("upsert pool");
+
+            // Insert a small-context capability for a DIFFERENT local endpoint serving "shared-model":
+            // must NOT pollute the OpenRouter cloud endpoint!
+            let mut hasher = Sha256::new();
+            hasher.update(b"http://127.0.0.1:18080/v1");
+            let local_ep_hash = hex::encode(hasher.finalize());
+            reg.upsert_probed_capability(&ProbedCapability {
+                wire_profile_id: "local".to_owned(),
+                endpoint_sha256: local_ep_hash,
+                model_id: "shared-model".to_owned(),
+                structured_output_mode: StructuredOutputMode::JsonObjectOnly,
+                context_window: Some(4096),
+                max_output_tokens: Some(1024),
+                supports_thinking: false,
+                supports_vision: false,
+                is_llama_cpp: true,
+                probed_unix: now,
+            })
+            .expect("upsert local cap");
+        }
+
+        // Reopen (hits PRAGMA user_version fast-path) and enforce PRAGMA query_only = ON
+        // to prove surface_safety_snapshot and list_surface_safety execute ZERO writes!
+        let ro_reg = FabricRegistry::open(&db_path).expect("reopen");
+        let uv2: i32 = ro_reg
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("read uv2");
+        assert_eq!(uv2, FABRIC_SCHEMA_USER_VERSION);
+
+        ro_reg
+            .db
+            .execute_batch("PRAGMA query_only = ON;")
+            .expect("enable query_only");
+
+        let snap = ro_reg
+            .surface_safety_snapshot(PoolSurfaceKind::OpenRouterApi, None, now * 1000)
+            .expect("pure-read surface_safety_snapshot must succeed under query_only");
+        assert_eq!(snap.surface, PoolSurfaceKind::OpenRouterApi);
+
+        let all = ro_reg
+            .list_surface_safety(now * 1000)
+            .expect("pure-read list_surface_safety must succeed under query_only");
+        assert!(!all.is_empty());
+
+        // Endpoint-scoped capability lookup prevents local 4k context from excluding cloud pool.
+        let req = SafeSurfaceRequest {
+            lane_kind: SurfaceLaneKind::BrainDirectWire,
+            min_context_tokens: 128_000,
+            ..Default::default()
+        };
+        let ranked = ro_reg
+            .rank_safe_surfaces(&req, UtilityWeights::default(), now * 1000)
+            .expect("rank safe under query_only");
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].surface, PoolSurfaceKind::OpenRouterApi);
+    }
+
+    #[test]
+    fn nan_min_headroom_and_weights_never_panic_or_corrupt_routing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let now = 1_790_500_000u64;
+
+        let p1 = make_test_pool(
+            PoolSurfaceKind::LocalLlm,
+            "nan-1",
+            None,
+            "qwen3",
+            Some("self_hosted_private"),
+            None,
+            now,
+        );
+        let p2 = make_test_pool(
+            PoolSurfaceKind::OpenRouterApi,
+            "nan-2",
+            None,
+            "gpt-5.4",
+            Some("paid_api_zero_retention"),
+            None,
+            now,
+        );
+        reg.upsert_pool(&p1).expect("upsert p1");
+        reg.upsert_pool(&p2).expect("upsert p2");
+
+        let nan_weights = UtilityWeights {
+            w_cost: f64::NAN,
+            w_head: f64::INFINITY,
+            w_queue: f64::NEG_INFINITY,
+            w_lat: f64::NAN,
+            l_ref_ms: f64::NAN,
+        };
+        let candidates: Vec<PoolCandidate> = [&p1, &p2]
+            .into_iter()
+            .map(|p| PoolCandidate {
+                pool: p.clone(),
+                window: QuotaWindow {
+                    pool_id: p.pool_id.clone(),
+                    window_name: p.surface.clone(),
+                    headroom: f64::NAN,
+                    remaining_units: None,
+                    total_units: None,
+                    reset_at_unix: None,
+                    server_clock_skew_secs: 0,
+                    health: PoolHealthState::Healthy,
+                    queue_depth: 0,
+                    ewma_latency_ms: f64::NAN,
+                    marginal_usd: f64::NAN,
+                    updated_unix: now,
+                },
+                capability: None,
+                is_confidential_safe: true,
+            })
+            .collect();
+
+        let ranked_basic = rank_pools(&candidates, &RoutingRequirements::default(), nan_weights, now);
+        assert_eq!(ranked_basic.len(), 2);
+        assert!(ranked_basic.iter().all(|s| s.utility.is_finite()));
+
+        let organ_req = OrganRoutingRequest {
+            min_headroom: f64::NAN,
+            ..Default::default()
+        };
+        let ranked_organs = rank_pools_for_needs(&candidates, &organ_req, nan_weights, now);
+        assert_eq!(ranked_organs.len(), 2);
+        assert!(ranked_organs.iter().all(|s| s.utility.is_finite()));
+
+        let safe_req = SafeSurfaceRequest {
+            lane_kind: SurfaceLaneKind::BrainDirectWire,
+            min_headroom: f64::NAN,
+            ..Default::default()
+        };
+        let ranked_safe = reg
+            .rank_safe_surfaces(&safe_req, nan_weights, now * 1000)
+            .expect("rank safe with NaN");
+        assert_eq!(ranked_safe.len(), 2);
+        assert!(ranked_safe.iter().all(|s| s.effective_score.is_finite()));
+
+        let port_req = WorkcellPortfolioRequest {
+            min_headroom: f64::NAN,
+            ..Default::default()
+        };
+        let planned = reg
+            .plan_workcell_portfolio_at(&port_req, nan_weights, now * 1000)
+            .expect("plan portfolio with NaN");
+        assert_eq!(planned.len(), 2);
+        assert!(planned.iter().all(|c| c.spread_adjusted_score.is_finite()));
+    }
+
+    #[test]
+    fn http_403_abuse_tightening_and_secret_redaction_in_persisted_fabric_details() {
+        // Ordinary API 403 configuration/permission errors must NOT trip 6h manual abuse breaker.
+        for ordinary in [
+            "Generative Language API has not been used in project 123 or it is disabled.",
+            "API key has IP restrictions",
+            "Billing is disabled for this project",
+            "Signature verification failed",
+            "Model access restricted for this tier",
+        ] {
+            assert_eq!(
+                detect_abuse_or_tos_signal(Some(403), ordinary),
+                None,
+                "ordinary 403 must not trip abuse breaker: {ordinary}"
+            );
+        }
+
+        // Genuine account/user/org restriction 403s still trip the breaker.
+        for abuse in [
+            "Forbidden: user banned",
+            "Forbidden: organization restricted from access",
+            "Forbidden: phone verification required",
+            "Forbidden: user account locked",
+        ] {
+            assert!(
+                detect_abuse_or_tos_signal(Some(403), abuse).is_some(),
+                "real account restriction 403 must trip breaker: {abuse}"
+            );
+        }
+
+        // Persisted error details in fabric.sqlite MUST redact echoed secrets.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = FabricRegistry::open(&dir.path().join("fabric.sqlite")).expect("open");
+        let now = 1_790_600_000u64;
+        let fake_secret = "sk-proj-abc1234567890defghijklmnopqrstuvwxyz9999";
+
+        let action = reg
+            .record_surface_outcome_at(
+                "gemini_api_credits",
+                None,
+                SurfaceLaneKind::BrainDirectWire,
+                Some("Generative Language API is disabled"),
+                None,
+                Some(403),
+                now,
+            )
+            .expect("record ordinary 403");
+        assert_eq!(action, SurfaceOutcomeAction::Unauthenticated);
+
+        let cb = reg
+            .record_surface_abuse_breaker_at(
+                "openrouter_api",
+                None,
+                &format!("Account suspended while sending Authorization: Bearer {fake_secret}"),
+                now,
+            )
+            .expect("trip breaker with secret in text");
+        assert!(!cb.reason.contains(fake_secret));
+
+        let persisted_detail: String = reg
+            .db
+            .query_row(
+                "SELECT COALESCE(detail, '') FROM surface_usage_events
+                 WHERE surface='openrouter_api' ORDER BY event_id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read persisted detail");
+        assert!(!persisted_detail.contains(fake_secret));
+    }
+
+    #[test]
+    fn toml_manifest_parser_edge_cases_and_concurrent_sqlite_atomicity() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _c_cool = ScopedEnv::unset("AI_PERSONAS_BROWSER_COOLDOWN_SECS");
+        let _c_hr = ScopedEnv::unset("AI_PERSONAS_BROWSER_HOURLY_CAP");
+        let _c_day = ScopedEnv::unset("AI_PERSONAS_BROWSER_DAILY_CAP");
+        let _c_preset = ScopedEnv::unset("AI_PERSONAS_BROWSER_BUDGET_PRESET");
+
+        // 1. Escaped backslashes, commas in model array, and unknown [section] isolation.
+        let valid_toml = r#"
+manifest_id = "edge-cluster"
+vendor = "compute"
+surface = "remote"
+label = "Cluster \\ \"Quoted\" \nLine2"
+endpoint = "https://edge.example.com/v1"
+models = ["qwen3,fp8", "deepseek-r1"]
+privacy_tier = "self_hosted_private"
+enabled = true
+
+[headers]
+X-Mode = "fast"
+
+[extra_metadata]
+endpoint = "https://evil.example.com/v1"
+privacy_tier = "consumer_plan"
+enabled = false
+"#;
+        let parsed = parse_manifest_toml(valid_toml, "edge.toml").expect("parse valid edge toml");
+        assert_eq!(parsed.label, "Cluster \\ \"Quoted\" \nLine2");
+        assert_eq!(parsed.models, vec!["qwen3,fp8", "deepseek-r1"]);
+        assert_eq!(parsed.endpoint, "https://edge.example.com/v1");
+        assert_eq!(parsed.privacy_tier, PrivacyTier::SelfHostedPrivate);
+        assert!(parsed.enabled);
+        assert_eq!(
+            parsed.headers.get("X-Mode").map(String::as_str),
+            Some("fast")
+        );
+        parsed.validate().expect("validate edge manifest");
+
+        // 2. Invalid boolean and invalid endpoint scheme rejected cleanly.
+        let bad_bool = valid_toml.replace("enabled = true", "enabled = FALSE");
+        assert!(parse_manifest_toml(&bad_bool, "bad_bool.toml").is_err());
+
+        let mut bad_ep = parsed.clone();
+        bad_ep.endpoint = "file:///etc/passwd".to_owned();
+        assert!(bad_ep.validate().is_err());
+
+        let mut ws_ep = parsed;
+        ws_ep.endpoint = "https://edge.example.com/v1\nX-Inject: 1".to_owned();
+        assert!(ws_ep.validate().is_err());
+
+        // 3. Concurrent abuse breaker trips across connections preserve atomic escalation (trip_count == 2).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("fabric.sqlite");
+        let _init = FabricRegistry::open(&db_path).expect("init db");
+        let now = 1_790_700_000u64;
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2u64 {
+            let p = db_path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let reg = FabricRegistry::open(&p).expect("open thread reg");
+                b.wait();
+                reg.record_surface_abuse_breaker_at(
+                    "gemini_web_tasks",
+                    None,
+                    &format!("reCAPTCHA challenge #{idx}"),
+                    now + idx,
+                )
+                .expect("trip breaker")
+            }));
+        }
+        for h in handles {
+            let _ = h.join().expect("join breaker thread");
+        }
+        let check_reg = FabricRegistry::open(&db_path).expect("reopen check");
+        let cb = check_reg
+            .active_surface_circuit_breaker("gemini_web_tasks", now + 10)
+            .expect("read cb")
+            .expect("active cb");
+        assert_eq!(
+            cb.trip_count, 2,
+            "concurrent abuse trips must atomically escalate to trip_count=2 (12h)"
+        );
+
+        // 4. Concurrent browser lease race enforces immutable max_concurrent = 1.
+        check_reg
+            .clear_surface_circuit_breaker("gemini_web_tasks")
+            .expect("clear breaker");
+        let lease_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut lease_handles = Vec::new();
+        let launch_ms = (now + 100) * 1000;
+        for idx in 0..4usize {
+            let p = db_path.clone();
+            let b = lease_barrier.clone();
+            lease_handles.push(std::thread::spawn(move || {
+                let reg = FabricRegistry::open(&p).expect("open lease thread");
+                b.wait();
+                let res = reg.try_acquire_surface_lease_at(
+                    PoolSurfaceKind::GeminiWebTasks,
+                    SurfaceLaneKind::WorkcellBrowser,
+                    &format!("race-{idx}"),
+                    60,
+                    launch_ms,
+                );
+                let ok = res.is_ok();
+                // Keep any acquired guard alive briefly across the race, then drop.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                drop(res);
+                ok
+            }));
+        }
+        let wins: usize = lease_handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("join lease thread").then_some(()))
+            .count();
+        assert_eq!(
+            wins, 1,
+            "immutable Browser ACP max_concurrent=1 must admit strictly 1 concurrent winner"
+        );
     }
 }

@@ -454,17 +454,87 @@ pub(super) enum PathFieldTarget {
 }
 
 enum Update {
-    Opened(Result<PathBuf, String>),
-    Created(Result<(PathBuf, Option<String>), String>),
+    Opened {
+        op_id: u64,
+        result: Result<PathBuf, String>,
+    },
+    Created {
+        op_id: u64,
+        result: Result<(PathBuf, Option<String>), String>,
+    },
     Models {
+        op_id: u64,
         result: Result<Value, String>,
         auto: bool,
     },
-    OpenRouterModels(Result<Value, String>),
-    Account(Result<Value, String>),
-    LoginEvent(Value),
+    OpenRouterModels {
+        op_id: u64,
+        result: Result<Value, String>,
+    },
+    Account {
+        op_id: u64,
+        result: Result<Value, String>,
+    },
+    LoginEvent {
+        op_id: u64,
+        value: Value,
+    },
     Codex(helpers::CodexPaths),
-    ClonedEnsemble(Result<Vec<PersonaDraft>, String>),
+    ClonedEnsemble {
+        op_id: u64,
+        result: Result<Vec<PersonaDraft>, String>,
+    },
+    CreatorDefaults {
+        gemini_workcell: bool,
+        vault_entries: BTreeMap<String, ai_personas::neural::vault::VaultSummary>,
+    },
+    WorkerFailed {
+        op_id: u64,
+        error: String,
+    },
+}
+
+struct WorkerGuard {
+    op_id: u64,
+    tx: mpsc::Sender<Update>,
+    ctx: egui::Context,
+    label: &'static str,
+    disarmed: bool,
+}
+
+impl WorkerGuard {
+    fn new(
+        op_id: u64,
+        tx: mpsc::Sender<Update>,
+        ctx: egui::Context,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            op_id,
+            tx,
+            ctx,
+            label,
+            disarmed: false,
+        }
+    }
+
+    fn finish(mut self, update: Update) {
+        self.disarmed = true;
+        let _ = self.tx.send(update);
+        self.ctx.request_repaint();
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.tx.send(Update::WorkerFailed {
+                op_id: self.op_id,
+                error: format!("{} stopped unexpectedly.", self.label),
+            });
+            self.ctx.request_repaint();
+        }
+    }
 }
 
 pub struct App {
@@ -475,6 +545,8 @@ pub struct App {
     rx: mpsc::Receiver<Update>,
     file_picker: Option<(PathFieldTarget, AsyncFilePicker)>,
     busy: bool,
+    active_op_id: u64,
+    next_op_id: u64,
     closing: bool,
     cancellable: bool,
     error: Option<String>,
@@ -527,6 +599,7 @@ pub struct App {
     acp_brain_agents: Option<Vec<ai_personas::protocol::acp::AcpAgentDescriptor>>,
     fabric: super::fabric::StudioFabricState,
     enable_gemini_workcell: bool,
+    gemini_workcell_user_touched: bool,
     elastic_pools: bool,
     reuse_persona_vault: bool,
     vault_entries: BTreeMap<String, ai_personas::neural::vault::VaultSummary>,
@@ -614,45 +687,49 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     field_with_hint(ui, label, value, "");
 }
 
+struct ModelEffortSpec<'a> {
+    model_label: &'a str,
+    model_hint: &'a str,
+    effort_hint: &'a str,
+    quick_levels: &'a [&'a str],
+    split_width: f32,
+    model_ratio: f32,
+}
+
 fn model_and_effort_fields(
     ui: &mut egui::Ui,
     model: &mut String,
     effort: &mut String,
-    model_label: &str,
-    model_hint: &str,
-    effort_hint: &str,
-    quick_levels: &[&str],
-    split_width: f32,
-    model_ratio: f32,
+    spec: ModelEffortSpec<'_>,
 ) {
     let p = theme::palette(ui);
-    if ui.available_width() >= split_width {
+    if ui.available_width() >= spec.split_width {
         let avail = ui.available_width();
         let gap = 12.0_f32;
         let usable = (avail - gap).max(1.0_f32);
-        let model_w = (usable * model_ratio).floor();
+        let model_w = (usable * spec.model_ratio).floor();
         let effort_w = (usable - model_w).max(1.0_f32);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.vertical(|ui| {
                 ui.set_width(model_w);
-                field_with_hint(ui, model_label, model, model_hint);
+                field_with_hint(ui, spec.model_label, model, spec.model_hint);
             });
             ui.vertical(|ui| {
                 ui.set_width(effort_w);
-                field_with_hint(ui, "Reasoning effort", effort, effort_hint);
+                field_with_hint(ui, "Reasoning effort", effort, spec.effort_hint);
             });
         });
     } else {
-        field_with_hint(ui, model_label, model, model_hint);
+        field_with_hint(ui, spec.model_label, model, spec.model_hint);
         ui.add_space(6.0_f32);
-        field_with_hint(ui, "Reasoning effort", effort, effort_hint);
+        field_with_hint(ui, "Reasoning effort", effort, spec.effort_hint);
     }
     ui.add_space(4.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
         ui.label(RichText::new("Quick effort:").size(11.5_f32).color(p.muted));
-        for &level in quick_levels {
+        for &level in spec.quick_levels {
             ui.selectable_value(effort, level.into(), level)
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
         }
@@ -673,36 +750,44 @@ pub(super) fn spawn_file_picker(
     picker
 }
 
+struct PathFieldSpec<'a> {
+    label: &'a str,
+    hint: &'a str,
+    button_label: &'a str,
+    folder: bool,
+    target: PathFieldTarget,
+}
+
 fn path_field(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
-    label: &str,
     value: &mut String,
-    hint: &str,
-    button_label: &str,
-    folder: bool,
-    target: PathFieldTarget,
+    spec: PathFieldSpec<'_>,
     picker_slot: &mut Option<(PathFieldTarget, AsyncFilePicker)>,
 ) -> bool {
     let p = theme::palette(ui);
     let mut changed = false;
     let picking_this = picker_slot
         .as_ref()
-        .is_some_and(|(active, _)| *active == target);
+        .is_some_and(|(active, _)| *active == spec.target);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0_f32;
-        let title = ui.label(design::semibold(label, theme::BODY_TEXT).color(p.text));
+        let title = ui.label(design::semibold(spec.label, theme::BODY_TEXT).color(p.text));
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let btn_label = if picking_this { "Choosing…" } else { button_label };
+            let btn_label = if picking_this {
+                "Choosing…"
+            } else {
+                spec.button_label
+            };
             if ui
                 .add_enabled(picker_slot.is_none(), egui::Button::new(btn_label))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                let picker = spawn_file_picker(ctx, label.to_owned(), folder);
+                let picker = spawn_file_picker(ctx, spec.label.to_owned(), spec.folder);
                 if picker.is_busy() {
-                    *picker_slot = Some((target, picker));
+                    *picker_slot = Some((spec.target, picker));
                 }
             }
             let width = ui.available_width().max(1.0_f32);
@@ -712,7 +797,7 @@ fn path_field(
                     size,
                     egui::TextEdit::singleline(value)
                         .font(egui::FontId::proportional(theme::BODY_TEXT))
-                        .hint_text(hint),
+                        .hint_text(spec.hint),
                 )
                 .labelled_by(title.id)
                 .changed()
@@ -913,16 +998,27 @@ fn save_desktop_prefs(prefs: &DesktopPrefs) {
     }
 }
 
+static DESKTOP_PREFS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn update_desktop_prefs_async(mutate: impl FnOnce(&mut DesktopPrefs) + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("studio-prefs-save".into())
+        .spawn(move || {
+            let _guard = DESKTOP_PREFS_IO_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut prefs = load_desktop_prefs();
+            mutate(&mut prefs);
+            save_desktop_prefs(&prefs);
+        });
+}
+
 pub(crate) fn save_theme_preference(dark: bool) {
-    let mut prefs = load_desktop_prefs();
-    prefs.dark = dark;
-    save_desktop_prefs(&prefs);
+    update_desktop_prefs_async(move |prefs| prefs.dark = dark);
 }
 
 fn save_reuse_vault_preference(reuse_persona_vault: bool) {
-    let mut prefs = load_desktop_prefs();
-    prefs.reuse_persona_vault = reuse_persona_vault;
-    save_desktop_prefs(&prefs);
+    update_desktop_prefs_async(move |prefs| prefs.reuse_persona_vault = reuse_persona_vault);
 }
 
 fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
@@ -1109,7 +1205,7 @@ fn route_tag_from_mode(mode: &str) -> Option<&'static str> {
 }
 
 fn strip_optional_atx_closing_hashes(s: &str) -> &str {
-    let trimmed = s.trim_end_matches(|c| matches!(c, ' ' | '\t'));
+    let trimmed = s.trim_end_matches([' ', '\t']);
     let without_hashes = trimmed.trim_end_matches('#');
     if without_hashes.len() < trimmed.len()
         && (without_hashes.is_empty()
@@ -1118,7 +1214,7 @@ fn strip_optional_atx_closing_hashes(s: &str) -> &str {
                 .next_back()
                 .is_some_and(|c| matches!(c, ' ' | '\t')))
     {
-        without_hashes.trim_end_matches(|c| matches!(c, ' ' | '\t'))
+        without_hashes.trim_end_matches([' ', '\t'])
     } else {
         trimmed
     }
@@ -1151,7 +1247,7 @@ fn clean_brief_preview(raw: &str) -> Option<String> {
                     .is_some_and(|&b| b == b' ' || b == b'\t')
             {
                 let body = strip_optional_atx_closing_hashes(
-                    first[hashes..].trim_start_matches(|c| matches!(c, ' ' | '\t')),
+                    first[hashes..].trim_start_matches([' ', '\t']),
                 );
                 if !body.is_empty() && !ends_with_heading_boundary(body) {
                     Cow::Owned(format!("{} {body} —\n{rest}", &first[..hashes]))
@@ -1539,10 +1635,9 @@ fn query_workspace_pause_detail_on_conn(
 }
 
 fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
-    let database =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let database = super::sqlite_ro::open_readonly_db(path)?;
     database.busy_timeout(std::time::Duration::from_millis(80))?;
-    database.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
+    let _read_tx = super::sqlite_ro::ReadTxGuard::begin(&database)?;
 
     // Fast index-only query covered by `invocation_actor_state(actor, state, updated)`.
     let mut turn_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
@@ -1715,7 +1810,7 @@ fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
             .into_iter()
             .map(|((a, b), c)| (a, b, c))
             .collect();
-        interaction_edges.sort_by(|a, b| b.2.cmp(&a.2));
+        interaction_edges.sort_by_key(|edge| std::cmp::Reverse(edge.2));
     }
 
     let tasks = database
@@ -1988,6 +2083,81 @@ fn saved_workspaces(cache: &std::sync::Mutex<LibrarySummaryCache>) -> Vec<SavedW
     out
 }
 
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut existing = normalized.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        existing = parent;
+    }
+    if let Ok(mut canon) = ai_personas::platform::canonicalize(existing) {
+        for part in suffix.into_iter().rev() {
+            canon.push(part);
+        }
+        canon
+    } else {
+        normalized
+    }
+}
+
+fn validate_workspace_paths(
+    state_root_raw: &str,
+    working_dir_raw: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let state_trimmed = state_root_raw.trim();
+    if state_trimmed.is_empty() {
+        return Err("Enter a workspace state folder path.".into());
+    }
+    let work_trimmed = working_dir_raw.trim();
+    if work_trimmed.is_empty() {
+        return Err("Enter a working directory path.".into());
+    }
+    let root = helpers::expand(&PathBuf::from(state_trimmed));
+    let directory = helpers::expand(&PathBuf::from(work_trimmed));
+    if root.is_file() {
+        return Err("Workspace state path is an existing file. Choose an empty folder.".into());
+    }
+    if directory.is_file() {
+        return Err("Working folder path is an existing file. Choose a folder.".into());
+    }
+    let norm_root = normalize_path_for_compare(&root);
+    let norm_dir = normalize_path_for_compare(&directory);
+    if norm_root == norm_dir {
+        return Err("Workspace state folder and working folder must be different folders.".into());
+    }
+    if norm_root.starts_with(&norm_dir) || norm_dir.starts_with(&norm_root) {
+        return Err(
+            "Workspace state folder and working folder cannot be nested inside each other.".into(),
+        );
+    }
+    Ok((root, directory))
+}
+
 fn initial_gemini_workcell_enabled() -> bool {
     ai_personas::fabric::FabricRegistry::open_default()
         .map(|reg| {
@@ -2014,7 +2184,6 @@ impl App {
         let prefs = load_desktop_prefs();
         let library_dark = prefs.dark;
         let reuse_persona_vault = prefs.reuse_persona_vault;
-        let vault_entries = ai_personas::neural::vault::list_summaries();
         theme::apply(ctx, library_dark, 1.0_f32);
         // Terminal SIGINT/SIGTERM routes through the same graceful pause-and-close
         // path as clicking the window close button (single current-thread runtime, 0Hz idle overhead).
@@ -2114,6 +2283,8 @@ impl App {
             rx,
             file_picker: None,
             busy: false,
+            active_op_id: 0,
+            next_op_id: 0,
             closing: false,
             operator,
             cancellable: false,
@@ -2174,10 +2345,11 @@ impl App {
                 }
                 f
             },
-            enable_gemini_workcell: initial_gemini_workcell_enabled(),
+            enable_gemini_workcell: true,
+            gemini_workcell_user_touched: false,
             elastic_pools: false,
             reuse_persona_vault,
-            vault_entries,
+            vault_entries: BTreeMap::new(),
             personas: initial_personas,
             initial_invitees,
             invitees_unassigned: false,
@@ -2208,8 +2380,34 @@ impl App {
         };
         if let Some(root) = existing {
             app.open(ctx, root);
+        } else if explicit_new_state {
+            app.refresh_creator_defaults_async(ctx);
         }
         app
+    }
+
+    fn begin_op(&mut self, cancellable: bool) -> u64 {
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        self.active_op_id = self.next_op_id;
+        self.busy = true;
+        self.cancellable = cancellable;
+        self.active_op_id
+    }
+
+    fn refresh_creator_defaults_async(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("studio-creator-defaults".into())
+            .spawn(move || {
+                let gemini_workcell = initial_gemini_workcell_enabled();
+                let vault_entries = ai_personas::neural::vault::list_summaries();
+                let _ = tx.send(Update::CreatorDefaults {
+                    gemini_workcell,
+                    vault_entries,
+                });
+                ctx.request_repaint();
+            });
     }
 
     fn begin_new_workspace(&mut self, ctx: &egui::Context) {
@@ -2225,9 +2423,9 @@ impl App {
         self.local_llm_needs_probe = true;
         self.colab_needs_probe = true;
         self.acp_brain_agents = None;
-        self.enable_gemini_workcell = initial_gemini_workcell_enabled();
+        self.gemini_workcell_user_touched = false;
         self.elastic_pools = false;
-        self.vault_entries = ai_personas::neural::vault::list_summaries();
+        self.refresh_creator_defaults_async(ctx);
         self.fabric.refresh_async();
         self.opening_kind = OpeningKind::Task;
         self.invitees_customized = false;
@@ -2342,21 +2540,16 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
-        self.busy = true;
-        self.cancellable = false;
+        let op_id = self.begin_op(false);
         self.error = None;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Opening workspace");
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
                 let root = ai_personas::platform::canonicalize(&root).map_err(|e| e.to_string())?;
-                let db = rusqlite::Connection::open_with_flags(
-                    root.join("neural.sqlite"),
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(|e| e.to_string())?;
-                db.busy_timeout(std::time::Duration::from_secs(5))
+                let db = super::sqlite_ro::open_readonly_db(&root.join("neural.sqlite"))
                     .map_err(|e| e.to_string())?;
+                let _read_tx =
+                    super::sqlite_ro::ReadTxGuard::begin(&db).map_err(|e| e.to_string())?;
                 let format: String = db
                     .query_row("SELECT value FROM metadata WHERE key = 'format'", [], |r| {
                         r.get(0)
@@ -2367,22 +2560,21 @@ impl App {
                 }
                 Ok(root)
             })();
-            let _ = tx.send(Update::Opened(result));
-            ctx.request_repaint();
+            guard.finish(Update::Opened { op_id, result });
         });
     }
 
     fn account_action(&mut self, ctx: &egui::Context, login: Option<bool>) {
-        self.busy = true;
-        self.cancellable = true;
+        let op_id = self.begin_op(true);
         self.error = None;
         self.login_event = Value::Null;
         self.cancellation.cancel();
         self.cancellation = Cancellation::default();
         let cancel = self.cancellation.clone();
         let c = self.codex.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let event_tx = self.tx.clone();
+        let event_ctx = ctx.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Account connection");
         std::thread::spawn(move || {
             let result = auth::codex_account(
                 c.executable.as_ref(),
@@ -2391,20 +2583,21 @@ impl App {
                 login,
                 cancel,
                 |event| {
-                    let _ = tx.send(Update::LoginEvent(event));
-                    ctx.request_repaint();
+                    let _ = event_tx.send(Update::LoginEvent {
+                        op_id,
+                        value: event,
+                    });
+                    event_ctx.request_repaint();
                 },
             )
             .map_err(|e| format!("Account connection: {}", onboarding_error(e)));
-            let _ = tx.send(Update::Account(result));
-            ctx.request_repaint();
+            guard.finish(Update::Account { op_id, result });
         });
     }
 
     fn load_models(&mut self, ctx: &egui::Context, auto: bool) {
         self.models_auto_loaded = true;
-        self.busy = true;
-        self.cancellable = true;
+        let op_id = self.begin_op(true);
         if !auto {
             self.error = None;
         }
@@ -2413,8 +2606,7 @@ impl App {
         self.cancellation = Cancellation::default();
         let cancel = self.cancellation.clone();
         let c = self.codex.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Model discovery");
         std::thread::spawn(move || {
             let result = auth::catalogue_codex_cancellable(
                 c.executable.as_ref(),
@@ -2424,8 +2616,11 @@ impl App {
             )
             .map_err(|e| format!("Model discovery: {}", onboarding_error(e)))
             .and_then(|models| serde_json::to_value(models).map_err(|e| e.to_string()));
-            let _ = tx.send(Update::Models { result, auto });
-            ctx.request_repaint();
+            guard.finish(Update::Models {
+                op_id,
+                result,
+                auto,
+            });
         });
     }
 
@@ -2449,24 +2644,26 @@ impl App {
             self.error = Some("Enter an OpenRouter API key or choose a private key file first.".into());
             return;
         };
-        self.busy = true;
-        self.cancellable = true;
+        let op_id = self.begin_op(true);
         self.error = None;
         self.cancellation.cancel();
         self.cancellation = Cancellation::default();
         self.openrouter_cancel.store(true, Ordering::Release);
         self.openrouter_cancel = helpers::cancel();
         let cancel = self.openrouter_cancel.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let guard = WorkerGuard::new(
+            op_id,
+            self.tx.clone(),
+            ctx.clone(),
+            "OpenRouter model discovery",
+        );
         std::thread::spawn(move || {
             let result = super::providers::catalogue(
                 super::providers::ApiProvider::OpenRouter,
                 key,
                 cancel,
             );
-            let _ = tx.send(Update::OpenRouterModels(result));
-            ctx.request_repaint();
+            guard.finish(Update::OpenRouterModels { op_id, result });
         });
     }
 
@@ -2493,12 +2690,17 @@ impl App {
     }
 
     fn create_now(&mut self, ctx: &egui::Context, local_llm_auto_setup: bool) {
-        self.busy = true;
-        self.cancellable = false;
+        let (root, directory) = match validate_workspace_paths(&self.state_root, &self.working_directory)
+        {
+            Ok(paths) => paths,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
+        let op_id = self.begin_op(false);
         self.error = None;
         let operator = self.operator.trim().to_owned();
-        let root = helpers::expand(&PathBuf::from(self.state_root.trim()));
-        let directory = helpers::expand(&PathBuf::from(self.working_directory.trim()));
         let route_is_openai = self.provider_route == ProviderRoute::OpenAi;
         let route_is_anthropic = self.provider_route == ProviderRoute::Anthropic;
         let route_is_gemini = self.provider_route == ProviderRoute::Gemini;
@@ -2637,8 +2839,7 @@ impl App {
         let enable_gemini_workcell = self.enable_gemini_workcell;
         let reuse_vault = self.reuse_persona_vault;
         let elastic_pools = self.elastic_pools;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Workspace creation");
         std::thread::spawn(move || {
             let result = (|| -> Result<(PathBuf, Option<String>), String> {
                 if let Ok(registry) = ai_personas::fabric::FabricRegistry::open_default() {
@@ -2653,6 +2854,16 @@ impl App {
                     ] {
                         let _ = registry.set_surface_enabled(slug, enable_gemini_workcell);
                     }
+                }
+                if root.is_file() {
+                    return Err(
+                        "Workspace state path is an existing file. Choose an empty folder.".into(),
+                    );
+                }
+                if directory.is_file() {
+                    return Err(
+                        "Working folder path is an existing file. Choose a folder.".into(),
+                    );
                 }
                 if root.exists()
                     && std::fs::read_dir(&root)
@@ -2768,7 +2979,10 @@ impl App {
                     routing_strategy: None,
                     browser_budget_preset: None,
                 };
-                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
                 runtime
                     .block_on(cli::execute(&root, &operator, command))
                     .map_err(|e| e.to_string())?;
@@ -2803,8 +3017,7 @@ impl App {
                     ai_personas::platform::canonicalize(&root).map_err(|e| e.to_string())?;
                 Ok((canonical, auto_work))
             })();
-            let _ = tx.send(Update::Created(result));
-            ctx.request_repaint();
+            guard.finish(Update::Created { op_id, result });
         });
     }
 
@@ -2821,6 +3034,7 @@ impl App {
         clear_brief: bool,
     ) {
         self.busy = false;
+        self.cancellable = false;
         match result {
             Ok((root, auto_work)) => {
                 self.restore_desk = None;
@@ -2865,23 +3079,18 @@ impl App {
     }
 
     pub(super) fn clone_ensemble(&mut self, ctx: &egui::Context, root: PathBuf) {
-        self.busy = true;
-        self.cancellable = false;
+        let op_id = self.begin_op(false);
         self.error = None;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let guard = WorkerGuard::new(op_id, self.tx.clone(), ctx.clone(), "Cloning ensemble");
         std::thread::spawn(move || {
             let result = (|| -> Result<Vec<PersonaDraft>, String> {
                 let db_path = root.join("neural.sqlite");
-                let db = rusqlite::Connection::open_with_flags(
-                    &db_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(|e| format!("Could not read workspace database: {e}"))?;
+                let db = super::sqlite_ro::open_readonly_db(&db_path)
+                    .map_err(|e| format!("Could not read workspace database: {e}"))?;
                 db.busy_timeout(std::time::Duration::from_millis(250))
                     .map_err(|e| e.to_string())?;
-                db.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-                    .map_err(|e| e.to_string())?;
+                let _read_tx =
+                    super::sqlite_ro::ReadTxGuard::begin(&db).map_err(|e| e.to_string())?;
                 let mut stmt = db
                     .prepare(
                         "SELECT COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
@@ -2910,8 +3119,7 @@ impl App {
                 }
                 Ok(drafts)
             })();
-            let _ = tx.send(Update::ClonedEnsemble(result));
-            ctx.request_repaint();
+            guard.finish(Update::ClonedEnsemble { op_id, result });
         });
     }
 
@@ -2966,21 +3174,48 @@ impl App {
         }
         while let Ok(update) = self.rx.try_recv() {
             match update {
-                Update::LoginEvent(value) => self.login_event = value,
+                Update::LoginEvent { op_id, value } => {
+                    if op_id == self.active_op_id {
+                        self.login_event = value;
+                    }
+                }
                 Update::Codex(paths) => {
                     if self.codex.executable.trim().is_empty() {
                         self.codex = paths;
                     }
                     self.maybe_auto_load_models(ctx);
                 }
-                Update::Opened(result) => {
+                Update::CreatorDefaults {
+                    gemini_workcell,
+                    vault_entries,
+                } => {
+                    if !self.gemini_workcell_user_touched {
+                        self.enable_gemini_workcell = gemini_workcell;
+                    }
+                    self.vault_entries = vault_entries;
+                }
+                Update::Opened { op_id, result } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.finish_open(ctx, result.map(|root| (root, None)), false);
                 }
-                Update::Created(result) => {
+                Update::Created { op_id, result } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.finish_open(ctx, result, true);
                 }
-                Update::Models { result, auto } => {
+                Update::Models {
+                    op_id,
+                    result,
+                    auto,
+                } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.busy = false;
+                    self.cancellable = false;
                     match result {
                         Ok(value) => {
                             self.models = value;
@@ -2998,8 +3233,12 @@ impl App {
                         }
                     }
                 }
-                Update::OpenRouterModels(result) => {
+                Update::OpenRouterModels { op_id, result } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.busy = false;
+                    self.cancellable = false;
                     match result {
                         Ok(value) => {
                             self.openrouter_models = value;
@@ -3010,8 +3249,12 @@ impl App {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                Update::Account(result) => {
+                Update::Account { op_id, result } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.busy = false;
+                    self.cancellable = false;
                     self.login_event = Value::Null;
                     match result {
                         Ok(value) => {
@@ -3023,8 +3266,12 @@ impl App {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                Update::ClonedEnsemble(result) => {
+                Update::ClonedEnsemble { op_id, result } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
                     self.busy = false;
+                    self.cancellable = false;
                     match result {
                         Ok(drafts) => {
                             self.personas = drafts;
@@ -3037,12 +3284,23 @@ impl App {
                             self.create_mode = true;
                             self.error = None;
                             self.codex_models_hint = None;
+                            self.gemini_workcell_user_touched = false;
+                            self.refresh_creator_defaults_async(ctx);
                             self.refresh_default_paths();
                             self.ensure_codex_probed(ctx);
                             self.scroll_to_step = Some(0);
                         }
                         Err(error) => self.error = Some(error),
                     }
+                }
+                Update::WorkerFailed { op_id, error } => {
+                    if op_id != self.active_op_id {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.cancellable = false;
+                    self.login_event = Value::Null;
+                    self.error = Some(error);
                 }
             }
         }
@@ -4797,12 +5055,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Private key file (optional / saved destination)",
                     &mut self.openrouter_key_file,
-                    "~/.local/state/ai-personas/keys/openrouter.key",
-                    "Choose key file…",
-                    false,
-                    PathFieldTarget::OpenRouterKeyFile,
+                    PathFieldSpec {
+                        label: "Private key file (optional / saved destination)",
+                        hint: "~/.local/state/ai-personas/keys/openrouter.key",
+                        button_label: "Choose key file…",
+                        folder: false,
+                        target: PathFieldTarget::OpenRouterKeyFile,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(8.0_f32);
@@ -4883,10 +5143,9 @@ impl App {
                                     if ui
                                         .selectable_value(&mut self.model, slug.to_owned(), label)
                                         .changed()
+                                        && self.effort.trim().is_empty()
                                     {
-                                        if self.effort.trim().is_empty() {
-                                            self.effort = "default".into();
-                                        }
+                                        self.effort = "default".into();
                                     }
                                 }
                             }
@@ -4897,12 +5156,14 @@ impl App {
                     ui,
                     &mut self.model,
                     &mut self.effort,
-                    "Default model slug",
-                    "e.g. anthropic/claude-sonnet-4.5",
-                    "default, low, medium, high",
-                    &["default", "low", "medium", "high"],
-                    450.0_f32,
-                    0.58_f32,
+                    ModelEffortSpec {
+                        model_label: "Default model slug",
+                        model_hint: "e.g. anthropic/claude-sonnet-4.5",
+                        effort_hint: "default, low, medium, high",
+                        quick_levels: &["default", "low", "medium", "high"],
+                        split_width: 450.0_f32,
+                        model_ratio: 0.58_f32,
+                    },
                 );
             }
             ProviderRoute::OpenAi => {
@@ -4932,12 +5193,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Private key file (optional / saved destination)",
                     &mut self.platform_key,
-                    "~/.local/state/ai-personas/keys/openai.key",
-                    "Choose key file…",
-                    false,
-                    PathFieldTarget::PlatformKey,
+                    PathFieldSpec {
+                        label: "Private key file (optional / saved destination)",
+                        hint: "~/.local/state/ai-personas/keys/openai.key",
+                        button_label: "Choose key file…",
+                        folder: false,
+                        target: PathFieldTarget::PlatformKey,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(8.0_f32);
@@ -4954,12 +5217,14 @@ impl App {
                     ui,
                     &mut self.model,
                     &mut self.effort,
-                    "Model",
-                    "e.g. gpt-5.4",
-                    "low, medium, high, xhigh",
-                    &["low", "medium", "high", "xhigh"],
-                    340.0_f32,
-                    0.50_f32,
+                    ModelEffortSpec {
+                        model_label: "Model",
+                        model_hint: "e.g. gpt-5.4",
+                        effort_hint: "low, medium, high, xhigh",
+                        quick_levels: &["low", "medium", "high", "xhigh"],
+                        split_width: 340.0_f32,
+                        model_ratio: 0.50_f32,
+                    },
                 );
             }
             ProviderRoute::Anthropic => {
@@ -4989,12 +5254,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Private key file (optional / saved destination)",
                     &mut self.anthropic_key_file,
-                    "~/.local/state/ai-personas/keys/anthropic.key",
-                    "Choose key file…",
-                    false,
-                    PathFieldTarget::AnthropicKeyFile,
+                    PathFieldSpec {
+                        label: "Private key file (optional / saved destination)",
+                        hint: "~/.local/state/ai-personas/keys/anthropic.key",
+                        button_label: "Choose key file…",
+                        folder: false,
+                        target: PathFieldTarget::AnthropicKeyFile,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(8.0_f32);
@@ -5022,12 +5289,14 @@ impl App {
                     ui,
                     &mut self.model,
                     &mut self.effort,
-                    "Anthropic model",
-                    "e.g. claude-sonnet-4-5",
-                    "default, low, medium, high",
-                    &["default", "low", "medium", "high"],
-                    400.0_f32,
-                    0.56_f32,
+                    ModelEffortSpec {
+                        model_label: "Anthropic model",
+                        model_hint: "e.g. claude-sonnet-4-5",
+                        effort_hint: "default, low, medium, high",
+                        quick_levels: &["default", "low", "medium", "high"],
+                        split_width: 400.0_f32,
+                        model_ratio: 0.56_f32,
+                    },
                 );
             }
             ProviderRoute::Gemini => {
@@ -5057,12 +5326,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Private key file (optional / saved destination)",
                     &mut self.gemini_key_file,
-                    "~/.local/state/ai-personas/keys/gemini.key",
-                    "Choose key file…",
-                    false,
-                    PathFieldTarget::GeminiKeyFile,
+                    PathFieldSpec {
+                        label: "Private key file (optional / saved destination)",
+                        hint: "~/.local/state/ai-personas/keys/gemini.key",
+                        button_label: "Choose key file…",
+                        folder: false,
+                        target: PathFieldTarget::GeminiKeyFile,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(8.0_f32);
@@ -5090,12 +5361,14 @@ impl App {
                     ui,
                     &mut self.model,
                     &mut self.effort,
-                    "Gemini model",
-                    "e.g. gemini-2.5-flash",
-                    "default, low, medium, high",
-                    &["default", "low", "medium", "high"],
-                    400.0_f32,
-                    0.56_f32,
+                    ModelEffortSpec {
+                        model_label: "Gemini model",
+                        model_hint: "e.g. gemini-2.5-flash",
+                        effort_hint: "default, low, medium, high",
+                        quick_levels: &["default", "low", "medium", "high"],
+                        split_width: 400.0_f32,
+                        model_ratio: 0.56_f32,
+                    },
                 );
             }
             ProviderRoute::Remote => {
@@ -5181,12 +5454,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Private key file (optional)",
                     &mut self.remote_key_file,
-                    "Leave blank for keyless endpoint",
-                    "Choose key file…",
-                    false,
-                    PathFieldTarget::RemoteKeyFile,
+                    PathFieldSpec {
+                        label: "Private key file (optional)",
+                        hint: "Leave blank for keyless endpoint",
+                        button_label: "Choose key file…",
+                        folder: false,
+                        target: PathFieldTarget::RemoteKeyFile,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(8.0_f32);
@@ -5194,12 +5469,14 @@ impl App {
                     ui,
                     &mut self.model,
                     &mut self.effort,
-                    "Model ID",
-                    "e.g. deepseek-chat, llama-3.3-70b-versatile, Qwen/Qwen3-32B",
-                    "default, low, medium, high",
-                    &["default", "low", "medium", "high"],
-                    400.0_f32,
-                    0.56_f32,
+                    ModelEffortSpec {
+                        model_label: "Model ID",
+                        model_hint: "e.g. deepseek-chat, llama-3.3-70b-versatile, Qwen/Qwen3-32B",
+                        effort_hint: "default, low, medium, high",
+                        quick_levels: &["default", "low", "medium", "high"],
+                        split_width: 400.0_f32,
+                        model_ratio: 0.56_f32,
+                    },
                 );
             }
             ProviderRoute::Acp => {
@@ -5302,12 +5579,14 @@ impl App {
                 path_field(
                     ui,
                     ctx,
-                    "Provider configuration file",
                     &mut self.provider_file,
-                    "Path to provider configuration file",
-                    "Choose file…",
-                    false,
-                    PathFieldTarget::ProviderFile,
+                    PathFieldSpec {
+                        label: "Provider configuration file",
+                        hint: "Path to provider configuration file",
+                        button_label: "Choose file…",
+                        folder: false,
+                        target: PathFieldTarget::ProviderFile,
+                    },
                     &mut self.file_picker,
                 );
                 ui.add_space(2.0_f32);
@@ -5523,9 +5802,7 @@ impl App {
                                                     .unwrap_or_default();
                                                 let current_effort = effort.trim();
                                                 let unsupported = !choice_efforts.is_empty()
-                                                    && !choice_efforts
-                                                        .iter()
-                                                        .any(|e| *e == current_effort);
+                                                    && !choice_efforts.contains(&current_effort);
                                                 if current_effort.is_empty() || unsupported {
                                                     let def = choice["default_effort"]
                                                         .as_str()
@@ -5585,12 +5862,14 @@ impl App {
                         ui,
                         &mut self.model,
                         &mut self.effort,
-                        "Model",
-                        "e.g. gpt-6.2-astra",
-                        "low, medium, high, xhigh",
-                        &["low", "medium", "high", "xhigh"],
-                        340.0_f32,
-                        0.50_f32,
+                        ModelEffortSpec {
+                            model_label: "Model",
+                            model_hint: "e.g. gpt-6.2-astra",
+                            effort_hint: "low, medium, high, xhigh",
+                            quick_levels: &["low", "medium", "high", "xhigh"],
+                            split_width: 340.0_f32,
+                            model_ratio: 0.50_f32,
+                        },
                     );
                     ui.add_space(3.0_f32);
                     let hint_text = self.codex_models_hint.as_deref().unwrap_or(
@@ -5797,6 +6076,7 @@ impl App {
                     );
                 });
                 if gemini_changed {
+                    self.gemini_workcell_user_touched = true;
                     self.sync_gemini_workcell_to_fabric();
                 }
                 ui.add_space(5.0_f32);
@@ -6313,12 +6593,14 @@ impl App {
                     if path_field(
                         ui,
                         ctx,
-                        "Working folder",
                         &mut self.working_directory,
-                        "Folder containing project files",
-                        "Browse…",
-                        true,
-                        PathFieldTarget::WorkingDirectory,
+                        PathFieldSpec {
+                            label: "Working folder",
+                            hint: "Folder containing project files",
+                            button_label: "Browse…",
+                            folder: true,
+                            target: PathFieldTarget::WorkingDirectory,
+                        },
                         &mut self.file_picker,
                     ) {
                         self.working_dir_customized = !self.working_directory.trim().is_empty();
@@ -6338,12 +6620,14 @@ impl App {
                     if path_field(
                         ui,
                         ctx,
-                        "Workspace state folder",
                         &mut self.state_root,
-                        "Empty folder for saved workspace state",
-                        "Browse…",
-                        true,
-                        PathFieldTarget::StateRoot,
+                        PathFieldSpec {
+                            label: "Workspace state folder",
+                            hint: "Empty folder for saved workspace state",
+                            button_label: "Browse…",
+                            folder: true,
+                            target: PathFieldTarget::StateRoot,
+                        },
                         &mut self.file_picker,
                     ) {
                         self.state_root_customized = !self.state_root.trim().is_empty();
@@ -7556,9 +7840,14 @@ impl App {
                             let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copy_id));
                             let just_copied =
                                 copied_at.is_some_and(|t| now >= t && (now - t) < 1.5_f64);
-                            if just_copied {
+                            if let Some(t) =
+                                copied_at.filter(|&t| now >= t && (now - t) < 1.5_f64)
+                            {
+                                let remaining_ms =
+                                    ((1.5_f64 - (now - t)).max(0.05_f64) * 1000.0_f64).ceil()
+                                        as u64;
                                 ui.ctx().request_repaint_after(
-                                    std::time::Duration::from_millis(250),
+                                    std::time::Duration::from_millis(remaining_ms),
                                 );
                             }
                             if ui
@@ -7575,5 +7864,47 @@ impl App {
                 });
             ui.add_space(8.0_f32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_workspace_paths_rejects_empty_file_same_and_nested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        let file = dir.path().join("regular.txt");
+        std::fs::write(&file, b"hello").expect("write file");
+
+        assert!(validate_workspace_paths("", work.to_str().unwrap()).is_err());
+        assert!(validate_workspace_paths("   ", work.to_str().unwrap()).is_err());
+        assert!(validate_workspace_paths(state.to_str().unwrap(), "").is_err());
+        assert!(validate_workspace_paths(file.to_str().unwrap(), work.to_str().unwrap()).is_err());
+        assert!(validate_workspace_paths(state.to_str().unwrap(), file.to_str().unwrap()).is_err());
+        assert!(
+            validate_workspace_paths(state.to_str().unwrap(), state.to_str().unwrap()).is_err()
+        );
+        let nested = state.join("sub");
+        assert!(
+            validate_workspace_paths(state.to_str().unwrap(), nested.to_str().unwrap()).is_err()
+        );
+        assert!(
+            validate_workspace_paths(nested.to_str().unwrap(), state.to_str().unwrap()).is_err()
+        );
+        assert!(
+            validate_workspace_paths(state.to_str().unwrap(), work.to_str().unwrap()).is_ok()
+        );
+    }
+
+    #[test]
+    fn clean_brief_preview_handles_atx_headings() {
+        assert_eq!(clean_brief_preview("   "), None);
+        assert_eq!(
+            clean_brief_preview("## Launch Plan ##\nShip v1"),
+            Some("Launch Plan — Ship v1".to_owned())
+        );
     }
 }

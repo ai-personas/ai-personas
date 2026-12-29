@@ -249,7 +249,7 @@ fn myers_diff_bounded(
                 };
                 let right_x = if k > -d_i {
                     let px = v[ki - 1];
-                    if px >= 0 && px + 1 <= n as isize {
+                    if px >= 0 && px < n as isize {
                         px + 1
                     } else {
                         -1
@@ -312,7 +312,7 @@ fn myers_diff_bounded(
         };
         let right_x = if k > -d_i {
             let px = get_prev(k - 1);
-            if px >= 0 && px + 1 <= n as isize {
+            if px >= 0 && px < n as isize {
                 px + 1
             } else {
                 -1

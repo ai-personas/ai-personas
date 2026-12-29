@@ -16,6 +16,54 @@ pub(super) fn link(db: &Connection, event: &Experience, body: &Value) -> Result<
     check(db, event, body, None).map(|(link, _)| link)
 }
 
+fn resolve_receiving_delivery_alias(
+    selected: &mut Value,
+    ops: &[Value],
+    ordinal: usize,
+    same_decision_producer: Option<(&str, &str)>,
+    resolve_aliases: impl FnOnce() -> Result<std::collections::BTreeMap<String, String>>,
+) -> Result<()> {
+    let Some(alias) = selected["input"]["receiving"]["delivery"]
+        .as_str()
+        .and_then(|r| r.strip_prefix('$'))
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let Some((issued_operation, edition)) = same_decision_producer else {
+        return Err(failure(
+            "Receiving check refers to a different same-decision issue",
+        ));
+    };
+    if alias != issued_operation {
+        return Err(failure(
+            "Receiving check refers to a different same-decision issue",
+        ));
+    }
+    let order = crate::neural::accepted_choice::execution_order(ops)?;
+    let Some(exec_pos) = order.iter().position(|&idx| idx == ordinal) else {
+        return Err(failure(
+            "Receiving check refers to a different same-decision issue",
+        ));
+    };
+    let producer_before = order[..exec_pos]
+        .iter()
+        .any(|&idx| ops[idx]["id"] == alias && ops[idx]["tool"] == "result.deliver");
+    if !producer_before {
+        return Err(failure(
+            "Receiving check refers to a different same-decision issue",
+        ));
+    }
+    let aliases = resolve_aliases()?;
+    if aliases.get(alias.as_str()).map(String::as_str) != Some(edition) {
+        return Err(failure(
+            "Receiving check refers to a different same-decision issue",
+        ));
+    }
+    selected["input"]["receiving"]["delivery"] = json!(edition);
+    Ok(())
+}
+
 /// File history uses the verified path in the original run. A one-file slip
 /// can be staged under a basename rather than its path in the full edition.
 /// This is evidence of staging, never proof the executable read that file.
@@ -55,15 +103,17 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     let ops = choice.accepted.response["operations"].as_array().ok_or_else(|| failure("Missing checking operations"))?;
     let mut selected = ops.get(ordinal).ok_or_else(|| failure("Missing checking operation"))?.clone();
     // A receiving operation cannot supply extra inputs. Its only permitted
-    // alias is to a delivery which this same decision already issued.
-    if let Some(alias) = selected["input"]["receiving"]["delivery"].as_str().and_then(|r| r.strip_prefix('$')) {
-        if check_call != issued.issue.invocation || alias != issued.operation
-            || !ops[..ordinal].iter().any(|o| o["id"] == alias && o["tool"] == "result.deliver")
-        {
-            return Err(failure("Receiving check refers to a different same-decision issue"));
-        }
-        selected["input"]["receiving"]["delivery"] = json!(edition);
-    }
+    // alias is to a delivery which this same decision already issued (following
+    // topological `$id` execution order even when listed later in `operations`).
+    let same_decision_producer =
+        (check_call == issued.issue.invocation).then_some((issued.operation.as_str(), edition));
+    resolve_receiving_delivery_alias(
+        &mut selected,
+        ops,
+        ordinal,
+        same_decision_producer,
+        || choice.aliases_before(db, ordinal),
+    )?;
     let (resolved_program, resolved_arguments) = input.resolved_command();
     if seq <= issued.issue.sequence || selected != op || op["tool"] != "command.local"
         || input.effective_directory() != local::Directory::Scratch || !input.files.is_empty() || input.stdin.is_some() || input.stdin_text.is_some()
@@ -115,4 +165,110 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
         return Err(failure("Checking result or event order is inconsistent"));
     }
     Ok((Link { call: issued.issue.invocation, operation: issued.operation, edition: edition.into(), issuer: issuer.into() }, matched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn reordered_same_turn_delivery_alias_resolves_and_enforces_barriers() {
+        // Reordered: command.local(ordinal=0) references result.deliver(ordinal=1).
+        let ops = vec![
+            json!({
+                "id": "check1",
+                "tool": "command.local",
+                "input": {
+                    "receiving": {"delivery": "$d1"},
+                    "program": "echo",
+                    "arguments": ["ok"]
+                }
+            }),
+            json!({
+                "id": "d1",
+                "tool": "result.deliver",
+                "input": {"title": "E1", "artifacts": []}
+            }),
+        ];
+        let mut selected = ops[0].clone();
+        resolve_receiving_delivery_alias(
+            &mut selected,
+            &ops,
+            0,
+            Some(("d1", "delivery:d-1@1")),
+            || Ok(BTreeMap::from([("d1".to_owned(), "delivery:d-1@1".to_owned())])),
+        )
+        .expect("reordered command.local($d1) before result.deliver(d1) must resolve");
+        assert_eq!(
+            selected["input"]["receiving"]["delivery"],
+            json!("delivery:d-1@1")
+        );
+
+        // Chained reordered: command.local($d1) -> result.deliver($a1) -> asset.save(a1).
+        let chained_ops = vec![
+            ops[0].clone(),
+            json!({
+                "id": "d1",
+                "tool": "result.deliver",
+                "input": {"title": "E1", "artifacts": ["$a1"]}
+            }),
+            json!({
+                "id": "a1",
+                "tool": "asset.save",
+                "input": {"path": "out.txt", "text": "ok", "cues": ["c"]}
+            }),
+        ];
+        let mut chained_selected = chained_ops[0].clone();
+        resolve_receiving_delivery_alias(
+            &mut chained_selected,
+            &chained_ops,
+            0,
+            Some(("d1", "delivery:d-2@1")),
+            || Ok(BTreeMap::from([("d1".to_owned(), "delivery:d-2@1".to_owned())])),
+        )
+        .expect("chained reordered receiving alias must resolve");
+        assert_eq!(
+            chained_selected["input"]["receiving"]["delivery"],
+            json!("delivery:d-2@1")
+        );
+
+        // work.leave barrier prevents producer listed after work.leave from running before consumer.
+        let barrier_ops = vec![
+            ops[0].clone(),
+            json!({"id": "leave1", "tool": "work.leave", "input": {"reason": "done"}}),
+            ops[1].clone(),
+        ];
+        let mut barrier_selected = barrier_ops[0].clone();
+        resolve_receiving_delivery_alias(
+            &mut barrier_selected,
+            &barrier_ops,
+            0,
+            Some(("d1", "delivery:d-1@1")),
+            || Ok(BTreeMap::from([("d1".to_owned(), "delivery:d-1@1".to_owned())])),
+        )
+        .expect_err("producer after work.leave barrier must be rejected");
+
+        // Non-result.deliver producer with matching id must be rejected.
+        let wrong_tool_ops = vec![
+            ops[0].clone(),
+            json!({"id": "d1", "tool": "asset.save", "input": {"path": "a.txt", "text": "x", "cues": []}}),
+        ];
+        let mut wrong_tool_selected = wrong_tool_ops[0].clone();
+        resolve_receiving_delivery_alias(
+            &mut wrong_tool_selected,
+            &wrong_tool_ops,
+            0,
+            Some(("d1", "delivery:d-1@1")),
+            || Ok(BTreeMap::from([("d1".to_owned(), "delivery:d-1@1".to_owned())])),
+        )
+        .expect_err("non-result.deliver producer must be rejected");
+
+        // Different decision (None) must be rejected.
+        let mut diff_call_selected = ops[0].clone();
+        resolve_receiving_delivery_alias(&mut diff_call_selected, &ops, 0, None, || {
+            Ok(BTreeMap::new())
+        })
+        .expect_err("different issuing decision must be rejected");
+    }
 }

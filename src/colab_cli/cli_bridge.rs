@@ -2502,10 +2502,10 @@ pub fn restart_kernel(
     Ok(())
 }
 
-/// Execute Python source in a Colab session by writing it to an owner-only temporary `.py`
-/// file inside the private Colab state directory and invoking
-/// `colab --auth <mode> --config <path> exec -s <name> -f <tmp_py> --timeout 0` with
-/// `Stdio::null()` stdin, guarded by a local wall-clock timeout.
+/// Execute Python source in a Colab session by streaming it over stdin to
+/// `colab --auth <mode> --config <path> exec -s <name> --timeout 0`
+/// (with automatic pure-HTTPS Contents RPC fallback if an egress proxy rejects
+/// WebSocket upgrades), guarded by a local wall-clock timeout.
 pub fn exec_python(
     colab_bin_override: Option<&str>,
     auth_mode: ColabAuthMode,
@@ -2630,7 +2630,7 @@ pub fn exec_python_streaming(
     if !output.status.success() {
         let stdout_ansi_stripped = strip_ansi(&stdout_clean);
         if is_ws_proxy_upgrade_blocked_text(&stderr_text, &stdout_ansi_stripped) {
-            WS_EXEC_FALLBACK_ACTIVE.store(true, Ordering::Release);
+            mark_ws_exec_fallback_cooldown();
             if let Some(res) = run_https_exec_fallback(
                 &colab_bin,
                 auth_mode,
@@ -2655,29 +2655,152 @@ pub fn exec_python_streaming(
         ));
     }
 
+    clear_ws_exec_fallback_cooldown();
     Ok(stdout_clean)
 }
 
+/// Only treat explicit HTTP proxy WebSocket upgrade rejections (400/403/501,
+/// 502 protocol/upgrade error, or our explicit proxy-blocked sentinel) as
+/// upgrade blocks. Never latch permanent fallback on transient disconnects or
+/// socket timeouts (`WebSocketConnectionClosedException`, `WebSocketTimeoutException`,
+/// `"connection is already closed"`).
 fn is_ws_proxy_upgrade_blocked_text(stderr: &str, stdout: &str) -> bool {
     let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-    lower.contains("ai_personas_ws_proxy_blocked")
+    if lower.contains("ai_personas_ws_proxy_blocked")
         || lower.contains("websocket_upgrade_blocked_by_proxy")
-        || lower.contains("websocketconnectionclosedexception")
-        || lower.contains("websockettimeoutexception")
-        || lower.contains("connection is already closed")
-        || (lower.contains("handshake status 502") && lower.contains("protocol error"))
-        || (lower.contains("handshake status 400") && lower.contains("websocket"))
         || lower.contains("handshake status 501")
-        || lower.contains("websocketbadstatusexception")
+    {
+        return true;
+    }
+    if lower.contains("handshake status 502")
+        && (lower.contains("protocol error")
+            || lower.contains("upstream connect error")
+            || lower.contains("upgrade"))
+    {
+        return true;
+    }
+    if lower.contains("handshake status 400")
+        && (lower.contains("websocket")
+            || lower.contains("upgrade")
+            || lower.contains("bad request"))
+    {
+        return true;
+    }
+    if lower.contains("handshake status 403")
+        && (lower.contains("websocket") || lower.contains("upgrade"))
+    {
+        return true;
+    }
+    if lower.contains("websocketbadstatusexception") {
+        let explicit_status = lower.contains("400")
+            || lower.contains("403")
+            || lower.contains("501")
+            || (lower.contains("502")
+                && (lower.contains("protocol error")
+                    || lower.contains("upstream connect error")
+                    || lower.contains("upgrade")));
+        if explicit_status {
+            return true;
+        }
+    }
+    false
 }
 
-static WS_EXEC_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Cooldown duration before re-probing native WebSocket transport after an
+/// explicit proxy WebSocket upgrade rejection (prevents a transient proxy hiccup
+/// from permanently downgrading the entire process).
+const WS_EXEC_FALLBACK_COOLDOWN_SECS: u64 = 300;
+const HTTPS_EXEC_ERROR_MAX_BYTES: usize = 4096;
+
+static WS_EXEC_FALLBACK_UNTIL_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn mark_ws_exec_fallback_cooldown() {
+    let until = unix_now_secs().saturating_add(WS_EXEC_FALLBACK_COOLDOWN_SECS);
+    WS_EXEC_FALLBACK_UNTIL_SECS.store(until, Ordering::Release);
+}
+
+fn clear_ws_exec_fallback_cooldown() {
+    WS_EXEC_FALLBACK_UNTIL_SECS.store(0, Ordering::Release);
+}
+
+fn is_ws_exec_fallback_active_at(until_secs: u64, now_secs: u64, env_force: bool) -> bool {
+    env_force || (until_secs > 0 && now_secs < until_secs)
+}
 
 pub fn is_ws_exec_fallback_active() -> bool {
-    WS_EXEC_FALLBACK_ACTIVE.load(Ordering::Acquire)
-        || std::env::var("AI_PERSONAS_COLAB_HTTPS_RPC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    let env_force = std::env::var("AI_PERSONAS_COLAB_HTTPS_RPC")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    is_ws_exec_fallback_active_at(
+        WS_EXEC_FALLBACK_UNTIL_SECS.load(Ordering::Acquire),
+        unix_now_secs(),
+        env_force,
+    )
+}
+
+fn private_temp_staging_dir() -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    let uid_tag = unsafe { libc::geteuid() }.to_string();
+    #[cfg(not(unix))]
+    let uid_tag = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".to_owned())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let dir = std::env::temp_dir().join(format!("ai-personas-colab-{uid_tag}"));
+    ensure_private_directory(&dir)?;
+    Ok(dir)
+}
+
+fn cap_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    const SUFFIX: &str = "…[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_owned();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{SUFFIX}", &s[..end])
+}
+
+fn format_https_exec_fallback_error(
+    clean_name: &str,
+    stderr: &str,
+    stdout: &str,
+    exit_code: Option<i32>,
+    auth_mode: ColabAuthMode,
+) -> String {
+    let classified = classify_colab_error(
+        &format!("execute Python over pure HTTPS in Colab session '{clean_name}'"),
+        stderr,
+        stdout,
+        exit_code,
+        auth_mode,
+        None,
+        false,
+    );
+    let redacted = redact_secrets(&classified);
+    cap_utf8_bytes(&redacted, HTTPS_EXEC_ERROR_MAX_BYTES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2692,14 +2815,18 @@ fn run_https_exec_fallback(
     on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Option<Result<String, String>> {
     let colab_py = find_colab_python(colab_bin)?;
-    let script_dir = super::state_dir()
-        .or_else(|| {
-            config_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_else(std::env::temp_dir);
+    let script_dir = match super::state_dir().or_else(|| {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }) {
+        Some(dir) => {
+            ensure_private_directory(&dir).ok()?;
+            dir
+        }
+        None => private_temp_staging_dir().ok()?,
+    };
     let proxy_py = super::remote_server::write_kernel_proxy_script(&script_dir).ok()?;
     let mut fb_cmd = Command::new(&colab_py);
     apply_noninteractive_env(&mut fb_cmd);
@@ -2731,13 +2858,18 @@ fn run_https_exec_fallback(
         Ok(fb_out) => {
             let fb_err = strip_ansi(&String::from_utf8_lossy(&fb_out.stderr));
             let fb_std = strip_ansi(&String::from_utf8_lossy(&fb_out.stdout));
-            Some(Err(format!(
-                "Colab pure-HTTPS execution failed in session '{clean_name}': {} {}",
-                fb_err.trim(),
-                fb_std.trim()
+            Some(Err(format_https_exec_fallback_error(
+                clean_name,
+                &fb_err,
+                &fb_std,
+                fb_out.status.code(),
+                auth_mode,
             )))
         }
-        Err(e) => Some(Err(e)),
+        Err(e) => Some(Err(cap_utf8_bytes(
+            &redact_secrets(&e),
+            HTTPS_EXEC_ERROR_MAX_BYTES,
+        ))),
     }
 }
 
@@ -3589,7 +3721,12 @@ fn apply_headless_linux_keyring_env(cmd: &mut Command) {
         let data_root = env_abs_dir("XDG_DATA_HOME")
             .or_else(|| crate::platform::home_dir().map(|h| h.join(".local").join("share")));
         if let Some(root) = data_root {
-            let _ = ensure_private_directory(&root.join("python_keyring"));
+            let keyring_dir = root.join("python_keyring");
+            let _ = ensure_private_directory(&keyring_dir);
+            let cfg_file = keyring_dir.join("keyring_pass.cfg");
+            if cfg_file.exists() {
+                let _ = enforce_owner_only_file(&cfg_file);
+            }
         }
         cmd.env(
             "PYTHON_KEYRING_BACKEND",
@@ -3630,8 +3767,8 @@ pub(super) fn proxy_command_env_prefix() -> String {
             .filter(|s| !s.is_empty())
         {
             if validate_gcp_project_id(proj).is_ok()
-                && !std::env::var_os("GOOGLE_CLOUD_QUOTA_PROJECT")
-                    .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+                && std::env::var_os("GOOGLE_CLOUD_QUOTA_PROJECT")
+                    .is_none_or(|v| v.to_string_lossy().trim().is_empty())
             {
                 parts.push(format!("GOOGLE_CLOUD_QUOTA_PROJECT={proj}"));
             }
@@ -3642,6 +3779,16 @@ pub(super) fn proxy_command_env_prefix() -> String {
         let has_env_backend = std::env::var_os("PYTHON_KEYRING_BACKEND")
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
         if !has_env_backend && !is_dbus_session_bus_reachable() {
+            let data_root = env_abs_dir("XDG_DATA_HOME")
+                .or_else(|| crate::platform::home_dir().map(|h| h.join(".local").join("share")));
+            if let Some(root) = data_root {
+                let keyring_dir = root.join("python_keyring");
+                let _ = ensure_private_directory(&keyring_dir);
+                let cfg_file = keyring_dir.join("keyring_pass.cfg");
+                if cfg_file.exists() {
+                    let _ = enforce_owner_only_file(&cfg_file);
+                }
+            }
             parts.push(
                 "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring".to_owned(),
             );
@@ -6082,5 +6229,115 @@ fn unix_now_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_exec_fallback_error_redacts_secrets_and_caps_size() {
+        let secret_bearer = "ya29.super_secret_oauth_token_value_99999";
+        let secret_proxy = "proxy_tok_secret_abcdef0123456789";
+        let secret_hf = "hf_SuperSecretTokenValue1234567890";
+        let huge_noise = "x".repeat(64 * 1024);
+        let stderr = format!(
+            "Authorization: Bearer {secret_bearer}\ncolab-runtime-proxy-token={secret_proxy}\nhf_token={secret_hf}\n{huge_noise}"
+        );
+        let stdout = format!("api_key=\"sk-secret-key-9876543210\" {}", "é".repeat(4000));
+
+        let msg = format_https_exec_fallback_error(
+            "ai-personas",
+            &stderr,
+            &stdout,
+            Some(1),
+            ColabAuthMode::OAuth2,
+        );
+
+        assert!(
+            msg.len() <= HTTPS_EXEC_ERROR_MAX_BYTES,
+            "error length {} exceeded cap {}",
+            msg.len(),
+            HTTPS_EXEC_ERROR_MAX_BYTES
+        );
+        assert!(!msg.contains(secret_bearer), "Bearer token leaked in error");
+        assert!(!msg.contains(secret_proxy), "proxy token leaked in error");
+        assert!(!msg.contains(secret_hf), "HF token leaked in error");
+        assert!(!msg.contains("sk-secret-key-9876543210"), "api_key leaked in error");
+
+        // Directly verify UTF-8 safe capping on huge multi-byte strings too.
+        let capped = cap_utf8_bytes(&"é".repeat(5000), HTTPS_EXEC_ERROR_MAX_BYTES);
+        assert!(capped.len() <= HTTPS_EXEC_ERROR_MAX_BYTES);
+        assert!(capped.ends_with("…[truncated]"));
+    }
+
+    #[test]
+    fn ws_proxy_upgrade_detection_ignores_transient_disconnects_and_recovers_after_cooldown() {
+        // Transient disconnects / timeouts MUST NOT trigger WS upgrade block fallback.
+        assert!(!is_ws_proxy_upgrade_blocked_text(
+            "websocket._exceptions.WebSocketConnectionClosedException: Connection is already closed.",
+            ""
+        ));
+        assert!(!is_ws_proxy_upgrade_blocked_text(
+            "websocket._exceptions.WebSocketTimeoutException: timed out",
+            ""
+        ));
+        assert!(!is_ws_proxy_upgrade_blocked_text(
+            "Connection is already closed.",
+            ""
+        ));
+
+        // Genuine proxy upgrade rejections MUST be detected.
+        assert!(is_ws_proxy_upgrade_blocked_text(
+            "Handshake status 502 Bad Gateway - protocol error",
+            ""
+        ));
+        assert!(is_ws_proxy_upgrade_blocked_text(
+            "Handshake status 501 Not Implemented",
+            ""
+        ));
+        assert!(is_ws_proxy_upgrade_blocked_text(
+            "WebSocketBadStatusException: Handshake status 400 Bad Request websocket upgrade denied",
+            ""
+        ));
+        assert!(is_ws_proxy_upgrade_blocked_text(
+            "AI_PERSONAS_WS_PROXY_BLOCKED: blocked",
+            ""
+        ));
+
+        // Timed cooldown activates within window and expires cleanly for WS recovery.
+        assert!(is_ws_exec_fallback_active_at(1300, 1100, false));
+        assert!(!is_ws_exec_fallback_active_at(1300, 1300, false));
+        assert!(!is_ws_exec_fallback_active_at(0, 1100, false));
+        assert!(is_ws_exec_fallback_active_at(0, 1100, true));
+    }
+
+    #[test]
+    fn private_temp_staging_dir_is_isolated_private_subdir() {
+        let dir = private_temp_staging_dir().expect("private temp staging dir created");
+        assert_ne!(dir, std::env::temp_dir(), "must never chmod bare /tmp");
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&dir)
+                .expect("stat staging dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "staging dir must have 0o700 permissions");
+        }
+    }
+
+    #[test]
+    fn validate_session_name_rejects_traversal_and_flags() {
+        assert!(validate_session_name("ai-personas").is_ok());
+        assert!(validate_session_name("work_01.main").is_ok());
+        assert!(validate_session_name("").is_err());
+        assert!(validate_session_name("-evil").is_err());
+        assert!(validate_session_name("../escape").is_err());
+        assert!(validate_session_name("colab").is_err());
+        assert!(validate_session_name("a/b").is_err());
+    }
 }
 

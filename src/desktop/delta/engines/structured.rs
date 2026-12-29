@@ -359,9 +359,7 @@ fn build_metrics_headline_and_chips(
         parts.push(key_summary.join(" \u{00b7} "));
     }
 
-    if chips.is_empty() {
-        chips.push((data.format_label.clone(), CHIP_INFO));
-    } else if chips.len() < 3 {
+    if chips.len() < 3 {
         chips.push((data.format_label.clone(), CHIP_INFO));
     }
 
@@ -378,6 +376,7 @@ fn build_metrics_headline_and_chips(
     (headline, chips)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_json_values(
     prefix: &str,
     before: Option<&Value>,
@@ -741,9 +740,7 @@ impl RunningStat {
         if !v.is_finite() {
             return;
         }
-        if self.count == 0 {
-            self.max = v;
-        } else if v > self.max {
+        if self.count == 0 || v > self.max {
             self.max = v;
         }
         self.count += 1;
@@ -1614,12 +1611,39 @@ enum KvSyntax {
     Toml,
 }
 
+const MAX_YAML_DEPTH: usize = 32;
+const MAX_KV_ENTRIES: usize = 16_000;
+
+fn join_yaml_stack(stack: &[(usize, String)], extra: Option<&str>) -> String {
+    let mut cap: usize = stack.iter().map(|(_, s)| s.len() + 1).sum();
+    if let Some(e) = extra {
+        cap = cap.saturating_add(e.len() + 1);
+    }
+    let mut buf = String::with_capacity(cap);
+    for (_, seg) in stack {
+        if !buf.is_empty() {
+            buf.push('.');
+        }
+        buf.push_str(seg);
+    }
+    if let Some(e) = extra {
+        if !buf.is_empty() {
+            buf.push('.');
+        }
+        buf.push_str(e);
+    }
+    buf
+}
+
 fn parse_kv_map(text: &str, syntax: KvSyntax) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     match syntax {
         KvSyntax::Toml => {
             let mut section = String::new();
             for raw in text.lines() {
+                if out.len() >= MAX_KV_ENTRIES {
+                    break;
+                }
                 let line = strip_hash_comment(raw).trim();
                 if line.is_empty() {
                     continue;
@@ -1646,6 +1670,9 @@ fn parse_kv_map(text: &str, syntax: KvSyntax) -> BTreeMap<String, String> {
             let mut stack: Vec<(usize, String)> = Vec::new();
             let mut list_counts: HashMap<String, usize> = HashMap::new();
             for raw in text.lines() {
+                if out.len() >= MAX_KV_ENTRIES {
+                    break;
+                }
                 let stripped = strip_hash_comment(raw);
                 let trimmed = stripped.trim();
                 if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
@@ -1656,10 +1683,7 @@ fn parse_kv_map(text: &str, syntax: KvSyntax) -> BTreeMap<String, String> {
                     while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
                         stack.pop();
                     }
-                    let mut prefix = String::new();
-                    for (_, seg) in &stack {
-                        prefix = join_path(&prefix, seg);
-                    }
+                    let prefix = join_yaml_stack(&stack, None);
                     let idx = {
                         let c = list_counts.entry(prefix.clone()).or_insert(0);
                         let cur = *c;
@@ -1670,18 +1694,25 @@ fn parse_kv_map(text: &str, syntax: KvSyntax) -> BTreeMap<String, String> {
                     let item_path = if prefix.is_empty() {
                         item_seg.clone()
                     } else {
-                        format!("{prefix}{item_seg}")
+                        let mut p = String::with_capacity(prefix.len() + item_seg.len());
+                        p.push_str(&prefix);
+                        p.push_str(&item_seg);
+                        p
                     };
                     let item_trimmed = item_rest.trim();
                     if let Some((k, v)) = item_trimmed.split_once(':') {
                         let key_part = k.trim().trim_matches('"').trim_matches('\'');
                         if !key_part.is_empty() && !key_part.contains(' ') {
                             let val_part = v.trim().trim_matches('"').trim_matches('\'');
-                            stack.push((indent, item_seg));
-                            let full = join_path(&item_path, key_part);
+                            if stack.len() < MAX_YAML_DEPTH {
+                                stack.push((indent, item_seg));
+                            }
                             if val_part.is_empty() {
-                                stack.push((indent + 2, key_part.to_owned()));
+                                if stack.len() < MAX_YAML_DEPTH {
+                                    stack.push((indent.saturating_add(2), key_part.to_owned()));
+                                }
                             } else {
+                                let full = join_path(&item_path, key_part);
                                 out.insert(full, val_part.to_owned());
                             }
                             continue;
@@ -1702,14 +1733,12 @@ fn parse_kv_map(text: &str, syntax: KvSyntax) -> BTreeMap<String, String> {
                     while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
                         stack.pop();
                     }
-                    let mut prefix = String::new();
-                    for (_, seg) in &stack {
-                        prefix = join_path(&prefix, seg);
-                    }
-                    let full = join_path(&prefix, key_part);
                     if val_part.is_empty() {
-                        stack.push((indent, key_part.to_owned()));
+                        if stack.len() < MAX_YAML_DEPTH {
+                            stack.push((indent, key_part.to_owned()));
+                        }
                     } else {
+                        let full = join_yaml_stack(&stack, Some(key_part));
                         out.insert(full, val_part.to_owned());
                     }
                 }
@@ -1753,33 +1782,38 @@ fn diff_kv_maps(
         all_keys.insert(k.as_str());
     }
 
+    let max_collected_rows = METRIC_MAX_ROWS * 4;
     for k in all_keys {
         let bv = prev.and_then(|m| m.get(k));
         let av = curr.get(k);
         match (bv, av) {
             (None, Some(a)) => {
                 added_keys += 1;
-                let na = parse_loose_number(a);
-                rows.push(make_metric_row(
-                    k.to_owned(),
-                    String::new(),
-                    truncate_str(a, 72),
-                    None,
-                    na,
-                    ChangeKind::Created,
-                ));
+                if rows.len() < max_collected_rows {
+                    let na = parse_loose_number(a);
+                    rows.push(make_metric_row(
+                        k.to_owned(),
+                        String::new(),
+                        truncate_str(a, 72),
+                        None,
+                        na,
+                        ChangeKind::Created,
+                    ));
+                }
             }
             (Some(b), None) => {
                 removed_keys += 1;
-                let nb = parse_loose_number(b);
-                rows.push(make_metric_row(
-                    k.to_owned(),
-                    truncate_str(b, 72),
-                    String::new(),
-                    nb,
-                    None,
-                    ChangeKind::Retired,
-                ));
+                if rows.len() < max_collected_rows {
+                    let nb = parse_loose_number(b);
+                    rows.push(make_metric_row(
+                        k.to_owned(),
+                        truncate_str(b, 72),
+                        String::new(),
+                        nb,
+                        None,
+                        ChangeKind::Retired,
+                    ));
+                }
             }
             (Some(b), Some(a)) if b != a => {
                 let nb = parse_loose_number(b);
@@ -1790,14 +1824,16 @@ fn diff_kv_maps(
                     }
                 }
                 modified_keys += 1;
-                rows.push(make_metric_row(
-                    k.to_owned(),
-                    truncate_str(b, 72),
-                    truncate_str(a, 72),
-                    nb,
-                    na,
-                    ChangeKind::Modified,
-                ));
+                if rows.len() < max_collected_rows {
+                    rows.push(make_metric_row(
+                        k.to_owned(),
+                        truncate_str(b, 72),
+                        truncate_str(a, 72),
+                        nb,
+                        na,
+                        ChangeKind::Modified,
+                    ));
+                }
             }
             _ => {}
         }
@@ -2018,18 +2054,16 @@ fn compute_report_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
         let bv = prev_metrics.as_ref().and_then(|m| m.get(k).copied());
         let av = curr_metrics.get(k).copied();
         match (bv, av) {
-            (Some(b), Some(a)) => {
-                if (a - b).abs() > 1e-9 {
-                    modified_keys += 1;
-                    rows.push(make_metric_row(
-                        k.to_owned(),
-                        format_num(b),
-                        format_num(a),
-                        Some(b),
-                        Some(a),
-                        ChangeKind::Modified,
-                    ));
-                }
+            (Some(b), Some(a)) if (a - b).abs() > 1e-9 => {
+                modified_keys += 1;
+                rows.push(make_metric_row(
+                    k.to_owned(),
+                    format_num(b),
+                    format_num(a),
+                    Some(b),
+                    Some(a),
+                    ChangeKind::Modified,
+                ));
             }
             (None, Some(a)) => {
                 if prev_metrics.is_some() && a.abs() > 1e-9 {
@@ -2199,8 +2233,8 @@ fn summarize_xml(text: &str) -> Result<XmlSummary, String> {
     let doc = roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
+            allow_dtd: false,
+            nodes_limit: 500_000,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -2438,4 +2472,52 @@ fn compute_xml_result(ctx: &DeltaComputeContext<'_>) -> DeltaResult {
     };
     let (headline, chips) = build_metrics_headline_and_chips(&data, prev.is_none());
     finish_result(key.clone(), headline, chips, DeltaVisual::Metrics(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kv_map_caps_deep_yaml_and_entry_count() {
+        let mut yaml = String::new();
+        for depth in 0..400 {
+            for _ in 0..depth {
+                yaml.push_str("  ");
+            }
+            yaml.push_str(&format!("k{depth}:\n"));
+        }
+        yaml.push_str(&format!("{}leaf: 42\n", "  ".repeat(400)));
+        let map = parse_kv_map(&yaml, KvSyntax::Yaml);
+        assert_eq!(map.len(), 1);
+        let (path, val) = map.iter().next().expect("leaf entry present");
+        assert_eq!(val, "42");
+        assert!(
+            path.split('.').count() <= MAX_YAML_DEPTH + 1,
+            "path depth should respect MAX_YAML_DEPTH"
+        );
+
+        let mut huge = String::new();
+        for i in 0..(MAX_KV_ENTRIES + 500) {
+            huge.push_str(&format!("key_{i}: {i}\n"));
+        }
+        let capped = parse_kv_map(&huge, KvSyntax::Yaml);
+        assert_eq!(capped.len(), MAX_KV_ENTRIES);
+    }
+
+    #[test]
+    fn summarize_xml_rejects_dtd() {
+        let dtd_xml = r#"<?xml version="1.0"?>
+<!DOCTYPE lolz [
+ <!ENTITY lol "lol">
+]>
+<root>&lol;</root>"#;
+        assert!(
+            summarize_xml(dtd_xml).is_err(),
+            "DTD declarations must be rejected by summarize_xml"
+        );
+        let ok = summarize_xml("<root><item id=\"1\">ok</item></root>")
+            .expect("plain XML should summarize");
+        assert_eq!(ok.elements, 2);
+    }
 }

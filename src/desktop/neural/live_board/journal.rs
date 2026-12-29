@@ -17,7 +17,7 @@ const MAX_STANCES_CACHE: usize = 512;
 struct JournalWorkCache {
     root: PathBuf,
     work: String,
-    decisions_len: usize,
+    decisions_generation: u64,
     first_inv: String,
     last_inv: String,
     all_work_indices: Vec<usize>,
@@ -144,17 +144,14 @@ fn load_character_stance(root: &Path, invocation: &str) -> Option<CharacterStanc
     if invocation.is_empty() {
         return None;
     }
-    let db = store::open_inspection(root).ok()?;
+    let db = data::open(root).ok()?;
     // DecisionV5: derive leading & restrained drives from `character_use.character_state`
     // (or `compass`), falling back to the invocation snapshot's `data.tray_1_compass`.
-    if let Some(usage_bytes) = db
-        .query_row(
-            "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'character_use' AND h.id = ?1",
-            [invocation],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .ok()
-    {
+    if let Ok(usage_bytes) = db.query_row(
+        "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'character_use' AND h.id = ?1",
+        [invocation],
+        |row| row.get::<_, Vec<u8>>(0),
+    ) {
         if let Ok(usage) = serde_json::from_slice::<Value>(&usage_bytes) {
             if let Some(stance) = parse_character_state_as_stance(&usage["character_state"])
                 .or_else(|| parse_character_state_as_stance(&usage["compass"]))
@@ -511,7 +508,7 @@ fn render_character_stance(
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(design::safe_display_italic(
-                                &format!("“{effect}”"),
+                                format!("“{effect}”"),
                                 18.0_f32,
                                 p.text,
                             ))
@@ -651,7 +648,7 @@ impl App {
     }
 
     fn journal_work_cache(&mut self) -> Arc<JournalWorkCache> {
-        let decisions_len = self.character_decisions.len();
+        let decisions_generation = self.decisions_generation;
         let first_inv = self
             .character_decisions
             .first()
@@ -663,7 +660,7 @@ impl App {
         if let Some(cached) = self.live_board.journal.work_cache.as_ref() {
             if cached.root == self.root
                 && cached.work == self.work
-                && cached.decisions_len == decisions_len
+                && cached.decisions_generation == decisions_generation
                 && cached.first_inv == first_inv
                 && cached.last_inv == last_inv
             {
@@ -699,7 +696,7 @@ impl App {
         let built = Arc::new(JournalWorkCache {
             root: self.root.clone(),
             work: self.work.clone(),
-            decisions_len,
+            decisions_generation,
             first_inv: first_inv.to_owned(),
             last_inv: last_inv.to_owned(),
             all_work_indices,

@@ -197,7 +197,7 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
             ui.add_space(6.0_f32);
         }
         first = false;
-        ui.push_id(&result["experience"].as_str(), |ui| {
+        ui.push_id(result["experience"].as_str(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     design::mono_bold(event(&result["experience"]), 12.0_f32)
@@ -227,7 +227,7 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
             ui.add_space(6.0_f32);
         }
         first = false;
-        ui.push_id(&item["experience"].as_str(), |ui| {
+        ui.push_id(item["experience"].as_str(), |ui| {
             let notice = &item["notice"];
             let author = persona_label(status, s(item, "from"));
             let destination = participant_label(status, s(item, "to"));

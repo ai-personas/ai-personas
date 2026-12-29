@@ -90,13 +90,12 @@ fn ids(db: &Connection, work: Option<&str>) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
+type WorkNoticedRevisions = BTreeMap<String, BTreeMap<String, i64>>;
+
 /// Batch-load maximum revision noticed in `events` per `(request_id -> requester)`
 /// for a single activity, avoiding an O(M * U) rescan of `user_message` events.
-fn work_max_noticed_revisions(
-    db: &Connection,
-    work: &str,
-) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
-    let mut max_rev: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+fn work_max_noticed_revisions(db: &Connection, work: &str) -> Result<WorkNoticedRevisions> {
+    let mut max_rev: WorkNoticedRevisions = BTreeMap::new();
     let mut query = db.prepare_cached(
         "SELECT e.actor,
                 CASE WHEN json_valid(CAST(o.bytes AS TEXT))
@@ -177,7 +176,7 @@ fn verified_with_notices(
     db: &Connection,
     work: Option<&str>,
     id: &str,
-    work_notices: Option<&BTreeMap<String, BTreeMap<String, i64>>>,
+    work_notices: Option<&WorkNoticedRevisions>,
 ) -> Result<store::Record> {
     let head = store::required(db, "human_request", id)?;
     let body = &head.body;
@@ -194,7 +193,7 @@ fn verified_with_notices(
         || revision != head.reference.revision
         || digest != head.reference.digest
         || !authority
-        || !body["work"].as_str().is_some_and(|w| !w.is_empty())
+        || body["work"].as_str().is_none_or(|w| w.is_empty())
         || work.is_some_and(|w| body["work"] != w)
         || !same_terms(&first.body, body)
     {
@@ -203,9 +202,7 @@ fn verified_with_notices(
         ));
     }
     if !valid_status(body)
-        || !body["action"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
+        || body["action"].as_str().is_none_or(|s| s.trim().is_empty())
     {
         return Err(failure(
             "Request status, requester or holder is unavailable",
@@ -264,8 +261,28 @@ pub(super) fn for_update(db: &Connection, reference: &str) -> Result<store::Reco
 pub(crate) fn workspace(db: &Connection) -> Result<(Vec<store::Record>, Vec<Value>)> {
     let mut records = Vec::new();
     let mut unavailable = Vec::new();
+    let mut notices_by_work: BTreeMap<String, WorkNoticedRevisions> = BTreeMap::new();
     for id in ids(db, None)? {
-        match verified(db, None, &id) {
+        let work_name = store::head(db, "human_request", &id)
+            .ok()
+            .flatten()
+            .and_then(|head| {
+                head.body["work"]
+                    .as_str()
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+            });
+        let work_notices = if let Some(work) = work_name {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                notices_by_work.entry(work.clone())
+            {
+                slot.insert(work_max_noticed_revisions(db, &work)?);
+            }
+            notices_by_work.get(&work)
+        } else {
+            None
+        };
+        match verified_with_notices(db, None, &id, work_notices) {
             Ok(record) => records.push(record),
             Err(e) => unavailable.push(json!({"request_id":id,"unavailable":e.to_string()})),
         }

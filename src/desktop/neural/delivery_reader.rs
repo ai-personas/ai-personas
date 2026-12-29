@@ -159,7 +159,7 @@ impl DeliveryReader {
             self.in_flight_prefetch.remove(&prepared.artifact_ref);
             self.insert_lru(prepared.artifact_ref.clone(), prepared);
         }
-        if disconnected {
+        if disconnected || (self.in_flight_interactive.is_some() && !self.worker.has_receiver()) {
             self.in_flight_prefetch.clear();
             if let Some(pending_ref) = self.in_flight_interactive.take() {
                 let delivery_ref = self.delivery_ref.clone().unwrap_or_default();
@@ -180,9 +180,12 @@ impl DeliveryReader {
     }
 
     pub fn close(&mut self) {
+        self.worker.cancel_pending();
         self.open = false;
         self.delivery_ref = None;
         self.active_artifact_ref = None;
+        self.in_flight_interactive = None;
+        self.in_flight_prefetch.clear();
         self.scroll_selected_tab_into_view = false;
         self.return_note_open = false;
         self.return_just_opened = false;
@@ -474,11 +477,22 @@ impl DeliveryReader {
 
         let p = theme::Palette::new(dark);
         let now = ctx.input(|i| i.time);
-        let is_copied = self.copied_until.is_some_and(|until| now < until);
-        let active_toast = self
-            .toast
-            .as_ref()
-            .and_then(|(msg, until)| (now < *until).then(|| msg.clone()));
+        let is_copied = match self.copied_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.copied_until = None;
+                false
+            }
+            None => false,
+        };
+        let active_toast = match self.toast.as_ref() {
+            Some((msg, until)) if now < *until => Some(msg.clone()),
+            Some(_) => {
+                self.toast = None;
+                None
+            }
+            None => None,
+        };
         if is_copied || active_toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1528,7 +1542,14 @@ impl DeliveryReader {
                     });
             } else if raw_mode && prepared.raw_text.is_some() {
                 if let Some(raw) = prepared.raw_text.as_deref() {
-                    paint_raw_text_viewport(ui, p, &prepared.artifact_ref, raw, saved_spacing);
+                    paint_raw_text_viewport(
+                        ui,
+                        p,
+                        &prepared.artifact_ref,
+                        raw,
+                        &prepared.raw_text_lines,
+                        saved_spacing,
+                    );
                 }
             } else if let Some(outcome) = prepared.outcome.as_mut() {
                 if let Some(notice) = outcome.view.truncation_notice() {
@@ -1562,7 +1583,14 @@ impl DeliveryReader {
                     },
                 );
             } else if let Some(raw) = prepared.raw_text.as_deref() {
-                paint_raw_text_viewport(ui, p, &prepared.artifact_ref, raw, saved_spacing);
+                paint_raw_text_viewport(
+                    ui,
+                    p,
+                    &prepared.artifact_ref,
+                    raw,
+                    &prepared.raw_text_lines,
+                    saved_spacing,
+                );
             }
         }
 
@@ -1614,15 +1642,20 @@ fn estimate_prepared_bytes(prep: &PreparedAttachment) -> usize {
         + prep.error.as_ref().map_or(0, String::len)
         + 256;
     let raw_bytes = prep.raw_text.as_ref().map_or(0, |s| s.len());
-    let rendered_bytes = if prep.outcome.is_some() {
-        usize::try_from(prep.byte_len).unwrap_or(usize::MAX)
-    } else if !prep.oversize && prep.error.is_none() && raw_bytes == 0 {
+    let line_index_bytes = prep
+        .raw_text_lines
+        .len()
+        .saturating_mul(std::mem::size_of::<(usize, usize)>());
+    let rendered_bytes = if prep.outcome.is_some()
+        || (!prep.oversize && prep.error.is_none() && raw_bytes == 0)
+    {
         usize::try_from(prep.byte_len).unwrap_or(usize::MAX)
     } else {
         0
     };
     meta_bytes
         .saturating_add(raw_bytes)
+        .saturating_add(line_index_bytes)
         .saturating_add(rendered_bytes)
 }
 
@@ -1960,37 +1993,59 @@ fn paint_raw_text_viewport(
     p: &theme::Palette,
     artifact_ref: &str,
     raw: &str,
+    line_ranges: &[(usize, usize)],
     saved_spacing: egui::Vec2,
 ) {
     let avail = ui.available_size();
     let body_h = avail.y.max(180.0_f32);
+    let pad = Margin::symmetric(14, 10);
+    let inner_w = (avail.x - f32::from(pad.left + pad.right)).max(160.0_f32);
+    let inner_h = (body_h - f32::from(pad.top + pad.bottom)).max(120.0_f32);
+    let font = FontId::monospace(12.2_f32);
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font)).max(15.0_f32);
+
     egui::Frame::new()
         .fill(p.field)
-        .inner_margin(Margin::ZERO)
+        .inner_margin(pad)
         .show(ui, |ui| {
-            ui.set_min_size(egui::vec2(avail.x.max(160.0_f32), body_h));
+            ui.set_min_size(egui::vec2(inner_w, inner_h));
+            if raw.is_empty() {
+                ui.spacing_mut().item_spacing = saved_spacing;
+                ui.label(RichText::new("Empty file").color(p.muted));
+                return;
+            }
+            let fallback_range = [(0usize, raw.len())];
+            let ranges = if line_ranges.is_empty() {
+                &fallback_range[..]
+            } else {
+                line_ranges
+            };
+            // Zero vertical spacing so `ScrollArea::show_rows` pitch matches `row_h` exactly.
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
             egui::ScrollArea::both()
                 .id_salt(("delivery-reader-raw", artifact_ref))
                 .auto_shrink([false, false])
-                .max_height(body_h)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = saved_spacing;
-                    egui::Frame::NONE
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            if raw.is_empty() {
-                                ui.label(RichText::new("Empty file").color(p.muted));
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(raw)
-                                            .font(FontId::monospace(12.2_f32))
-                                            .color(p.text),
-                                    )
-                                    .selectable(true),
-                                );
-                            }
-                        });
+                .min_scrolled_height(inner_h)
+                .max_height(inner_h)
+                .show_rows(ui, row_h, ranges.len(), |ui, row_range| {
+                    for idx in row_range {
+                        let (start, end) = ranges.get(idx).copied().unwrap_or((0, 0));
+                        let line = raw.get(start..end).unwrap_or("");
+                        if line.is_empty() {
+                            ui.allocate_exact_size(
+                                egui::vec2(1.0_f32, row_h),
+                                egui::Sense::hover(),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line).font(font.clone()).color(p.text),
+                                )
+                                .extend()
+                                .selectable(true),
+                            );
+                        }
+                    }
                 });
         });
 }
@@ -2059,6 +2114,7 @@ mod tests {
     }
 
     fn sample_prepared(artifact_ref: &str) -> PreparedAttachment {
+        let raw = "cached report";
         PreparedAttachment {
             delivery_ref: "delivery:d1@1".to_owned(),
             artifact_ref: artifact_ref.to_owned(),
@@ -2070,7 +2126,8 @@ mod tests {
             sha256: Some("deadbeef".to_owned()),
             verified: true,
             probe: None,
-            raw_text: Some(Arc::<str>::from("cached report")),
+            raw_text: Some(Arc::<str>::from(raw)),
+            raw_text_lines: worker::index_raw_text_lines(raw),
             outcome: None,
             error: None,
             oversize: false,
@@ -2150,6 +2207,11 @@ mod tests {
             verified: true,
             probe: None,
             raw_text: (raw_bytes > 0).then(|| Arc::<str>::from("x".repeat(raw_bytes))),
+            raw_text_lines: if raw_bytes > 0 {
+                vec![(0, raw_bytes)]
+            } else {
+                Vec::new()
+            },
             outcome: None,
             error: None,
             oversize: false,
@@ -2595,6 +2657,7 @@ mod tests {
                 verified: true,
                 probe: None,
                 raw_text: None,
+                raw_text_lines: Vec::new(),
                 outcome: None,
                 error: None,
                 oversize: false,
@@ -2678,5 +2741,61 @@ mod tests {
         assert!(reader.has_cached("asset:huge"));
         assert!(!reader.has_cached("asset:tiny_sib"));
         assert_eq!(reader.cache.len(), 1);
+    }
+
+    #[test]
+    fn close_cancels_in_flight_worker_and_virtualized_raw_viewport_renders_large_file() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+
+        let mut reader = DeliveryReader::new(PathBuf::new());
+        let cancel_flag = reader.worker.arm_active_cancel_for_test();
+        let before_gen = reader.worker.interactive_gen_for_test();
+        reader.open = true;
+        reader.delivery_ref = Some("delivery:d1@1".to_owned());
+        reader.in_flight_interactive = Some("asset:slow".to_owned());
+        reader
+            .in_flight_prefetch
+            .insert("asset:sib".to_owned(), Instant::now());
+
+        reader.close();
+        assert!(!reader.is_open());
+        assert!(reader.in_flight_interactive.is_none());
+        assert!(reader.in_flight_prefetch.is_empty());
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            reader.worker.interactive_gen_for_test(),
+            before_gen.wrapping_add(1)
+        );
+
+        // Render a 5,000-line raw text payload through the virtualized `show_rows` viewport.
+        use std::fmt::Write;
+        let mut big = String::with_capacity(5_000 * 34);
+        for i in 0..5_000 {
+            let _ = writeln!(big, "line {i:05}: deterministic payload");
+        }
+        let ranges = worker::index_raw_text_lines(&big);
+        assert_eq!(ranges.len(), 5_000);
+        let p = theme::Palette::new(true);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_raw_text_viewport(
+                    ui,
+                    &p,
+                    "asset:big-raw",
+                    &big,
+                    &ranges,
+                    egui::vec2(6.0, 4.0),
+                );
+            });
+        });
     }
 }

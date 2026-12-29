@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io,
+    io::{self, BufReader},
     path::{Path, PathBuf},
 };
 
@@ -171,7 +171,10 @@ fn publish_workers_file(
     workers: &BTreeMap<String, String>,
 ) -> bool {
     let published = (|| -> Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(workers_path.parent().unwrap())?;
+        let parent = workers_path
+            .parent()
+            .ok_or_else(|| failure("workers path has no parent directory"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut temp, &(session_id, workers))?;
         temp.persist(workers_path)?;
         Ok(())
@@ -186,11 +189,10 @@ pub(crate) fn finish_requested(db: &Connection, session_id: Option<&str>) -> Res
     let Some(id) = session_id else {
         return Ok(false);
     };
-    Ok(db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM heads WHERE kind='run_finish' AND id=?1)",
-        [id],
-        |r| r.get(0),
-    )?)
+    )?;
+    Ok(stmt.query_row([id], |r| r.get(0))?)
 }
 
 impl Drop for SessionOwner {
@@ -325,7 +327,7 @@ fn current(root: &Path) -> Result<Option<RunnerSession>> {
             cleanup_stale_session_files(root, &path, Some(&file));
             return Ok(None);
         }
-        let session = serde_json::from_reader(&file)?;
+        let session = serde_json::from_reader(BufReader::new(&file))?;
         if !locked_by_owner(&file)? {
             cleanup_stale_session_files(root, &path, Some(&file));
             return Ok(None);
@@ -354,7 +356,7 @@ fn current(root: &Path) -> Result<Option<RunnerSession>> {
             cleanup_stale_session_files(root, &path, Some(&lock));
             return Ok(None);
         }
-        let session = serde_json::from_reader(&file)?;
+        let session = serde_json::from_reader(BufReader::new(&file))?;
         if !locked_by_owner(&lock)? {
             drop(file);
             cleanup_stale_session_files(root, &path, Some(&lock));
@@ -374,7 +376,8 @@ pub fn observe_runner(root: &Path, db: &Connection) -> RunnerObservation {
         let workers = std::fs::File::open(root.join(".runner-workers.json"))
             .ok()
             .and_then(|file| {
-                serde_json::from_reader::<_, (String, BTreeMap<String, String>)>(file).ok()
+                serde_json::from_reader::<_, (String, BTreeMap<String, String>)>(BufReader::new(file))
+                    .ok()
             })
             .filter(|(id, _)| *id == session.id)
             .map(|(_, workers)| workers)

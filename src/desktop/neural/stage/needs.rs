@@ -237,7 +237,7 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                         strip_ink,
                     );
                     hdr_resp = hdr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if allow_tooltips {
+                    if allow_tooltips && hdr_resp.hovered() {
                         let tip = if partial_included > 0 {
                             format!(
                                 "Open Needs you inbox ({urgent_count} urgent + {partial_included} partial awaiting review)"

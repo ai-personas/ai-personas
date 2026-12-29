@@ -2,12 +2,13 @@
 # Package a completed native build. No downloads, signing, or publishing.
 set -eu
 case "$0" in
-    */*) script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P) ;;
+    */*) script_dir=$(CDPATH= cd -P -- "${0%/*}" && pwd -P) ;;
     *)   script_dir=$(pwd -P) ;;
 esac
-checkout=$(CDPATH= cd -P "$script_dir/.." && pwd -P)
+checkout=$(CDPATH= cd -P -- "$script_dir/.." && pwd -P)
 build=${1:-"$checkout/target/release"}
 output=${2:-"$checkout/target/desktop-bundle"}
+version_arg=${3-}
 platform=$(uname -s)
 case "$platform" in Linux|Darwin) ;; *) printf '%s\n' 'Desktop bundles support Linux and macOS.' >&2; exit 1 ;; esac
 for name in personas-desktop ai-personas personas-auth personas-provider; do
@@ -20,17 +21,30 @@ fi
 # Refuse to overwrite a bundle that may be in use.
 [ ! -e "$output" ] || { printf 'Destination already exists: %s\nChoose a new output folder.\n' "$output" >&2; exit 1; }
 mkdir -p "$output"
-output=$(CDPATH= cd -P "$output" && pwd -P)
+output=$(CDPATH= cd -P -- "$output" && pwd -P)
 if [ "$platform" = Darwin ]; then
     app="$output/Personas.app/Contents"
-    mkdir -p "$app/MacOS" "$app/Resources"
-    version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$checkout/Cargo.toml" | head -n 1)
-    [ -n "$version" ] || version="0.3.0"
+    mkdir -p "$app/MacOS" "$app/Resources/licenses/fonts"
+    version=$version_arg
+    if [ -z "$version" ]; then
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$checkout/Cargo.toml" | head -n 1)
+        [ -n "$version" ] || version="0.4.0"
+    fi
+    escaped_version=$(printf '%s' "$version" | sed -e 's/[\\&|]/\\&/g')
     sed \
-        -e "s|\(<key>CFBundleShortVersionString</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$version\2|" \
-        -e "s|\(<key>CFBundleVersion</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$version\2|" \
+        -e "s|\(<key>CFBundleShortVersionString</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$escaped_version\2|" \
+        -e "s|\(<key>CFBundleVersion</key>[[:space:]]*<string>\)[^<]*\(</string>\)|\1$escaped_version\2|" \
         "$checkout/packaging/macos/Info.plist" > "$app/Info.plist"
     cp "$checkout/packaging/personas.svg" "$app/Resources/personas.svg"
+    cp "$checkout/LICENSE" "$app/Resources/LICENSE"
+    cp "$checkout/NOTICE" "$app/Resources/NOTICE"
+    cp \
+        "$checkout/src/desktop/fonts/InstrumentSerif-OFL.txt" \
+        "$checkout/src/desktop/fonts/Inter-OFL.txt" \
+        "$checkout/src/desktop/fonts/JetBrainsMono-OFL.txt" \
+        "$checkout/src/desktop/fonts/DejaVu-LICENSE.txt" \
+        "$checkout/src/desktop/fonts/README.txt" \
+        "$app/Resources/licenses/fonts/"
     binaries="$app/MacOS"
 else
     mkdir -p "$output/bin" "$output/share/applications" "$output/share/icons/hicolor/scalable/apps"
@@ -46,11 +60,25 @@ if [ -d "$build/document-printer" ]; then
     mkdir "$binaries/document-printer"
     cp -RP "$build/document-printer/." "$binaries/document-printer/"
 fi
-# Include the optional terminal interface without making Python a GUI dependency.
+# Include the optional terminal interface and the Browser ACP bridge + Chrome MV3 extension.
 cp "$checkout/personas" "$binaries/personas"
-mkdir -p "$binaries/scripts"
+chmod 755 "$binaries/personas"
+mkdir -p "$binaries/scripts" "$binaries/extensions/gemini-acp-bridge"
 cp "$checkout/scripts/personas_studio.py" "$binaries/scripts/"
+[ -f "$checkout/scripts/browser_acp_bridge.py" ] || { printf 'Missing Browser ACP bridge script: %s\n' "$checkout/scripts/browser_acp_bridge.py" >&2; exit 1; }
+cp "$checkout/scripts/browser_acp_bridge.py" "$binaries/scripts/browser_acp_bridge.py"
+chmod 755 "$binaries/scripts/browser_acp_bridge.py"
+[ -f "$checkout/extensions/gemini-acp-bridge/manifest.json" ] || { printf 'Missing Chrome extension manifest: %s\n' "$checkout/extensions/gemini-acp-bridge/manifest.json" >&2; exit 1; }
+for ext_item in "$checkout/extensions/gemini-acp-bridge"/*; do
+    [ -e "$ext_item" ] || continue
+    ext_base=$(basename "$ext_item")
+    case "$ext_base" in
+        bridge.test.mjs|*.test.mjs|*.test.js|node_modules|.DS_Store) continue ;;
+    esac
+    cp -RP "$ext_item" "$binaries/extensions/gemini-acp-bridge/$ext_base"
+done
 cp "$checkout/LICENSE" "$output/LICENSE"
+cp "$checkout/NOTICE" "$output/NOTICE"
 mkdir -p "$output/licenses/fonts"
 cp "$checkout/src/desktop/fonts/InstrumentSerif-OFL.txt" "$checkout/src/desktop/fonts/Inter-OFL.txt" "$checkout/src/desktop/fonts/JetBrainsMono-OFL.txt" "$checkout/src/desktop/fonts/DejaVu-LICENSE.txt" "$checkout/src/desktop/fonts/README.txt" "$output/licenses/fonts/"
 cat > "$output/README.md" <<'GUIDE'
@@ -90,20 +118,48 @@ If a delivery is a single archive, **Save original ZIP…** in the heading saves
 
 **Delivery desk** and the retained **File viewer** also include specialized local inspection views: select a row number or **Record** in a CSV or workbook table to read and copy fields without horizontal scrolling; select an STL in **File preview → Inside this archive** and choose **Measure mesh…** to inspect its envelope and measure a line through the original file; use **Centerlines** and **Copy dimensions** on straight-line SVGs to inspect cut paths without altering the file; select a Tajima DST member to inspect the needle path with **Show travel** and **Copy measurements**; and choose **Print preview** on a saved HTML document to inspect its paginated print layout and save that PDF. Studio and the personas use local WeasyPrint for layout and the Poppler programs `pdfinfo` and `pdftoppm` on PATH to display individual PDF pages; a PDF attachment keeps its original bytes and its page receipts.
 
-[AI Personas Design](https://github.com/ai-personas/ai-personas-design)
+**Browser ACP & CLI helpers**: This bundle also includes the Chrome MV3 Gemini Browser ACP extension (`extensions/gemini-acp-bridge/`, loadable via `chrome://extensions` → **Load unpacked**), the CDP fallback script (`scripts/browser_acp_bridge.py`), and the headless CLI (`personas --neural --help` / `ai-personas --help`).
+
+- [AI Personas](https://github.com/ai-personas/ai-personas)
+- [AI Personas Design](https://github.com/ai-personas/ai-personas-design)
 GUIDE
 if [ "$platform" = Linux ]; then
     cat > "$output/Personas" <<'LAUNCHER'
 #!/bin/sh
 set -eu
-case "$0" in
-    */*) here=$(CDPATH= cd -P "${0%/*}" && pwd -P) ;;
-    *)   self=$(command -v -- "$0")
-         case "$self" in
-             */*) here=$(CDPATH= cd -P "${self%/*}" && pwd -P) ;;
-             *)   here=$(pwd -P) ;;
-         esac ;;
-esac
+resolve_self_dir() {
+    target=$1
+    case "$target" in
+        */*) ;;
+        *) target=$(command -v -- "$target" 2>/dev/null) || return 1 ;;
+    esac
+    case "$target" in
+        /*) ;;
+        *) target=./$target ;;
+    esac
+    hops=0
+    while [ -L "$target" ]; do
+        hops=$((hops + 1))
+        [ "$hops" -le 40 ] || return 1
+        dir=${target%/*}
+        [ -n "$dir" ] || dir=/
+        dir=$(CDPATH= cd -P -- "$dir" && pwd -P) || return 1
+        link=$(readlink "$target") || return 1
+        case "$link" in
+            /*) target=$link ;;
+            *)
+                case "$dir" in
+                    /) target=/$link ;;
+                    *) target=$dir/$link ;;
+                esac
+                ;;
+        esac
+    done
+    dir=${target%/*}
+    [ -n "$dir" ] || dir=/
+    CDPATH= cd -P -- "$dir" && pwd -P
+}
+here=$(resolve_self_dir "$0") || { printf '%s\n' 'Cannot locate Personas bundle directory.' >&2; exit 1; }
 exec "$here/bin/personas-desktop" "$@"
 LAUNCHER
     chmod 755 "$output/Personas"

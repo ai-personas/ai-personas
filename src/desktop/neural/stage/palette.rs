@@ -1266,7 +1266,7 @@ pub(super) fn show(
             let raw_max_h = 384.0_f32.min((screen.height() - 210.0_f32).max(140.0_f32));
 
             let (rows_len, total_matches, next_scroll_metrics) = {
-                let query_tokens: Vec<&str> = state.query.trim().split_whitespace().collect();
+                let query_tokens: Vec<&str> = state.query.split_whitespace().collect();
                 let (rows, items, row_display_idx, total_matches): (
                     &[Row],
                     &[DisplayItem],
@@ -1703,8 +1703,10 @@ fn layout_highlighted_single_line(
     match_color: Color32,
     match_bg: Color32,
 ) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0_f32));
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping::truncate_at_width(max_width.max(1.0_f32)),
+        ..Default::default()
+    };
     let base_fmt = egui::TextFormat::simple(base_font, base_color);
     let ranges = collect_match_ranges(text, tokens);
     if ranges.is_empty() {

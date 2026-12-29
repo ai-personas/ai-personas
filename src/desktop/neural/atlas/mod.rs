@@ -1088,8 +1088,10 @@ impl Panel {
                         let gold_ink = p.ink(p.amber);
                         let teal_ink = p.ink(TEAL);
                         if let Some(idx) = hover_axis {
+                            type RankedConstellationRow<'a> =
+                                (&'a str, Color32, u64, u64, Option<f64>, Option<f64>);
                             let ax = &contract.outputs[idx];
-                            let mut ranked: Vec<(&str, Color32, u64, u64, Option<f64>, Option<f64>)> =
+                            let mut ranked: Vec<RankedConstellationRow<'_>> =
                                 constellation
                                     .iter()
                                     .map(|s| {

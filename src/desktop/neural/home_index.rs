@@ -1,5 +1,21 @@
 use super::{activity_title, inbox, s, BTreeMap, Value};
-use std::{cmp::Reverse, fmt::Write, sync::Arc};
+use std::{
+    cmp::Reverse,
+    fmt::Write,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+/// Process-global monotonic generation counter so reopening a workspace
+/// in-process never collides with static `egui::Context::data` caches keyed by
+/// `(root, home_index.generation)`.
+static NEXT_HOME_INDEX_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_home_index_generation() -> u64 {
+    NEXT_HOME_INDEX_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A current self-declaration, not a persona membership or an outside-step claim.
 /// Keep the operator's literal name; display search may fold it, identity must not.
@@ -187,7 +203,7 @@ impl Index {
         older_events: &[Value],
         newer_events: &[Value],
     ) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_home_index_generation();
         self.ingest_events(older_events);
         self.ingest_events(newer_events);
         self.rebuild_status_tables(status);
@@ -231,33 +247,27 @@ impl Index {
                         self.latest_asset_receipt = self.latest_asset_receipt.max(seq);
                     }
                 }
-                "delivery" => {
-                    if event["target"] == "*" {
-                        if let Some(reference) = body["reference"].as_str() {
-                            if let Some(slot) = self.issued.get_mut(reference) {
-                                slot.record(seq);
-                            } else {
-                                self.issued
-                                    .insert(reference.to_owned(), IssuedSeq::Unique(seq));
-                            }
+                "delivery" if event["target"] == "*" => {
+                    if let Some(reference) = body["reference"].as_str() {
+                        if let Some(slot) = self.issued.get_mut(reference) {
+                            slot.record(seq);
+                        } else {
+                            self.issued
+                                .insert(reference.to_owned(), IssuedSeq::Unique(seq));
                         }
                     }
                 }
-                "explicit_resume" => {
-                    if event["invocation"].is_null() {
-                        insert_sorted_unique(&mut self.decision_requests, work, seq);
-                    }
+                "explicit_resume" if event["invocation"].is_null() => {
+                    insert_sorted_unique(&mut self.decision_requests, work, seq);
                 }
                 "delivery_check" => {
                     if let Some(reference) = body["delivery"].as_str() {
                         insert_sorted_unique(&mut self.receiving_checks, reference, seq);
                     }
                 }
-                "human_request" | "human_request_packet" => {
-                    if event["target"] == "user" {
-                        if let Some(reference) = body["reference"].as_str() {
-                            update_min(&mut self.request_origins, reference, seq);
-                        }
+                "human_request" | "human_request_packet" if event["target"] == "user" => {
+                    if let Some(reference) = body["reference"].as_str() {
+                        update_min(&mut self.request_origins, reference, seq);
                     }
                 }
                 _ => {}
@@ -395,5 +405,41 @@ impl Index {
         for (i, row) in self.activities.iter().enumerate() {
             self.positions.insert(row.id.clone(), i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn generation_is_strictly_monotonic_across_reopened_builders() {
+        let status = json!({});
+        let mut first_open = Builder::default();
+        let g1 = first_open.build(&status, &[], &[], None).generation;
+        let g2 = first_open.build(&status, &[], &[], None).generation;
+
+        // Reopening a workspace creates a fresh Builder::default(); its generation
+        // must never reset to 0/1 and collide with prior static egui cache keys.
+        let mut reopened = Builder::default();
+        let g3 = reopened.build(&status, &[], &[], None).generation;
+        let g4 = reopened.build(&status, &[], &[], None).generation;
+
+        assert!(g1 > 0);
+        assert!(g1 < g2);
+        assert!(g2 < g3);
+        assert!(g3 < g4);
+    }
+
+    #[test]
+    fn issued_seq_is_idempotent_and_marks_multiple_order_independently() {
+        let mut seq = IssuedSeq::Unique(42);
+        seq.record(42);
+        assert_eq!(seq.unique(), Some(42));
+        seq.record(99);
+        assert_eq!(seq.unique(), None);
+        seq.record(42);
+        assert_eq!(seq.unique(), None);
     }
 }

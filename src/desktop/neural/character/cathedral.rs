@@ -420,7 +420,7 @@ fn paint_parameter_heatmap(
                 FontId::monospace(10.0_f32),
                 p.ink(PURPLE),
             );
-            for h in 0..n_hid {
+            for (h, row) in hidden_in_grid.iter().enumerate().take(n_hid) {
                 let y = hy0 + h as f32 * cell;
                 let h_label = format!("h{}", h + 1);
                 let row_hov =
@@ -432,13 +432,12 @@ fn paint_parameter_heatmap(
                     FontId::monospace(10.0_f32),
                     if row_hov { p.text } else { p.ink(PURPLE) },
                 );
-                for c in 0..=n_in {
+                for (c, &mc) in row.iter().enumerate().take(n_in + 1) {
                     let x = grid_x0 + c as f32 * cell;
                     let cr = egui::Rect::from_min_size(
                         egui::pos2(x + 1.0_f32, y + 1.0_f32),
                         egui::vec2((cell - 2.0_f32).max(2.0_f32), (cell - 2.0_f32).max(2.0_f32)),
                     );
-                    let mc = hidden_in_grid[h][c];
                     let is_hov = hovered_hit == Some(HeatmapHit::Hidden { h, c });
                     paint_matrix_cell(cr, mc, is_hov);
                 }
@@ -1632,12 +1631,10 @@ impl App {
                     }
                 }
             }
-            Some(NetworkNode::Hidden(h_idx)) => {
-                if h_idx < focus_hidden.len() {
-                    focus_hidden[h_idx] = true;
-                }
+            Some(NetworkNode::Hidden(h_idx)) if h_idx < focus_hidden.len() => {
+                focus_hidden[h_idx] = true;
             }
-            None => {}
+            _ => {}
         }
 
         let edge_direct_hit = |idx: usize, e: &CachedSynapseGeom| -> bool {
@@ -2388,7 +2385,7 @@ impl App {
             let firing = act > 1e-6_f64;
 
             if firing {
-                let act_frac = ((act / 1.5_f64).min(1.0_f64)).max(0.08_f64) as f32;
+                let act_frac = (act / 1.5_f64).clamp(0.08_f64, 1.0_f64) as f32;
                 let halo_scale = if dimmed {
                     0.28_f32
                 } else if is_primary {
@@ -3051,7 +3048,7 @@ impl App {
                         .get(col / 2)
                         .map(|a| title(&a.id))
                         .unwrap_or_else(|| format!("Input {}", col / 2 + 1));
-                    let channel = if col % 2 == 0 { "value" } else { "known" };
+                    let channel = if col.is_multiple_of(2) { "value" } else { "known" };
                     (axis, channel)
                 };
 

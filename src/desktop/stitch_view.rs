@@ -195,8 +195,7 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
     Err("The DST stream has no complete end record.".into())
 }
 
-fn rasterize_moves(
-    moves: &[Record],
+struct RasterSpec<'a> {
     w: u32,
     h: u32,
     origin: Pos2,
@@ -204,9 +203,25 @@ fn rasterize_moves(
     include_travel: bool,
     dark_mat: bool,
     stitch_limit: usize,
-    hidden_blocks: &BTreeSet<usize>,
-    cancel: Option<&Cancellation>,
+    hidden_blocks: &'a BTreeSet<usize>,
+    cancel: Option<&'a Cancellation>,
+}
+
+fn rasterize_moves(
+    moves: &[Record],
+    spec: RasterSpec<'_>,
 ) -> Result<(egui::ColorImage, Option<Point>), String> {
+    let RasterSpec {
+        w,
+        h,
+        origin,
+        scale,
+        include_travel,
+        dark_mat,
+        stitch_limit,
+        hidden_blocks,
+        cancel,
+    } = spec;
     let pos = |[x, y]: Point| origin + egui::vec2(x as f32 * scale, -y as f32 * scale);
     let mut sewn = sk::Pixmap::new(w, h).ok_or("Cannot allocate DST preview.")?;
     let mut jumps = if include_travel {
@@ -548,27 +563,31 @@ impl Plan {
         let empty = BTreeSet::new();
         let (sewn_dark, _) = rasterize_moves(
             &p.moves,
-            w,
-            h,
-            origin,
-            scale,
-            false,
-            true,
-            p.stitches,
-            &empty,
-            Some(cancel),
+            RasterSpec {
+                w,
+                h,
+                origin,
+                scale,
+                include_travel: false,
+                dark_mat: true,
+                stitch_limit: p.stitches,
+                hidden_blocks: &empty,
+                cancel: Some(cancel),
+            },
         )?;
         let (jumps_dark, _) = rasterize_moves(
             &p.moves,
-            w,
-            h,
-            origin,
-            scale,
-            true,
-            true,
-            p.stitches,
-            &empty,
-            Some(cancel),
+            RasterSpec {
+                w,
+                h,
+                origin,
+                scale,
+                include_travel: true,
+                dark_mat: true,
+                stitch_limit: p.stitches,
+                hidden_blocks: &empty,
+                cancel: Some(cancel),
+            },
         )?;
         Ok(Self {
             plan_digest,
@@ -858,15 +877,17 @@ impl Plan {
                         let empty = BTreeSet::new();
                         let img = rasterize_moves(
                             &self.moves,
-                            self.tex_w,
-                            self.tex_h,
-                            self.origin,
-                            self.pixels_per_unit,
-                            false,
-                            false,
-                            self.total_stitches,
-                            &empty,
-                            None,
+                            RasterSpec {
+                                w: self.tex_w,
+                                h: self.tex_h,
+                                origin: self.origin,
+                                scale: self.pixels_per_unit,
+                                include_travel: false,
+                                dark_mat: false,
+                                stitch_limit: self.total_stitches,
+                                hidden_blocks: &empty,
+                                cancel: None,
+                            },
                         )
                         .map(|(img, _)| img)
                         .unwrap_or_else(|_| self.sewn_dark.clone());
@@ -880,15 +901,17 @@ impl Plan {
                         let empty = BTreeSet::new();
                         let img = rasterize_moves(
                             &self.moves,
-                            self.tex_w,
-                            self.tex_h,
-                            self.origin,
-                            self.pixels_per_unit,
-                            true,
-                            false,
-                            self.total_stitches,
-                            &empty,
-                            None,
+                            RasterSpec {
+                                w: self.tex_w,
+                                h: self.tex_h,
+                                origin: self.origin,
+                                scale: self.pixels_per_unit,
+                                include_travel: true,
+                                dark_mat: false,
+                                stitch_limit: self.total_stitches,
+                                hidden_blocks: &empty,
+                                cancel: None,
+                            },
                         )
                         .map(|(img, _)| img)
                         .unwrap_or_else(|_| self.jumps_dark.clone());
@@ -907,15 +930,17 @@ impl Plan {
             if state.custom_key != Some(key) || state.custom_tex.is_none() {
                 if let Ok((img, needle)) = rasterize_moves(
                     &self.moves,
-                    self.tex_w,
-                    self.tex_h,
-                    self.origin,
-                    self.pixels_per_unit,
-                    *travel,
-                    dark_mat,
-                    state.scrub,
-                    &state.hidden_blocks,
-                    None,
+                    RasterSpec {
+                        w: self.tex_w,
+                        h: self.tex_h,
+                        origin: self.origin,
+                        scale: self.pixels_per_unit,
+                        include_travel: *travel,
+                        dark_mat,
+                        stitch_limit: state.scrub,
+                        hidden_blocks: &state.hidden_blocks,
+                        cancel: None,
+                    },
                 ) {
                     state.custom_tex = Some(ui.ctx().load_texture(
                         "dst-custom",
