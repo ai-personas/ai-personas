@@ -486,25 +486,73 @@ impl App {
                     })
                     .show(ui, |ui| {
                         let p = theme::palette(ui);
+                let active_adoption = character::find_adoption(
+                    self.records("adoptions"),
+                    &self.persona,
+                    active_epoch,
+                );
+                let active_rollback_restored: Option<u64> = active_adoption
+                    .and_then(|a| {
+                        let b = character::adoption_body(a);
+                        (b["transition"].as_str() == Some("rollback"))
+                            .then(|| b["restored_from_epoch"].as_u64().filter(|&ep| ep > 0))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        let active_ev = self.events.iter().rev().find(|e| {
+                            e["kind"] == "model_changed"
+                                && e["actor"] == self.persona
+                                && e["body"]["epoch"].as_u64() == Some(active_epoch)
+                                && e["body"]["choice"]["kind"] == "rollback"
+                        })?;
+                        let target_model = s(&active_ev["body"], "model")
+                            .trim()
+                            .strip_prefix("object:")
+                            .unwrap_or(s(&active_ev["body"], "model").trim());
+                        self.events
+                            .iter()
+                            .filter(|e| e["kind"] == "model_changed" && e["actor"] == self.persona)
+                            .filter_map(|e| {
+                                let ep = e["body"]["epoch"].as_u64().filter(|&ep| ep > 0 && ep < active_epoch)?;
+                                let ev_model = s(&e["body"], "model")
+                                    .trim()
+                                    .strip_prefix("object:")
+                                    .unwrap_or(s(&e["body"], "model").trim());
+                                (!target_model.is_empty() && ev_model == target_model).then_some(ep)
+                            })
+                            .min()
+                    });
+                let active_is_rollback = active_rollback_restored.is_some()
+                    || active_adoption.is_some_and(|a| {
+                        character::adoption_body(a)["transition"].as_str() == Some("rollback")
+                    });
+                let cur_epoch_lbl = if active_epoch > 0 {
+                    match active_rollback_restored {
+                        Some(anc) => format!("Epoch {active_epoch} (restored E{anc})"),
+                        None if active_is_rollback => format!("Epoch {active_epoch} (rollback)"),
+                        None => format!("Epoch {active_epoch}"),
+                    }
+                } else {
+                    "Active".to_owned()
+                };
                 if let Some(prev_model) = &character.previous {
                     let prev_epoch_lbl = if active_epoch > 1 {
                         format!("Epoch {}", active_epoch - 1)
                     } else {
                         "Previous".to_owned()
                     };
-                    let cur_epoch_lbl = if active_epoch > 0 {
-                        format!("Epoch {active_epoch}")
-                    } else {
-                        "Active".to_owned()
-                    };
                     let diff = compute_weight_diff(
                         prev_model,
                         &character.model,
                         prev_epoch_lbl,
-                        cur_epoch_lbl,
+                        cur_epoch_lbl.clone(),
                         contract,
                     );
-                    render_weight_diff_card(ui, ("active-vs-prev", &character.numerical), &diff);
+                    render_weight_diff_card(
+                        ui,
+                        ("active-vs-prev", &character.numerical, active_epoch),
+                        &diff,
+                    );
                     ui.add_space(6.0_f32);
                 }
                 if let Some(e1_model) = &character.epoch1 {
@@ -514,15 +562,25 @@ impl App {
                         .and_then(|m| m.digest().ok())
                         .zip(e1_model.digest().ok())
                         .is_some_and(|(a, b)| a == b);
-                    if active_epoch > 1 && !same_as_prev {
+                    let same_as_cur = character
+                        .model
+                        .digest()
+                        .ok()
+                        .zip(e1_model.digest().ok())
+                        .is_some_and(|(a, b)| a == b);
+                    if active_epoch > 1 && !same_as_prev && !same_as_cur {
                         let diff = compute_weight_diff(
                             e1_model,
                             &character.model,
                             "Epoch 1",
-                            format!("Epoch {active_epoch}"),
+                            cur_epoch_lbl,
                             contract,
                         );
-                        render_weight_diff_card(ui, ("active-vs-e1", &character.numerical), &diff);
+                        render_weight_diff_card(
+                            ui,
+                            ("active-vs-e1", &character.numerical, active_epoch),
+                            &diff,
+                        );
                         ui.add_space(6.0_f32);
                     }
                 }

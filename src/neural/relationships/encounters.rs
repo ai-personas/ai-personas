@@ -7,7 +7,29 @@ use serde_json::Value;
 
 const KINDS: &str = "'invitation','invitation_response','message','reply','user_message','requester_message','requester_review','contribution_proposal',
     'handoff_offered','handoff_resolved','asset_feedback','user_acceptance','requirements_amended',
-    'commitment_changed','delivery','outcome_changed','package_review','participation_left','responsibility_accepted','agreement_proposed','agreement_response'";
+    'commitment_changed','delivery','outcome_changed','package_review','participation_left','responsibility_accepted','agreement_proposed','agreement_response',
+    'explicit_resume','human_request_progress','human_role_changed','activity_dissolved','activity_reopened','delivery_check'";
+
+pub(super) fn operator_requester(db: &Connection, work: &str) -> Result<Option<Contact>> {
+    let Some(record) = store::head(db, "work", work)? else {
+        return Ok(None);
+    };
+    let founding_invocation: Option<Option<String>> = db
+        .query_row(
+            "SELECT invocation FROM versions WHERE kind='work' AND id=?1 AND revision=1",
+            [work],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if founding_invocation.flatten().is_some() {
+        return Ok(None);
+    }
+    Ok(record.body["requester"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Contact::operator))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +88,11 @@ impl Event {
         } else {
             let name = if matches!(
                 self.kind.as_str(),
-                "asset_feedback" | "package_review" | "agreement_proposed" | "agreement_response"
+                "asset_feedback"
+                    | "package_review"
+                    | "agreement_proposed"
+                    | "agreement_response"
+                    | "human_role_changed"
             ) {
                 self.actor.strip_prefix("operator:").unwrap_or(&self.actor)
             } else {
@@ -88,6 +114,11 @@ impl Event {
                     | "agreement_proposed"
                     | "agreement_response"
                     | "asset_feedback"
+                    | "explicit_resume"
+                    | "human_request_progress"
+                    | "human_role_changed"
+                    | "activity_dissolved"
+                    | "activity_reopened"
             )
         {
             return Ok(None);
@@ -155,27 +186,126 @@ impl Event {
                     None
                 }
             }
+            "delivery" => {
+                let body: Value = store::object(db, &self.digest)?;
+                parent = body["reference"].as_str().map(str::to_owned);
+                if self.target == "*" {
+                    None
+                } else if self.target == "user" {
+                    operator_requester(db, &self.work)?
+                } else {
+                    Some(Contact::persona(&self.target))
+                }
+            }
+            "package_review" => {
+                let body: Value = store::object(db, &self.digest)?;
+                let delivery_ref = body["delivery"].as_str().map(str::to_owned).or_else(|| {
+                    body["reference"]
+                        .as_str()
+                        .and_then(|rev_ref| store::exact(db, rev_ref).ok())
+                        .and_then(|rev| rev.body["subject"]["delivery"].as_str().map(str::to_owned))
+                });
+                let recipient = if self.target != "*" {
+                    Some(Contact::persona(&self.target))
+                } else if let Some(deliv_ref) = delivery_ref.as_deref() {
+                    store::exact(db, deliv_ref).ok().and_then(|deliv| {
+                        deliv.body["owner"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(Contact::persona)
+                    })
+                } else {
+                    None
+                };
+                parent = delivery_ref.or_else(|| body["reference"].as_str().map(str::to_owned));
+                recipient
+            }
+            "delivery_check" => {
+                let body: Value = store::object(db, &self.digest)?;
+                let delivery_ref = body["delivery"].as_str().map(str::to_owned);
+                let recipient = if self.target != "*" {
+                    Some(Contact::persona(&self.target))
+                } else if let Some(deliv_ref) = delivery_ref.as_deref() {
+                    store::exact(db, deliv_ref).ok().and_then(|deliv| {
+                        deliv.body["owner"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(Contact::persona)
+                    })
+                } else {
+                    None
+                };
+                parent = delivery_ref;
+                recipient
+            }
+            "responsibility_accepted" => {
+                let body: Value = store::object(db, &self.digest)?;
+                parent = body["unowned_outcome"]
+                    .as_str()
+                    .or_else(|| body["reference"].as_str())
+                    .map(str::to_owned);
+                if let Some(prev) = body["previous_owner"].as_str().filter(|s| !s.is_empty()) {
+                    Some(Contact::persona(prev))
+                } else if let Some(unowned_ref) = body["unowned_outcome"].as_str() {
+                    store::exact(db, unowned_ref).ok().and_then(|rec| {
+                        rec.body["original_author"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(Contact::persona)
+                    })
+                } else {
+                    None
+                }
+            }
+            "explicit_resume" => {
+                let body: Value = store::object(db, &self.digest)?;
+                parent = body["previous_participation"].as_str().map(str::to_owned);
+                (self.target != "*").then(|| Contact::persona(&self.target))
+            }
+            "human_request_progress" => {
+                let body: Value = store::object(db, &self.digest)?;
+                parent = body["reply_to"]
+                    .as_str()
+                    .or_else(|| body["human_request"].as_str())
+                    .map(str::to_owned);
+                (self.target != "*").then(|| Contact::persona(&self.target))
+            }
             "message" | "reply" if self.target == "user" => {
                 let body: Value = store::object(db, &self.digest)?;
                 parent = body["reply_to"].as_str().map(str::to_owned);
-                if let Some(address) = &parent {
+                let resolved_from_parent = if let Some(address) = &parent {
                     let source = experience::metadata(db, Some(&self.actor), address)?;
-                    let human = source["invocation"].is_null()
-                        && matches!(
-                            source["kind"].as_str(),
-                            Some(
-                                "user_message"
-                                    | "user_acceptance"
-                                    | "requirements_amended"
-                                    | "invitation"
-                            )
-                        );
-                    source["actor"]
-                        .as_str()
-                        .filter(|_| human)
-                        .map(Contact::operator)
+                    if source["invocation"].is_null() {
+                        let kind = source["kind"].as_str().unwrap_or("");
+                        let stripped = match kind {
+                            "user_message"
+                            | "user_acceptance"
+                            | "requirements_amended"
+                            | "invitation"
+                            | "explicit_resume"
+                            | "human_request_progress"
+                            | "activity_dissolved"
+                            | "activity_reopened" => source["actor"].as_str(),
+                            "asset_feedback"
+                            | "package_review"
+                            | "agreement_proposed"
+                            | "agreement_response"
+                            | "human_role_changed" => source["actor"]
+                                .as_str()
+                                .map(|a| a.strip_prefix("operator:").unwrap_or(a)),
+                            _ => None,
+                        };
+                        stripped.filter(|s| !s.is_empty()).map(Contact::operator)
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                if let Some(contact) = resolved_from_parent {
+                    Some(contact)
+                } else {
+                    operator_requester(db, &self.work)?
                 }
             }
             "reply" | "message" | "user_message" | "requester_message" | "requester_review" => {
@@ -195,7 +325,9 @@ impl Event {
             (recipient, Direction::Sent)
         } else if to.as_ref() == Some(owner) {
             (from, Direction::Received)
-        } else if self.target == "*" {
+        } else if self.target == "*"
+            || (self.target == "user" && matches!(self.kind.as_str(), "message" | "reply"))
+        {
             (from, Direction::SharedInActivity)
         } else {
             return Ok(None);

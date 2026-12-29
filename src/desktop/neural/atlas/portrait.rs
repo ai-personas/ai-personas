@@ -8,8 +8,9 @@ use model::{Entry, Epoch, Profile, Reading};
 
 const VAD_ROSE: Color32 = Color32::from_rgb(219, 134, 158);
 
-/// Extract strictly real, finite `[valence, arousal, dominance]` from contextual probe inputs.
-fn probe_vad(inputs: &Values) -> Option<[f32; 3]> {
+/// Extract per-channel finite `[valence, arousal, dominance]` from contextual probe inputs,
+/// preserving partial 1–2 channel appraisals (`Some(v)` vs `None`).
+fn probe_vad_partial(inputs: &Values) -> Option<[Option<f32>; 3]> {
     let read = |key: &str| {
         inputs
             .get(key)
@@ -17,7 +18,15 @@ fn probe_vad(inputs: &Values) -> Option<[f32; 3]> {
             .filter(|v| v.is_finite())
             .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
     };
-    Some([read("valence")?, read("arousal")?, read("dominance")?])
+    let channels = [read("valence"), read("arousal"), read("dominance")];
+    channels.iter().any(Option::is_some).then_some(channels)
+}
+
+/// Extract `[valence, arousal, dominance]` from contextual probe inputs for sigils,
+/// supporting partial 1–2 channel appraisals (unobserved channels default to `0.0`).
+fn probe_vad(inputs: &Values) -> Option<[f32; 3]> {
+    let [v, a, d] = probe_vad_partial(inputs)?;
+    Some([v.unwrap_or(0.0_f32), a.unwrap_or(0.0_f32), d.unwrap_or(0.0_f32)])
 }
 
 #[derive(Clone)]

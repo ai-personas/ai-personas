@@ -34,6 +34,8 @@ fn denied_to_personas(kind: &str) -> bool {
             | "lane_c_reconciliation"
             | "restoration"
             | "persona_retirement"
+            | "homeostasis.friction"
+            | "homeostasis.proposal"
     )
 }
 fn private_vault(kind: &str) -> bool {
@@ -255,6 +257,54 @@ fn actor_accepted_at_seq(
     Ok(stmt.query_row(params![work, actor, seq], |r| r.get(0))?)
 }
 
+/// True when `actor` accepted an invitation in `work` prior to an
+/// `activity_dissolved` event without subsequently leaving, declining, or
+/// being re-invited/retired before that dissolution.
+fn actor_accepted_before_dissolution(
+    db: &rusqlite::Connection,
+    work: &str,
+    actor: &str,
+) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM events dissolved
+            JOIN events accepted ON accepted.work = dissolved.work
+            JOIN objects accept_body ON accept_body.digest = accepted.digest
+            WHERE dissolved.work = ?1
+              AND dissolved.kind = 'activity_dissolved'
+              AND accepted.actor = ?2
+              AND accepted.kind = 'invitation_response'
+              AND accepted.seq < dissolved.seq
+              AND json_valid(CAST(accept_body.bytes AS TEXT))
+              AND json_type(CAST(accept_body.bytes AS TEXT), '$.accept') = 'true'
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.work = ?1
+                    AND ended.actor = ?2
+                    AND ended.kind IN ('participation_left', 'invitation_response')
+                    AND ended.seq > accepted.seq
+                    AND ended.seq < dissolved.seq
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM events ended
+                  WHERE ended.work = ?1
+                    AND ended.target = ?2
+                    AND ended.kind IN ('invitation', 'persona_retired')
+                    AND ended.seq > accepted.seq
+                    AND ended.seq < dissolved.seq
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM events earlier_dissolved
+                  WHERE earlier_dissolved.work = ?1
+                    AND earlier_dissolved.kind = 'activity_dissolved'
+                    AND earlier_dissolved.seq > accepted.seq
+                    AND earlier_dissolved.seq < dissolved.seq
+              )
+        )",
+    )?;
+    Ok(stmt.query_row(params![work, actor], |r| r.get(0))?)
+}
+
 /// Authorize work-scoped objects (such as shared `recent_web_evidence` captures)
 /// when `actor` is an active invited or accepted participant in `work`, was
 /// accepted in `work` at `source_event_seq`, or was accepted before dissolution.
@@ -271,7 +321,12 @@ fn actor_authorized_for_work_object(
         if !declined && !departed && !closed {
             return Ok(true);
         }
-        if part.body["accepted"].as_bool() == Some(true) && closed {
+        if !declined
+            && !departed
+            && closed
+            && (part.body["accepted"].as_bool() == Some(true)
+                || actor_accepted_before_dissolution(db, work, actor)?)
+        {
             return Ok(true);
         }
     }
@@ -699,6 +754,9 @@ fn event_visible_to_actor(
     ev: &EventRowRef<'_>,
     actor: &str,
 ) -> Result<bool> {
+    if denied_to_personas(ev.kind) {
+        return Ok(false);
+    }
     if (ev.actor == actor && ev.invocation.is_some()) || ev.target == actor {
         return Ok(true);
     }
@@ -950,6 +1008,7 @@ pub(in crate::neural) fn object(db: &rusqlite::Connection, actor: Option<&str>, 
             "SELECT kind, id, revision FROM versions WHERE digest=?1
              AND kind IN (
                  'config','operator_request','operator_render','run_finish','configuration_change','lane_c_reconciliation','restoration','persona_retirement',
+                 'homeostasis.friction','homeostasis.proposal',
                  'control',
                  'persona','candidate','development','assessment','adoption',
                  'project_view','command_run',
@@ -1877,5 +1936,169 @@ mod tests {
         assert!(object(&st.db, Some("alpha"), &wc_d, &wc_ref).is_ok());
         assert!(object(&st.db, Some("beta"), &wc_d, &wc_ref).is_ok());
         assert!(object(&st.db, Some("gamma"), &wc_d, &wc_ref).is_err());
+    }
+
+    #[test]
+    fn homeostasis_friction_and_proposal_are_denied_to_personas() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut st = store::Store::create(tmp.path(), |_| Ok(())).expect("create store");
+
+        let (fric_ver, prop_ver, fric_ev_d, prop_ev_d) = st
+            .transaction(|tx| {
+                seed_active_participation(tx, "w1", "alpha")?;
+                let fric_ver = store::write(
+                    tx,
+                    "homeostasis.friction",
+                    "fric-1",
+                    0,
+                    &json!({"kind": "workcell_failure", "surface": "codex"}),
+                    None,
+                )?;
+                let prop_ver = store::write(
+                    tx,
+                    "homeostasis.proposal",
+                    "prop-1",
+                    0,
+                    &json!({"title": "Internal self-healing proposal"}),
+                    None,
+                )?;
+                let fric_ev_body = json!({"kind": "transport_error", "summary": "internal friction"});
+                let prop_ev_body = json!({"proposal_id": "p-1", "summary": "internal proposal"});
+                let fric_ev_d = store::put(tx, &fric_ev_body)?;
+                let prop_ev_d = store::put(tx, &prop_ev_body)?;
+                tx.execute(
+                    "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                     VALUES('w1', 'runtime', 'alpha', 'homeostasis.friction', ?1, NULL, 100)",
+                    params![fric_ev_d],
+                )?;
+                tx.execute(
+                    "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                     VALUES('w1', 'runtime', 'alpha', 'homeostasis.proposal', ?1, NULL, 101)",
+                    params![prop_ev_d],
+                )?;
+                Ok((fric_ver, prop_ver, fric_ev_d, prop_ev_d))
+            })
+            .expect("seed homeostasis records and events");
+
+        for (ver_ref, ev_d, label) in [
+            (&fric_ver, &fric_ev_d, "homeostasis.friction"),
+            (&prop_ver, &prop_ev_d, "homeostasis.proposal"),
+        ] {
+            let handle = ver_ref.handle();
+            let rec = store::exact(&st.db, &handle).expect("exact");
+            assert!(lookup(&st.db, Some("alpha"), &handle).is_err(), "{label} lookup denied");
+            assert!(record(&st.db, Some("alpha"), &rec).is_err(), "{label} record denied");
+            assert!(
+                object(&st.db, Some("alpha"), &ver_ref.digest, &format!("object:{}", ver_ref.digest))
+                    .is_err(),
+                "{label} version object denied"
+            );
+            assert!(
+                object(&st.db, Some("alpha"), ev_d, &format!("object:{ev_d}")).is_err(),
+                "{label} event object denied"
+            );
+            assert!(
+                object(&st.db, None, ev_d, &format!("object:{ev_d}")).is_ok(),
+                "{label} runtime read allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn dissolved_activity_authorizes_prior_accepted_actor_even_when_accepted_flag_cleared() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut st = store::Store::create(tmp.path(), |_| Ok(())).expect("create store");
+
+        let work_obj_d = st
+            .transaction(|tx| {
+                // `alpha` invited + accepted before dissolution; `part.accepted` then cleared on dissolution.
+                store::event(tx, "w_diss", "user", "alpha", "invitation", &json!({}), None)?;
+                store::event(
+                    tx,
+                    "w_diss",
+                    "alpha",
+                    "*",
+                    "invitation_response",
+                    &json!({"accept": true}),
+                    None,
+                )?;
+                // `beta` invited only, never accepted before dissolution.
+                store::event(tx, "w_diss", "user", "beta", "invitation", &json!({}), None)?;
+                // `gamma` accepted, then left before dissolution.
+                store::event(tx, "w_diss", "user", "gamma", "invitation", &json!({}), None)?;
+                store::event(
+                    tx,
+                    "w_diss",
+                    "gamma",
+                    "*",
+                    "invitation_response",
+                    &json!({"accept": true}),
+                    None,
+                )?;
+                store::event(
+                    tx,
+                    "w_diss",
+                    "gamma",
+                    "*",
+                    "participation_left",
+                    &json!({"reason": "leaving early"}),
+                    None,
+                )?;
+
+                let work_obj_d = store::put(tx, &json!({"url": "https://example.org", "captured": true}))?;
+                tx.execute(
+                    "INSERT INTO web_cache(work, kind, cache_key, receipt_digest, actor, stored_at)
+                     VALUES('w_diss', 'web.fetch', 'https://example.org', ?1, 'alpha', 100)",
+                    params![work_obj_d],
+                )?;
+
+                // Dissolve activity and clear `accepted` flags on participation heads.
+                store::event(
+                    tx,
+                    "w_diss",
+                    "user",
+                    "*",
+                    "activity_dissolved",
+                    &json!({"reason": "done"}),
+                    None,
+                )?;
+                for (actor, departure) in [
+                    ("alpha", Value::Null),
+                    ("beta", Value::Null),
+                    ("gamma", json!("departure:g@1")),
+                ] {
+                    store::write(
+                        tx,
+                        "participation",
+                        &format!("w_diss/{actor}"),
+                        0,
+                        &json!({
+                            "persona": actor,
+                            "work": "w_diss",
+                            "accepted": false,
+                            "declined": false,
+                            "departure": departure,
+                            "closed_by_activity": "experience:event-dissolved@1",
+                        }),
+                        None,
+                    )?;
+                }
+                Ok(work_obj_d)
+            })
+            .expect("seed dissolved activity");
+
+        let obj_ref = format!("object:{work_obj_d}");
+        assert!(
+            object(&st.db, Some("alpha"), &work_obj_d, &obj_ref).is_ok(),
+            "alpha accepted prior to dissolution and should retain read scope"
+        );
+        assert!(
+            object(&st.db, Some("beta"), &work_obj_d, &obj_ref).is_err(),
+            "beta never accepted before dissolution and must be denied"
+        );
+        assert!(
+            object(&st.db, Some("gamma"), &work_obj_d, &obj_ref).is_err(),
+            "gamma departed prior to dissolution and must be denied"
+        );
     }
 }

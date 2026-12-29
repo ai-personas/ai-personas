@@ -27,6 +27,8 @@ struct LifeBaseKey {
     root: PathBuf,
     persona: String,
     events_len: usize,
+    events_complete: bool,
+    adoptions_len: usize,
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
     cursor: i64,
@@ -46,6 +48,7 @@ struct LifeBaseData {
     candidate_intents: HashMap<String, String>,
     persona_ids: HashSet<String>,
     current_epoch: u64,
+    events_complete: bool,
     epoch_milestones: Vec<(i64, u64)>,
     entries: Vec<LifeBaseEntry>,
     counts: [usize; 6],
@@ -65,10 +68,15 @@ impl LifeBaseData {
                     return Some(self.epoch_milestones[idx - 1].1);
                 }
                 let first_ep = self.epoch_milestones[0].1;
-                return Some(first_ep.saturating_sub(1));
+                if self.events_complete || first_ep <= 1 {
+                    return Some(first_ep.saturating_sub(1));
+                }
+                // Earlier epoch transitions have not finished backfilling yet;
+                // never mislabel historical events with today's epoch.
+                return None;
             }
         }
-        (self.current_epoch > 0).then_some(self.current_epoch)
+        (self.events_complete && self.current_epoch > 0).then_some(self.current_epoch)
     }
 }
 
@@ -288,6 +296,23 @@ impl App {
         }
 
         let mut epoch_milestones: Vec<(i64, u64)> = Vec::new();
+        for rec in self.records("adoptions") {
+            let b = character::adoption_body(rec);
+            if b["owner"].as_str() != Some(self.persona.as_str()) {
+                continue;
+            }
+            let Some(ep) = b["epoch"].as_u64() else {
+                continue;
+            };
+            if let Some(seq) = b["model_changed_event"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("experience:event-"))
+                .and_then(|r| r.strip_suffix("@1"))
+                .and_then(|n| n.parse::<i64>().ok())
+            {
+                epoch_milestones.push((seq, ep));
+            }
+        }
         for e in &self.events {
             if e["kind"] == "model_changed" && e["actor"] == self.persona {
                 if let (Some(seq), Some(ep)) = (e["event"].as_i64(), e["body"]["epoch"].as_u64()) {
@@ -296,6 +321,7 @@ impl App {
             }
         }
         epoch_milestones.sort_by_key(|&(seq, _)| seq);
+        epoch_milestones.dedup_by_key(|(seq, _)| *seq);
 
         let mut entries = Vec::new();
         let mut counts = [0usize; 6];
@@ -322,7 +348,7 @@ impl App {
             } else {
                 counts[1] += 1;
             }
-            if matches!(kind, "model_changed" | "personal_trial_proposed") {
+            if is_character_or_health_event(kind) {
                 flags |= FLAG_CHARACTER;
                 counts[3] += 1;
             }
@@ -344,6 +370,7 @@ impl App {
             candidate_intents,
             persona_ids,
             current_epoch,
+            events_complete: self.snapshot.hydration.events_complete,
             epoch_milestones,
             entries,
             counts,
@@ -420,6 +447,8 @@ impl App {
 
         let generation = self.home_index.generation;
         let events_len = self.events.len();
+        let events_complete = self.snapshot.hydration.events_complete;
+        let adoptions_len = self.records("adoptions").len();
         let first_event_seq = self.events.first().and_then(|e| e["event"].as_i64());
         let last_event_seq = self.events.last().and_then(|e| e["event"].as_i64());
         let cursor = self.cursor;
@@ -434,6 +463,8 @@ impl App {
                 && c.base_key.root == self.root
                 && c.base_key.persona == self.persona
                 && c.base_key.events_len == events_len
+                && c.base_key.events_complete == events_complete
+                && c.base_key.adoptions_len == adoptions_len
                 && c.base_key.first_event_seq == first_event_seq
                 && c.base_key.last_event_seq == last_event_seq
                 && c.base_key.cursor == cursor
@@ -449,6 +480,8 @@ impl App {
                 root: self.root.clone(),
                 persona: self.persona.clone(),
                 events_len,
+                events_complete,
+                adoptions_len,
                 first_event_seq,
                 last_event_seq,
                 cursor,
@@ -608,7 +641,7 @@ impl App {
         };
 
         let mut page_next = page;
-        if total > LIFE_PAGE_SIZE || is_filtered {
+        if total > LIFE_PAGE_SIZE || is_filtered || !events_complete {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 if total > LIFE_PAGE_SIZE {
@@ -626,6 +659,12 @@ impl App {
                             .size(11.5_f32)
                             .color(p.muted),
                     );
+                }
+                if !events_complete {
+                    design::pill_tag(ui, "Backfilling history…", p.amber, false, false)
+                        .on_hover_text(
+                            "Loading earlier workspace events; historical epoch badges appear once transitions are loaded.",
+                        );
                 }
                 if is_filtered
                     && ui
@@ -695,7 +734,23 @@ impl App {
                         .map(|(label, s)| (label.as_str(), *s))
                         .unwrap_or((work, false));
                     let (color, outer_ring): (Color32, Option<Color32>) = match kind {
-                        "model_changed" | "personal_trial_proposed" => (TEAL, Some(PURPLE)),
+                        "model_changed" | "personal_trial_proposed" | "import" => {
+                            (TEAL, Some(PURPLE))
+                        }
+                        "homeostasis.proposal" => (p.amber, Some(TEAL)),
+                        "homeostasis.friction" | "provider_failover" => (p.amber, None),
+                        "delegated_task_completed" => (TEAL, None),
+                        "configuration_changed" => (theme::BLUE, None),
+                        "persona_retired" => (theme::ACCENT, None),
+                        "delivery_check" => {
+                            let passed = b["passed"].as_bool() == Some(true)
+                                || matches!(s(b, "status"), "passed" | "ok" | "succeeded");
+                            if passed {
+                                (TEAL, None)
+                            } else {
+                                (theme::ACCENT, None)
+                            }
+                        }
                         "invitation" => (theme::BLUE, None),
                         "invitation_response" => {
                             if b["accept"] == true {
@@ -1114,6 +1169,116 @@ impl App {
                 },
                 s(&b["decision"], "reason")
             ),
+            "persona_retired" => {
+                let reason = s(b, "reason").trim();
+                if reason.is_empty() {
+                    "Retired from active workspace participation".into()
+                } else {
+                    reason.to_owned()
+                }
+            }
+            "homeostasis.friction" => {
+                let fk = title(s(b, "kind"));
+                let organ = s(b, "organ");
+                let detail = s(b, "detail").trim();
+                let mut parts = Vec::new();
+                if !fk.is_empty() {
+                    parts.push(fk);
+                }
+                if !organ.is_empty() {
+                    parts.push(organ.to_owned());
+                }
+                if !detail.is_empty() {
+                    parts.push(detail.to_owned());
+                }
+                parts.join(" · ")
+            }
+            "homeostasis.proposal" => {
+                let rfc = s(b, "rfc_id");
+                let action = s(b, "proposed_action").trim();
+                let organ = s(b, "source_organ");
+                match (rfc.is_empty(), action.is_empty()) {
+                    (false, false) => format!("{rfc} ({organ}) · {action}"),
+                    (true, false) => action.to_owned(),
+                    (false, true) => format!("{rfc} · {organ}"),
+                    (true, true) => "Homeostasis organ evolution proposal".into(),
+                }
+            }
+            "delegated_task_completed" => {
+                let exec_surface = s(b, "execution_surface").trim();
+                let surface = if exec_surface.is_empty() {
+                    s(b, "surface").trim()
+                } else {
+                    exec_surface
+                };
+                let status = s(b, "status");
+                let summary = b["summary"]
+                    .as_str()
+                    .or_else(|| b["brief_title"].as_str())
+                    .or_else(|| b["title"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                match (surface.is_empty(), summary.is_empty()) {
+                    (false, false) => format!("{surface} ({status}) · {summary}"),
+                    (true, false) => summary.to_owned(),
+                    (false, true) => format!("Workcell on {surface} · {}", title(status)),
+                    (true, true) => "Delegated workcell completed".into(),
+                }
+            }
+            "provider_failover" => {
+                let from = s(b, "from_surface").trim();
+                let to = s(b, "to_surface").trim();
+                let reason = b["reason"]
+                    .as_str()
+                    .or_else(|| b["detail"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !from.is_empty() && !to.is_empty() {
+                    if reason.is_empty() {
+                        format!("{from} → {to}")
+                    } else {
+                        format!("{from} → {to} · {reason}")
+                    }
+                } else if !reason.is_empty() {
+                    reason.to_owned()
+                } else {
+                    "Switched provider route after failure".into()
+                }
+            }
+            "configuration_changed" => b["summary"]
+                .as_str()
+                .or_else(|| b["reason"].as_str())
+                .or_else(|| b["model"].as_str())
+                .unwrap_or("Updated persona configuration")
+                .into(),
+            "delivery_check" => {
+                let purpose = s(b, "purpose").trim();
+                let status = s(b, "status").trim();
+                let program = s(b, "program").trim();
+                if !purpose.is_empty() {
+                    purpose.to_owned()
+                } else if !program.is_empty() {
+                    format!("{program} · {status}")
+                } else {
+                    title(status)
+                }
+            }
+            "import" => {
+                if b["origin"] == "imported_compass" {
+                    let src = s(b, "source");
+                    if src.is_empty() {
+                        "Imported Epoch 1 compass package".into()
+                    } else {
+                        format!("Imported Epoch 1 compass from {src}")
+                    }
+                } else {
+                    b["summary"]
+                        .as_str()
+                        .or_else(|| b["source"].as_str())
+                        .unwrap_or("Imported persona record")
+                        .into()
+                }
+            }
             _ => b["text"]
                 .as_str()
                 .or(b["reason"].as_str())
@@ -1477,6 +1642,20 @@ fn is_membership_event(kind: &str) -> bool {
             | "activity_dissolved"
             | "activity_reopened"
             | "explicit_resume"
+            | "persona_retired"
+    )
+}
+
+fn is_character_or_health_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "model_changed"
+            | "personal_trial_proposed"
+            | "homeostasis.friction"
+            | "homeostasis.proposal"
+            | "provider_failover"
+            | "configuration_changed"
+            | "import"
     )
 }
 
@@ -1489,10 +1668,17 @@ fn is_general_life_event(kind: &str) -> bool {
             | "user_acceptance"
             | "requirements_amended"
             | "delivery"
+            | "delivery_check"
             | "package_review"
             | "asset_feedback"
             | "model_changed"
             | "personal_trial_proposed"
+            | "homeostasis.friction"
+            | "homeostasis.proposal"
+            | "delegated_task_completed"
+            | "provider_failover"
+            | "configuration_changed"
+            | "import"
     )
 }
 
@@ -1504,6 +1690,7 @@ fn is_feedback_event(kind: &str) -> bool {
             | "requirements_amended"
             | "package_review"
             | "asset_feedback"
+            | "delivery_check"
     )
 }
 
@@ -1520,6 +1707,69 @@ fn life_event_heading(kind: &str, b: &Value) -> String {
             _ => "Agreement response",
         }
         .to_owned(),
+        "persona_retired" => "Persona retired".to_owned(),
+        "homeostasis.friction" => "Homeostasis friction".to_owned(),
+        "homeostasis.proposal" => "Homeostasis RFC".to_owned(),
+        "delegated_task_completed" => "Delegated workcell completed".to_owned(),
+        "provider_failover" => "Provider failover".to_owned(),
+        "configuration_changed" => "Configuration changed".to_owned(),
+        "delivery_check" => "Delivery check".to_owned(),
+        "import" => {
+            if b["origin"] == "imported_compass" {
+                "Imported compass".to_owned()
+            } else {
+                "Import".to_owned()
+            }
+        }
         _ => title(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn modern_runtime_events_are_indexed_in_life_chronicle() {
+        assert!(is_membership_event("persona_retired"));
+        for kind in [
+            "homeostasis.friction",
+            "homeostasis.proposal",
+            "delegated_task_completed",
+            "provider_failover",
+            "configuration_changed",
+            "delivery_check",
+            "import",
+        ] {
+            assert!(is_general_life_event(kind), "missing {kind}");
+        }
+        assert!(is_character_or_health_event("homeostasis.proposal"));
+        assert!(is_character_or_health_event("homeostasis.friction"));
+    }
+
+    #[test]
+    fn epoch_for_does_not_stamp_historical_events_with_current_epoch_while_backfilling() {
+        let base_incomplete = LifeBaseData {
+            activities: HashMap::new(),
+            stances: HashMap::new(),
+            candidate_intents: HashMap::new(),
+            persona_ids: HashSet::new(),
+            current_epoch: 4,
+            events_complete: false,
+            epoch_milestones: vec![(500, 4)],
+            entries: Vec::new(),
+            counts: [0; 6],
+        };
+        let old_ev = json!({"event": 120, "kind": "message"});
+        let recent_ev = json!({"event": 550, "kind": "message"});
+        assert_eq!(base_incomplete.epoch_for(&old_ev), None);
+        assert_eq!(base_incomplete.epoch_for(&recent_ev), Some(4));
+
+        let base_no_milestones_backfilling = LifeBaseData {
+            epoch_milestones: Vec::new(),
+            ..base_incomplete
+        };
+        assert_eq!(base_no_milestones_backfilling.epoch_for(&old_ev), None);
     }
 }

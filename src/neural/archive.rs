@@ -980,6 +980,7 @@ fn inspect_external_footprint_before_erasure(db_path: &Path) -> (Option<String>,
     let mut providers = BTreeSet::<String>::new();
     let mut models = BTreeSet::<String>::new();
     let mut web_destinations = BTreeSet::<String>::new();
+    let mut persona_ids = BTreeSet::<String>::new();
     let mut working_directory: Option<String> = None;
     let mut inspection_error: Option<String> = None;
 
@@ -1014,6 +1015,7 @@ fn inspect_external_footprint_before_erasure(db_path: &Path) -> (Option<String>,
                 }
                 if let Ok(personas) = super::store::list(&db, "persona") {
                     for persona in personas {
+                        persona_ids.insert(persona.reference.id.clone());
                         if let Some(provider) = persona.body.get("provider") {
                             let mode = provider["mode"].as_str().unwrap_or("");
                             let endpoint = provider["endpoint_url"].as_str().unwrap_or("");
@@ -1198,12 +1200,47 @@ fn inspect_external_footprint_before_erasure(db_path: &Path) -> (Option<String>,
         }
     }
 
+    let mut host_persona_vault_entries = Vec::<Value>::new();
+    if let Some(vault_dir) = super::vault::default_vault_dir() {
+        for persona_id in &persona_ids {
+            if super::vault::validate_persona_id(persona_id).is_err() {
+                continue;
+            }
+            let entry_file = vault_dir.join(format!("{persona_id}.json"));
+            match super::vault::load_entry_from(&vault_dir, persona_id) {
+                Ok(Some(entry)) => {
+                    host_persona_vault_entries.push(json!({
+                        "persona_id": entry.persona_id,
+                        "epoch": entry.epoch,
+                        "numerical_digest": entry.numerical_digest,
+                        "updated_unix": entry.updated_unix,
+                        "path": entry_file.display().to_string(),
+                        "erased": false,
+                    }));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if std::fs::symlink_metadata(&entry_file).is_ok() {
+                        host_persona_vault_entries.push(json!({
+                            "persona_id": persona_id,
+                            "path": entry_file.display().to_string(),
+                            "erased": false,
+                            "unreadable": true,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
     let mut report = json!({
         "providers": providers.into_iter().collect::<Vec<_>>(),
         "models": models.into_iter().collect::<Vec<_>>(),
         "web_destinations": web_destinations.into_iter().collect::<Vec<_>>(),
+        "host_persona_vault_entries": host_persona_vault_entries,
+        "host_persona_vault_erased": false,
         "working_directory_untouched": &working_directory,
-        "note": "Remote provider logs, model inference copies, visited web destinations, exported archives/deliveries, credential files outside the state root, and the host working directory are outside local state-root control and were NOT erased.",
+        "note": "Remote provider logs, model inference copies, visited web destinations, host-global Studio persona vault entries, exported archives/deliveries, credential files outside the state root, and the host working directory are outside local state-root control and were NOT erased.",
     });
     if let Some(err) = inspection_error {
         report["pre_erasure_inspection_error"] = json!(err);
@@ -1297,4 +1334,105 @@ pub fn erase_workspace(root: &Path, reason: &str) -> Result<Value> {
         "deleted_local_files": deleted_local_files,
         "external_copies_outside_host_control": external_copies_outside_host_control,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::protocol::{Persona, PersonaOrigin};
+    use crate::persona_model::{Parameter, Tensor};
+
+    struct ArchiveVaultEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ArchiveVaultEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("AI_PERSONAS_VAULT_DIR");
+            std::env::set_var("AI_PERSONAS_VAULT_DIR", path);
+            Self { prev }
+        }
+    }
+
+    impl Drop for ArchiveVaultEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => std::env::set_var("AI_PERSONAS_VAULT_DIR", v),
+                None => std::env::remove_var("AI_PERSONAS_VAULT_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn erase_workspace_discloses_matching_host_vault_entries_without_deleting_them() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_dir = dir.path().join("vault");
+        let _env = ArchiveVaultEnvGuard::set(&vault_dir);
+
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "ada".to_owned(),
+            contract: contract.digest().expect("contract digest"),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: 0.25,
+            }],
+            intent: "erase disclosure test".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let secret_seed = "PRIVATE_SEED_NOT_IN_ERASURE_RECEIPT";
+        let persona = Persona {
+            id: "ada".to_owned(),
+            label: "Ada".to_owned(),
+            seed: secret_seed.to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some(pkg.digest().expect("pkg digest")),
+            epoch: 2,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings::acp("auto", "default"),
+        };
+        let vault_path = super::super::vault::save_adopted_persona(
+            &super::super::vault::VaultAdoptionExport {
+                persona: persona.clone(),
+                package: pkg,
+                prior_numerical_digest: None,
+                transition: "activation".to_owned(),
+                reason: Some("E2".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-erase"),
+            },
+        )
+        .expect("save vault")
+        .expect("vault path");
+
+        let ws_root = dir.path().join("ws");
+        let st = Store::create(&ws_root, |db| {
+            super::super::store::write(db, "persona", "ada", 0, &persona, None)?;
+            Ok(())
+        })
+        .expect("create workspace");
+        drop(st);
+
+        let receipt = erase_workspace(&ws_root, "cleanup test").expect("erase workspace");
+        assert!(!receipt.to_string().contains(secret_seed));
+        assert!(vault_path.is_file(), "vault entry must not be deleted by local workspace erasure");
+
+        let external = &receipt["external_copies_outside_host_control"];
+        assert_eq!(external["host_persona_vault_erased"], false);
+        let disclosed = external["host_persona_vault_entries"]
+            .as_array()
+            .expect("vault entries array");
+        assert_eq!(disclosed.len(), 1);
+        assert_eq!(disclosed[0]["persona_id"], "ada");
+        assert_eq!(disclosed[0]["epoch"], 2);
+        assert_eq!(disclosed[0]["erased"], false);
+    }
 }

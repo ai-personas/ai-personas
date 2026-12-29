@@ -26,9 +26,15 @@ pub(in crate::neural) fn matched_control_params(persona: &Persona) -> Result<Val
     let tool_specs_digest = crate::store::sha256_bytes(b"[]");
     let (temperature, presence_penalty) =
         if crate::provider::is_chat_completions_mode(persona.provider.mode) {
+            let presence_penalty =
+                if persona.provider.mode == crate::provider::AccessMode::RemoteEndpoint {
+                    Value::Null
+                } else {
+                    json!(crate::provider::CHAT_COMPLETIONS_PRESENCE_PENALTY)
+                };
             (
                 json!(crate::provider::CHAT_COMPLETIONS_TEMPERATURE),
-                json!(crate::provider::CHAT_COMPLETIONS_PRESENCE_PENALTY),
+                presence_penalty,
             )
         } else {
             (Value::Null, Value::Null)
@@ -116,6 +122,213 @@ pub(super) fn verify_fixed_control(fixed: &Value, persona: &Persona) -> Result<(
         ));
     }
     Ok(())
+}
+
+/// Cross-arm provider control and anti-confounding parity tracker for one
+/// matched comparison case. Ensures every arm in a case ran under identical
+/// sampling, reasoning, token-cap, instruction, model, and ACP-harness settings,
+/// and never used live provider `web_search`.
+#[derive(Default)]
+pub(super) struct CaseControlParity {
+    temperature: Option<Option<f64>>,
+    presence_penalty: Option<Option<f64>>,
+    instructions_sha256: Option<Option<String>>,
+    reported_model: Option<Option<String>>,
+    wire_reasoning_effort: Option<Option<String>>,
+    enable_thinking: Option<Option<bool>>,
+    max_output_tokens: Option<Option<u64>>,
+    is_acp_wire: Option<bool>,
+    acp_agent: Option<String>,
+}
+
+impl CaseControlParity {
+    pub(super) fn observe_arm(
+        &mut self,
+        fixed: &Value,
+        attempt: &Value,
+        original_reported_model: Option<&Value>,
+        original_acp_agent: Option<&str>,
+    ) -> Result<()> {
+        if !attempt["web_search"].is_null() {
+            return Err(failure(
+                "Isolated comparison arm cannot use provider web_search",
+            ));
+        }
+
+        let audit = &attempt["audit"];
+        let arm_temp = audit["temperature"].as_f64();
+        if !audit["temperature"].is_null() && arm_temp.is_none_or(|t| !t.is_finite()) {
+            return Err(failure(
+                "Comparison arm receipt has invalid provider temperature",
+            ));
+        }
+        if let Some(prev_temp) = self.temperature {
+            if !opt_f64_eq(prev_temp, arm_temp) {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched provider temperatures",
+                ));
+            }
+        } else {
+            self.temperature = Some(arm_temp);
+        }
+        if !opt_f64_eq(fixed["temperature"].as_f64(), arm_temp) {
+            return Err(failure(
+                "Comparison arm provider temperature differs from the frozen control descriptor",
+            ));
+        }
+
+        let arm_presence_penalty = audit["presence_penalty"].as_f64();
+        if !audit["presence_penalty"].is_null()
+            && arm_presence_penalty.is_none_or(|p| !p.is_finite())
+        {
+            return Err(failure(
+                "Comparison arm receipt has invalid provider presence_penalty",
+            ));
+        }
+        if let Some(prev_penalty) = self.presence_penalty {
+            if !opt_f64_eq(prev_penalty, arm_presence_penalty) {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched provider presence penalties",
+                ));
+            }
+        } else {
+            self.presence_penalty = Some(arm_presence_penalty);
+        }
+        if !opt_f64_eq(fixed["presence_penalty"].as_f64(), arm_presence_penalty) {
+            return Err(failure(
+                "Comparison arm provider presence_penalty differs from the frozen control descriptor",
+            ));
+        }
+
+        let arm_instr = audit["instructions_sha256"].as_str().map(str::to_owned);
+        if let Some(prev_instr) = &self.instructions_sha256 {
+            if *prev_instr != arm_instr {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched provider instructions",
+                ));
+            }
+        } else {
+            self.instructions_sha256 = Some(arm_instr);
+        }
+
+        if !audit["wire_reasoning_effort"].is_null() && !audit["wire_reasoning_effort"].is_string()
+        {
+            return Err(failure(
+                "Comparison arm receipt has invalid wire_reasoning_effort",
+            ));
+        }
+        let arm_effort = audit["wire_reasoning_effort"].as_str().map(str::to_owned);
+        if let Some(prev_effort) = &self.wire_reasoning_effort {
+            if *prev_effort != arm_effort {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched wire_reasoning_effort",
+                ));
+            }
+        } else {
+            self.wire_reasoning_effort = Some(arm_effort);
+        }
+
+        if !audit["enable_thinking"].is_null() && !audit["enable_thinking"].is_boolean() {
+            return Err(failure("Comparison arm receipt has invalid enable_thinking"));
+        }
+        let arm_thinking = audit["enable_thinking"].as_bool();
+        if let Some(prev_thinking) = self.enable_thinking {
+            if prev_thinking != arm_thinking {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched enable_thinking",
+                ));
+            }
+        } else {
+            self.enable_thinking = Some(arm_thinking);
+        }
+
+        if !audit["max_output_tokens"].is_null() && audit["max_output_tokens"].as_u64().is_none() {
+            return Err(failure(
+                "Comparison arm receipt has invalid max_output_tokens",
+            ));
+        }
+        let arm_max_tokens = audit["max_output_tokens"].as_u64();
+        if let Some(prev_max) = self.max_output_tokens {
+            if prev_max != arm_max_tokens {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched max_output_tokens",
+                ));
+            }
+        } else {
+            self.max_output_tokens = Some(arm_max_tokens);
+        }
+
+        if !attempt["reported_model"].is_null() && !attempt["reported_model"].is_string() {
+            return Err(failure("Comparison arm receipt has invalid reported_model"));
+        }
+        let arm_reported_model = attempt["reported_model"].as_str().map(str::to_owned);
+        if let Some(orig_model) = original_reported_model {
+            if !orig_model.is_null() && !orig_model.is_string() {
+                return Err(failure(
+                    "Original contextual decision has invalid reported_model",
+                ));
+            }
+            if arm_reported_model.as_deref() != orig_model.as_str() {
+                return Err(failure(
+                    "Contextual comparison arm reported_model differs from the original decision",
+                ));
+            }
+        }
+        if let Some(prev_model) = &self.reported_model {
+            if *prev_model != arm_reported_model {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched provider reported_model",
+                ));
+            }
+        } else {
+            self.reported_model = Some(arm_reported_model);
+        }
+
+        let arm_is_acp = attempt["stream_progress"]["wire"].as_str() == Some("acp_stdio")
+            || audit["transport_profile"].as_str()
+                == Some(crate::provider::AccessMode::Acp.profile());
+        if let Some(prev_is_acp) = self.is_acp_wire {
+            if prev_is_acp != arm_is_acp {
+                return Err(failure(
+                    "Comparison arms in the same case used mismatched transport wires",
+                ));
+            }
+        } else {
+            self.is_acp_wire = Some(arm_is_acp);
+        }
+        if original_acp_agent.is_some() && !arm_is_acp {
+            return Err(failure(
+                "Contextual comparison arm wire differs from the original ACP decision",
+            ));
+        }
+        if arm_is_acp {
+            let arm_acp_agent = attempt["stream_progress"]["acp_agent"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    failure("ACP comparison arm is missing stream_progress.acp_agent")
+                })?;
+            if let Some(orig_agent) = original_acp_agent {
+                if !arm_acp_agent.eq_ignore_ascii_case(orig_agent.trim()) {
+                    return Err(failure(
+                        "Contextual comparison arm ACP agent differs from the original decision",
+                    ));
+                }
+            }
+            if let Some(prev_agent) = &self.acp_agent {
+                if !prev_agent.eq_ignore_ascii_case(arm_acp_agent) {
+                    return Err(failure(
+                        "Comparison arms in the same case used mismatched ACP agents",
+                    ));
+                }
+            } else {
+                self.acp_agent = Some(arm_acp_agent.to_owned());
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Deterministically randomize anonymous arm presentation (`Arm A`, `Arm B`, ...)
@@ -210,6 +423,7 @@ impl Subject {
         persona: &Persona,
         input: &AssessModel,
     ) -> Result<Self> {
+        super::validate_probes(&input.probes)?;
         let active = persona
             .model
             .as_deref()
@@ -404,6 +618,26 @@ pub(super) fn sources(
             "The original completed input does not bind this exact reasoning configuration",
         ));
     }
+    if persona.provider.mode == crate::provider::AccessMode::Acp {
+        if let Some(pinned) = persona
+            .provider
+            .acp_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("auto"))
+        {
+            if receipt["stream_progress"]["wire"].as_str() == Some("acp_stdio")
+                && !receipt["stream_progress"]["acp_agent"]
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(pinned))
+            {
+                return Err(failure(
+                    "The original completed input used a different ACP agent than the pinned reasoning configuration",
+                ));
+            }
+        }
+    }
     let response: String = db.query_row(
         "SELECT response FROM invocations WHERE id=?1",
         [&s.invocation],
@@ -479,4 +713,251 @@ pub(super) fn sources(
         "own_baseline": base_ref,
         "scope": "common outputs"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::protocol::PersonaOrigin;
+    use crate::provider::{
+        AccessMode, AccountBindingReference, CapabilityEvidence, CredentialReference,
+        DirectSettings, SecretReference,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn test_persona_for_mode(mode: AccessMode) -> Persona {
+        let endpoint_url = match mode {
+            AccessMode::RemoteEndpoint => Some("https://gpu.example.com/v1".to_owned()),
+            _ => None,
+        };
+        let acp_agent = (mode == AccessMode::Acp).then(|| "auto".to_owned());
+        let provider = DirectSettings {
+            mode,
+            model: "qwen3-32b".to_owned(),
+            effort: "medium".to_owned(),
+            max_output_tokens: None,
+            endpoint_url,
+            custom_headers: BTreeMap::new(),
+            acp_agent,
+            credentials: CredentialReference::ApiKey {
+                key_env: SecretReference {
+                    env: "TEST_API_KEY".to_owned(),
+                },
+                account_env: SecretReference {
+                    env: "TEST_ACCOUNT".to_owned(),
+                },
+            },
+            evidence: CapabilityEvidence {
+                mode,
+                model: "qwen3-32b".to_owned(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(SecretReference {
+                    env: "TEST_ACCOUNT".to_owned(),
+                }),
+                account_sha256: "0".repeat(64),
+                transport_profile: mode.profile().to_owned(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        Persona {
+            id: "maya".to_owned(),
+            label: "Maya".to_owned(),
+            seed: "seed".to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some("deadbeef".to_owned()),
+            epoch: 2,
+            lifecycle: "active".to_owned(),
+            provider,
+        }
+    }
+
+    #[test]
+    fn remote_endpoint_control_sets_null_presence_penalty_and_verifies() {
+        let remote = test_persona_for_mode(AccessMode::RemoteEndpoint);
+        let params = matched_control_params(&remote).expect("remote control params");
+        assert_eq!(
+            params["temperature"],
+            json!(crate::provider::CHAT_COMPLETIONS_TEMPERATURE)
+        );
+        assert!(
+            params["presence_penalty"].is_null(),
+            "RemoteEndpoint must set presence_penalty to null to match chat_completions.rs"
+        );
+        verify_fixed_control(&params, &remote).expect("remote control verifies");
+
+        // A stale 0.4 presence_penalty on RemoteEndpoint must fail verification.
+        let mut stale = params.clone();
+        stale["presence_penalty"] = json!(crate::provider::CHAT_COMPLETIONS_PRESENCE_PENALTY);
+        assert!(verify_fixed_control(&stale, &remote).is_err());
+
+        // LocalLlm and ColabCli keep CHAT_COMPLETIONS_PRESENCE_PENALTY = 0.4.
+        for mode in [AccessMode::LocalLlm, AccessMode::ColabCli] {
+            let local = test_persona_for_mode(mode);
+            let local_params = matched_control_params(&local).expect("local control params");
+            assert_eq!(
+                local_params["temperature"],
+                json!(crate::provider::CHAT_COMPLETIONS_TEMPERATURE)
+            );
+            assert_eq!(
+                local_params["presence_penalty"],
+                json!(crate::provider::CHAT_COMPLETIONS_PRESENCE_PENALTY)
+            );
+            verify_fixed_control(&local_params, &local).expect("local control verifies");
+        }
+
+        // Non-chat-completions modes keep both temperature and presence_penalty null.
+        let platform = test_persona_for_mode(AccessMode::PlatformApiKey);
+        let plat_params = matched_control_params(&platform).expect("platform control params");
+        assert!(plat_params["temperature"].is_null());
+        assert!(plat_params["presence_penalty"].is_null());
+        verify_fixed_control(&plat_params, &platform).expect("platform control verifies");
+    }
+
+    #[test]
+    fn case_control_parity_enforces_remote_endpoint_acp_web_search_and_wire_params() {
+        let remote = test_persona_for_mode(AccessMode::RemoteEndpoint);
+        let fixed_remote = matched_control_params(&remote).expect("remote fixed");
+        let arm_ok = json!({
+            "reported_model": "qwen3-32b",
+            "audit": {
+                "temperature": crate::provider::CHAT_COMPLETIONS_TEMPERATURE,
+                "presence_penalty": null,
+                "instructions_sha256": "aaa",
+                "wire_reasoning_effort": "medium",
+                "enable_thinking": true,
+                "max_output_tokens": 2048,
+                "transport_profile": AccessMode::RemoteEndpoint.profile(),
+            }
+        });
+        let mut parity = CaseControlParity::default();
+        parity
+            .observe_arm(&fixed_remote, &arm_ok, None, None)
+            .expect("arm 1 ok");
+        parity
+            .observe_arm(&fixed_remote, &arm_ok, None, None)
+            .expect("arm 2 ok");
+
+        // web_search non-null rejected.
+        let mut with_web_search = arm_ok.clone();
+        with_web_search["web_search"] = json!({"queries": ["live news"]});
+        let mut ws_parity = CaseControlParity::default();
+        let ws_err = ws_parity
+            .observe_arm(&fixed_remote, &with_web_search, None, None)
+            .expect_err("web_search arm must be rejected")
+            .to_string();
+        assert!(ws_err.contains("web_search"), "{ws_err}");
+
+        // Cross-arm reported_model mismatch rejected.
+        let mut diff_model = arm_ok.clone();
+        diff_model["reported_model"] = json!("qwen3-72b");
+        let mut model_parity = CaseControlParity::default();
+        model_parity
+            .observe_arm(&fixed_remote, &arm_ok, None, None)
+            .expect("arm 1 ok");
+        assert!(model_parity
+            .observe_arm(&fixed_remote, &diff_model, None, None)
+            .is_err());
+
+        // ContextualResponse original reported_model mismatch rejected.
+        let mut ctx_parity = CaseControlParity::default();
+        assert!(ctx_parity
+            .observe_arm(&fixed_remote, &arm_ok, Some(&json!("different-model")), None)
+            .is_err());
+
+        // Cross-arm wire_reasoning_effort, enable_thinking, and max_output_tokens mismatches rejected.
+        for (field, mutated) in [
+            ("wire_reasoning_effort", json!("high")),
+            ("enable_thinking", json!(false)),
+            ("max_output_tokens", json!(4096)),
+        ] {
+            let mut p = CaseControlParity::default();
+            p.observe_arm(&fixed_remote, &arm_ok, None, None)
+                .expect("arm 1 ok");
+            let mut arm2 = arm_ok.clone();
+            arm2["audit"][field] = mutated;
+            let err = p
+                .observe_arm(&fixed_remote, &arm2, None, None)
+                .expect_err("mismatched wire parameter must be rejected")
+                .to_string();
+            assert!(err.contains(field), "expected {field} in error: {err}");
+        }
+
+        // ACP cross-arm acp_agent mismatch rejected; matching acp_agent accepted.
+        let acp_persona = test_persona_for_mode(AccessMode::Acp);
+        let fixed_acp = matched_control_params(&acp_persona).expect("acp fixed");
+        let acp_arm_claude = json!({
+            "reported_model": "acp/claude:sonnet",
+            "stream_progress": { "wire": "acp_stdio", "acp_agent": "claude" },
+            "audit": {
+                "instructions_sha256": "bbb",
+                "transport_profile": AccessMode::Acp.profile(),
+            }
+        });
+        let mut acp_arm_gemini = acp_arm_claude.clone();
+        acp_arm_gemini["stream_progress"]["acp_agent"] = json!("gemini_cli");
+
+        let mut acp_ok = CaseControlParity::default();
+        acp_ok
+            .observe_arm(
+                &fixed_acp,
+                &acp_arm_claude,
+                Some(&json!("acp/claude:sonnet")),
+                Some("claude"),
+            )
+            .expect("acp arm 1 ok");
+        acp_ok
+            .observe_arm(
+                &fixed_acp,
+                &acp_arm_claude,
+                Some(&json!("acp/claude:sonnet")),
+                Some("claude"),
+            )
+            .expect("acp arm 2 ok");
+
+        let mut acp_mismatch = CaseControlParity::default();
+        acp_mismatch
+            .observe_arm(&fixed_acp, &acp_arm_claude, None, None)
+            .expect("acp arm 1 ok");
+        let err = acp_mismatch
+            .observe_arm(&fixed_acp, &acp_arm_gemini, None, None)
+            .expect_err("mismatched acp_agent must be rejected")
+            .to_string();
+        assert!(err.contains("ACP agents"), "{err}");
+
+        // Contextual ACP mismatch against original decision's acp_agent rejected.
+        let mut acp_ctx_mismatch = CaseControlParity::default();
+        assert!(acp_ctx_mismatch
+            .observe_arm(
+                &fixed_acp,
+                &acp_arm_claude,
+                Some(&json!("acp/claude:sonnet")),
+                Some("opencode"),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn blind_arm_presentation_and_verify_arm_order_are_deterministic_and_tamper_evident() {
+        let variants = [Condition::Active, Condition::Candidate, Condition::Omitted];
+        let (assignments, unblinding) = blind_arm_presentation("assessment-abc123", 0, &variants);
+        assert_eq!(assignments.len(), 3);
+        let arms: Vec<Value> = assignments
+            .iter()
+            .map(|slot| json!({ "blind_label": slot.label, "arm": slot.condition.name() }))
+            .collect();
+        let case = json!({ "unblinding": unblinding, "arms": arms });
+        let verified = verify_arm_order("assessment-abc123", 0, &variants, &case)
+            .expect("valid unblinding verifies");
+        assert_eq!(
+            verified,
+            assignments.iter().map(|s| s.condition).collect::<Vec<_>>()
+        );
+
+        // Tampering with blind_label fails verification.
+        let mut tampered = case.clone();
+        tampered["arms"][0]["blind_label"] = json!("Arm Z");
+        assert!(verify_arm_order("assessment-abc123", 0, &variants, &tampered).is_err());
+    }
 }

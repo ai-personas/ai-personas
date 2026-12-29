@@ -249,9 +249,9 @@ fn resolve_epoch1(
     actor: &str,
     model_digest: &str,
     prev_digest: Option<&str>,
-    previous: Option<&ModelPackage>,
+    predecessor_model: Option<&ModelPackage>,
 ) -> (Option<ModelPackage>, Option<Evaluation>) {
-    let (Some(prev_digest), Some(prev_model)) = (prev_digest, previous) else {
+    let Some(prev_digest) = prev_digest else {
         return (None, None);
     };
     if prev_digest == model_digest {
@@ -274,12 +274,27 @@ fn resolve_epoch1(
             }
         }
     }
+    let start_model = match predecessor_model {
+        Some(m) => m.clone(),
+        None => {
+            let Ok(package) = store::object::<ModelPackage>(db, prev_digest) else {
+                return (None, None);
+            };
+            if package.validate(contract).is_err()
+                || package.persona != actor
+                || package.digest().ok().as_deref() != Some(prev_digest)
+            {
+                return (None, None);
+            }
+            package
+        }
+    };
     const MAX_PREDECESSOR_HOPS: usize = 64;
     let mut visited = BTreeSet::new();
     visited.insert(model_digest.to_owned());
     visited.insert(prev_digest.to_owned());
-    let mut current = prev_model.clone();
-    // `model -> previous` is hop 1; step at most MAX_PREDECESSOR_HOPS - 1 more times.
+    let mut current = start_model;
+    // `model -> predecessor` is hop 1; step at most MAX_PREDECESSOR_HOPS - 1 more times.
     for _ in 1..MAX_PREDECESSOR_HOPS {
         let Some(next_digest) = current.predecessor.as_deref() else {
             return match current.evaluate(contract, &Appraisal::default()) {
@@ -324,6 +339,206 @@ fn resolve_epoch1(
         };
     }
     (None, None)
+}
+
+/// Resolve the active model wrapper digest of `epoch - 1` for `actor` from:
+/// 1. The active `epoch` adoption record's `prior_wrapper_digest`,
+/// 2. The preceding `epoch - 1` adoption record's `wrapper_digest`,
+/// 3. The `model_changed` event for `epoch - 1` (`body.model`),
+/// 4. Falling back to `model.predecessor` only if adoption & switch history is missing.
+///
+/// Crucially, after a rollback (e.g. `E3 -> E4` restoring `E2` whose package predecessor is `E1`,
+/// or `E2 -> E3` restoring `E1` whose package predecessor is `None`), this resolves the actual
+/// preceding active epoch (`E3` or `E2`) rather than the package lineage predecessor!
+fn resolve_previous_epoch_digest(
+    db: &Connection,
+    actor: &str,
+    epoch: u64,
+    model: &ModelPackage,
+) -> Option<String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let bare = trimmed.strip_prefix("object:").unwrap_or(trimmed).trim();
+        (!bare.is_empty()).then(|| bare.to_owned())
+    };
+    if epoch <= 1 {
+        return model.predecessor.clone();
+    }
+    if let Ok(Some(rec)) = neural::adoption::head_for_epoch(db, actor, epoch) {
+        if let Some(prev) = rec.body["prior_wrapper_digest"]
+            .as_str()
+            .and_then(normalize)
+        {
+            return Some(prev);
+        }
+    }
+    if let Ok(Some(prev_rec)) = neural::adoption::head_for_epoch(db, actor, epoch - 1) {
+        if let Some(prev) = prev_rec.body["wrapper_digest"]
+            .as_str()
+            .and_then(normalize)
+        {
+            return Some(prev);
+        }
+    }
+    if let Ok(prev_epoch_i64) = i64::try_from(epoch - 1) {
+        if let Ok(mut stmt) = db.prepare_cached(
+            "SELECT json_extract(CAST(o.bytes AS TEXT), '$.model')
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.kind = 'model_changed' AND e.actor = ?1 AND e.target = ?1
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                        THEN json_extract(CAST(o.bytes AS TEXT), '$.epoch') END = ?2
+             ORDER BY e.seq DESC LIMIT 1",
+        ) {
+            if let Ok(Some(Some(prev))) = stmt
+                .query_row(rusqlite::params![actor, prev_epoch_i64], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .optional()
+            {
+                if let Some(clean) = normalize(&prev) {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    model.predecessor.clone()
+}
+
+fn extract_maintenance_fields(mut unified: Value) -> (Value, Value) {
+    if unified["kind"] == "detailed" {
+        (unified["character"].take(), unified["archive"].take())
+    } else {
+        (unified, Value::Null)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CharacterStatePolesMeta {
+    #[serde(default)]
+    dominant_poles: Vec<Value>,
+    #[serde(default)]
+    restrained_poles: Vec<Value>,
+    #[serde(default)]
+    inclinations: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CharacterUseOutputsMeta {
+    #[serde(default)]
+    outputs: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    outputs_supplied: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CharacterUseDrivesMeta {
+    #[serde(default)]
+    character_state: Option<CharacterStatePolesMeta>,
+    #[serde(default)]
+    contextual: Option<CharacterUseOutputsMeta>,
+    #[serde(default)]
+    baseline: Option<CharacterUseOutputsMeta>,
+}
+
+fn rank_outputs_to_drives(outputs: &BTreeMap<String, Value>) -> (Vec<String>, Vec<String>) {
+    let mut pos: Vec<(f64, String)> = Vec::new();
+    let mut neg: Vec<(f64, String)> = Vec::new();
+    for (axis, raw) in outputs {
+        let val = raw
+            .as_f64()
+            .or_else(|| raw.get("value").and_then(Value::as_f64));
+        if let Some(v) = val.filter(|v| v.is_finite()) {
+            if v > 0.0_f64 {
+                pos.push((v, axis.clone()));
+            } else if v <= -0.20_f64 {
+                neg.push((v, axis.clone()));
+            }
+        }
+    }
+    pos.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    neg.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    (
+        pos.into_iter().take(3).map(|(_, a)| a).collect(),
+        neg.into_iter().take(2).map(|(_, a)| a).collect(),
+    )
+}
+
+fn pole_axis_names(items: &[Value], limit: usize) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            item.get("axis")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .take(limit)
+        .collect()
+}
+
+fn extract_character_use_drives(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let Ok(meta) = serde_json::from_slice::<CharacterUseDrivesMeta>(bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    if let Some(state) = meta.character_state {
+        let mut leading = pole_axis_names(&state.dominant_poles, 3);
+        let mut restrained = pole_axis_names(&state.restrained_poles, 2);
+        if leading.is_empty() && restrained.is_empty() {
+            if let Some(incl) = state.inclinations.as_ref() {
+                (leading, restrained) = rank_outputs_to_drives(incl);
+            }
+        }
+        if !leading.is_empty() || !restrained.is_empty() {
+            return (leading, restrained);
+        }
+    }
+    if let Some(ctx) = meta
+        .contextual
+        .as_ref()
+        .filter(|c| c.outputs_supplied != Some(false))
+    {
+        if let Some(outputs) = ctx.outputs.as_ref() {
+            let pair = rank_outputs_to_drives(outputs);
+            if !pair.0.is_empty() || !pair.1.is_empty() {
+                return pair;
+            }
+        }
+    }
+    if let Some(base) = meta.baseline.as_ref() {
+        if let Some(outputs) = base.outputs.as_ref() {
+            return rank_outputs_to_drives(outputs);
+        }
+    }
+    (Vec::new(), Vec::new())
+}
+
+fn extract_decision_state_drives(decision: &Value) -> (Vec<String>, Vec<String>) {
+    let Some(state) = decision.get("character_state").filter(|v| v.is_object()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let leading = state
+        .get("dominant_poles")
+        .and_then(Value::as_array)
+        .map(|arr| pole_axis_names(arr, 3))
+        .unwrap_or_default();
+    let restrained = state
+        .get("restrained_poles")
+        .and_then(Value::as_array)
+        .map(|arr| pole_axis_names(arr, 2))
+        .unwrap_or_default();
+    if !leading.is_empty() || !restrained.is_empty() {
+        return (leading, restrained);
+    }
+    if let Some(incl) = state.get("inclinations").and_then(Value::as_object) {
+        let map: BTreeMap<String, Value> =
+            incl.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        return rank_outputs_to_drives(&map);
+    }
+    (Vec::new(), Vec::new())
 }
 
 fn decode_event_row(
@@ -1409,80 +1624,102 @@ pub(super) fn load_characters_and_recovery(
                     );
                     built
                 }
-            } else if let Some(cached) = cache.characters.get(&key).filter(|entry| entry.full) {
-                Arc::clone(&cached.character)
             } else {
+                let epoch = p["body"]["epoch"].as_u64().unwrap_or(0);
+                let cached_full = cache.characters.get(&key).filter(|entry| entry.full);
                 let contract = standard_contract();
-                let (model, baseline) = if let Some(partial) = cache.characters.get(&key) {
-                    let m = partial.character.model.clone();
-                    let b = partial.character.baseline.clone();
-                    if m.persona != actor || m.digest().map_err(neural::failure)? != digest {
-                        return Err(neural::failure(
-                            "Character package owner or fingerprint differs",
-                        ));
+                let mut reused_full = None;
+                if let Some(cached) = cached_full {
+                    let expected_prev =
+                        resolve_previous_epoch_digest(db, actor, epoch, &cached.character.model);
+                    let cached_prev = cached
+                        .character
+                        .previous
+                        .as_ref()
+                        .and_then(|m| m.digest().ok());
+                    if cached_prev == expected_prev {
+                        reused_full = Some(Arc::clone(&cached.character));
                     }
-                    (m, b)
+                }
+                if let Some(character) = reused_full {
+                    character
                 } else {
-                    let model: ModelPackage = store::object(db, digest)?;
-                    let baseline = model
-                        .evaluate(contract, &Appraisal::default())
-                        .map_err(neural::failure)?;
-                    if model.persona != actor || model.digest().map_err(neural::failure)? != digest
-                    {
-                        return Err(neural::failure(
-                            "Character package owner or fingerprint differs",
-                        ));
-                    }
-                    (model, baseline)
-                };
-                let previous = model
-                    .predecessor
-                    .as_deref()
-                    .map(|prev_digest| -> neural::Result<_> {
-                        if let Some(prev_cached) =
-                            cache.characters.get(&(actor.to_owned(), prev_digest.to_owned()))
-                        {
-                            return Ok(prev_cached.character.model.clone());
-                        }
-                        let package: ModelPackage = store::object(db, prev_digest)?;
-                        package.validate(contract).map_err(neural::failure)?;
-                        if package.persona != actor
-                            || package.digest().map_err(neural::failure)? != prev_digest
-                        {
+                    let (model, baseline) = if let Some(partial) = cache.characters.get(&key) {
+                        let m = partial.character.model.clone();
+                        let b = partial.character.baseline.clone();
+                        if m.persona != actor || m.digest().map_err(neural::failure)? != digest {
                             return Err(neural::failure(
-                                "Predecessor is not an exact model of this persona",
+                                "Character package owner or fingerprint differs",
                             ));
                         }
-                        Ok(package)
-                    })
-                    .transpose()?;
-                let (epoch1, epoch1_baseline) = resolve_epoch1(
-                    db,
-                    contract,
-                    cache,
-                    actor,
-                    digest,
-                    model.predecessor.as_deref(),
-                    previous.as_ref(),
-                );
-                let numerical = model.numerical_digest(contract).map_err(neural::failure)?;
-                let built = Arc::new(Character {
-                    model,
-                    previous,
-                    numerical,
-                    baseline,
-                    epoch1,
-                    epoch1_baseline,
-                });
-                insert_capped(
-                    &mut cache.characters,
-                    key.clone(),
-                    CachedCharacterEntry {
-                        character: Arc::clone(&built),
-                        full: true,
-                    },
-                );
-                built
+                        (m, b)
+                    } else {
+                        let model: ModelPackage = store::object(db, digest)?;
+                        let baseline = model
+                            .evaluate(contract, &Appraisal::default())
+                            .map_err(neural::failure)?;
+                        if model.persona != actor
+                            || model.digest().map_err(neural::failure)? != digest
+                        {
+                            return Err(neural::failure(
+                                "Character package owner or fingerprint differs",
+                            ));
+                        }
+                        (model, baseline)
+                    };
+                    let prev_digest = resolve_previous_epoch_digest(db, actor, epoch, &model);
+                    let previous = prev_digest
+                        .as_deref()
+                        .map(|pd| -> neural::Result<_> {
+                            if let Some(prev_cached) =
+                                cache.characters.get(&(actor.to_owned(), pd.to_owned()))
+                            {
+                                return Ok(prev_cached.character.model.clone());
+                            }
+                            let package: ModelPackage = store::object(db, pd)?;
+                            package.validate(contract).map_err(neural::failure)?;
+                            if package.persona != actor
+                                || package.digest().map_err(neural::failure)? != pd
+                            {
+                                return Err(neural::failure(
+                                    "Predecessor is not an exact model of this persona",
+                                ));
+                            }
+                            Ok(package)
+                        })
+                        .transpose()?;
+                    let predecessor_model = (prev_digest.as_deref()
+                        == model.predecessor.as_deref())
+                    .then_some(previous.as_ref())
+                    .flatten();
+                    let (epoch1, epoch1_baseline) = resolve_epoch1(
+                        db,
+                        contract,
+                        cache,
+                        actor,
+                        digest,
+                        model.predecessor.as_deref(),
+                        predecessor_model,
+                    );
+                    let numerical = model.numerical_digest(contract).map_err(neural::failure)?;
+                    let built = Arc::new(Character {
+                        model,
+                        previous,
+                        numerical,
+                        baseline,
+                        epoch1,
+                        epoch1_baseline,
+                    });
+                    insert_capped(
+                        &mut cache.characters,
+                        key.clone(),
+                        CachedCharacterEntry {
+                            character: Arc::clone(&built),
+                            full: true,
+                        },
+                    );
+                    built
+                }
             };
             active_character_keys.insert(key);
             characters.insert(actor.to_owned(), character);
@@ -1818,10 +2055,20 @@ fn project_decision_row(
         return Err(neural::failure("retained object digest mismatch"));
     }
     let mut decision = decode_fast_json(response_bytes)?;
+    let mut has_archive_ops = false;
+    let mut op_categories: Vec<String> = Vec::new();
     let operations: Vec<Value> = match decision.get_mut("operations").map(Value::take) {
         Some(Value::Array(ops)) => ops
             .into_iter()
             .filter_map(|mut op| {
+                if let Some(tool) = op["tool"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                    if tool.starts_with("archive.") || tool.starts_with("asset.") {
+                        has_archive_ops = true;
+                    }
+                    if op_categories.len() < 8 && !op_categories.iter().any(|t| t == tool) {
+                        op_categories.push(tool.to_owned());
+                    }
+                }
                 let keep = matches!(
                     op["tool"].as_str(),
                     Some(
@@ -1846,8 +2093,13 @@ fn project_decision_row(
             .collect(),
         _ => Vec::new(),
     };
+    let reply_excerpt = decision
+        .get("reply")
+        .and_then(Value::as_str)
+        .and_then(|raw| clip_target(raw, 180));
+    let has_reply = reply_excerpt.is_some();
 
-    let (character_use, basis, has_image_inputs) =
+    let (character_use, basis, has_image_inputs, mut leading_drives, mut restrained_axes) =
         if let (Some(rev), Some(digest)) = (cu_rev, cu_digest) {
             let bytes = row_bytes(r, 11)?.ok_or_else(|| {
                 neural::failure(format!("Missing retained object: object:{digest}"))
@@ -1856,6 +2108,7 @@ fn project_decision_row(
                 return Err(neural::failure("retained object digest mismatch"));
             }
             let meta: CharacterUseMeta = serde_json::from_slice(bytes)?;
+            let (leading, restrained) = extract_character_use_drives(bytes);
             (
                 Some(format!("character_use:{invocation}@{rev}")),
                 Some(if meta.contextual_has_outputs {
@@ -1864,19 +2117,19 @@ fn project_decision_row(
                     "baseline"
                 }),
                 meta.has_image_inputs,
+                leading,
+                restrained,
             )
         } else {
-            (None, None, false)
+            (None, None, false, Vec::new(), Vec::new())
         };
+    if leading_drives.is_empty() && restrained_axes.is_empty() {
+        let (dec_lead, dec_rest) = extract_decision_state_drives(&decision);
+        leading_drives = dec_lead;
+        restrained_axes = dec_rest;
+    }
 
-    let (maintenance, archive_maintenance) = {
-        let mut unified = decision["maintenance"].take();
-        if unified["kind"] == "detailed" {
-            (unified["character"].take(), unified["archive"].take())
-        } else {
-            (unified.clone(), unified)
-        }
-    };
+    let (maintenance, archive_maintenance) = extract_maintenance_fields(decision["maintenance"].take());
     let deferred_questions = if maintenance["kind"] == "defer" {
         neural::development::deferred_revisions(db, &invocation)?
     } else {
@@ -1891,6 +2144,29 @@ fn project_decision_row(
     map.insert("character_use".into(), Value::from(character_use));
     map.insert("basis".into(), Value::from(basis));
     map.insert("has_image_inputs".into(), Value::from(has_image_inputs));
+    map.insert("has_archive_ops".into(), Value::from(has_archive_ops));
+    map.insert("has_reply".into(), Value::from(has_reply));
+    if let Some(excerpt) = reply_excerpt {
+        map.insert("reply_excerpt".into(), Value::from(excerpt));
+    }
+    if !op_categories.is_empty() {
+        map.insert(
+            "op_categories".into(),
+            Value::Array(op_categories.into_iter().map(Value::from).collect()),
+        );
+    }
+    if !leading_drives.is_empty() {
+        map.insert(
+            "leading_drives".into(),
+            Value::Array(leading_drives.into_iter().map(Value::from).collect()),
+        );
+    }
+    if !restrained_axes.is_empty() {
+        map.insert(
+            "restrained_axes".into(),
+            Value::Array(restrained_axes.into_iter().map(Value::from).collect()),
+        );
+    }
     map.insert("deferred_questions".into(), Value::Array(deferred_questions));
     map.insert("invocation".into(), Value::from(invocation));
     map.insert("actor".into(), Value::from(actor));
@@ -2280,5 +2556,140 @@ mod tests {
         assert!(v1 > 0);
         assert!(v1 < v2);
         assert!(v2 < v3);
+    }
+
+    fn setup_minimal_store_db() -> Connection {
+        let db = Connection::open_in_memory().expect("open in-memory sqlite");
+        db.execute_batch(
+            "CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE heads(kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL REFERENCES objects(digest), PRIMARY KEY(kind, id));
+             CREATE TABLE versions(kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL REFERENCES objects(digest), invocation TEXT, created INTEGER NOT NULL, PRIMARY KEY(kind, id, revision));
+             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, work TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT NOT NULL REFERENCES objects(digest), invocation TEXT, created INTEGER NOT NULL);",
+        )
+        .expect("create minimal tables");
+        db
+    }
+
+    fn insert_adoption_head(db: &Connection, owner: &str, epoch: u64, body: Value) {
+        let bytes = serde_json::to_vec(&body).expect("serialize adoption");
+        let digest = ai_personas::store::sha256_bytes(&bytes);
+        db.execute(
+            "INSERT OR IGNORE INTO objects(digest, media, bytes) VALUES(?1, 'application/json', ?2)",
+            rusqlite::params![digest, bytes],
+        )
+        .expect("insert adoption object");
+        let id = neural::adoption::id_for(owner, epoch);
+        db.execute(
+            "INSERT OR REPLACE INTO heads(kind, id, revision, digest) VALUES('adoption', ?1, 1, ?2)",
+            rusqlite::params![id, digest],
+        )
+        .expect("insert adoption head");
+    }
+
+    fn sample_model_pkg(persona: &str, predecessor: Option<&str>, intent: &str) -> ModelPackage {
+        ModelPackage {
+            version: 1,
+            persona: persona.to_owned(),
+            contract: standard_contract().digest().expect("contract digest"),
+            predecessor: predecessor.map(str::to_owned),
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: intent.to_owned(),
+            evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn post_rollback_previous_resolves_preceding_epoch_not_package_predecessor() {
+        let db = setup_minimal_store_db();
+        let e1 = sample_model_pkg("ada", None, "epoch 1");
+        let d1 = e1.digest().expect("d1");
+        let e2 = sample_model_pkg("ada", Some(&d1), "epoch 2");
+        let d2 = e2.digest().expect("d2");
+        let e3 = sample_model_pkg("ada", Some(&d2), "epoch 3");
+        let d3 = e3.digest().expect("d3");
+
+        // Rollback E3 -> E4 restoring E2 (whose model.predecessor is d1, NOT d3!).
+        insert_adoption_head(
+            &db,
+            "ada",
+            4,
+            json!({
+                "owner": "ada",
+                "epoch": 4,
+                "transition": "rollback",
+                "wrapper_digest": d2,
+                "prior_wrapper_digest": d3,
+                "restored_from_epoch": 2
+            }),
+        );
+        let prev_after_e4 = resolve_previous_epoch_digest(&db, "ada", 4, &e2);
+        assert_eq!(prev_after_e4.as_deref(), Some(d3.as_str()));
+        assert_ne!(prev_after_e4.as_deref(), Some(d1.as_str()));
+
+        // Rollback E2 -> E3 restoring E1 (whose model.predecessor is None!).
+        let db2 = setup_minimal_store_db();
+        let ev_body = json!({"epoch": 2, "model": d2});
+        let ev_bytes = serde_json::to_vec(&ev_body).expect("serialize event");
+        let ev_digest = ai_personas::store::sha256_bytes(&ev_bytes);
+        db2.execute(
+            "INSERT INTO objects(digest, media, bytes) VALUES(?1, 'application/json', ?2)",
+            rusqlite::params![ev_digest, ev_bytes],
+        )
+        .expect("insert event obj");
+        db2.execute(
+            "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+             VALUES('w1', 'ada', 'ada', 'model_changed', ?1, 'call-2', 100)",
+            rusqlite::params![ev_digest],
+        )
+        .expect("insert model_changed event");
+        let prev_after_e3_to_e1 = resolve_previous_epoch_digest(&db2, "ada", 3, &e1);
+        assert_eq!(prev_after_e3_to_e1.as_deref(), Some(d2.as_str()));
+    }
+
+    #[test]
+    fn extract_maintenance_fields_never_inverts_character_maintenance_into_archive() {
+        let (char_m, arch_m) = extract_maintenance_fields(json!({
+            "kind": "change",
+            "reason": "Tuning character weights"
+        }));
+        assert_eq!(char_m["kind"], "change");
+        assert!(arch_m.is_null());
+
+        let (char_defer, arch_defer) = extract_maintenance_fields(json!({
+            "kind": "defer",
+            "reason": "Need more evidence"
+        }));
+        assert_eq!(char_defer["kind"], "defer");
+        assert!(arch_defer.is_null());
+
+        let (char_det, arch_det) = extract_maintenance_fields(json!({
+            "kind": "detailed",
+            "character": {"kind": "no_change", "reason": "Steady"},
+            "archive": {"kind": "change", "reason": "Updated archive index"}
+        }));
+        assert_eq!(char_det["kind"], "no_change");
+        assert_eq!(arch_det["kind"], "change");
+    }
+
+    #[test]
+    fn extract_character_use_drives_preserves_historical_top_drives() {
+        let payload = serde_json::to_vec(&json!({
+            "character_state": {
+                "dominant_poles": [
+                    {"axis": "verification", "value": 0.72},
+                    {"axis": "clarification", "value": 0.55},
+                    {"axis": "warmth", "value": 0.41},
+                    {"axis": "detail", "value": 0.25}
+                ],
+                "restrained_poles": [
+                    {"axis": "challenge", "value": -0.60}
+                ]
+            }
+        }))
+        .expect("serialize character_use");
+        let (lead, rest) = extract_character_use_drives(&payload);
+        assert_eq!(lead, vec!["verification", "clarification", "warmth"]);
+        assert_eq!(rest, vec!["challenge"]);
     }
 }

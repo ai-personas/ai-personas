@@ -4099,7 +4099,7 @@ fn response_only_body(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn response_only_body_with_chat_extensions(
     profile: &WireProfile,
     model: &str,
@@ -4117,6 +4117,47 @@ fn response_only_body_with_chat_extensions(
     input_history: Option<&InputHistory>,
     schema: &Value,
     max_output_tokens: Option<u64>,
+) -> Result<Value, Failure> {
+    response_only_body_with_options(
+        profile,
+        model,
+        effort,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        user_checkpoint_boundaries,
+        prompt_cache_key,
+        include_openrouter_cache_control,
+        include_llama_cpp_extensions,
+        include_chat_template_kwargs,
+        preferred_slot_id,
+        images,
+        input_history,
+        schema,
+        max_output_tokens,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn response_only_body_with_options(
+    profile: &WireProfile,
+    model: &str,
+    effort: &str,
+    prompt: &str,
+    reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    user_checkpoint_boundaries: &[usize],
+    prompt_cache_key: Option<&str>,
+    include_openrouter_cache_control: bool,
+    include_llama_cpp_extensions: bool,
+    include_chat_template_kwargs: bool,
+    preferred_slot_id: Option<i32>,
+    images: &[ImageInput],
+    input_history: Option<&InputHistory>,
+    schema: &Value,
+    max_output_tokens: Option<u64>,
+    allow_provider_tools: bool,
 ) -> Result<Value, Failure> {
     if profile.id == AccessMode::AnthropicApiKey.profile() {
         return messages::body(
@@ -4267,7 +4308,7 @@ fn response_only_body_with_chat_extensions(
             }
         }
     }
-    let offer_web_search = web_search::enabled(profile.id);
+    let offer_web_search = allow_provider_tools && web_search::enabled(profile.id);
     let instructions = if offer_web_search {
         RESEARCH_INSTRUCTIONS
     } else {
@@ -4711,7 +4752,8 @@ impl ModelProvider for DirectProvider {
             // Forward explicit caller `preferred_slot_id` when provided, or omit (`None`)
             // so `llama-server` routes via Longest Common Prefix similarity matching.
             let preferred_slot_id = request.preferred_slot_id;
-            let body_value = response_only_body_with_chat_extensions(
+            let allow_provider_tools = !request.invocation_id.starts_with("probe-");
+            let body_value = response_only_body_with_options(
                 &profile,
                 &settings.model,
                 &settings.effort,
@@ -4728,6 +4770,7 @@ impl ModelProvider for DirectProvider {
                 request.input_history.as_ref(),
                 &request.output_schema,
                 effective_max_output_tokens,
+                allow_provider_tools,
             )?;
             let llama_prefix_warmup = if include_llama_cpp_extensions
                 && request.reusable_prefix_bytes.is_some()
@@ -4747,7 +4790,8 @@ impl ModelProvider for DirectProvider {
             } else {
                 encoded(&body_value)?
             };
-            let web_search_offered = web_search::enabled(profile.id)
+            let web_search_offered = allow_provider_tools
+                && web_search::enabled(profile.id)
                 && body_value
                     .get("tools")
                     .and_then(Value::as_array)
@@ -7480,5 +7524,125 @@ mod tests {
         assert_eq!(live_reply, Some(("Live DecisionV5!".to_owned(), false)));
         let finished = stream.finish().unwrap();
         assert!(finished.contains("Live DecisionV5!"));
+    }
+
+    #[test]
+    fn platform_api_key_probe_invocations_suppress_web_search() {
+        struct StaticApiKeyCreds(&'static str);
+        impl CredentialSource for StaticApiKeyCreds {
+            fn load(
+                &self,
+                _reference: &CredentialReference,
+                _evidence_account: &SecretReference,
+            ) -> Result<CredentialBundle, Failure> {
+                Ok(CredentialBundle {
+                    credential: Credential::ApiKey {
+                        key: Secret::new(self.0.to_owned()),
+                        account: Secret::new(self.0.to_owned()),
+                    },
+                    evidence_account: Secret::new(self.0.to_owned()),
+                })
+            }
+        }
+
+        let _ws_env = EnvGuard::set("AI_PERSONAS_PROVIDER_WEB_SEARCH", "1");
+        let profile = AccessMode::PlatformApiKey.wire_profile();
+
+        // Direct body builder: allow_provider_tools=true offers web_search, false suppresses it.
+        let live_body = response_only_body_with_options(
+            &profile,
+            "gpt-5",
+            "default",
+            "Return JSON.",
+            None,
+            None,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &json_object_schema(),
+            None,
+            true,
+        )
+        .expect("live body");
+        assert_eq!(live_body["tools"], json!([{"type": "web_search"}]));
+        assert_eq!(live_body["instructions"], json!(RESEARCH_INSTRUCTIONS));
+
+        let probe_body = response_only_body_with_options(
+            &profile,
+            "gpt-5",
+            "default",
+            "Return JSON.",
+            None,
+            None,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            None,
+            &[],
+            None,
+            &json_object_schema(),
+            None,
+            false,
+        )
+        .expect("probe body");
+        assert!(
+            probe_body.get("tools").is_none(),
+            "probe body must not offer web_search tools: {probe_body}"
+        );
+        assert_eq!(probe_body["instructions"], json!(profile.instructions));
+
+        // End-to-end DirectProvider::prepare checks invocation_id prefix `"probe-"`.
+        let settings = env_api_settings(
+            AccessMode::PlatformApiKey,
+            "gpt-5",
+            "default",
+            "OPENAI_API_KEY",
+            "sk-probe-suppress-test",
+            None,
+        );
+        let provider = DirectProvider::new(
+            settings,
+            Arc::new(StaticApiKeyCreds("sk-probe-suppress-test")),
+            Arc::new(ReqwestTransport::new().expect("transport")),
+            Arc::new(SystemClock),
+        )
+        .expect("direct provider");
+
+        let live_call = provider
+            .prepare(base_request(
+                "call-live-1",
+                "Return JSON.",
+                json_object_schema(),
+            ))
+            .expect("prepare live call");
+        assert_eq!(
+            live_call.audit().instructions_sha256,
+            digest(RESEARCH_INSTRUCTIONS.as_bytes()),
+            "live PlatformApiKey turn should enable RESEARCH_INSTRUCTIONS when web_search is enabled"
+        );
+
+        let probe_call = provider
+            .prepare(base_request(
+                "probe-arm-1",
+                "Return JSON.",
+                json_object_schema(),
+            ))
+            .expect("prepare probe call");
+        assert_eq!(
+            probe_call.audit().instructions_sha256,
+            digest(profile.instructions.as_bytes()),
+            "probe-* PlatformApiKey turn must suppress web_search and RESEARCH_INSTRUCTIONS"
+        );
+        assert_ne!(
+            probe_call.audit().instructions_sha256,
+            digest(RESEARCH_INSTRUCTIONS.as_bytes())
+        );
     }
 }

@@ -65,9 +65,9 @@ impl ResumePlan {
                     "Participant identity does not match this activity.",
                 ));
             }
-            let retired = store::head(db, "persona", &part.persona)?
-                .is_some_and(|p| p.body["lifecycle"].as_str() == Some("retired"));
-            if retired
+            let unavailable_persona = store::head(db, "persona", &part.persona)?
+                .is_none_or(|p| p.body["lifecycle"].as_str() == Some("retired"));
+            if unavailable_persona
                 || resume_block(&part).is_some()
                 || decision_in_flight(db, work, &part.persona)?
             {
@@ -142,4 +142,95 @@ pub(in crate::neural) fn request_all(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"work":work,"brief":plan.brief.handle(),"decision_requests":requests}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn stopped_part(work: &str, persona: &str) -> Participation {
+        Participation {
+            persona: persona.to_owned(),
+            work: work.to_owned(),
+            accepted: true,
+            declined: false,
+            departure: None,
+            closed_by_activity: None,
+            continuation: Continuation::Stop {
+                reason: "done".to_owned(),
+            },
+            peer_request_cursors: BTreeMap::new(),
+            peer_publication_bases: BTreeMap::new(),
+            pending_resume: None,
+            cursor: 0,
+            turn: 1,
+            context: Vec::new(),
+            tools: Vec::new(),
+            last_judgment: None,
+            last_evaluation: None,
+            appraisal_use: None,
+        }
+    }
+
+    #[test]
+    fn resume_plan_excludes_missing_persona_head_and_uncertain_invocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            store::write(
+                tx,
+                "persona",
+                "alice",
+                0,
+                &json!({"id": "alice", "label": "Alice", "lifecycle": "active"}),
+                None,
+            )?;
+            store::write(
+                tx,
+                "persona",
+                "bob",
+                0,
+                &json!({"id": "bob", "label": "Bob", "lifecycle": "active"}),
+                None,
+            )?;
+            // Note: "ghost" intentionally has NO persona head!
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                0,
+                &stopped_part("w1", "alice"),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w1/bob",
+                0,
+                &stopped_part("w1", "bob"),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w1/ghost",
+                0,
+                &stopped_part("w1", "ghost"),
+                None,
+            )?;
+            let snap = store::put(tx, &json!({"work": "w1"}))?;
+            tx.execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-bob-unc','w1','bob','uncertain',?1,1,1)",
+                params![snap],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let plan = ResumePlan::at(&store.db, "w1").expect("plan");
+        assert_eq!(plan.members.len(), 1);
+        assert_eq!(plan.members[0].persona, "alice");
+        assert_eq!(plan.other_participants, 2);
+    }
 }

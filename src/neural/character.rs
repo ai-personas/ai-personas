@@ -182,21 +182,45 @@ pub(super) fn select_appraisal(
             let supplied_contextual = tray::is_contextual_basis(&snapshot.data);
             let supplied_ref = compass.and_then(|c| c["weather"]["reference"].as_str());
 
-            if !stale_weather && supplied_contextual {
-                if let Some(existing) = &part.appraisal_use {
-                    if existing.model == active_model
-                        && existing.work_version == work_version
-                        && part.last_evaluation.as_deref() == Some(existing.evaluation.as_str())
-                        && supplied_ref == Some(existing.evaluation.as_str())
-                    {
-                        return Ok(Some(AppraisalUse {
-                            evaluation: existing.evaluation.clone(),
-                            model: existing.model.clone(),
-                            work_version,
-                            decision: snapshot.invocation.clone(),
-                            reason: existing.reason.clone(),
-                            route_dependencies: Vec::new(),
-                        }));
+            if let Some(existing) = &part.appraisal_use {
+                let matches_existing = existing.model == active_model
+                    && existing.work_version == work_version
+                    && part.last_evaluation.as_deref() == Some(existing.evaluation.as_str())
+                    && supplied_ref == Some(existing.evaluation.as_str());
+                if matches_existing && !stale_weather && supplied_contextual {
+                    return Ok(Some(AppraisalUse {
+                        evaluation: existing.evaluation.clone(),
+                        model: existing.model.clone(),
+                        work_version,
+                        decision: snapshot.invocation.clone(),
+                        reason: existing.reason.clone(),
+                        route_dependencies: Vec::new(),
+                    }));
+                }
+                let pending_refresh_in_recovery = matches_existing
+                    && tray::has_context_recovery(&snapshot.data)
+                    && compass.and_then(|c| c["weather"]["status"].as_str())
+                        == Some("refresh_appraisal")
+                    && compass
+                        .and_then(|c| c["weather"]["changed_dependencies"].as_array())
+                        .is_none_or(Vec::is_empty)
+                    && compass
+                        .and_then(|c| c["weather"]["reconsideration"]["due"].as_bool())
+                        != Some(true);
+                if pending_refresh_in_recovery {
+                    let is_unconsumed_refresh = context::appraisal_provenance(
+                        db,
+                        &part.work,
+                        &part.persona,
+                        &existing.evaluation,
+                        part.turn,
+                    )?
+                    .is_some_and(|origin| {
+                        origin["choice"].as_str() == Some("refresh")
+                            && origin["invocation"].as_str() == Some(existing.decision.as_str())
+                    });
+                    if is_unconsumed_refresh {
+                        return Ok(Some(existing.clone()));
                     }
                 }
             }
@@ -225,6 +249,11 @@ pub(super) fn select_appraisal(
             Ok(None)
         }
         AppraisalChoice::Evaluate { appraisal, reason } => {
+            if tray::has_context_recovery(&snapshot.data) {
+                return Err(failure(
+                    "Cannot evaluate a new situational appraisal during context recovery (bodies are withheld). Use next_context.appraisal {\"kind\":\"keep\"} or {\"kind\":\"baseline\",\"reason\":\"...\"}, then appraise on the next ordinary turn.",
+                ));
+            }
             if reason.trim().is_empty()
                 || snapshot.model.is_none()
                 || !matches!(decision.next_model, NextModel::Preserve)
@@ -271,6 +300,37 @@ pub(super) fn select_appraisal(
     }
 }
 
+fn package_review_targets_actor(db: &Connection, digest: &str, actor: &str) -> bool {
+    let Ok(notice) = store::object::<Value>(db, digest) else {
+        return false;
+    };
+    let Some(reference) = notice["reference"].as_str() else {
+        return false;
+    };
+    let Ok(review) = store::exact(db, reference) else {
+        return false;
+    };
+    if review.reference.kind != "package_review" {
+        return false;
+    }
+    let subject = &review.body["subject"];
+    if subject["delivery"]
+        .as_str()
+        .and_then(|delivery_ref| store::exact(db, delivery_ref).ok())
+        .is_some_and(|delivery| {
+            delivery.reference.kind == "delivery"
+                && delivery.body["owner"].as_str() == Some(actor)
+        })
+    {
+        return true;
+    }
+    subject["members"].as_object().is_some_and(|members| {
+        members
+            .values()
+            .any(|member| member["content_author"].as_str() == Some(actor))
+    })
+}
+
 fn reconsideration(
     db: &Connection,
     part: &Participation,
@@ -278,26 +338,24 @@ fn reconsideration(
     origin: &Value,
     observed_at: i64,
 ) -> Result<Value> {
-    let decision = origin["invocation"]
-        .as_str()
-        .ok_or_else(|| failure("Missing appraisal origin"))?;
     let mut report = serde_json::to_value(choice)?;
-    report["origin_decision"] = json!(format!("experience:{decision}@1"));
+    if let Some(decision) = origin["invocation"].as_str() {
+        report["origin_decision"] = json!(format!("experience:{decision}@1"));
+    } else {
+        report["origin_missing"] = json!(true);
+    }
     let mut due = false;
     if let Some(deadline) = choice.at_unix {
         due = observed_at >= deadline;
         report["time_reached"] = json!(due);
     }
-    if let Some(kind) = &choice.event_kind {
+    if let Some(requested_kind) = &choice.event_kind {
         // The fresh appraisal's input is the boundary. Keeping that appraisal
         // or adopting an in-flight response after an arrival cannot move it.
-        let after = origin["input_through_event"]
-            .as_i64()
-            .ok_or_else(|| failure("Missing appraisal input boundary"))?;
-        let event = db
-            .query_row(
-                "SELECT e.seq,e.actor,e.target FROM events e
-             WHERE e.work=?1 AND e.actor<>?2 AND e.kind=?3 AND e.seq>?4
+        if let Some(after) = origin["input_through_event"].as_i64() {
+            let mut stmt = db.prepare(
+                "SELECT e.seq,e.kind,e.actor,e.target,e.digest FROM events e
+             WHERE e.work=?1 AND e.actor<>?2 AND e.seq>?3
                AND (e.target=?2 OR (e.target='*'
                  AND EXISTS (
                    SELECT 1 FROM events invitation
@@ -321,25 +379,49 @@ fn reconsideration(
                              OR ended.kind='activity_dissolved')
                        )
                    ))))
-             ORDER BY e.seq LIMIT 1",
-                params![part.work, part.persona, kind, after],
-                |row| {
-                    let seq: i64 = row.get(0)?;
-                    let author: String = row.get(1)?;
-                    let target: String = row.get(2)?;
-                    Ok(json!({
+             ORDER BY e.seq ASC",
+            )?;
+            let mut rows = stmt.query(params![part.work, part.persona, after])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let ev_kind: String = row.get(1)?;
+                let author: String = row.get(2)?;
+                let target: String = row.get(3)?;
+                let digest: String = row.get(4)?;
+                let targeted_package_review = ev_kind == "package_review"
+                    && (target == part.persona
+                        || (target == "*"
+                            && matches!(
+                                requested_kind.as_str(),
+                                "peer_message" | "result_review"
+                            )
+                            && package_review_targets_actor(db, &digest, &part.persona)));
+                let incoming_peer_message = (target == part.persona || targeted_package_review)
+                    && store::is_direct_peer_message_kind(ev_kind.as_str());
+                let incoming_room_update = (target == part.persona || target == "*")
+                    && store::is_room_coordination_kind(ev_kind.as_str());
+                if store::wait_event_matches(
+                    requested_kind.as_str(),
+                    ev_kind.as_str(),
+                    incoming_peer_message,
+                    incoming_room_update,
+                    targeted_package_review,
+                ) {
+                    due = true;
+                    report["matched_event"] = json!({
                         "seq": seq,
                         "experience": format!("experience:event-{seq}@1"),
-                        "kind": kind,
+                        "kind": ev_kind,
                         "author": author,
                         "target": target
-                    }))
-                },
-            )
-            .optional()?;
-        if let Some(event) = event {
+                    });
+                    break;
+                }
+            }
+        } else {
+            // Provenance boundary unavailable: mark due instead of aborting snapshot generation.
+            report["origin_missing"] = json!(true);
             due = true;
-            report["matched_event"] = event;
         }
     }
     report["due"] = json!(due);
@@ -436,11 +518,15 @@ pub(super) fn contextual(
         &selected.evaluation,
         part.turn,
     )?)?;
-    let review = appraisal
-        .reconsideration
-        .as_ref()
-        .map(|choice| reconsideration(db, part, choice, &origin, observed_at))
-        .transpose()?;
+    let review = if stale.is_empty() {
+        appraisal
+            .reconsideration
+            .as_ref()
+            .map(|choice| reconsideration(db, part, choice, &origin, observed_at))
+            .transpose()?
+    } else {
+        None
+    };
     if !stale.is_empty() || review.as_ref().is_some_and(|rule| rule["due"] == true) {
         stale.sort();
         stale.dedup();
@@ -454,7 +540,7 @@ pub(super) fn contextual(
     if !freshness_warnings.is_empty() {
         view["evidence_freshness_warnings"] = json!(freshness_warnings);
     }
-    if appraisal.features.is_empty() && view["outputs"].is_object() {
+    if !appraisal.features.values().any(|f| f.value.is_some()) && view["outputs"].is_object() {
         view["shared_input"] = json!("all_unknown");
     }
     if let Some(report) = review {
@@ -471,15 +557,22 @@ fn f64_close(a: f64, b: f64, tol: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= tol
 }
 
-fn values_close_json(actual: &Value, expected: &Value) -> bool {
+pub(super) fn values_close_json(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => f64_close(x, y, 1e-9),
-            _ => a == b,
-        },
+        (Value::Number(a), Value::Number(b)) => {
+            if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+                x == y
+            } else if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+                x == y
+            } else if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+                f64_close(x, y, 1e-9)
+            } else {
+                a == b
+            }
+        }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_close_json(x, y))
         }
@@ -490,6 +583,50 @@ fn values_close_json(actual: &Value, expected: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn evaluation_numerics_close(actual: &Evaluation, expected: &Evaluation) -> bool {
+    actual.hidden.len() == expected.hidden.len()
+        && actual
+            .hidden
+            .iter()
+            .zip(&expected.hidden)
+            .all(|(&a, &b)| f64_close(a, b, 1e-9))
+        && actual.outputs.len() == expected.outputs.len()
+        && expected.outputs.iter().all(|(axis, exp)| {
+            actual.outputs.get(axis).is_some_and(|got| {
+                f64_close(got.value, exp.value, 1e-9)
+                    && f64_close(got.bias, exp.bias, 1e-9)
+                    && f64_close(got.direct, exp.direct, 1e-9)
+                    && f64_close(got.interaction, exp.interaction, 1e-9)
+            })
+        })
+}
+
+fn load_verified_contextual_evaluation(
+    db: &Connection,
+    model: &str,
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    digest: &str,
+) -> Result<Evaluation> {
+    let retained: Evaluation = store::object(db, digest)?;
+    if retained.model != model || retained.contract != package.contract {
+        return Err(failure(
+            "Contextual Tray 1 compass evaluation differs from the active character package",
+        ));
+    }
+    retained.appraisal.validate(contract).map_err(failure)?;
+    let expected = package
+        .evaluate(contract, &retained.appraisal)
+        .map_err(failure)?;
+    let expected_digest = crate::persona_model::digest(&expected).map_err(failure)?;
+    if !evaluation_numerics_close(&retained, &expected) || expected_digest != digest {
+        return Err(failure(
+            "Contextual Tray 1 compass evaluation differs from the deterministic forward pass",
+        ));
+    }
+    Ok(retained)
 }
 
 fn verify_tray_1_compass(
@@ -535,24 +672,31 @@ fn verify_tray_1_compass(
                 .ok_or_else(|| {
                     failure("Contextual Tray 1 compass is missing its retained evaluation reference")
                 })?;
-            let retained: Evaluation = store::object(db, digest)?;
-            if retained.model != model || retained.contract != package.contract {
-                return Err(failure(
-                    "Contextual Tray 1 compass evaluation differs from the active character package",
-                ));
-            }
-            let expected_known: Vec<(&String, f64, &Vec<String>)> = retained
+            let retained =
+                load_verified_contextual_evaluation(db, model, package, contract, digest)?;
+            let expected_known: Vec<(&String, f64, &Vec<String>, String)> = retained
                 .appraisal
                 .features
                 .iter()
-                .filter_map(|(k, f)| f.value.map(|v| (k, v, &f.evidence)))
+                .filter_map(|(k, f)| {
+                    f.value.map(|v| {
+                        (
+                            k,
+                            v,
+                            &f.evidence,
+                            crate::persona_model::projection::compact_interpretation(
+                                &f.interpretation,
+                            ),
+                        )
+                    })
+                })
                 .collect();
             if weather_features.len() != expected_known.len() {
                 return Err(failure(
                     "Supplied Tray 1 compass weather features differ from the retained contextual appraisal",
                 ));
             }
-            for (axis_id, raw_val, evidence) in expected_known {
+            for (axis_id, raw_val, evidence, expected_interp) in expected_known {
                 let Some(entry) = weather_features.get(axis_id) else {
                     return Err(failure(
                         "Supplied Tray 1 compass weather is missing a known appraised feature",
@@ -561,7 +705,14 @@ fn verify_tray_1_compass(
                 let ok_val = entry["value"]
                     .as_f64()
                     .is_some_and(|v| f64_close(v, round3(raw_val), 1e-9));
-                if !ok_val || entry["known"] != json!(true) || entry["evidence"] != json!(evidence)
+                let ok_interp = entry
+                    .get("interpretation")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == expected_interp);
+                if !ok_val
+                    || entry["known"] != json!(true)
+                    || entry["evidence"] != json!(evidence)
+                    || !ok_interp
                 {
                     return Err(failure(
                         "Supplied Tray 1 compass weather feature differs from its retained appraisal",
@@ -615,7 +766,7 @@ fn verify_tray_1_compass(
             .unwrap_or(base_val);
         let expected_now = round3(now_val);
         let expected_base = round3(base_val);
-        let expected_delta = round3(now_val - base_val);
+        let expected_delta = round3(expected_now - expected_base);
 
         let got_now = entry.get("value").and_then(Value::as_f64);
         let got_base = entry.get("baseline").and_then(Value::as_f64);
@@ -641,9 +792,10 @@ fn verify_tray_1_compass(
         }
     }
 
-    // 1. Verify deterministic steering_profile matches evaluated inclinations.
+    // 1. Verify deterministic steering_profile (including top driven_by on contextual shifts).
     let is_contextual = contextual_eval.is_some();
-    let expected_profile = crate::persona_model::projection::steering_profile(
+    let expected_profile = crate::persona_model::projection::tray_1_steering_profile(
+        package,
         contract,
         &baseline_eval,
         active_eval,
@@ -658,6 +810,48 @@ fn verify_tray_1_compass(
         return Err(failure(
             "Supplied Tray 1 compass steering_profile differs from the deterministic projection",
         ));
+    }
+
+    // 1b. Verify weather.appraisal_age_decisions (when supplied) against recorded provenance.
+    if let Some(age_val) = weather
+        .get("appraisal_age_decisions")
+        .filter(|v| !v.is_null())
+    {
+        if !is_contextual {
+            return Err(failure(
+                "Baseline Tray 1 compass cannot supply appraisal_age_decisions",
+            ));
+        }
+        let supplied_age = age_val.as_u64().ok_or_else(|| {
+            failure("Tray 1 compass weather.appraisal_age_decisions must be a nonnegative integer")
+        })?;
+        let ctx_ref = weather["reference"]
+            .as_str()
+            .ok_or_else(|| failure("Contextual Tray 1 compass is missing weather reference"))?;
+        let part_rec = store::exact(
+            db,
+            &format!(
+                "participation:{}/{}@{}",
+                snapshot.work, snapshot.actor, snapshot.participation_revision
+            ),
+        )?;
+        let turn = part_rec.body["turn"].as_u64().unwrap_or(0);
+        let origin = context::appraisal_provenance_through(
+            db,
+            &snapshot.work,
+            &snapshot.actor,
+            ctx_ref,
+            turn,
+            Some(snapshot.observation_through),
+        )?
+        .ok_or_else(|| {
+            failure("Tray 1 compass weather.appraisal_age_decisions lacks matching appraisal provenance")
+        })?;
+        if origin["accepted_decisions_since"].as_u64() != Some(supplied_age) {
+            return Err(failure(
+                "Supplied Tray 1 compass weather.appraisal_age_decisions differs from recorded appraisal provenance",
+            ));
+        }
     }
 
     // 2. Time-invariant verification of weather.evidence_freshness_warnings (if present):
@@ -924,7 +1118,9 @@ pub(super) fn supply_body_with_db(
         let digest = weather_ref
             .strip_prefix("object:")
             .ok_or_else(|| failure("Invalid contextual weather reference"))?;
-        Some(store::object::<Evaluation>(db, digest)?)
+        Some(load_verified_contextual_evaluation(
+            db, model, &package, contract, digest,
+        )?)
     } else {
         None
     };
@@ -1045,6 +1241,7 @@ fn supply_body_from_verified(
     };
 
     let active_eval = contextual_eval.as_ref().unwrap_or(&baseline_eval);
+    let appraisal_age = compass["weather"]["appraisal_age_decisions"].as_u64();
     let character_state = crate::persona_model::projection::character_state_with_history(
         &package,
         contract,
@@ -1052,7 +1249,7 @@ fn supply_body_from_verified(
         &baseline_eval,
         contextual_eval.is_some(),
         None,
-        None,
+        appraisal_age,
     )
     .map_err(failure)?;
 
@@ -1083,9 +1280,47 @@ fn supply_body_from_verified(
     }))
 }
 
+fn baseline_views_match(actual: &Value, expected: &Value) -> bool {
+    let (Some(a), Some(e)) = (actual.as_object(), expected.as_object()) else {
+        return values_close_json(actual, expected);
+    };
+    if a.len() != e.len() || !a.keys().all(|k| e.contains_key(k)) {
+        return false;
+    }
+    if a.get("model") != e.get("model") || a.get("contract") != e.get("contract") {
+        return false;
+    }
+    let (Some(a_appraisal), Some(e_appraisal), Some(a_outputs), Some(e_outputs)) = (
+        a.get("appraisal"),
+        e.get("appraisal"),
+        a.get("outputs"),
+        e.get("outputs"),
+    ) else {
+        return false;
+    };
+    if !values_close_json(a_appraisal, e_appraisal) || !values_close_json(a_outputs, e_outputs) {
+        return false;
+    }
+    let a_ref = a.get("reference").and_then(Value::as_str);
+    let a_trace = a.get("full_forward_trace").and_then(Value::as_str);
+    let e_ref = e.get("reference").and_then(Value::as_str);
+    let e_trace = e.get("full_forward_trace").and_then(Value::as_str);
+    if a_ref != a_trace || e_ref != e_trace {
+        return false;
+    }
+    if a_ref == e_ref {
+        return true;
+    }
+    // Permit a differing baseline object digest ONLY when outputs drifted within 1e-9
+    // (e.g. cross-platform 1-ULP tanh drift) while still carrying an object: handle.
+    a_outputs != e_outputs
+        && a_ref.is_some_and(|r| r.strip_prefix("object:").is_some_and(|d| !d.is_empty()))
+}
+
 /// A use is written once, on provider return. Its library head is not the
 /// authority for an older input. Only link the original first edition if the
-/// writer, identity, projection and all claims it contains match that call.
+/// writer, identity, and immutable causal/numerical claims match that call
+/// (tolerating regenerated `character_state` UI prose and 1e-9 float drift).
 pub(super) fn original_use(db: &Connection, call: &str, supplied: &Value) -> Result<Option<String>> {
     let original = db
         .query_row(
@@ -1101,10 +1336,741 @@ pub(super) fn original_use(db: &Connection, call: &str, supplied: &Value) -> Res
     let expected = supplied
         .as_object()
         .ok_or_else(|| failure("Missing verified character input"))?;
-    if writer.as_deref() != Some(call) || body.as_object() != Some(expected) {
+    let matches = writer.as_deref() == Some(call)
+        && body.as_object().is_some_and(|actual| {
+            if !actual.keys().all(|k| expected.contains_key(k)) {
+                return false;
+            }
+            if !actual.get("character_state").is_none_or(Value::is_object) {
+                return false;
+            }
+            const EXACT_FIELDS: &[&str] = &[
+                "invocation",
+                "owner",
+                "work",
+                "epoch",
+                "package",
+                "numerical",
+                "contract",
+                "configuration",
+                "provider_model",
+                "reasoning_effort",
+                "prompt_sha256",
+                "wire_sha256",
+                "image_inputs",
+                "provider_image_audit",
+                "snapshot",
+                "provider_receipt",
+                "response",
+                "observation",
+            ];
+            for &key in EXACT_FIELDS {
+                if actual.get(key) != expected.get(key) {
+                    return false;
+                }
+            }
+            let compass_ok = matches!(
+                (actual.get("compass"), expected.get("compass")),
+                (Some(a), Some(e)) if values_close_json(a, e)
+            );
+            let baseline_ok = matches!(
+                (actual.get("baseline"), expected.get("baseline")),
+                (Some(a), Some(e)) if baseline_views_match(a, e)
+            );
+            let contextual_ok = matches!(
+                (actual.get("contextual"), expected.get("contextual")),
+                (Some(a), Some(e)) if values_close_json(a, e)
+            );
+            compass_ok && baseline_ok && contextual_ok
+        });
+    if !matches {
         return Err(failure(
             "The original character-use record differs from the completed input or its writer",
         ));
     }
     Ok(Some(format!("character_use:{call}@1")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::protocol::{
+        Judgment, MaintenanceSlot, NextContext, WorkJudgment,
+    };
+    use crate::persona_model::{FeatureValue, Parameter, Tensor};
+
+    fn test_provider_json() -> Value {
+        let mode = crate::provider::AccessMode::PlatformApiKey;
+        json!({
+            "mode": mode,
+            "model": "gpt-5",
+            "effort": "medium",
+            "credentials": {
+                "kind": "api_key",
+                "key_env": {"env": "OPENAI_API_KEY"},
+                "account_env": {"env": "OPENAI_API_KEY"},
+            },
+            "evidence": {
+                "mode": mode,
+                "model": "gpt-5",
+                "efforts": ["medium"],
+                "account_env": {"env": "OPENAI_API_KEY"},
+                "account_sha256": "0".repeat(64),
+                "transport_profile": mode.profile(),
+            },
+        })
+    }
+
+    fn test_persona(id: &str, model: Option<&str>) -> Persona {
+        serde_json::from_value(json!({
+            "id": id,
+            "label": id,
+            "seed": "Careful methodical persona",
+            "seed_author": "operator",
+            "origin": {"kind": "fresh_seed"},
+            "model": model,
+            "epoch": 1,
+            "lifecycle": "active",
+            "provider": test_provider_json(),
+        }))
+        .expect("valid test persona")
+    }
+
+    fn test_participation(persona: &str, work: &str, turn: u64) -> Participation {
+        Participation {
+            persona: persona.to_owned(),
+            work: work.to_owned(),
+            accepted: true,
+            declined: false,
+            departure: None,
+            closed_by_activity: None,
+            continuation: Continuation::Ready {
+                purpose: "continue".to_owned(),
+            },
+            peer_request_cursors: BTreeMap::new(),
+            peer_publication_bases: BTreeMap::new(),
+            pending_resume: None,
+            cursor: 0,
+            turn,
+            context: Vec::new(),
+            tools: Vec::new(),
+            last_judgment: None,
+            last_evaluation: None,
+            appraisal_use: None,
+        }
+    }
+
+    fn test_snapshot(
+        invocation: &str,
+        actor: &str,
+        work: &str,
+        model: Option<String>,
+        data: Value,
+    ) -> Snapshot {
+        Snapshot {
+            contract_object: "0".repeat(64),
+            invocation: invocation.to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            epoch: 1,
+            model,
+            cursor: 0,
+            observation_through: 0,
+            work_delivery_head: None,
+            data,
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        }
+    }
+
+    fn sample_package(actor: &str) -> (FeatureContract, ModelPackage) {
+        let contract = FeatureContract::standard();
+        let uncertainty_col = contract
+            .inputs
+            .iter()
+            .position(|a| a.id == "uncertainty")
+            .unwrap()
+            * 2;
+        let verification_row = contract
+            .outputs
+            .iter()
+            .position(|a| a.id == "verification")
+            .unwrap();
+        let mut pkg = ModelPackage {
+            version: 1,
+            persona: actor.to_owned(),
+            contract: contract.digest().unwrap(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![
+                Parameter {
+                    tensor: Tensor::Bias,
+                    row: verification_row,
+                    column: 0,
+                    value: 0.25,
+                },
+                Parameter {
+                    tensor: Tensor::Direct,
+                    row: verification_row,
+                    column: uncertainty_col,
+                    value: 0.8,
+                },
+            ],
+            intent: "verification reacts to uncertainty".to_owned(),
+            evidence: Vec::new(),
+        };
+        pkg.canonicalize();
+        (contract, pkg)
+    }
+
+    fn sample_appraisal() -> Appraisal {
+        let mut features = BTreeMap::new();
+        features.insert(
+            "uncertainty".to_owned(),
+            FeatureValue {
+                value: Some(0.75),
+                evidence: vec!["experience:event-1@1".to_owned()],
+                interpretation: "Unverified premise requires verification.".to_owned(),
+            },
+        );
+        Appraisal {
+            features,
+            reconsideration: None,
+        }
+    }
+
+    fn test_decision(invocation: &str, appraisal: AppraisalChoice) -> DecisionV5 {
+        DecisionV5 {
+            version: 5,
+            invocation: invocation.to_owned(),
+            work: WorkJudgment {
+                status: Judgment::Ongoing,
+                reason: "advancing".to_owned(),
+                evidence: Vec::new(),
+                remaining: vec!["finish".to_owned()],
+            },
+            operations: Vec::new(),
+            maintenance: MaintenanceSlot::NoChange { reason: None },
+            next_model: NextModel::Preserve,
+            next_context: NextContext {
+                appraisal,
+                references: Vec::new(),
+                tools: Vec::new(),
+                working_note: String::new(),
+                reason: None,
+            },
+            continuation: Continuation::Ready {
+                purpose: "continue".to_owned(),
+            },
+            reply: None,
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn verify_tray_1_compass_detects_tampered_contextual_forward_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (contract, pkg) = sample_package("alice");
+        let model_digest = pkg.digest().unwrap();
+        let num_digest = pkg.numerical_digest(&contract).unwrap();
+        let base_eval = pkg.evaluate(&contract, &Appraisal::default()).unwrap();
+        let valid_ctx = pkg.evaluate(&contract, &sample_appraisal()).unwrap();
+
+        let store = store::Store::create(dir.path(), |tx| {
+            store::put(tx, &pkg)?;
+            Ok(())
+        })
+        .expect("store");
+        let valid_ctx_digest = store::put(&store.db, &valid_ctx).expect("put valid ctx");
+        let valid_ref = format!("object:{valid_ctx_digest}");
+
+        let valid_compass = crate::persona_model::projection::tray_1_compass(
+            &pkg,
+            &contract,
+            1,
+            &base_eval,
+            Some(&valid_ctx),
+            "current",
+            &[],
+            Some(&valid_ref),
+            Some(1_700_000_000),
+        );
+        let snap = test_snapshot(
+            "call-1",
+            "alice",
+            "w1",
+            Some(model_digest.clone()),
+            json!({"tray_1_compass": valid_compass.clone()}),
+        );
+        verify_tray_1_compass(
+            &store.db,
+            &snap,
+            &model_digest,
+            &pkg,
+            &contract,
+            &num_digest,
+            &valid_compass,
+        )
+        .expect("legitimate contextual compass must verify");
+
+        // Tamper with stored Evaluation outputs and store under its forged SHA-256 digest.
+        let mut tampered_ctx = valid_ctx.clone();
+        tampered_ctx
+            .outputs
+            .get_mut("verification")
+            .unwrap()
+            .value = -0.95;
+        let forged_digest = store::put(&store.db, &tampered_ctx).expect("put forged ctx");
+        let forged_ref = format!("object:{forged_digest}");
+        let forged_compass = crate::persona_model::projection::tray_1_compass(
+            &pkg,
+            &contract,
+            1,
+            &base_eval,
+            Some(&tampered_ctx),
+            "current",
+            &[],
+            Some(&forged_ref),
+            Some(1_700_000_000),
+        );
+        let forged_snap = test_snapshot(
+            "call-2",
+            "alice",
+            "w1",
+            Some(model_digest.clone()),
+            json!({"tray_1_compass": forged_compass.clone()}),
+        );
+        let err = verify_tray_1_compass(
+            &store.db,
+            &forged_snap,
+            &model_digest,
+            &pkg,
+            &contract,
+            &num_digest,
+            &forged_compass,
+        )
+        .expect_err("tampered contextual evaluation outputs must be rejected");
+        assert!(
+            err.to_string().contains("deterministic forward pass"),
+            "unexpected error: {err}"
+        );
+
+        // Tamper with interpretation prose in tray_1_compass -> must also be rejected.
+        let mut tampered_interp = valid_compass;
+        tampered_interp["weather"]["features"]["uncertainty"]["interpretation"] =
+            json!("fabricated interpretation");
+        assert!(verify_tray_1_compass(
+            &store.db,
+            &snap,
+            &model_digest,
+            &pkg,
+            &contract,
+            &num_digest,
+            &tampered_interp,
+        )
+        .is_err());
+
+        // Baseline compass cannot carry fabricated appraisal_age_decisions.
+        let mut baseline_compass = crate::persona_model::projection::tray_1_compass(
+            &pkg,
+            &contract,
+            1,
+            &base_eval,
+            None,
+            "baseline_all_unknown",
+            &[],
+            None,
+            None,
+        );
+        baseline_compass["weather"]["appraisal_age_decisions"] = json!(1);
+        let base_snap = test_snapshot(
+            "call-3",
+            "alice",
+            "w1",
+            Some(model_digest.clone()),
+            json!({"tray_1_compass": baseline_compass.clone()}),
+        );
+        assert!(verify_tray_1_compass(
+            &store.db,
+            &base_snap,
+            &model_digest,
+            &pkg,
+            &contract,
+            &num_digest,
+            &baseline_compass,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn original_use_tolerates_regenerated_prose_and_one_ulp_float_drift_while_rejecting_tampering()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (contract, pkg) = sample_package("alice");
+        let model_digest = pkg.digest().unwrap();
+        let num_digest = pkg.numerical_digest(&contract).unwrap();
+        let base_eval = pkg.evaluate(&contract, &Appraisal::default()).unwrap();
+        let ctx_eval = pkg.evaluate(&contract, &sample_appraisal()).unwrap();
+        let base_digest = crate::persona_model::digest(&base_eval).unwrap();
+        let ctx_digest = crate::persona_model::digest(&ctx_eval).unwrap();
+
+        let expected = json!({
+            "invocation": "call-42",
+            "owner": "alice",
+            "work": "w1",
+            "epoch": 1,
+            "package": model_digest,
+            "numerical": num_digest,
+            "contract": pkg.contract,
+            "configuration": "persona:alice@1",
+            "baseline": {
+                "reference": format!("object:{base_digest}"),
+                "model": model_digest,
+                "contract": pkg.contract,
+                "appraisal": base_eval.appraisal,
+                "outputs": base_eval.inclinations(),
+                "full_forward_trace": format!("object:{base_digest}"),
+            },
+            "contextual": {
+                "reference": format!("object:{ctx_digest}"),
+                "model": ctx_eval.model,
+                "contract": ctx_eval.contract,
+                "appraisal": ctx_eval.appraisal,
+                "outputs": ctx_eval.inclinations(),
+                "full_forward_trace": format!("object:{ctx_digest}"),
+            },
+            "compass": {"basis": "contextual", "epoch": 1},
+            "character_state": {
+                "basis": "contextual",
+                "summary": "New summary wording after projection upgrade."
+            },
+            "provider_model": "gpt-5",
+            "reasoning_effort": "medium",
+            "prompt_sha256": "a".repeat(64),
+            "wire_sha256": "b".repeat(64),
+            "image_inputs": [],
+            "provider_image_audit": [],
+            "snapshot": format!("object:{}", "c".repeat(64)),
+            "provider_receipt": format!("object:{}", "d".repeat(64)),
+            "response": format!("object:{}", "e".repeat(64)),
+            "observation": "supplied",
+        });
+
+        // Simulate a historical character_use@1 written with older UI prose and a 1-ULP float drift.
+        let mut stored = expected.clone();
+        stored["character_state"] = json!({
+            "basis": "contextual",
+            "summary": "Legacy summary prose from older binary.",
+            "legacy_extra_ui_note": "ignored"
+        });
+        let base_verif = stored["baseline"]["outputs"]["verification"].as_f64().unwrap();
+        stored["baseline"]["outputs"]["verification"] = json!(base_verif + 1e-12);
+        stored["baseline"]["reference"] = json!(format!("object:{}", "f".repeat(64)));
+        stored["baseline"]["full_forward_trace"] = json!(format!("object:{}", "f".repeat(64)));
+        let ctx_verif = stored["contextual"]["outputs"]["verification"].as_f64().unwrap();
+        stored["contextual"]["outputs"]["verification"] = json!(ctx_verif - 1e-12);
+
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "character_use", "call-42", 0, &stored, Some("call-42"))?;
+            Ok(())
+        })
+        .expect("store");
+
+        let linked = original_use(&store.db, "call-42", &expected)
+            .expect("prose and 1-ULP float drift must be tolerated");
+        assert_eq!(linked.as_deref(), Some("character_use:call-42@1"));
+
+        // Large numerical tampering (> 1e-9) MUST fail!
+        let mut tampered_expected = expected.clone();
+        tampered_expected["contextual"]["outputs"]["verification"] = json!(ctx_verif + 0.01);
+        assert!(
+            original_use(&store.db, "call-42", &tampered_expected).is_err(),
+            "output drift > 1e-9 must be rejected"
+        );
+
+        // Tampered immutable package digest MUST fail!
+        let mut tampered_pkg = expected;
+        tampered_pkg["package"] = json!("9".repeat(64));
+        assert!(
+            original_use(&store.db, "call-42", &tampered_pkg).is_err(),
+            "mismatched package digest must be rejected"
+        );
+    }
+
+    #[test]
+    fn keep_preserves_unconsumed_refresh_across_context_recovery_and_evaluate_rejected_in_recovery()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (contract, pkg) = sample_package("alice");
+        let model_digest = pkg.digest().unwrap();
+        let refresh_eval = pkg.evaluate(&contract, &sample_appraisal()).unwrap();
+        let refresh_eval_digest = crate::persona_model::digest(&refresh_eval).unwrap();
+        let refresh_eval_ref = format!("object:{refresh_eval_digest}");
+
+        let store = store::Store::create(dir.path(), |tx| {
+            store::put(tx, &pkg)?;
+            store::put(tx, &refresh_eval)?;
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "kind": "task", "original_need": "test", "requester": "operator", "phase": "open"}),
+                None,
+            )?;
+            let snap_turn1 = test_snapshot("call-refresh", "alice", "w1", Some(model_digest.clone()), json!({}));
+            let snap_digest = store::put(tx, &snap_turn1)?;
+            let resp_digest = store::put(tx, &json!({"ok": true}))?;
+            tx.execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated) VALUES(?1,?2,?3,'accepted',?4,?5,NULL,100,100)",
+                params!["call-refresh", "w1", "alice", snap_digest, resp_digest],
+            )?;
+            let mut part_after_refresh = test_participation("alice", "w1", 1);
+            part_after_refresh.last_evaluation = Some(refresh_eval_ref.clone());
+            part_after_refresh.appraisal_use = Some(AppraisalUse {
+                evaluation: refresh_eval_ref.clone(),
+                model: model_digest.clone(),
+                work_version: "work:w1@1".to_owned(),
+                decision: "call-refresh".to_owned(),
+                reason: "breaking news refresh".to_owned(),
+                route_dependencies: Vec::new(),
+            });
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                0,
+                &part_after_refresh,
+                Some("call-refresh"),
+            )?;
+            let result_digest = store::put(
+                tx,
+                &json!({"evaluation": refresh_eval_ref, "available_for_next_decision": true}),
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "alice",
+                "appraisal_selected",
+                &json!({
+                    "method": "refresh",
+                    "choice": "refresh",
+                    "result": format!("object:{result_digest}"),
+                    "reason": "breaking news refresh",
+                }),
+                Some("call-refresh"),
+            )?;
+            Ok(())
+        })
+        .expect("store");
+
+        let persona = test_persona("alice", Some(&model_digest));
+        let mut part = test_participation("alice", "w1", 1);
+        part.last_evaluation = Some(refresh_eval_ref.clone());
+        part.appraisal_use = Some(AppraisalUse {
+            evaluation: refresh_eval_ref.clone(),
+            model: model_digest.clone(),
+            work_version: "work:w1@1".to_owned(),
+            decision: "call-refresh".to_owned(),
+            reason: "breaking news refresh".to_owned(),
+            route_dependencies: Vec::new(),
+        });
+
+        // Context recovery turn: context.rs withholds outputs and sets status="refresh_appraisal".
+        let recovery_snap = test_snapshot(
+            "call-recovery",
+            "alice",
+            "w1",
+            Some(model_digest.clone()),
+            json!({
+                "work": {"reference": "work:w1@1"},
+                "tray_1_compass": {
+                    "basis": "baseline_all_unknown",
+                    "weather": {
+                        "status": "refresh_appraisal",
+                        "reference": refresh_eval_ref,
+                        "changed_dependencies": [],
+                        "features": {}
+                    }
+                },
+                "tray_4_receipt": {
+                    "context_recovery": {"reason": "provider_input_capacity"}
+                }
+            }),
+        );
+
+        let keep_decision = test_decision("call-recovery", AppraisalChoice::Keep);
+        let preserved = select_appraisal(&store.db, &recovery_snap, &persona, &mut part, &keep_decision)
+            .expect("Keep during recovery must succeed")
+            .expect("unconsumed Refresh appraisal must be preserved across recovery Keep");
+        assert_eq!(preserved.evaluation, refresh_eval_ref);
+        assert_eq!(preserved.decision, "call-refresh");
+        assert_eq!(part.last_evaluation.as_deref(), Some(refresh_eval_ref.as_str()));
+
+        // AppraisalChoice::Evaluate during context_recovery must be rejected (matching Refresh).
+        let eval_decision = test_decision(
+            "call-recovery",
+            AppraisalChoice::Evaluate {
+                appraisal: sample_appraisal(),
+                reason: "trying to evaluate in recovery".to_owned(),
+            },
+        );
+        let err = select_appraisal(&store.db, &recovery_snap, &persona, &mut part, &eval_decision)
+            .expect_err("Evaluate during context_recovery must be rejected");
+        assert!(
+            err.to_string().contains("context recovery"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn reconsideration_handles_aliases_missing_origin_and_skips_when_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (contract, pkg) = sample_package("alice");
+        let model_digest = pkg.digest().unwrap();
+
+        let mut appraisal_with_alias = sample_appraisal();
+        appraisal_with_alias.reconsideration = Some(AppraisalReconsideration {
+            condition: "reconsider when peer messages me".to_owned(),
+            at_unix: None,
+            event_kind: Some("peer_message".to_owned()),
+        });
+        let eval_alias = pkg.evaluate(&contract, &appraisal_with_alias).unwrap();
+        let eval_alias_digest = crate::persona_model::digest(&eval_alias).unwrap();
+        let eval_alias_ref = format!("object:{eval_alias_digest}");
+
+        let store = store::Store::create(dir.path(), |tx| {
+            store::put(tx, &pkg)?;
+            store::put(tx, &eval_alias)?;
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "kind": "task", "original_need": "test", "requester": "operator", "phase": "open"}),
+                None,
+            )?;
+            // Invitation + acceptance for alice so broadcast rules also work.
+            store::event(tx, "w1", "operator", "alice", "invitation", &json!({}), None)?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                None,
+            )?;
+            // Peer message arrives as canonical kind "message" directed to alice.
+            store::event(
+                tx,
+                "w1",
+                "bob",
+                "alice",
+                "message",
+                &json!({"text": "new evidence arrived"}),
+                Some("call-bob-1"),
+            )?;
+            // Package review targeting alice's delivery arrives as broadcast "package_review".
+            store::write(
+                tx,
+                "delivery",
+                "d1",
+                0,
+                &json!({"owner": "alice", "work": "w1", "artifacts": []}),
+                Some("call-alice-0"),
+            )?;
+            store::write(
+                tx,
+                "package_review",
+                "r1",
+                0,
+                &json!({"subject": {"delivery": "delivery:d1@1", "members": {}}}),
+                Some("call-bob-2"),
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "bob",
+                "*",
+                "package_review",
+                &json!({"reference": "package_review:r1@1"}),
+                Some("call-bob-2"),
+            )?;
+            Ok(())
+        })
+        .expect("store");
+
+        let mut part = test_participation("alice", "w1", 2);
+        part.last_evaluation = Some(eval_alias_ref.clone());
+        part.appraisal_use = Some(AppraisalUse {
+            evaluation: eval_alias_ref,
+            model: model_digest.clone(),
+            work_version: "work:w1@1".to_owned(),
+            decision: "call-origin".to_owned(),
+            reason: "initial appraisal".to_owned(),
+            route_dependencies: Vec::new(),
+        });
+
+        let origin = json!({
+            "invocation": "call-origin",
+            "input_through_event": 2,
+        });
+
+        // 1. "peer_message" alias matches canonical "message" event.
+        let peer_choice = AppraisalReconsideration {
+            condition: "peer reply".to_owned(),
+            at_unix: None,
+            event_kind: Some("peer_message".to_owned()),
+        };
+        let report_peer =
+            reconsideration(&store.db, &part, &peer_choice, &origin, 1_700_000_000).unwrap();
+        assert_eq!(report_peer["due"], json!(true));
+        assert_eq!(report_peer["matched_event"]["kind"], json!("message"));
+
+        // 2. "result_review" alias matches broadcast "package_review" targeting alice's delivery.
+        let review_choice = AppraisalReconsideration {
+            condition: "review of my delivery".to_owned(),
+            at_unix: None,
+            event_kind: Some("result_review".to_owned()),
+        };
+        let report_review =
+            reconsideration(&store.db, &part, &review_choice, &origin, 1_700_000_000).unwrap();
+        assert_eq!(report_review["due"], json!(true));
+        assert_eq!(report_review["matched_event"]["kind"], json!("package_review"));
+
+        // 3. Missing origin (Value::Null) must NOT crash reconsideration().
+        let report_null_origin =
+            reconsideration(&store.db, &part, &peer_choice, &Value::Null, 1_700_000_000)
+                .expect("origin.is_null() must not crash reconsideration");
+        assert_eq!(report_null_origin["origin_missing"], json!(true));
+        assert_eq!(report_null_origin["due"], json!(true));
+
+        // 4. Stale model/work in contextual() skips reconsideration() cleanly even with no provenance.
+        //    (Also requires an accepted invocation row for appraisal_correspondence.)
+        let snap_origin = test_snapshot("call-origin", "alice", "w1", Some(model_digest.clone()), json!({}));
+        let snap_digest = store::put(&store.db, &snap_origin).unwrap();
+        store.db
+            .execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated) VALUES('call-origin','w1','alice','accepted',?1,NULL,NULL,100,100)",
+                params![snap_digest],
+            )
+            .unwrap();
+        let work_ref = Reference {
+            kind: "work".to_owned(),
+            id: "w1".to_owned(),
+            revision: 2, // newer than selected.work_version ("work:w1@1") -> stale!
+            digest: "0".repeat(64),
+        };
+        let ctx_view = contextual(&store.db, &part, &work_ref, Some(&model_digest), 1_700_000_000)
+            .expect("stale contextual appraisal must skip reconsideration without crashing");
+        assert_eq!(ctx_view["status"], json!("refresh_appraisal"));
+        assert!(ctx_view.get("reconsideration").is_none());
+    }
 }

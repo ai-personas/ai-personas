@@ -48,13 +48,19 @@ pub(super) fn before_send(
     }
     let arrivals = if recipient == "*" {
         let mut q = db.prepare(
-            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor<>?2
+            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*')
             AND seq>?3 AND seq<?4
             AND (
-                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left')
-                OR (target='*' AND kind IN ('delivery','package_review'))
+                (invocation IS NOT NULL AND actor<>?2 AND (
+                    kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left')
+                    OR (target='*' AND kind IN ('delivery','package_review'))
+                ))
+                OR (invocation IS NULL AND (
+                    kind IN ('agreement_proposed','agreement_response','user_message','requirements_amended')
+                    OR (target='*' AND kind='package_review')
+                ))
             )
-            AND invocation IS NOT NULL ORDER BY seq",
+            ORDER BY seq",
         )?;
         let rows = q
             .query_map(params![work, sender, input_through, sent], |r| r.get(0))?
@@ -62,13 +68,19 @@ pub(super) fn before_send(
         rows
     } else {
         let mut q = db.prepare(
-            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor=?3
+            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*')
             AND seq>?4 AND seq<?5
             AND (
-                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left','requester_message','requester_review')
-                OR (target='*' AND kind IN ('delivery','package_review'))
+                (invocation IS NOT NULL AND actor=?3 AND (
+                    kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left','requester_message','requester_review')
+                    OR (target='*' AND kind IN ('delivery','package_review'))
+                ))
+                OR (invocation IS NULL AND (
+                    kind IN ('agreement_proposed','agreement_response','user_message','requirements_amended')
+                    OR (target='*' AND kind='package_review')
+                ))
             )
-            AND invocation IS NOT NULL ORDER BY seq",
+            ORDER BY seq",
         )?;
         let rows = q
             .query_map(params![work, sender, recipient, input_through, sent], |r| {
@@ -216,4 +228,88 @@ pub(super) fn annotate_incoming(
         event["your_messages_after_sender_input"] = cue;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn before_send_detects_concurrent_operator_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let initial = store::event(
+            db,
+            "w1",
+            "maya",
+            "*",
+            "user_message",
+            &json!({"text": "kickoff"}),
+            None,
+        )
+        .expect("initial");
+        let op_ag = store::event(
+            db,
+            "w1",
+            "operator:maya",
+            "*",
+            "agreement_proposed",
+            &json!({"reference": "agreement:a1@1"}),
+            None,
+        )
+        .expect("op agreement");
+        let op_amend = store::event(
+            db,
+            "w1",
+            "maya",
+            "*",
+            "requirements_amended",
+            &json!({"brief": "work:w1@2"}),
+            None,
+        )
+        .expect("op amend");
+        let op_msg = store::event(
+            db,
+            "w1",
+            "maya",
+            "alice",
+            "user_message",
+            &json!({"text": "hold on"}),
+            None,
+        )
+        .expect("op msg");
+        let sent = store::event(
+            db,
+            "w1",
+            "alice",
+            "*",
+            "agreement_response",
+            &json!({"agreement": "agreement:a1@1"}),
+            Some("inv-a1"),
+        )
+        .expect("alice send");
+
+        let broadcast_window = before_send(db, "w1", "alice", "*", initial, 0, sent)
+            .expect("before_send broadcast")
+            .expect("window");
+        assert_eq!(broadcast_window.arrivals, vec![op_ag, op_amend, op_msg]);
+        let cue = broadcast_window.cue().expect("cue");
+        assert_eq!(cue["crossed_in_flight"], json!(true));
+        assert_eq!(cue["count"], json!(3));
+
+        let direct_window = before_send(db, "w1", "alice", "bob", initial, 0, sent)
+            .expect("before_send direct")
+            .expect("window");
+        assert_eq!(direct_window.arrivals, vec![op_ag, op_amend, op_msg]);
+        assert_eq!(
+            direct_window.cue().expect("direct cue")["crossed_in_flight"],
+            json!(true)
+        );
+    }
 }

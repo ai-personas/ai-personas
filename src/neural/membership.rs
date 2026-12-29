@@ -10,10 +10,11 @@ mod resume_all;
 pub use resume_all::ResumePlan;
 pub(super) use resume_all::request_all;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +69,11 @@ struct Released {
     unfinished_outcomes: Vec<String>,
     offers: Vec<Value>,
     effects: Vec<Value>,
+    cancelled_workcells: Vec<Value>,
+    expired_consultations: usize,
 }
+
+type ActiveWorkcellRow = (String, String, String, String, Option<i64>, Option<i64>);
 
 /// A voluntary departure releases one participant. Ending the activity releases
 /// every unfinished owned outcome. The original owner and mandate remain readable.
@@ -197,11 +202,118 @@ fn release_work(
         effect["state"] = json!("superseded");
         effect["result"] = json!(result);
     }
+    let cancel_reason = match actor {
+        Some(member) => format!("Participant {member} left activity {work} ({proof})"),
+        None => format!("Activity {work} dissolved ({proof})"),
+    };
+    let cancel_actor = actor.unwrap_or("runtime");
+    let active_tasks: Vec<ActiveWorkcellRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT task_id, actor, surface, status, pid, proc_start_ticks
+             FROM delegated_tasks
+             WHERE work = ?1
+               AND (?2 IS NULL OR actor = ?2)
+               AND status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY created, task_id",
+        )?;
+        let collected = stmt
+            .query_map(params![work, actor], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    let mut cancelled_workcells = Vec::new();
+    let mut expired_consultations = 0usize;
+    for (task_id, task_owner, surface, prior_status, pid_opt, ticks_opt) in active_tasks {
+        let expired_for_task = db.execute(
+            "UPDATE delegated_consultations SET status='expired' WHERE task_id=?1 AND status='pending'",
+            params![task_id],
+        )?;
+        expired_consultations += expired_for_task;
+        super::workcell::cancel_task_conn(
+            db,
+            work,
+            cancel_actor,
+            &super::workcell::WorkcellCancelInput {
+                task_id: task_id.clone(),
+                reason: cancel_reason.clone(),
+            },
+        )?;
+        if let Some(pid_u32) = pid_opt
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 1)
+        {
+            if crate::platform::is_same_process_alive(pid_u32, ticks_opt) {
+                crate::platform::kill_process_group_by_pid(pid_u32);
+            }
+        }
+        db.execute(
+            "UPDATE delegated_tasks SET pid=NULL, proc_start_ticks=NULL WHERE task_id=?1",
+            params![task_id],
+        )?;
+        cancelled_workcells.push(json!({
+            "task_id": task_id,
+            "actor": task_owner,
+            "surface": surface,
+            "prior_status": prior_status,
+            "status": "cancelled",
+            "expired_consultations": expired_for_task,
+        }));
+    }
+    let remaining_pending_tasks: Vec<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT DISTINCT task_id FROM delegated_consultations
+             WHERE work = ?1
+               AND (?2 IS NULL OR target_actor = ?2)
+               AND status = 'pending'",
+        )?;
+        let collected = stmt
+            .query_map(params![work, actor], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        collected
+    };
+    let expired_remaining = db.execute(
+        "UPDATE delegated_consultations
+         SET status='expired'
+         WHERE work = ?1
+           AND (?2 IS NULL OR target_actor = ?2)
+           AND status = 'pending'",
+        params![work, actor],
+    )?;
+    expired_consultations += expired_remaining;
+    if expired_remaining > 0 {
+        let ts = super::now();
+        let waiting_tasks: BTreeSet<String> = remaining_pending_tasks.into_iter().collect();
+        for tid in waiting_tasks {
+            db.execute(
+                "UPDATE delegated_tasks
+                 SET status='running', revision=revision+1, updated=?2
+                 WHERE task_id=?1 AND status='waiting_consultation'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM delegated_consultations WHERE task_id=?1 AND status='pending'
+                   )",
+                params![tid, ts],
+            )?;
+        }
+        if let Some(root) = super::workcell::workspace_root_from_conn(db) {
+            super::mcp_gateway::notify_workspace_consultation(&root);
+        }
+    }
     Ok(Released {
         outcomes,
         unfinished_outcomes,
         offers,
         effects,
+        cancelled_workcells,
+        expired_consultations,
     })
 }
 
@@ -234,6 +346,8 @@ pub(super) fn leave(
         outcomes: mut released,
         offers: closed,
         effects,
+        cancelled_workcells,
+        expired_consultations,
         ..
     } = release_work(db, work, Some(actor), &departure, Some(call))?;
     if !action.additional_remaining.is_empty() {
@@ -247,10 +361,13 @@ pub(super) fn leave(
         let outcome = store::write(db, "outcome", &id("outcome")?, 0, &body, Some(call))?;
         released.push(json!({"prior_outcome":null,"outcome":outcome.handle()}));
     }
+    let cancelled_workcell_count = cancelled_workcells.len();
     let body = json!({"actor":actor,"work":work,"decision":call,"brief":snapshot.data["work"]["reference"],
         "prior_participation":format!("participation:{work}/{actor}@{}",snapshot.participation_revision),
         "reason":action.reason,"commitment_at_departure":commitment,"additional_remaining":action.additional_remaining,
-        "released_outcomes":released,"closed_offers":closed,"effect_observations":effects,"at_unix":super::now()});
+        "released_outcomes":released,"closed_offers":closed,"effect_observations":effects,
+        "cancelled_workcells":cancelled_workcells,"cancelled_workcell_count":cancelled_workcell_count,
+        "expired_consultations":expired_consultations,"at_unix":super::now()});
     store::write(db, "departure", call, 0, &body, Some(call))?;
     let notice=json!({"departure":departure,"actor":actor,"reason":action.reason,
         "released_outcomes":released,"closed_offers":closed});
@@ -261,7 +378,9 @@ pub(super) fn leave(
     part.peer_request_cursors.clear();
     part.peer_publication_bases.clear();
     Ok(
-        json!({"departure":departure,"released_outcomes":released,"closed_offers":closed,"effect_observations":effects}),
+        json!({"departure":departure,"released_outcomes":released,"closed_offers":closed,"effect_observations":effects,
+            "cancelled_workcells":cancelled_workcells,"cancelled_workcell_count":cancelled_workcell_count,
+            "expired_consultations":expired_consultations}),
     )
 }
 
@@ -328,6 +447,14 @@ pub(super) fn assume(
     };
     let key = id("acceptance")?;
     let proof = format!("responsibility_acceptance:{key}@1");
+    let release = if gap_previous_owner.is_none() {
+        record.body["released_by_dissolution"]
+            .as_str()
+            .or_else(|| record.body["released_by_departure"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mut body = record.body;
     body["original_author"] = body
         .get("original_author")
@@ -337,9 +464,12 @@ pub(super) fn assume(
     body["owner"] = json!(snapshot.actor);
     body["prior_outcome"] = json!(action.outcome);
     body["accepted_responsibility"] = json!(proof);
-    body.as_object_mut()
-        .ok_or_else(|| failure("Invalid outcome body"))?
-        .remove("accepted_handoff");
+    let fields = body
+        .as_object_mut()
+        .ok_or_else(|| failure("Invalid outcome body"))?;
+    fields.remove("accepted_handoff");
+    fields.remove("released_by_departure");
+    fields.remove("released_by_dissolution");
     let next = store::write(
         db,
         "outcome",
@@ -368,13 +498,6 @@ pub(super) fn assume(
         )?;
         closed_offers.push(json!({"prior_offer": prior, "reference": closed.handle()}));
     }
-    let release = if gap_previous_owner.is_none() {
-        body["released_by_dissolution"]
-            .as_str()
-            .or(body["released_by_departure"].as_str())
-    } else {
-        None
-    };
     let mut evidence = json!({
         "work": snapshot.work,
         "actor": snapshot.actor,
@@ -460,7 +583,7 @@ fn resume_block(part: &Participation) -> Option<&'static str> {
 fn decision_in_flight(db: &Connection, work: &str, actor: &str) -> Result<bool> {
     let mut stmt = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM invocations WHERE work=?1 AND actor=?2
-        AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))",
+        AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain'))",
     )?;
     Ok(stmt.query_row(params![work, actor], |r| r.get(0))?)
 }
@@ -582,6 +705,8 @@ pub(super) fn change_activity(
         unfinished_outcomes: unfinished,
         offers,
         effects,
+        cancelled_workcells,
+        expired_consultations,
     } = release_work(db, work, None, &proof, None)?;
     activity.body["phase"] = json!("dissolved");
     activity.body["last_dissolution"] = json!(proof);
@@ -593,16 +718,67 @@ pub(super) fn change_activity(
         &activity.body,
         None,
     )?;
+    let cancelled_workcell_count = cancelled_workcells.len();
     let human_roles = super::task_roles::at_closure(db, work, &proof)?;
     let outside = super::human_requests::register::observations(db, work)?;
     let body = json!({"work":work,"operator":operator,"reason":reason,"at_unix":super::now(),"prior_brief":prior,
         "brief":next.handle(),"human_roles_at_closure":human_roles,"outside_steps_at_closure":outside,"members":members,"released_outcomes":outcomes,"unfinished_outcomes":unfinished,
-        "closed_offers":offers,"effect_observations":effects,"inference_observations":unsettled_inference(db,work)?,
+        "closed_offers":offers,"effect_observations":effects,"cancelled_workcells":cancelled_workcells,
+        "cancelled_workcell_count":cancelled_workcell_count,"expired_consultations":expired_consultations,
+        "inference_observations":unsettled_inference(db,work)?,
         "retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
     store::write(db, "dissolution", &key, 0, &body, None)?;
-    let change = json!({"work":work,"dissolution":proof,"operator":operator,"reason":reason,"brief":next.handle(),
-        "unfinished_outcomes":unfinished,"retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
-    store::event(db, work, operator, "*", "activity_dissolved", &change, None)?;
+    let mut change = json!({"work":work,"dissolution":proof,"operator":operator,"reason":reason,"brief":next.handle(),
+        "unfinished_outcomes":unfinished,"cancelled_workcells":cancelled_workcells,
+        "cancelled_workcell_count":cancelled_workcell_count,"expired_consultations":expired_consultations,
+        "retention_scope":"immutable_sqlite_history_retained","local_only_not_deleted":true});
+    let dissolved_seq = store::event(db, work, operator, "*", "activity_dissolved", &change, None)?;
+    let parent_route: Option<(String, String, String)> =
+        match super::activity_requests::origin(db, work) {
+            Ok(Some(origin)) => Some((origin.parent, origin.requester, origin.request)),
+            Ok(None) => None,
+            Err(_) => {
+                let mut stmt = db.prepare_cached(
+                    "SELECT i.work, i.actor FROM versions v
+                     JOIN invocations i ON i.id = v.invocation
+                     WHERE v.kind = 'work' AND v.id = ?1 AND v.revision = 1
+                       AND i.work <> ?1",
+                )?;
+                stmt.query_row([work], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+                .filter(|(_, requester)| {
+                    activity.body["requester"].as_str() == Some(requester.as_str())
+                })
+                .map(|(parent, requester)| (parent, requester, format!("work:{work}@1")))
+            }
+        };
+    if let Some((parent_work, requester, request_ref)) = parent_route {
+        let parent_body = json!({
+            "request": request_ref,
+            "child": work,
+            "parent": parent_work,
+            "dissolution": proof,
+            "operator": operator,
+            "reason": reason,
+            "brief": next.handle(),
+            "unfinished_outcomes": unfinished,
+            "cancelled_workcell_count": cancelled_workcell_count,
+            "expired_consultations": expired_consultations,
+            "source": format!("experience:event-{dissolved_seq}@1"),
+        });
+        let parent_seq = store::event(
+            db,
+            &parent_work,
+            operator,
+            &requester,
+            "request_dissolved",
+            &parent_body,
+            None,
+        )?;
+        change["parent_notice"] = json!(format!("experience:event-{parent_seq}@1"));
+    }
     Ok(change)
 }
 
@@ -727,6 +903,32 @@ fn retirement_blockers(db: &Connection, persona: &str) -> Result<(Vec<Value>, Ve
             }));
         }
     }
+    for work_rec in store::list(db, "work")? {
+        if work_rec.body["phase"] == "dissolved"
+            || work_rec.body["requester"].as_str() != Some(persona)
+        {
+            continue;
+        }
+        let requested_by_persona: bool = {
+            let mut stmt = db.prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM versions v
+                    JOIN invocations i ON i.id = v.invocation
+                    WHERE v.kind = 'work' AND v.id = ?1 AND v.revision = 1
+                      AND i.actor = ?2
+                )",
+            )?;
+            stmt.query_row(params![work_rec.reference.id, persona], |r| r.get(0))?
+        };
+        if requested_by_persona {
+            blockers.push(json!({
+                "kind": "open_requested_child_activity",
+                "work": work_rec.reference.id,
+                "brief": work_rec.reference.handle(),
+                "reason": "open requested child activity requires dissolution before requester retirement",
+            }));
+        }
+    }
     for req in store::list(db, "human_request")? {
         if req.body["requester"].as_str() == Some(persona)
             && matches!(req.body["state"].as_str(), Some("open" | "in_progress"))
@@ -766,12 +968,18 @@ fn retirement_blockers(db: &Connection, persona: &str) -> Result<(Vec<Value>, Ve
         }
     }
     {
+        let now_ts = super::now();
         let mut consult_stmt = db.prepare_cached(
-            "SELECT consultation_id, task_id, work, status FROM delegated_consultations
-             WHERE target_actor = ?1 AND status = 'pending'
-             ORDER BY created",
+            "SELECT c.consultation_id, c.task_id, c.work, c.status
+             FROM delegated_consultations c
+             JOIN delegated_tasks t ON t.task_id = c.task_id
+             WHERE c.target_actor = ?1
+               AND c.status = 'pending'
+               AND c.expires_at >= ?2
+               AND t.status IN ('queued', 'running', 'waiting_consultation')
+             ORDER BY c.created",
         )?;
-        for row in consult_stmt.query_map(params![persona], |r| {
+        for row in consult_stmt.query_map(params![persona, now_ts], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -867,6 +1075,11 @@ pub(super) fn retire_persona(
     let mut emitted_event = false;
     for work in participated_works {
         store::event(db, &work, operator, persona_id, "persona_retired", &record_body, None)?;
+        let open = store::head(db, "work", &work)?
+            .is_some_and(|w| w.body["phase"] != "dissolved");
+        if open {
+            store::event(db, &work, operator, "*", "persona_retired", &record_body, None)?;
+        }
         emitted_event = true;
     }
     if !emitted_event {
@@ -1271,9 +1484,8 @@ mod tests {
         assert_eq!(updated.body["original_author"], json!("alice"));
     }
 
-    #[test]
-    fn retire_persona_blocks_on_active_workcells_and_open_consultations() {
-        let make_persona = |id: &str, label: &str| Persona {
+    fn test_persona(id: &str, label: &str) -> Persona {
+        Persona {
             id: id.to_owned(),
             label: label.to_owned(),
             seed: "seed".to_owned(),
@@ -1315,12 +1527,16 @@ mod tests {
                     structured_output_evidence_sha256: None,
                 },
             },
-        };
+        }
+    }
+
+    #[test]
+    fn retire_persona_blocks_on_active_workcells_and_open_consultations() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store::Store::create(dir.path(), |tx| {
             store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
-            store::write(tx, "persona", "alice", 0, &make_persona("alice", "Alice"), None)?;
-            store::write(tx, "persona", "bob", 0, &make_persona("bob", "Bob"), None)?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
             Ok(())
         })
         .expect("create store");
@@ -1383,5 +1599,476 @@ mod tests {
 
         assert!(retire_persona(db, "alice", "operator", "all done", None).is_ok());
         assert!(retire_persona(db, "bob", "operator", "all done", None).is_ok());
+    }
+
+    #[test]
+    fn assume_clears_stale_release_fields_on_assumed_outcome_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let bob_ready = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "taking over".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/bob", 0, &bob_ready, Some("inv-b1"))
+            .expect("bob ready");
+        store::write(
+            db,
+            "outcome",
+            "out-rel",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": null,
+                "original_author": "alice",
+                "description": "released deliverable",
+                "state": "open",
+                "remaining": ["finish"],
+                "released_by_departure": "departure:call-a1@1"
+            }),
+            Some("inv-a1"),
+        )
+        .expect("released outcome");
+
+        let snap = test_snapshot("w1", "bob", "inv-b2", vec!["outcome:out-rel@1".to_owned()]);
+        let receipt = assume(
+            db,
+            &snap,
+            &bob_ready,
+            TakeResponsibility {
+                outcome: "outcome:out-rel@1".to_owned(),
+                reason: "taking ownership".to_owned(),
+            },
+        )
+        .expect("assume");
+        let acceptance = store::exact(db, receipt["reference"].as_str().expect("proof"))
+            .expect("acceptance");
+        assert_eq!(acceptance.body["release"], json!("departure:call-a1@1"));
+
+        let head = store::required(db, "outcome", "out-rel").expect("head");
+        assert!(head.body.get("released_by_departure").is_none());
+        assert!(head.body.get("released_by_dissolution").is_none());
+    }
+
+    #[test]
+    fn leave_cancels_active_workcells_expires_consultations_and_unblocks_retirement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let mut alice_part = test_participation(
+            "w1",
+            "alice",
+            Continuation::Ready {
+                purpose: "working".to_owned(),
+            },
+        );
+        let bob_part = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "working".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w1/alice", 0, &alice_part, Some("inv-a1"))
+            .expect("alice part");
+        store::write(db, "participation", "w1/bob", 0, &bob_part, Some("inv-b1"))
+            .expect("bob part");
+
+        let snap_digest = store::put(db, &json!({"work": "w1"})).expect("snap");
+        let brief_digest = store::put(db, &json!({"brief": "task"})).expect("brief");
+        let q_digest = store::put(db, &json!({"question": "check?"})).expect("question");
+        let future_exp = super::super::now() + 3600;
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-a1','w1','alice','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inv alice");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-b1','w1','bob','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inv bob");
+        // Alice owns wc-alice (waiting_consultation, asking bob).
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-alice','w1','alice','inv-a1',NULL,'antigravity','waiting_consultation',?1,NULL,'hash',?2,NULL,NULL,1,10,10)",
+            params![brief_digest, future_exp],
+        )
+        .expect("wc-alice");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-bob','wc-alice','w1','bob',?1,NULL,NULL,NULL,'pending',11,NULL,?2)",
+            params![q_digest, future_exp],
+        )
+        .expect("cons-bob");
+        // Bob owns wc-bob (waiting_consultation, asking alice).
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-bob','w1','bob','inv-b1',NULL,'antigravity','waiting_consultation',?1,NULL,'hash',?2,NULL,NULL,1,10,10)",
+            params![brief_digest, future_exp],
+        )
+        .expect("wc-bob");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-alice','wc-bob','w1','alice',?1,NULL,NULL,NULL,'pending',12,NULL,?2)",
+            params![q_digest, future_exp],
+        )
+        .expect("cons-alice");
+
+        let snap = test_snapshot("w1", "alice", "inv-a-leave", Vec::new());
+        let receipt = leave(
+            db,
+            &snap,
+            &mut alice_part,
+            Leave {
+                reason: "wrapping up".to_owned(),
+                additional_remaining: Vec::new(),
+            },
+        )
+        .expect("leave succeeds");
+        assert_eq!(receipt["cancelled_workcell_count"], json!(1));
+        assert_eq!(receipt["expired_consultations"], json!(2));
+        assert_eq!(receipt["cancelled_workcells"][0]["task_id"], json!("wc-alice"));
+
+        // Persist updated participation as operations::adopt does on commit.
+        store::write(
+            db,
+            "participation",
+            "w1/alice",
+            1,
+            &alice_part,
+            Some("inv-a-leave"),
+        )
+        .expect("write departed part");
+
+        let wc_alice_status: String = db
+            .query_row(
+                "SELECT status FROM delegated_tasks WHERE task_id='wc-alice'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("wc-alice status");
+        assert_eq!(wc_alice_status, "cancelled");
+        let wc_bob_status: String = db
+            .query_row(
+                "SELECT status FROM delegated_tasks WHERE task_id='wc-bob'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("wc-bob status");
+        assert_eq!(wc_bob_status, "running");
+        let cons_bob_status: String = db
+            .query_row(
+                "SELECT status FROM delegated_consultations WHERE consultation_id='cons-bob'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cons-bob status");
+        assert_eq!(cons_bob_status, "expired");
+        let cons_alice_status: String = db
+            .query_row(
+                "SELECT status FROM delegated_consultations WHERE consultation_id='cons-alice'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cons-alice status");
+        assert_eq!(cons_alice_status, "expired");
+
+        // Alice can now retire cleanly without stranded workcells or consultations,
+        // and retirement broadcasts a peer-visible notice to open work w1.
+        assert!(retire_persona(db, "alice", "maya", "clean exit", None).is_ok());
+        let broadcast_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE work='w1' AND kind='persona_retired' AND target='*'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("broadcast count");
+        assert_eq!(broadcast_count, 1);
+        let direct_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE work='w1' AND kind='persona_retired' AND target='alice'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("direct count");
+        assert_eq!(direct_count, 1);
+    }
+
+    #[test]
+    fn dissolve_cancels_workcells_expires_consultations_notifies_parent_and_unblocks_retirement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w-parent",
+                0,
+                &json!({"id": "w-parent", "phase": "open", "requester": "maya"}),
+                None,
+            )?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let snap_digest = store::put(db, &json!({"work": "w-parent"})).expect("snap");
+        let brief_digest = store::put(db, &json!({"brief": "child task"})).expect("brief");
+        let q_digest = store::put(db, &json!({"question": "clarify?"})).expect("q");
+        let future_exp = super::super::now() + 3600;
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-req','w-parent','alice','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inv-req");
+        store::write(
+            db,
+            "work",
+            "w-child",
+            0,
+            &json!({"id": "w-child", "phase": "open", "requester": "alice"}),
+            Some("inv-req"),
+        )
+        .expect("w-child");
+
+        let bob_part = test_participation(
+            "w-child",
+            "bob",
+            Continuation::Ready {
+                purpose: "executing".to_owned(),
+            },
+        );
+        store::write(db, "participation", "w-child/bob", 0, &bob_part, Some("inv-b1"))
+            .expect("bob part");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-b1','w-child','bob','accepted',?1,2,2)",
+            params![snap_digest],
+        )
+        .expect("inv-b1");
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-child','w-child','bob','inv-b1',NULL,'antigravity','running',?1,NULL,'hash',?2,NULL,NULL,1,10,10)",
+            params![brief_digest, future_exp],
+        )
+        .expect("wc-child");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-child','wc-child','w-child','alice',?1,NULL,NULL,NULL,'pending',11,NULL,?2)",
+            params![q_digest, future_exp],
+        )
+        .expect("cons-child");
+
+        // Before dissolution, Alice is blocked by both open_requested_child_activity and open_consultation.
+        let (alice_before, _) = retirement_blockers(db, "alice").expect("alice blockers");
+        assert!(
+            alice_before
+                .iter()
+                .any(|b| b["kind"] == "open_requested_child_activity" && b["work"] == "w-child"),
+            "expected open_requested_child_activity blocker, got {alice_before:?}"
+        );
+        assert!(
+            alice_before
+                .iter()
+                .any(|b| b["kind"] == "open_consultation" && b["consultation_id"] == "cons-child")
+        );
+
+        let change = change_activity(db, "w-child", "maya", "ending child work", None, false)
+            .expect("dissolve child");
+        assert_eq!(change["cancelled_workcell_count"], json!(1));
+        assert_eq!(change["expired_consultations"], json!(1));
+        assert!(
+            change["parent_notice"].as_str().is_some(),
+            "expected parent_notice on child dissolution: {change:?}"
+        );
+
+        // Verify parent received request_dissolved addressed to requester alice.
+        let parent_notice_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE work='w-parent' AND target='alice' AND kind='request_dissolved'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("parent notice count");
+        assert_eq!(parent_notice_count, 1);
+
+        // Both alice and bob are now unblocked and can retire.
+        assert!(retire_persona(db, "alice", "maya", "done", None).is_ok());
+        assert!(retire_persona(db, "bob", "maya", "done", None).is_ok());
+    }
+
+    #[test]
+    fn decision_in_flight_catches_uncertain_invocation_for_assume_and_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let alice_stopped = test_participation(
+            "w1",
+            "alice",
+            Continuation::Stop {
+                reason: "stopped".to_owned(),
+            },
+        );
+        let bob_ready = test_participation(
+            "w1",
+            "bob",
+            Continuation::Ready {
+                purpose: "continuing".to_owned(),
+            },
+        );
+        let alice_part_ref =
+            store::write(db, "participation", "w1/alice", 0, &alice_stopped, Some("inv-a1"))
+                .expect("alice part")
+                .handle();
+        store::write(db, "participation", "w1/bob", 0, &bob_ready, Some("inv-b1"))
+            .expect("bob part");
+        store::write(
+            db,
+            "outcome",
+            "out-u",
+            0,
+            &json!({
+                "work": "w1",
+                "owner": "alice",
+                "description": "uncertain work",
+                "state": "open",
+                "remaining": ["step"]
+            }),
+            Some("inv-a1"),
+        )
+        .expect("outcome");
+
+        let snap_digest = store::put(db, &json!({"work": "w1"})).expect("snap");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-unc','w1','alice','uncertain',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("uncertain inv");
+
+        assert!(decision_in_flight(db, "w1", "alice").expect("decision_in_flight"));
+
+        let bob_snap = test_snapshot("w1", "bob", "inv-b2", vec!["outcome:out-u@1".to_owned()]);
+        assert!(
+            assume(
+                db,
+                &bob_snap,
+                &bob_ready,
+                TakeResponsibility {
+                    outcome: "outcome:out-u@1".to_owned(),
+                    reason: "try assuming during uncertain call".to_owned(),
+                },
+            )
+            .is_err(),
+            "assume must reject when owner has an uncertain invocation"
+        );
+        assert!(
+            request_resume(db, "w1", "alice", "maya", "resume now", &alice_part_ref).is_err(),
+            "request_resume must reject when actor has an uncertain invocation"
+        );
+    }
+
+    #[test]
+    fn retirement_blockers_checks_open_child_activity_and_ignores_expired_consultations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w-op-same-name",
+                0,
+                &json!({"id": "w-op-same-name", "phase": "open", "requester": "alice"}),
+                None,
+            )?;
+            store::write(tx, "work", "w-main", 0, &json!({"id": "w-main", "phase": "open"}), None)?;
+            store::write(tx, "persona", "alice", 0, &test_persona("alice", "Alice"), None)?;
+            store::write(tx, "persona", "bob", 0, &test_persona("bob", "Bob"), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let snap_digest = store::put(db, &json!({"work": "w-main"})).expect("snap");
+        let brief_digest = store::put(db, &json!({"brief": "task"})).expect("brief");
+        let q_digest = store::put(db, &json!({"question": "stale?"})).expect("q");
+        let now_ts = super::super::now();
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES('inv-a-child','w-main','alice','accepted',?1,1,1)",
+            params![snap_digest],
+        )
+        .expect("inv-a-child");
+        store::write(
+            db,
+            "work",
+            "w-child-open",
+            0,
+            &json!({"id": "w-child-open", "phase": "open", "requester": "alice"}),
+            Some("inv-a-child"),
+        )
+        .expect("w-child-open");
+
+        // Operator-opened work with requester="alice" (invocation=NULL) must NOT block persona alice;
+        // only persona-requested child work w-child-open blocks alice.
+        let (alice_blockers, _) = retirement_blockers(db, "alice").expect("alice blockers");
+        assert_eq!(alice_blockers.len(), 1);
+        assert_eq!(alice_blockers[0]["kind"], json!("open_requested_child_activity"));
+        assert_eq!(alice_blockers[0]["work"], json!("w-child-open"));
+
+        // Seed two non-blocking pending consultations targeting bob:
+        // 1) Already TTL-expired (expires_at < now()) on a running task.
+        // 2) Unexpired, but belonging to a completed task.
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-run','w-main','alice','inv-a-child',NULL,'antigravity','running',?1,NULL,'h1',?2,NULL,NULL,1,10,10)",
+            params![brief_digest, now_ts + 3600],
+        )
+        .expect("wc-run");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-expired','wc-run','w-main','bob',?1,NULL,NULL,NULL,'pending',11,NULL,?2)",
+            params![q_digest, now_ts - 60],
+        )
+        .expect("cons-expired");
+        db.execute(
+            "INSERT INTO delegated_tasks(task_id,work,actor,invocation,outbox_id,surface,status,brief_digest,result_digest,lease_token_hash,lease_expires_at,pid,proc_start_ticks,revision,created,updated)
+             VALUES('wc-done','w-main','alice','inv-a-child',NULL,'antigravity','completed',?1,NULL,'h2',?2,NULL,NULL,1,10,10)",
+            params![brief_digest, now_ts + 3600],
+        )
+        .expect("wc-done");
+        db.execute(
+            "INSERT INTO delegated_consultations(consultation_id,task_id,work,target_actor,question_digest,question_event_seq,answer_digest,answer_invocation,status,created,answered_at,expires_at)
+             VALUES('cons-orphan','wc-done','w-main','bob',?1,NULL,NULL,NULL,'pending',12,NULL,?2)",
+            params![q_digest, now_ts + 3600],
+        )
+        .expect("cons-orphan");
+
+        let (bob_blockers, _) = retirement_blockers(db, "bob").expect("bob blockers");
+        assert!(
+            bob_blockers.is_empty(),
+            "expired or terminal-task consultations must not block retirement: {bob_blockers:?}"
+        );
+        assert!(retire_persona(db, "bob", "maya", "done", None).is_ok());
     }
 }

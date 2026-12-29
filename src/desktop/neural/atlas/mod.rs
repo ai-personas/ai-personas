@@ -27,6 +27,7 @@ use tension_matrix::{
 
 #[derive(Clone, PartialEq)]
 struct Key {
+    root: PathBuf,
     identities: Vec<String>,
     inputs: Values,
     decision: Option<String>,
@@ -40,8 +41,15 @@ fn identities_match(cached: &[String], people: &[Value]) -> bool {
             .all(|(id, person)| id.as_str() == s(&person["reference"], "digest"))
 }
 
-fn key_matches(key: &Key, people: &[Value], inputs: &Values, decision: Option<&str>) -> bool {
-    key.decision.as_deref() == decision
+fn key_matches(
+    key: &Key,
+    root: &Path,
+    people: &[Value],
+    inputs: &Values,
+    decision: Option<&str>,
+) -> bool {
+    key.root.as_path() == root
+        && key.decision.as_deref() == decision
         && key.inputs == *inputs
         && identities_match(&key.identities, people)
 }
@@ -71,6 +79,7 @@ struct SpreadRow<'a> {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    models_root: PathBuf,
     loaded: Option<Key>,
     result: Option<Result<Atlas, String>>,
     report_generation: u64,
@@ -149,7 +158,23 @@ impl Panel {
         self.auto_preset_label = None;
     }
 
-    fn poll_pending(&mut self, ctx: &egui::Context, identities: &[String]) {
+    fn reset_for_root(&mut self, root: &Path) {
+        if self.models_root.as_path() == root {
+            return;
+        }
+        self.models_root = root.to_path_buf();
+        self.loaded = None;
+        self.result = None;
+        self.models_cache = None;
+        self.extra_arch.clear();
+        self.pending = None;
+        self.auto_probed_identities = None;
+        self.auto_preset_label = None;
+        self.pair_matrix_cache = None;
+        self.report_generation = self.report_generation.wrapping_add(1);
+    }
+
+    fn poll_pending(&mut self, ctx: &egui::Context, root: &Path, identities: &[String]) {
         let Some((loading, did_auto_probe, rx)) = &self.pending else {
             return;
         };
@@ -168,6 +193,10 @@ impl Panel {
         let did_auto_probe = *did_auto_probe;
         self.pending = None;
 
+        if loading.root.as_path() != root {
+            return;
+        }
+
         if loading.identities == identities {
             if let Some(mut models) = reply.models {
                 models.arch_by_package.extend(reply.extra_arch);
@@ -177,7 +206,7 @@ impl Panel {
                 if let Some(models) = self
                     .models_cache
                     .as_mut()
-                    .filter(|m| m.identities == identities)
+                    .filter(|m| m.root.as_path() == root && m.identities == identities)
                 {
                     models.arch_by_package.extend(reply.extra_arch);
                 } else {
@@ -186,7 +215,8 @@ impl Panel {
             }
         }
 
-        let same_request = loading.identities == identities
+        let same_request = loading.root.as_path() == root
+            && loading.identities == identities
             && loading.decision == self.decision
             && loading.inputs == self.inputs;
         if same_request {
@@ -203,19 +233,23 @@ impl Panel {
                 self.auto_preset_label = Some(label);
             }
             self.loaded = Some(Key {
+                root: loading.root,
                 identities: loading.identities,
                 inputs: reply.resolved_inputs,
                 decision: loading.decision,
             });
             self.result = Some(reply.result);
             self.report_generation = self.report_generation.wrapping_add(1);
-        } else if loading.identities == identities && self.decision.is_none() {
+        } else if loading.root.as_path() == root
+            && loading.identities == identities
+            && self.decision.is_none()
+        {
             // Re-evaluate immediately in memory if the operator switched presets while
             // the initial single-pass model load was in flight.
             if let Some(models) = self
                 .models_cache
                 .as_ref()
-                .filter(|m| m.identities == identities)
+                .filter(|m| m.root.as_path() == root && m.identities == identities)
             {
                 let should_auto_probe = self.inputs.is_empty()
                     && !self.user_selected_situation
@@ -231,6 +265,7 @@ impl Panel {
                     self.auto_preset_label = Some(label);
                 }
                 self.loaded = Some(Key {
+                    root: root.to_path_buf(),
                     identities: identities.to_vec(),
                     inputs: resolved_inputs,
                     decision: None,
@@ -242,6 +277,7 @@ impl Panel {
     }
 
     fn ensure_loaded(&mut self, ctx: &egui::Context, root: &Path, key: Key) {
+        self.reset_for_root(root);
         if self.loaded.as_ref() == Some(&key) {
             return;
         }
@@ -249,7 +285,7 @@ impl Panel {
             if let Some(models) = self
                 .models_cache
                 .as_ref()
-                .filter(|m| m.identities == key.identities)
+                .filter(|m| m.root.as_path() == root && m.identities == key.identities)
             {
                 self.pending = None;
                 let should_auto_probe = key.inputs.is_empty()
@@ -267,6 +303,7 @@ impl Panel {
                     ctx.request_repaint();
                 }
                 self.loaded = Some(Key {
+                    root: key.root,
                     identities: key.identities,
                     inputs: resolved_inputs,
                     decision: None,
@@ -275,11 +312,9 @@ impl Panel {
                 self.report_generation = self.report_generation.wrapping_add(1);
                 return;
             }
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|(k, _, _)| k.decision.is_none() && k.identities == key.identities)
-            {
+            if self.pending.as_ref().is_some_and(|(k, _, _)| {
+                k.root.as_path() == root && k.decision.is_none() && k.identities == key.identities
+            }) {
                 return;
             }
         }
@@ -296,7 +331,7 @@ impl Panel {
         let need_models_cache = self
             .models_cache
             .as_ref()
-            .is_none_or(|m| m.identities != key.identities);
+            .is_none_or(|m| m.root.as_path() != root || m.identities != key.identities);
         let known_arch_packages: BTreeSet<String> = if need_models_cache {
             BTreeSet::new()
         } else {
@@ -323,7 +358,7 @@ impl Panel {
                 Ok(db) => match decision {
                     Some(reference) => {
                         let cached_models = if need_models_cache {
-                            LoadedAtlasModels::load(&db, identities, contract).ok()
+                            LoadedAtlasModels::load(&db, root.clone(), identities, contract).ok()
                         } else {
                             None
                         };
@@ -347,7 +382,7 @@ impl Panel {
                             result,
                         }
                     }
-                    None => match LoadedAtlasModels::load(&db, identities, contract) {
+                    None => match LoadedAtlasModels::load(&db, root.clone(), identities, contract) {
                         Err(error) => LoadReply {
                             models: None,
                             extra_arch: BTreeMap::new(),
@@ -386,38 +421,21 @@ impl Panel {
         let avail_w = ui.available_width().max(1.0_f32);
         let contract = standard_contract();
         let p = theme::palette(ui);
+        self.reset_for_root(root);
         if self.pending.is_some() {
             let identities: Vec<String> = people
                 .iter()
                 .map(|person| s(&person["reference"], "digest").to_owned())
                 .collect();
-            self.poll_pending(ui.ctx(), &identities);
+            self.poll_pending(ui.ctx(), root, &identities);
         }
 
         let (persona_total, evolved_total) = match self.result.as_ref() {
-            Some(Ok(report)) => {
-                let total = report.people.len();
-                let ev = report
-                    .people
-                    .iter()
-                    .filter(|entry| {
-                        matches!(
-                            &entry.reading,
-                            model::Reading::Available { epochs, .. }
-                                if epochs.len() > 1 && epochs.last().is_some_and(|e| e.epoch > 1)
-                        )
-                    })
-                    .count();
-                (total, ev)
-            }
-            _ => {
-                let total = people.len();
-                let ev = people
-                    .iter()
-                    .filter(|pr| pr["body"]["epoch"].as_u64().is_some_and(|ep| ep > 1))
-                    .count();
-                (total, ev)
-            }
+            Some(Ok(report)) => (
+                report.people.len(),
+                evolution::count_evolved_people(report),
+            ),
+            _ => (people.len(), 0),
         };
 
         let focus = self.focus.min(contract.outputs.len().saturating_sub(1));
@@ -451,13 +469,14 @@ impl Panel {
         if !self
             .loaded
             .as_ref()
-            .is_some_and(|k| key_matches(k, people, &self.inputs, self.decision.as_deref()))
+            .is_some_and(|k| key_matches(k, root, people, &self.inputs, self.decision.as_deref()))
         {
             let identities: Vec<String> = people
                 .iter()
                 .map(|person| s(&person["reference"], "digest").to_owned())
                 .collect();
             let key = Key {
+                root: root.to_path_buf(),
                 identities,
                 inputs: self.inputs.clone(),
                 decision: self.decision.clone(),
@@ -469,7 +488,7 @@ impl Panel {
         if !self
             .loaded
             .as_ref()
-            .is_some_and(|k| key_matches(k, people, &self.inputs, self.decision.as_deref()))
+            .is_some_and(|k| key_matches(k, root, people, &self.inputs, self.decision.as_deref()))
         {
             design::state_card(
                 ui,
@@ -2141,5 +2160,35 @@ impl Panel {
             ui.small("These are inclinations, not measures of skill or improvement. To compare a situation someone actually encountered, choose Inspect decisions → Use situation in Atlas.");
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_key_rejects_different_workspace_roots_with_matching_identities() {
+        let key = Key {
+            root: PathBuf::from("/workspace-a"),
+            identities: vec!["dig-1".to_owned()],
+            inputs: Values::new(),
+            decision: None,
+        };
+        let people = vec![serde_json::json!({"reference": {"digest": "dig-1"}})];
+        assert!(key_matches(
+            &key,
+            Path::new("/workspace-a"),
+            &people,
+            &Values::new(),
+            None
+        ));
+        assert!(!key_matches(
+            &key,
+            Path::new("/workspace-b"),
+            &people,
+            &Values::new(),
+            None
+        ));
     }
 }

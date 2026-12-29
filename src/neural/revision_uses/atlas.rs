@@ -67,6 +67,7 @@ pub struct Profile {
     pub persona_origin: PersonaOrigin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compass_package: Option<String>,
+    pub lifecycle: String,
     pub seed: String,
     pub seed_author: String,
 }
@@ -250,38 +251,72 @@ fn history(
         origin: origin.reference.handle(),
         persona_origin,
         compass_package,
+        lifecycle: now.lifecycle,
         seed: seed.seed,
         seed_author: seed.seed_author,
     };
     let mut statement = db.prepare(
-        "SELECT seq, digest, invocation FROM events WHERE actor=?1 AND kind='model_changed' ORDER BY seq",
+        "SELECT seq FROM events WHERE actor=?1 AND kind='model_changed' ORDER BY seq",
     )?;
-    let changes: Vec<(i64, String, Option<String>)> = statement
-        .query_map([owner], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
+    let changes: Vec<i64> = statement
+        .query_map([owner], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut epochs = Vec::new();
     let mut previous = None;
     if let Some((pkg_digest, import_source)) = imported_compass {
+        let mut import_stmt = db.prepare(
+            "SELECT seq, digest FROM events WHERE kind='import' AND target=?1 AND invocation IS NULL ORDER BY seq ASC",
+        )?;
+        let import_rows: Vec<(i64, String)> = import_stmt
+            .query_map([owner], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut verified_import = None;
+        for (seq, digest) in import_rows {
+            let event: Value = store::object(db, &digest)?;
+            if event["origin"].as_str() == Some("imported_compass")
+                && event["persona"].as_str() == Some(owner)
+                && event["epoch"].as_u64() == Some(1)
+            {
+                let event_ref = format!("experience:event-{seq}@1");
+                let switch = subject::resolve(db, Some(owner), &event_ref)?;
+                if switch.epoch != Some(1) || switch.supplied != pkg_digest {
+                    return Err(failure(
+                        "Imported compass event differs from its retained Epoch 1 persona record",
+                    ));
+                }
+                if verified_import.is_some() {
+                    return Err(failure(
+                        "Multiple imported compass activation events exist for this persona",
+                    ));
+                }
+                verified_import = Some((event_ref, switch));
+            }
+        }
+        let (event_ref, switch) = verified_import.ok_or_else(|| {
+            failure("Imported compass persona is missing its verified Epoch 1 import event")
+        })?;
         let package = character_paths::package(db, pkg_digest, owner)?;
-        let reason = if import_source.trim().is_empty() {
-            "Imported pre-existing compass weights at Epoch 1.".to_owned()
-        } else {
-            format!("Imported pre-existing compass weights from {import_source} at Epoch 1.")
-        };
+        let reason = switch.detail["reason"]
+            .as_str()
+            .filter(|r| !r.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if import_source.trim().is_empty() {
+                    "Imported compass package at Epoch 1".to_owned()
+                } else {
+                    format!("Imported compass package from {import_source}")
+                }
+            });
         epochs.push(Epoch {
             epoch: 1,
             kind: "imported_compass".to_owned(),
-            change: origin.reference.handle(),
-            decision: origin.reference.handle(),
+            change: event_ref.clone(),
+            decision: event_ref,
             reason,
             package: format!("object:{pkg_digest}"),
-            numerical: package.numerical_digest(contract).map_err(failure)?,
+            numerical: switch.supplied_numerical,
             inclinations: package
                 .evaluate(contract, appraisal)
                 .map_err(failure)?
@@ -289,27 +324,8 @@ fn history(
         });
         previous = Some(pkg_digest.to_owned());
     }
-    for (seq, event_digest, invocation) in changes {
+    for seq in changes {
         let reference = format!("experience:event-{seq}@1");
-        if let Some((pkg_digest, _)) = imported_compass {
-            if epochs.len() == 1 {
-                let event: Value = store::object(db, &event_digest)?;
-                if event["epoch"].as_u64() == Some(1) && event["model"].as_str() == Some(pkg_digest)
-                {
-                    if let Some(reason) = event["choice"]["reason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                    {
-                        epochs[0].reason = reason.to_owned();
-                    }
-                    epochs[0].change = reference;
-                    if let Some(call) = invocation.as_deref().filter(|s| !s.is_empty()) {
-                        epochs[0].decision = format!("experience:{call}@1");
-                    }
-                    continue;
-                }
-            }
-        }
         // The same verifier as the single-generation inspector: accepted
         // decision, authoring candidate, exact persona versions and switch.
         let switch = subject::resolve(db, Some(owner), &reference)?;
@@ -351,4 +367,163 @@ fn history(
     } else {
         Reading::Available { profile, epochs }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persona_model::ModelPackage;
+    use serde_json::json;
+
+    fn test_provider_json() -> Value {
+        let mode = crate::provider::AccessMode::PlatformApiKey;
+        json!({
+            "mode": mode,
+            "model": "gpt-5",
+            "effort": "medium",
+            "credentials": {
+                "kind": "api_key",
+                "key_env": {"env": "OPENAI_API_KEY"},
+                "account_env": {"env": "OPENAI_API_KEY"},
+            },
+            "evidence": {
+                "mode": mode,
+                "model": "gpt-5",
+                "efforts": ["medium"],
+                "account_env": {"env": "OPENAI_API_KEY"},
+                "account_sha256": "0".repeat(64),
+                "transport_profile": mode.profile(),
+            },
+        })
+    }
+
+    #[test]
+    fn imported_compass_emits_canonical_event_handle_and_profile_exposes_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "alice".to_owned(),
+            contract: contract.digest().expect("contract digest"),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: "imported".to_owned(),
+            evidence: Vec::new(),
+        };
+        let pkg_digest = pkg.digest().expect("pkg digest");
+        let num_digest = pkg.numerical_digest(&contract).expect("num digest");
+        let mut import_seq = 0i64;
+        let s = store::Store::create(dir.path(), |tx| {
+            let stored_digest = store::put(tx, &pkg)?;
+            assert_eq!(stored_digest, pkg_digest);
+            let persona_ref = store::write(
+                tx,
+                "persona",
+                "alice",
+                0,
+                &json!({
+                    "id": "alice",
+                    "label": "Alice",
+                    "seed": "careful builder",
+                    "seed_author": "operator",
+                    "origin": {
+                        "kind": "imported_compass",
+                        "package_digest": pkg_digest,
+                        "source": "exported.json"
+                    },
+                    "model": pkg_digest,
+                    "epoch": 1,
+                    "lifecycle": "active",
+                    "provider": test_provider_json()
+                }),
+                None,
+            )?;
+            import_seq = store::event(
+                tx,
+                "",
+                "operator",
+                "alice",
+                "import",
+                &json!({
+                    "imported": true,
+                    "origin": "imported_compass",
+                    "source": "exported.json",
+                    "persona": "alice",
+                    "persona_reference": persona_ref.handle(),
+                    "wrapper_digest": pkg_digest,
+                    "numerical_digest": num_digest,
+                    "epoch": 1
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "persona",
+                "bob",
+                0,
+                &json!({
+                    "id": "bob",
+                    "label": "Bob",
+                    "seed": "retired mentor",
+                    "seed_author": "operator",
+                    "origin": {"kind": "fresh_seed"},
+                    "model": null,
+                    "epoch": 0,
+                    "lifecycle": "retired",
+                    "provider": test_provider_json()
+                }),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+
+        let report = inspect(db, &[], &Values::new()).expect("atlas inspect");
+        let expected_handle = format!("experience:event-{import_seq}@1");
+
+        let alice = report
+            .people
+            .iter()
+            .find(|e| e.owner == "alice")
+            .expect("alice entry");
+        match &alice.reading {
+            Reading::Available { profile, epochs } => {
+                assert_eq!(profile.lifecycle, "active");
+                assert_eq!(epochs.len(), 1);
+                assert_eq!(epochs[0].epoch, 1);
+                assert_eq!(epochs[0].change, expected_handle);
+                assert_eq!(epochs[0].decision, expected_handle);
+                // Canonical handle must resolve cleanly through subject::resolve & staircase::evaluate.
+                let resolved =
+                    subject::resolve(db, Some("alice"), &epochs[0].change).expect("subject resolve");
+                assert_eq!(resolved.epoch, Some(1));
+                assert_eq!(resolved.supplied, pkg_digest);
+                let staircase_report = super::super::staircase::evaluate(
+                    db,
+                    Some("alice"),
+                    &super::super::staircase::Query {
+                        reference: epochs[0].change.clone(),
+                        frontier_work: None,
+                    },
+                )
+                .expect("staircase evaluate");
+                assert_eq!(staircase_report.epoch, Some(1));
+            }
+            other => panic!("expected Available reading for alice, got {}", serde_json::to_string(other).unwrap_or_default()),
+        }
+
+        let bob = report
+            .people
+            .iter()
+            .find(|e| e.owner == "bob")
+            .expect("bob entry");
+        match &bob.reading {
+            Reading::Pending { profile } => {
+                assert_eq!(profile.lifecycle, "retired");
+            }
+            other => panic!("expected Pending reading for bob, got {}", serde_json::to_string(other).unwrap_or_default()),
+        }
+    }
 }

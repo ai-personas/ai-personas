@@ -4,8 +4,60 @@ use crate::neural::{
     context::{Snapshot, SuppliedResource},
     failure, protocol::PendingResume, tray, Result,
 };
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+
+fn sanitize_prior_continuation(previous: &Value) -> Value {
+    let Some(obj) = previous.as_object() else {
+        return previous.clone();
+    };
+    let mut clean = obj.clone();
+    for text_field in ["purpose", "reason"] {
+        if let Some(raw) = clean
+            .get(text_field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            match super::scrub_character_leak_text(&raw) {
+                Some(scrubbed) => {
+                    clean.insert(text_field.to_owned(), json!(scrubbed));
+                }
+                None => {
+                    clean.remove(text_field);
+                }
+            }
+        }
+    }
+    if let Some(events) = clean.get("on_events").and_then(Value::as_array) {
+        let filtered: Vec<Value> = events
+            .iter()
+            .filter(|item| {
+                item.as_str().is_none_or(|s| {
+                    !matches!(
+                        s,
+                        "appraisal_selected"
+                            | "model_changed"
+                            | "homeostasis.proposal"
+                            | "homeostasis.friction"
+                            | "friction"
+                            | "character_input_unverified"
+                    ) && !super::is_isolated_leak_prefix(s)
+                        && !super::text_has_character_leak(s)
+                })
+            })
+            .cloned()
+            .collect();
+        if filtered.len() != events.len() {
+            if filtered.is_empty() {
+                clean.remove("on_events");
+            } else {
+                clean.insert("on_events".to_owned(), Value::Array(filtered));
+            }
+        }
+    }
+    Value::Object(clean)
+}
 
 /// The state on entry is not the decision that followed. A resume is addressed
 /// permission for a choice, not a new brief, a matched wait signal, or a peer's
@@ -31,7 +83,7 @@ pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Re
     }
     if !members.is_empty() { scenario["participants_at_decision"] = json!(members); }
     if let Some(previous) = part.get("continuation").filter(|p| p.is_object()) {
-        scenario["prior_continuation"] = previous.clone();
+        scenario["prior_continuation"] = sanitize_prior_continuation(previous);
     }
     if let Some(pending) = part.get("pending_resume").filter(|p| !p.is_null()) {
         let request: PendingResume = serde_json::from_value(pending.clone())?;
@@ -288,9 +340,32 @@ fn event_sequence(experience: &Value) -> Option<u64> {
         .and_then(|n| n.parse::<u64>().ok())
 }
 
-fn sanitize_workcell_artifacts(artifacts: &Value) -> Vec<Value> {
+fn is_runtime_vault_or_sensitive_name(raw: &str) -> bool {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if crate::secret_hygiene::is_sensitive_workspace_filename(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        ".ai-personas",
+        "neural.sqlite",
+        "fabric.sqlite",
+        "persona-vault",
+        "persona_vault",
+        "character-vault",
+        "character_vault",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_workcell_artifacts(db: &Connection, artifacts: &Value) -> Result<Vec<Value>> {
     let Some(items) = artifacts.as_array() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for item in items {
@@ -298,19 +373,32 @@ fn sanitize_workcell_artifacts(artifacts: &Value) -> Vec<Value> {
             Value::String(raw) => {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty()
-                    && !super::is_isolated_leak_prefix(trimmed)
-                    && !crate::secret_hygiene::is_sensitive_workspace_filename(trimmed)
+                    && !is_runtime_vault_or_sensitive_name(trimmed)
+                    && !super::text_has_character_leak(trimmed)
+                    && !super::is_isolated_leak_reference(db, trimmed)?
                 {
                     out.push(json!({ "path": trimmed }));
                 }
             }
             Value::Object(obj) => {
-                if ["path", "file"].iter().any(|k| {
-                    obj.get(*k)
+                let mut drop_artifact = false;
+                for key in ["path", "file", "name", "title"] {
+                    if let Some(s) = obj
+                        .get(key)
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .is_some_and(crate::secret_hygiene::is_sensitive_workspace_filename)
-                }) {
+                        .filter(|s| !s.is_empty())
+                    {
+                        if is_runtime_vault_or_sensitive_name(s)
+                            || super::text_has_character_leak(s)
+                            || super::is_isolated_leak_reference(db, s)?
+                        {
+                            drop_artifact = true;
+                            break;
+                        }
+                    }
+                }
+                if drop_artifact {
                     continue;
                 }
                 let mut clean = serde_json::Map::new();
@@ -319,41 +407,64 @@ fn sanitize_workcell_artifacts(artifacts: &Value) -> Vec<Value> {
                         .get(key)
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && !super::is_isolated_leak_prefix(s))
+                        .filter(|s| !s.is_empty())
                     {
-                        clean.insert(key.to_owned(), json!(s));
+                        if !is_runtime_vault_or_sensitive_name(s)
+                            && !super::text_has_character_leak(s)
+                            && !super::is_isolated_leak_reference(db, s)?
+                        {
+                            clean.insert(key.to_owned(), json!(s));
+                        }
                     }
                 }
                 if let Some(bytes) = obj.get("bytes").and_then(Value::as_u64) {
                     clean.insert("bytes".to_owned(), json!(bytes));
                 }
+                let mut stripped_ref = false;
                 for ref_key in ["content_reference", "reference"] {
                     if let Some(r) = obj
                         .get(ref_key)
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && !super::is_isolated_leak_prefix(s))
+                        .filter(|s| !s.is_empty())
                     {
-                        clean.insert(ref_key.to_owned(), json!(r));
+                        if is_runtime_vault_or_sensitive_name(r)
+                            || super::is_isolated_leak_reference(db, r)?
+                        {
+                            stripped_ref = true;
+                        } else {
+                            clean.insert(ref_key.to_owned(), json!(r));
+                        }
                     }
                 }
-                if !clean.is_empty() {
+                let has_identity = [
+                    "path",
+                    "file",
+                    "name",
+                    "title",
+                    "content_reference",
+                    "reference",
+                ]
+                .iter()
+                .any(|k| clean.contains_key(*k));
+                if has_identity || (!stripped_ref && !clean.is_empty()) {
                     out.push(Value::Object(clean));
                 }
             }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// Project allowlisted metadata from frozen `delegated_task_completed` events
 /// observed in the inbox or explicitly supplied resources. Never opens live
 /// database rows, disk files, or artifact bodies.
 pub(super) fn workcell_completions(
+    db: &Connection,
     snapshot: &Snapshot,
     supplied: &[SuppliedResource<'_>],
-) -> Vec<Value> {
+) -> Result<Vec<Value>> {
     let project_entry = |experience: &str,
                          from: &Value,
                          to: &Value,
@@ -361,7 +472,7 @@ pub(super) fn workcell_completions(
                          via: &str,
                          result_reference: Option<String>,
                          body: &Value|
-     -> Value {
+     -> Result<Value> {
         let mut entry = json!({
             "experience": experience,
             "from": from,
@@ -369,8 +480,10 @@ pub(super) fn workcell_completions(
             "time": time,
             "via": via,
         });
-        if let Some(res_ref) = result_reference.filter(|r| !super::is_isolated_leak_prefix(r)) {
-            entry["result_reference"] = json!(res_ref);
+        if let Some(res_ref) = result_reference {
+            if !super::is_isolated_leak_reference(db, &res_ref)? {
+                entry["result_reference"] = json!(res_ref);
+            }
         }
         for field in [
             "task_id",
@@ -385,16 +498,24 @@ pub(super) fn workcell_completions(
             "completed_at",
         ] {
             if let Some(value) = body.get(field).filter(|v| !v.is_null()) {
-                entry[field] = value.clone();
+                if field == "summary" {
+                    if let Some(text) = value.as_str() {
+                        if let Some(clean) = super::scrub_character_leak_text(text) {
+                            entry[field] = json!(clean);
+                        }
+                    }
+                } else {
+                    entry[field] = value.clone();
+                }
             }
         }
         if let Some(artifacts) = body.get("artifacts") {
-            let sanitized = sanitize_workcell_artifacts(artifacts);
+            let sanitized = sanitize_workcell_artifacts(db, artifacts)?;
             if !sanitized.is_empty() {
                 entry["artifacts"] = json!(sanitized);
             }
         }
-        entry
+        Ok(entry)
     };
 
     let mut entries = Vec::new();
@@ -433,7 +554,7 @@ pub(super) fn workcell_completions(
             "inbox",
             result_ref,
             &event["body"],
-        ));
+        )?);
     }
     for item in supplied {
         let record = &item.value["record"];
@@ -474,11 +595,11 @@ pub(super) fn workcell_completions(
                 "supplied_resource",
                 result_ref,
                 &record["body"],
-            ));
+            )?);
         }
     }
     entries.sort_by_key(|e| (e["time"].as_i64(), event_sequence(&e["experience"])));
-    entries
+    Ok(entries)
 }
 
 /// Project allowlisted metadata from frozen `decision_rejected` events observed
@@ -590,4 +711,236 @@ pub(super) fn runtime_rejections(
     }
     entries.sort_by_key(|e| (e["time"].as_i64(), event_sequence(&e["experience"])));
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::store;
+    use crate::persona_model::{FeatureContract, ModelPackage};
+    use std::collections::BTreeMap;
+
+    fn test_snapshot(data: Value) -> Snapshot {
+        Snapshot {
+            contract_object: "0".repeat(64),
+            invocation: "call-1".to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: "w1".to_owned(),
+            actor: "maya".to_owned(),
+            epoch: 2,
+            model: Some("deadbeef".to_owned()),
+            cursor: 0,
+            observation_through: 100,
+            work_delivery_head: None,
+            data,
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn workcell_completions_blocks_leaked_refs_vault_names_and_scrubs_summary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = store::Store::create(dir.path(), |_| Ok(())).expect("create store");
+        let db = &st.db;
+
+        let model_pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: FeatureContract::standard_digest().to_owned(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: "test model".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let model_digest = store::put(db, &model_pkg).expect("put model");
+        let normal_digest =
+            store::put(db, &json!({ "result": "layout fixed" })).expect("put normal");
+
+        let snap = test_snapshot(json!({
+            "tray_2_commission": {
+                "new_events": [
+                    {
+                        "kind": "delegated_task_completed",
+                        "experience": "experience:event-10@1",
+                        "actor": "workcell",
+                        "target": "maya",
+                        "created": 1000,
+                        "source": format!("object:{model_digest}"),
+                        "body": {
+                            "task_id": "wc-1",
+                            "status": "completed",
+                            "summary": "Fixed CSS grid spacing.\nAlso checked candidate:cand-9@1 via persona.read.",
+                            "artifacts": [
+                                ".ai-personas/neural.sqlite",
+                                "persona-vault/weights.json",
+                                format!("object:{model_digest}"),
+                                "docs/guide.md",
+                                { "name": ".ai-personas/state.json", "bytes": 128 },
+                                { "title": "persona-vault backup", "bytes": 256 },
+                                { "title": "neural.sqlite-wal", "bytes": 512 },
+                                { "path": "notes.md", "content_reference": format!("object:{model_digest}"), "bytes": 64 },
+                                { "reference": format!("object:{model_digest}"), "bytes": 32 },
+                                { "path": "report.md", "title": "Final Report", "content_reference": format!("object:{normal_digest}"), "bytes": 99 }
+                            ]
+                        }
+                    },
+                    {
+                        "kind": "delegated_task_completed",
+                        "experience": "experience:event-11@1",
+                        "actor": "workcell",
+                        "target": "maya",
+                        "created": 1001,
+                        "source": format!("object:{normal_digest}"),
+                        "body": {
+                            "task_id": "wc-2",
+                            "status": "completed",
+                            "summary": "Prepared blind-twin assessment:assess-1@1 for character weights."
+                        }
+                    }
+                ]
+            }
+        }));
+
+        let results = workcell_completions(db, &snap, &[]).expect("workcell completions");
+        assert_eq!(results.len(), 2);
+
+        let first = &results[0];
+        assert!(
+            first.get("result_reference").is_none(),
+            "leaked object:<ModelPackage> result_reference must be omitted"
+        );
+        assert_eq!(first["summary"], json!("Fixed CSS grid spacing."));
+        let artifacts = first["artifacts"].as_array().expect("sanitized artifacts");
+        assert_eq!(artifacts.len(), 3, "got artifacts: {artifacts:?}");
+        assert_eq!(artifacts[0], json!({ "path": "docs/guide.md" }));
+        assert_eq!(artifacts[1], json!({ "path": "notes.md", "bytes": 64 }));
+        assert_eq!(
+            artifacts[2],
+            json!({
+                "path": "report.md",
+                "title": "Final Report",
+                "content_reference": format!("object:{normal_digest}"),
+                "bytes": 99
+            })
+        );
+
+        let second = &results[1];
+        assert_eq!(second["result_reference"], json!(format!("object:{normal_digest}")));
+        assert!(
+            second.get("summary").is_none(),
+            "entirely character-leaking summary must be omitted"
+        );
+    }
+
+    #[test]
+    fn decision_position_scrubs_character_leaks_from_prior_continuation() {
+        let clean_snap = test_snapshot(json!({
+            "tray_2_commission": {
+                "participation": {
+                    "accepted": true,
+                    "continuation": {
+                        "kind": "ready",
+                        "purpose": "Inspect the compiler warning in parser.rs"
+                    }
+                }
+            }
+        }));
+        let mut clean_scenario = json!({});
+        decision_position(&clean_snap, &mut clean_scenario).expect("clean decision_position");
+        assert_eq!(
+            clean_scenario["prior_continuation"],
+            json!({
+                "kind": "ready",
+                "purpose": "Inspect the compiler warning in parser.rs"
+            })
+        );
+
+        let leaking_snap = test_snapshot(json!({
+            "tray_2_commission": {
+                "participation": {
+                    "accepted": true,
+                    "continuation": {
+                        "kind": "wait",
+                        "reason": "Waiting on operator feedback.\nNext turn: run persona.assess on candidate:c1@1.",
+                        "on_events": ["user_message", "model_changed", "appraisal_selected"]
+                    }
+                }
+            }
+        }));
+        let mut leaking_scenario = json!({});
+        decision_position(&leaking_snap, &mut leaking_scenario).expect("leaking decision_position");
+        assert_eq!(
+            leaking_scenario["prior_continuation"],
+            json!({
+                "kind": "wait",
+                "reason": "Waiting on operator feedback.",
+                "on_events": ["user_message"]
+            })
+        );
+
+        let fully_leaking_snap = test_snapshot(json!({
+            "tray_2_commission": {
+                "participation": {
+                    "accepted": true,
+                    "continuation": {
+                        "kind": "ready",
+                        "purpose": "Activate next_model after reading candidate:c1@1"
+                    }
+                }
+            }
+        }));
+        let mut full_scenario = json!({});
+        decision_position(&fully_leaking_snap, &mut full_scenario).expect("full leak position");
+        assert_eq!(full_scenario["prior_continuation"], json!({ "kind": "ready" }));
+    }
+
+    #[test]
+    fn runtime_rejections_filters_character_and_appraisal_messages_only() {
+        let snap = test_snapshot(json!({
+            "tray_2_commission": {
+                "new_events": [
+                    {
+                        "kind": "decision_rejected",
+                        "experience": "experience:event-20@1",
+                        "actor": "runtime",
+                        "target": "maya",
+                        "created": 200,
+                        "body": {
+                            "reason": "read a completed comparative assessment before activating a revision"
+                        }
+                    },
+                    {
+                        "kind": "decision_rejected",
+                        "experience": "experience:event-21@1",
+                        "actor": "runtime",
+                        "target": "maya",
+                        "created": 201,
+                        "body": {
+                            "reason": "Give your reason for using baseline instead of a situational appraisal"
+                        }
+                    },
+                    {
+                        "kind": "decision_rejected",
+                        "experience": "experience:event-22@1",
+                        "actor": "runtime",
+                        "target": "maya",
+                        "created": 202,
+                        "body": {
+                            "reason": "Delivery scope claimed_complete requires empty remaining"
+                        }
+                    }
+                ]
+            }
+        }));
+
+        let out = runtime_rejections(&snap, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["experience"], json!("experience:event-22@1"));
+    }
 }

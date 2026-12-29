@@ -1,6 +1,8 @@
 use super::*;
-mod returns;
-use ai_personas::neural::character_paths::{inspect, Query};
+use ai_personas::neural::{
+    character_paths::{inspect, Query},
+    store,
+};
 use std::{
     path::Path,
     sync::{
@@ -115,6 +117,40 @@ impl Window {
                             report = detailed;
                             chosen_axis = Some(best);
                         }
+                    }
+                }
+                if let Some(resp_digest) = report["choice"]["response"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("object:"))
+                {
+                    if let Ok(resp_body) = store::object::<Value>(&db, resp_digest) {
+                        let ops: Vec<Value> = resp_body["operations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|op| {
+                                let tool = op["tool"].as_str().unwrap_or("");
+                                let target = op["input"]["path"]
+                                    .as_str()
+                                    .or_else(|| op["input"]["reference"].as_str())
+                                    .or_else(|| op["input"]["to"].as_str())
+                                    .or_else(|| op["input"]["program"].as_str())
+                                    .or_else(|| op["input"]["query"].as_str())
+                                    .or_else(|| op["input"]["title"].as_str())
+                                    .unwrap_or("");
+                                serde_json::json!({
+                                    "id": op["id"],
+                                    "tool": tool,
+                                    "target": target,
+                                })
+                            })
+                            .collect();
+                        report["decision_detail"] = serde_json::json!({
+                            "operations": ops,
+                            "continuation": resp_body["continuation"],
+                            "maintenance": resp_body["maintenance"],
+                            "next_model": resp_body["next_model"],
+                        });
                     }
                 }
                 Ok((report, chosen_axis))
@@ -818,6 +854,7 @@ fn render_path_detail(
         ui.weak("Select an inclination on the left to inspect its exact Bias + Direct + Hidden pathway.");
     }
     let choice = &report["choice"];
+    let detail = &report["decision_detail"];
     let judgment = s(&choice["judgment"], "reason");
     let caption = choice["reply"].as_str().unwrap_or(judgment);
     let label = if ui.available_width() < 520.0_f32 {
@@ -825,53 +862,171 @@ fn render_path_detail(
     } else {
         format!("Recorded choice · {}", document::excerpt(caption, 52))
     };
+    let work_id = s(report, "work");
+    let work_label = status["work"]
+        .as_array()
+        .and_then(|works| {
+            works
+                .iter()
+                .find(|w| w["body"]["id"].as_str() == Some(work_id))
+                .map(|w| activity_title(&w["body"]))
+        })
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(work_id);
+
     egui::CollapsingHeader::new(label)
         .id_salt(("paths-choice", decision))
         .show(ui, |ui| {
-            if let Some(reply) = choice["reply"].as_str() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                if let Some(ep) = report["epoch"].as_u64() {
+                    design::pill_tag(ui, &format!("Epoch {ep}"), TEAL, true, false);
+                }
+                if let Some(basis) = report["basis"].as_str().filter(|b| !b.trim().is_empty()) {
+                    design::pill_tag(
+                        ui,
+                        &title(basis),
+                        if basis == "contextual" { TEAL } else { p.muted },
+                        false,
+                        false,
+                    );
+                }
+                if !work_label.is_empty() {
+                    ui.small(format!("Activity: {}", excerpt(work_label, 52)))
+                        .on_hover_text(work_label);
+                }
+            });
+            if let Some(reply) = choice["reply"].as_str().filter(|r| !r.trim().is_empty()) {
+                ui.add_space(3.0_f32);
                 document::message_markdown(ui, reply);
             }
             if !judgment.is_empty() {
+                ui.add_space(3.0_f32);
+                eyebrow(ui, "Work judgment");
                 document::message_markdown(ui, judgment);
             }
-            if let Some(w) = choice.get("work_choice") {
-                let route = &w["independent"];
-                let open_result = s(w, "open_result");
-                if !open_result.trim().is_empty() {
-                    ui.small(RichText::new("Still open").color(theme::palette(ui).muted));
-                    document::message_markdown(ui, open_result);
-                }
-                ui.label(
-                    design::semibold(
-                        match s(route, "kind") {
-                            "pursue" => "Independent step chosen",
-                            "defer" => "Avenue deliberately deferred",
-                            _ => "No useful independent step identified",
-                        },
-                        14.0_f32,
-                    )
-                    .color(theme::palette(ui).text),
-                );
-                for k in ["action", "reason"] {
-                    if let Some(text) = route[k].as_str().filter(|t| !t.trim().is_empty()) {
-                        document::message_markdown(ui, text);
+            if let Some(ops) = detail["operations"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+            {
+                ui.add_space(4.0_f32);
+                eyebrow(ui, &format!("Operations ({})", ops.len()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                    for op in ops.iter().take(12) {
+                        let tool = s(op, "tool");
+                        let target = s(op, "target");
+                        if tool.is_empty() {
+                            continue;
+                        }
+                        let chip = if target.is_empty() {
+                            tool.to_owned()
+                        } else {
+                            format!("{tool} · {}", excerpt(target, 28))
+                        };
+                        design::pill_tag(ui, &chip, p.blue, false, false).on_hover_text(
+                            if target.is_empty() {
+                                tool.to_owned()
+                            } else {
+                                format!("{tool}\n{target}")
+                            },
+                        );
+                    }
+                    if ops.len() > 12 {
+                        ui.small(format!("+{} more", ops.len() - 12));
+                    }
+                });
+            }
+            if detail["continuation"].is_object() {
+                let cont = &detail["continuation"];
+                let cont_kind = s(cont, "kind");
+                let cont_reason = cont["purpose"]
+                    .as_str()
+                    .or_else(|| cont["reason"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !cont_kind.is_empty() || !cont_reason.is_empty() {
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        eyebrow(ui, "Continuation");
+                        if !cont_kind.is_empty() {
+                            design::pill_tag(ui, &title(cont_kind), p.muted, false, false);
+                        }
+                    });
+                    if !cont_reason.is_empty() {
+                        document::message_markdown(ui, cont_reason);
                     }
                 }
-                ui.small(format!("Basis at this decision: {}", s(w, "basis")));
             }
-            if ui.small_button("Open exact response").clicked() {
-                *open = choice["response"].as_str().map(str::to_owned);
+            if detail["maintenance"].is_object() {
+                let maint = &detail["maintenance"];
+                let (char_m, arch_m) = if maint["kind"] == "detailed" {
+                    (&maint["character"], Some(&maint["archive"]))
+                } else {
+                    (maint, None)
+                };
+                let char_kind = s(char_m, "kind");
+                let char_reason = s(char_m, "reason").trim();
+                if !char_kind.is_empty() || !char_reason.is_empty() {
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        eyebrow(ui, "Character maintenance");
+                        if !char_kind.is_empty() {
+                            design::pill_tag(
+                                ui,
+                                &title(char_kind),
+                                if char_kind == "no_change" {
+                                    p.muted
+                                } else {
+                                    PURPLE
+                                },
+                                false,
+                                false,
+                            );
+                        }
+                    });
+                    if !char_reason.is_empty() {
+                        document::message_markdown(ui, char_reason);
+                    }
+                }
+                if let Some(arch) = arch_m.filter(|v| {
+                    v.is_object() && v["kind"].as_str().is_some_and(|k| k != "no_change")
+                }) {
+                    let arch_kind = s(arch, "kind");
+                    let arch_reason = s(arch, "reason").trim();
+                    ui.add_space(3.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        eyebrow(ui, "Archive maintenance");
+                        design::pill_tag(ui, &title(arch_kind), p.amber, false, false);
+                    });
+                    if !arch_reason.is_empty() {
+                        document::message_markdown(ui, arch_reason);
+                    }
+                }
             }
-        });
-    for (field, received) in [("received_pause", true), ("requested_pause", false)] {
-        if report[field].is_object() {
-            ui.push_id((s(report, "decision"), field), |ui| {
-                if let Some(source) = pause_card(ui, &report[field], received, status, refresh) {
-                    *open = Some(source);
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Open exact response").clicked() {
+                    *open = choice["response"].as_str().map(str::to_owned);
+                }
+                if let Some(dec) = report["decision"]
+                    .as_str()
+                    .filter(|d| !d.trim().is_empty())
+                {
+                    if ui.small_button("Decision event ↗").on_hover_text(dec).clicked() {
+                        *open = Some(dec.to_owned());
+                    }
+                }
+                if let Some(snap) = report["snapshot"]
+                    .as_str()
+                    .filter(|d| !d.trim().is_empty())
+                {
+                    if ui.small_button("Snapshot ↗").on_hover_text(snap).clicked() {
+                        *open = Some(snap.to_owned());
+                    }
                 }
             });
-        }
-    }
+        });
     if let Some(images) = report["ordered_image_inputs"].as_array() {
         ui.collapsing(
             format!("Image inputs to this choice · {}", images.len()),
@@ -900,72 +1055,7 @@ fn render_path_detail(
                                 ui.ctx().copy_text(object.into());
                             }
                         });
-                        for (field, label) in [
-                            (
-                                "images_selected_for_next_choice",
-                                "Named at this pause for the next choice",
-                            ),
-                            (
-                                "images_from_pause",
-                                "Received again from the earlier pause",
-                            ),
-                        ] {
-                            for src in report[field]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter(|v| v["object"] == object)
-                            {
-                                ui.small(label).on_hover_text(s(src, "reference"));
-                            }
-                        }
                     });
-                }
-            },
-        );
-    }
-    if let Some(ranges) = report["selected_text_for_next_choice"].as_array() {
-        let unit = if ranges.len() == 1 { "range" } else { "ranges" };
-        ui.collapsing(
-            format!("Text behind the next appraisal · {} {unit}", ranges.len()),
-            |ui| {
-                ui.weak("The persona read this text before pausing and selected it again. A selection does not mean the next decision ran.");
-                for item in ranges {
-                    let reference = s(item, "reference");
-                    let label = item["path"]
-                        .as_str()
-                        .map(|p| excerpt(p, 48))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "Retained text · {}",
-                                excerpt(reference.trim_start_matches("object:"), 12)
-                            )
-                        });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            design::semibold(label, 14.0_f32).color(theme::palette(ui).text),
-                        )
-                        .on_hover_text(reference);
-                        if ui
-                            .small_button("Copy range")
-                            .on_hover_text("Copy the exact file selection, not the whole file")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(
-                                serde_json::json!({
-                                    "reference": reference,
-                                    "start": item["range"][0],
-                                    "end": item["range"][1]
-                                })
-                                .to_string(),
-                            );
-                        }
-                    });
-                    ui.small(format!(
-                        "UTF-8 bytes [{}..{}) of {}",
-                        item["range"][0], item["range"][1], item["resource_bytes"]
-                    ))
-                    .on_hover_text(format!("SHA-256 of this range: {}", s(item, "text_sha256")));
                 }
             },
         );
@@ -1262,117 +1352,6 @@ fn paint_waterfall_lane_legend(
             );
         }
     });
-}
-
-/// Keep the decision-maker's words distinct from what the forward pass did.
-/// In particular, don't mark one of the alternatives as the numerical winner.
-fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refresh: &mut bool) -> Option<String> {
-    let mut open = None;
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    ui.add_space(4.0_f32);
-    let card_resp = egui::Frame::new()
-        .fill(p.field)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
-            document::message_markdown(ui, s(frame, "reason"));
-            ui.collapsing("What the persona weighed", |ui| {
-                if frame["alternatives"].as_array().is_some_and(Vec::is_empty) { ui.small("No options named at the pause."); }
-                for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
-                    if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
-                            ui.vertical(|ui| {
-                                ui.set_width(ui.available_width().max(1.0_f32));
-                                document::message_markdown(ui, label);
-                            });
-                        });
-                    }
-                }
-                if frame["shared_input"] == "all_unknown" { ui.small("No feature was scored for all options. The shared result is the unknown-input baseline."); }
-                for report in frame["peer_reports_then"].as_array().into_iter().flatten() {
-                    let source = &report["publication"];
-                    ui.collapsing(format!("Desk report · {} · #{}", s(source,"author"), source["event"]), |ui| {
-                        document::message_markdown(ui, s(&report["record"], "text"));
-                        ui.small("What the peer reported, not an independent read of any linked source.");
-                    });
-                }
-                for route in frame["route_responses"].as_array().into_iter().flatten() {
-                    ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
-                        ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");
-                        for (axis, feature) in route["appraisal"]["features"].as_object().into_iter().flatten() {
-                            ui.label(
-                                design::semibold(
-                                    format!("{}: {}", title(axis), feature["value"]),
-                                    14.0_f32,
-                                )
-                                .color(p.text),
-                            );
-                            let interp = s(feature, "interpretation");
-                            if !interp.trim().is_empty() {
-                                document::message_markdown(ui, interp);
-                            }
-                        }
-                        for (axis, v) in route["inclinations"].as_object().into_iter().flatten() {
-                            if let Some(n) = v.as_f64() { ui.small(format!("{} {n:+.3}", title(axis))); }
-                        }
-                    });
-                }
-                for (axis, feature) in frame["appraisal"]["features"].as_object().into_iter().flatten() {
-                    if let Some(value) = feature["value"].as_f64() {
-                        ui.label(
-                            design::semibold(format!("{}  {value:+.2}", title(axis)), 14.0_f32)
-                                .color(p.text),
-                        );
-                        let interp = s(feature, "interpretation");
-                        if !interp.trim().is_empty() {
-                            document::message_markdown(ui, interp);
-                        }
-                    }
-                }
-            });
-            returns::show(ui, frame, status, &mut open, refresh);
-            if received {
-                let differences = frame["different_from_baseline"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if differences.is_empty() {
-                    ui.small("Same outputs as the supplied baseline.");
-                } else {
-                    ui.small("Same model · supplied baseline → appraised output");
-                    for difference in differences {
-                        if let (Some(a), Some(b)) = (difference["baseline"].as_f64(), difference["contextual"].as_f64()) {
-                            ui.label(
-                                design::semibold(
-                                    format!("{}   {a:+.4} → {b:+.4}", title(s(difference, "axis"))),
-                                    14.0_f32,
-                                )
-                                .color(p.text),
-                            );
-                        }
-                    }
-                }
-                if ui.link("Read earlier pause ↗").clicked() {
-                    open = frame["decision"].as_str().map(str::to_owned);
-                }
-            } else {
-                ui.small("Chosen for a fresh decision, not used to compute the values on this one.");
-            }
-        })
-        .response;
-    design::specimen_card_chrome(
-        ui.painter(),
-        card_resp.rect,
-        8.0_f32,
-        Some(if received { TEAL } else { p.amber }),
-        p,
-        dark,
-    );
-    ui.add_space(4.0_f32);
-    open
 }
 
 pub(super) fn inclination_bar(ui: &mut Ui, value: f64) {

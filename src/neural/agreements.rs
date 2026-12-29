@@ -63,12 +63,14 @@ pub fn compute_status(
     accepted_participants: usize,
     current_brief: bool,
 ) -> Status {
+    let multi_party_or_co_signed = accepted_participants >= 2
+        || (accepted_participants == 1 && endorsed > endorsed_accepted_participants);
     if endorsed == 0 && withdrew > 0 {
         Status::Withdrawn
     } else if dissented > 0 {
         Status::Dissented
     } else if current_brief
-        && accepted_participants > 0
+        && multi_party_or_co_signed
         && endorsed_accepted_participants >= accepted_participants
     {
         Status::Consensus
@@ -99,6 +101,11 @@ pub fn endorsement_summary_json(
         accepted_participants,
         current_brief,
     );
+    let solo_endorsed = current_brief
+        && dissented == 0
+        && accepted_participants == 1
+        && endorsed_accepted_participants == 1
+        && endorsed == 1;
     json!({
         "endorsed": endorsed,
         "dissented": dissented,
@@ -108,6 +115,7 @@ pub fn endorsement_summary_json(
         "quorum_needed": quorum_needed,
         "quorum_met": matches!(status, Status::Consensus | Status::Quorum),
         "unanimous": status == Status::Consensus,
+        "solo_endorsed": solo_endorsed,
     })
 }
 
@@ -380,14 +388,12 @@ pub(super) fn respond(
         notice["reason"] = json!(truncate_utf8(&response.reason, MAX_INLINE_TERMS_BYTES));
         notice["full_reason_supplied"] = json!(false);
         notice["terms_via"] = json!("work.agreements");
-        notice["total_bytes"] = json!(response.reason.len());
+        notice["reason_total_bytes"] = json!(response.reason.len());
     }
     if response.position == Position::Withdraw {
         notice["terms_via"] = json!("work.agreements");
-        if notice.get("total_bytes").is_none() {
-            if let Some(terms) = subject.body["terms"].as_str() {
-                notice["total_bytes"] = json!(terms.len());
-            }
+        if let Some(terms) = subject.body["terms"].as_str() {
+            notice["terms_total_bytes"] = json!(terms.len());
         }
     }
     let seq = store::event(
@@ -424,6 +430,106 @@ struct PositionSummary {
     dissent: usize,
     withdraw: usize,
     endorsed_accepted_participants: usize,
+    dissented_accepted_participants: usize,
+    withdrew_accepted_participants: usize,
+    operator_endorsed: usize,
+    operator_dissented: usize,
+    operator_withdrew: usize,
+    departed_endorsed: usize,
+    departed_dissented: usize,
+    departed_withdrew: usize,
+    withdrew_signers: BTreeSet<(String, String)>,
+}
+
+#[derive(Default)]
+struct PositionAccumulator {
+    endorse: usize,
+    dissent: usize,
+    withdraw: usize,
+    endorsed_active: BTreeSet<String>,
+    dissented_active: BTreeSet<String>,
+    withdrew_active: BTreeSet<String>,
+    operator_endorsed: usize,
+    operator_dissented: usize,
+    operator_withdrew: usize,
+    departed_endorsed: usize,
+    departed_dissented: usize,
+    departed_withdrew: usize,
+    withdrew_signers: BTreeSet<(String, String)>,
+}
+
+impl PositionAccumulator {
+    fn record(
+        &mut self,
+        position: &str,
+        author_kind: Option<&str>,
+        author_id: Option<&str>,
+        accepted_personas: &BTreeSet<String>,
+    ) -> Result<()> {
+        let is_operator = author_kind == Some("operator");
+        let active_persona = if author_kind == Some("persona") {
+            author_id.filter(|id| accepted_personas.contains(*id))
+        } else {
+            None
+        };
+        let is_departed_persona = author_kind == Some("persona") && active_persona.is_none();
+        match position {
+            "endorse" => {
+                self.endorse += 1;
+                if let Some(id) = active_persona {
+                    self.endorsed_active.insert(id.to_owned());
+                } else if is_operator {
+                    self.operator_endorsed += 1;
+                } else if is_departed_persona {
+                    self.departed_endorsed += 1;
+                }
+            }
+            "dissent" => {
+                self.dissent += 1;
+                if let Some(id) = active_persona {
+                    self.dissented_active.insert(id.to_owned());
+                } else if is_operator {
+                    self.operator_dissented += 1;
+                } else if is_departed_persona {
+                    self.departed_dissented += 1;
+                }
+            }
+            "withdraw" => {
+                self.withdraw += 1;
+                if let (Some(kind), Some(id)) = (author_kind, author_id) {
+                    self.withdrew_signers
+                        .insert((kind.to_owned(), id.to_owned()));
+                }
+                if let Some(id) = active_persona {
+                    self.withdrew_active.insert(id.to_owned());
+                } else if is_operator {
+                    self.operator_withdrew += 1;
+                } else if is_departed_persona {
+                    self.departed_withdrew += 1;
+                }
+            }
+            _ => return Err(failure("Unknown signed agreement position")),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> PositionSummary {
+        PositionSummary {
+            endorse: self.endorse,
+            dissent: self.dissent,
+            withdraw: self.withdraw,
+            endorsed_accepted_participants: self.endorsed_active.len(),
+            dissented_accepted_participants: self.dissented_active.len(),
+            withdrew_accepted_participants: self.withdrew_active.len(),
+            operator_endorsed: self.operator_endorsed,
+            operator_dissented: self.operator_dissented,
+            operator_withdrew: self.operator_withdrew,
+            departed_endorsed: self.departed_endorsed,
+            departed_dissented: self.departed_dissented,
+            departed_withdrew: self.departed_withdrew,
+            withdrew_signers: self.withdrew_signers,
+        }
+    }
 }
 
 impl PositionSummary {
@@ -435,26 +541,90 @@ impl PositionSummary {
         })
     }
 
-    fn status(&self, accepted_participants: usize, current_brief: bool) -> Status {
-        compute_status(
-            self.endorse,
-            self.dissent,
-            self.withdraw,
-            self.endorsed_accepted_participants,
-            accepted_participants,
-            current_brief,
-        )
+    fn departed_counts_json(&self) -> Value {
+        json!({
+            "endorse": self.departed_endorsed,
+            "dissent": self.departed_dissented,
+            "withdraw": self.departed_withdrew,
+        })
     }
 
-    fn endorsement_summary_json(&self, accepted_participants: usize, current_brief: bool) -> Value {
-        endorsement_summary_json(
-            self.endorse,
-            self.dissent,
-            self.withdraw,
-            self.endorsed_accepted_participants,
-            accepted_participants,
-            current_brief,
-        )
+    fn author_withdrew(&self, edition_author: &Value) -> bool {
+        match (
+            edition_author["kind"].as_str(),
+            edition_author["id"].as_str(),
+        ) {
+            (Some(kind), Some(id)) => self
+                .withdrew_signers
+                .contains(&(kind.to_owned(), id.to_owned())),
+            _ => false,
+        }
+    }
+
+    fn status(
+        &self,
+        accepted_participants: usize,
+        current_brief: bool,
+        edition_author: &Value,
+    ) -> Status {
+        let author_withdrew = self.author_withdrew(edition_author);
+        let active_endorsed = self.endorsed_accepted_participants + self.operator_endorsed;
+        let active_dissented = self.dissented_accepted_participants + self.operator_dissented;
+        let active_withdrew = self.withdrew_accepted_participants + self.operator_withdrew;
+        if author_withdrew
+            || (active_endorsed == 0
+                && active_dissented == 0
+                && (active_withdrew > 0 || self.withdraw > 0))
+        {
+            Status::Withdrawn
+        } else if active_dissented > 0 {
+            Status::Dissented
+        } else {
+            compute_status(
+                active_endorsed,
+                active_dissented,
+                active_withdrew,
+                self.endorsed_accepted_participants,
+                accepted_participants,
+                current_brief,
+            )
+        }
+    }
+
+    fn endorsement_summary_json(
+        &self,
+        accepted_participants: usize,
+        current_brief: bool,
+        edition_author: &Value,
+    ) -> Value {
+        let author_withdrew = self.author_withdrew(edition_author);
+        let active_endorsed = self.endorsed_accepted_participants + self.operator_endorsed;
+        let active_dissented = self.dissented_accepted_participants + self.operator_dissented;
+        let quorum_needed = quorum_threshold(accepted_participants);
+        let status = self.status(accepted_participants, current_brief, edition_author);
+        let solo_endorsed = current_brief
+            && !author_withdrew
+            && active_dissented == 0
+            && accepted_participants == 1
+            && self.endorsed_accepted_participants == 1
+            && self.operator_endorsed == 0;
+        json!({
+            "endorsed": active_endorsed,
+            "dissented": active_dissented,
+            "withdrew": self.withdraw,
+            "endorsed_accepted_participants": self.endorsed_accepted_participants,
+            "dissented_accepted_participants": self.dissented_accepted_participants,
+            "operator_endorsed": self.operator_endorsed,
+            "operator_dissented": self.operator_dissented,
+            "operator_withdrew": self.operator_withdrew,
+            "accepted_participants": accepted_participants,
+            "quorum_needed": quorum_needed,
+            "quorum_met": matches!(status, Status::Consensus | Status::Quorum),
+            "unanimous": status == Status::Consensus,
+            "solo_endorsed": solo_endorsed,
+            "author_withdrew": author_withdrew,
+            "departed_positions": self.departed_counts_json(),
+        })
     }
 }
 
@@ -470,7 +640,11 @@ fn accepted_active_personas(db: &Connection, work: &str) -> Result<BTreeSet<Stri
                 .as_str()
                 .filter(|id| !id.is_empty())
             {
-                active.insert(persona.to_owned());
+                let retired = store::head(db, "persona", persona)?
+                    .is_some_and(|p| p.body["lifecycle"].as_str() == Some("retired"));
+                if !retired {
+                    active.insert(persona.to_owned());
+                }
             }
         }
     }
@@ -482,10 +656,7 @@ fn position_summary(
     reference: &str,
     accepted_personas: &BTreeSet<String>,
 ) -> Result<PositionSummary> {
-    let mut endorse = 0usize;
-    let mut dissent = 0usize;
-    let mut withdraw = 0usize;
-    let mut endorsed_active = BTreeSet::new();
+    let mut acc = PositionAccumulator::default();
     let mut stmt = db.prepare_cached(
         "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.position') END,
                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.author.kind') END,
@@ -498,30 +669,16 @@ fn position_summary(
     let mut rows = stmt.query([reference])?;
     while let Some(row) = rows.next()? {
         let position: String = row.get(0)?;
-        match position.as_str() {
-            "endorse" => {
-                endorse += 1;
-                let author_kind: Option<String> = row.get(1)?;
-                let author_id: Option<String> = row.get(2)?;
-                if author_kind.as_deref() == Some("persona") {
-                    if let Some(id) = author_id {
-                        if accepted_personas.contains(&id) {
-                            endorsed_active.insert(id);
-                        }
-                    }
-                }
-            }
-            "dissent" => dissent += 1,
-            "withdraw" => withdraw += 1,
-            _ => return Err(failure("Unknown signed agreement position")),
-        }
+        let author_kind: Option<String> = row.get(1)?;
+        let author_id: Option<String> = row.get(2)?;
+        acc.record(
+            &position,
+            author_kind.as_deref(),
+            author_id.as_deref(),
+            accepted_personas,
+        )?;
     }
-    Ok(PositionSummary {
-        endorse,
-        dissent,
-        withdraw,
-        endorsed_accepted_participants: endorsed_active.len(),
-    })
+    Ok(acc.finish())
 }
 
 fn position_summaries_for_work(
@@ -529,13 +686,7 @@ fn position_summaries_for_work(
     work: &str,
     accepted_personas: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, PositionSummary>> {
-    struct Acc {
-        endorse: usize,
-        dissent: usize,
-        withdraw: usize,
-        endorsed_active: BTreeSet<String>,
-    }
-    let mut grouped = BTreeMap::<String, Acc>::new();
+    let mut grouped = BTreeMap::<String, PositionAccumulator>::new();
     let mut stmt = db.prepare_cached(
         "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.agreement') END,
                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT),'$.position') END,
@@ -552,43 +703,18 @@ fn position_summaries_for_work(
             continue;
         };
         let position: String = row.get(1)?;
-        let entry = grouped.entry(agreement).or_insert_with(|| Acc {
-            endorse: 0,
-            dissent: 0,
-            withdraw: 0,
-            endorsed_active: BTreeSet::new(),
-        });
-        match position.as_str() {
-            "endorse" => {
-                entry.endorse += 1;
-                let author_kind: Option<String> = row.get(2)?;
-                let author_id: Option<String> = row.get(3)?;
-                if author_kind.as_deref() == Some("persona") {
-                    if let Some(id) = author_id {
-                        if accepted_personas.contains(&id) {
-                            entry.endorsed_active.insert(id);
-                        }
-                    }
-                }
-            }
-            "dissent" => entry.dissent += 1,
-            "withdraw" => entry.withdraw += 1,
-            _ => return Err(failure("Unknown signed agreement position")),
-        }
+        let author_kind: Option<String> = row.get(2)?;
+        let author_id: Option<String> = row.get(3)?;
+        grouped.entry(agreement).or_default().record(
+            &position,
+            author_kind.as_deref(),
+            author_id.as_deref(),
+            accepted_personas,
+        )?;
     }
     Ok(grouped
         .into_iter()
-        .map(|(agreement, acc)| {
-            (
-                agreement,
-                PositionSummary {
-                    endorse: acc.endorse,
-                    dissent: acc.dissent,
-                    withdraw: acc.withdraw,
-                    endorsed_accepted_participants: acc.endorsed_active.len(),
-                },
-            )
-        })
+        .map(|(agreement, acc)| (agreement, acc.finish()))
         .collect())
 }
 
@@ -606,6 +732,16 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
         let record = edition(db, work, reference)?;
         let current_brief = record.body["brief"].as_str() == Some(brief_ref.as_str());
         let summary = position_summary(db, reference, &accepted_personas)?;
+        let status = summary.status(
+            accepted_personas.len(),
+            current_brief,
+            &record.body["author"],
+        );
+        let endorsement_summary = summary.endorsement_summary_json(
+            accepted_personas.len(),
+            current_brief,
+            &record.body["author"],
+        );
         report["reference"] = json!(reference);
         report["latest"] = json!(store::required(db, "agreement", &record.reference.id)?
             .reference
@@ -613,9 +749,9 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
         report["record"] = record.body;
         report["current_brief"] = json!(current_brief);
         report["positions"] = summary.counts_json();
-        report["status"] = json!(summary.status(accepted_personas.len(), current_brief));
-        report["endorsement_summary"] =
-            summary.endorsement_summary_json(accepted_personas.len(), current_brief);
+        report["departed_positions"] = summary.departed_counts_json();
+        report["status"] = json!(status);
+        report["endorsement_summary"] = endorsement_summary;
         report["your_position"] = json!(store::head(
             db,
             "agreement_position",
@@ -712,9 +848,10 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
             item["scope"] = body["scope"].clone();
             item["current_brief"] = json!(current_brief);
             item["positions"] = summary.counts_json();
-            item["status"] = json!(summary.status(accepted_personas.len(), current_brief));
+            item["departed_positions"] = summary.departed_counts_json();
+            item["status"] = json!(summary.status(accepted_personas.len(), current_brief, author));
             item["endorsement_summary"] =
-                summary.endorsement_summary_json(accepted_personas.len(), current_brief);
+                summary.endorsement_summary_json(accepted_personas.len(), current_brief, author);
             item["full_terms_supplied"] = json!(false);
             item["terms_via"] = json!("work.agreements");
             if let Some(terms) = body["terms"].as_str() {
@@ -727,4 +864,402 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
     report["total"] = json!(total);
     report["offset"] = json!(query.offset);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_active_participation(db: &Connection, work: &str, persona: &str) {
+        store::write(
+            db,
+            "participation",
+            &format!("{work}/{persona}"),
+            0,
+            &json!({
+                "persona": persona,
+                "work": work,
+                "accepted": true,
+                "declined": false,
+                "departure": null,
+                "closed_by_activity": null
+            }),
+            None,
+        )
+        .expect("write participation");
+    }
+
+    fn seed_invocation(db: &Connection, inv_id: &str, work: &str, actor: &str) {
+        let snap = store::put(db, &json!({"work": work})).expect("snap");
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,created,updated) VALUES(?1,?2,?3,'accepted',?4,1,1)",
+            params![inv_id, work, actor, snap],
+        )
+        .expect("insert invocation");
+    }
+
+    fn write_persona_position(
+        db: &Connection,
+        agreement: &str,
+        persona: &str,
+        position: Position,
+        expected_rev: i64,
+        inv_id: &str,
+    ) -> String {
+        let contact = Contact::persona(persona);
+        let key = position_id(agreement, &contact).expect("pos key");
+        store::write(
+            db,
+            "agreement_position",
+            &key,
+            expected_rev,
+            &json!({
+                "work": "w1",
+                "brief": "work:w1@1",
+                "agreement": agreement,
+                "author": contact,
+                "position": position,
+                "reason": "recorded position",
+                "previous": null
+            }),
+            Some(inv_id),
+        )
+        .expect("write position")
+        .handle()
+    }
+
+    #[test]
+    fn compute_status_distinguishes_solo_endorsement_from_multi_party_consensus() {
+        assert_eq!(compute_status(1, 0, 0, 1, 1, true), Status::Open);
+        let solo_summary = endorsement_summary_json(1, 0, 0, 1, 1, true);
+        assert_eq!(solo_summary["unanimous"], json!(false));
+        assert_eq!(solo_summary["quorum_met"], json!(false));
+        assert_eq!(solo_summary["solo_endorsed"], json!(true));
+
+        // Solo active participant + operator co-sign counts as multi-party consensus.
+        assert_eq!(compute_status(2, 0, 0, 1, 1, true), Status::Consensus);
+        let cosigned_summary = endorsement_summary_json(2, 0, 0, 1, 1, true);
+        assert_eq!(cosigned_summary["unanimous"], json!(true));
+        assert_eq!(cosigned_summary["quorum_met"], json!(true));
+        assert_eq!(cosigned_summary["solo_endorsed"], json!(false));
+
+        assert_eq!(compute_status(2, 0, 0, 2, 2, true), Status::Consensus);
+        assert_eq!(compute_status(2, 0, 0, 2, 3, true), Status::Quorum);
+        assert_eq!(compute_status(0, 0, 1, 0, 2, true), Status::Withdrawn);
+        assert_eq!(compute_status(1, 1, 0, 1, 2, true), Status::Dissented);
+    }
+
+    #[test]
+    fn inspect_ignores_departed_dissenter_respects_author_withdrawal_and_solo_endorsement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        seed_active_participation(db, "w1", "alice");
+        seed_active_participation(db, "w1", "bob");
+        seed_active_participation(db, "w1", "carol");
+        seed_invocation(db, "inv-a", "w1", "alice");
+        seed_invocation(db, "inv-b", "w1", "bob");
+        seed_invocation(db, "inv-c", "w1", "carol");
+
+        let ag1 = store::write(
+            db,
+            "agreement",
+            "ag-1",
+            0,
+            &json!({
+                "work": "w1",
+                "brief": "work:w1@1",
+                "author": Contact::persona("alice"),
+                "previous": null,
+                "title": "Shared API contract",
+                "scope": "v1",
+                "terms": "Use JSON responses"
+            }),
+            Some("inv-a"),
+        )
+        .expect("ag-1")
+        .handle();
+
+        // Carol dissents while active; Alice & Bob endorse -> Dissented.
+        write_persona_position(db, &ag1, "alice", Position::Endorse, 0, "inv-a");
+        write_persona_position(db, &ag1, "bob", Position::Endorse, 0, "inv-b");
+        write_persona_position(db, &ag1, "carol", Position::Dissent, 0, "inv-c");
+
+        let reader = Contact::operator("maya");
+        let detail_active = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag1.clone()),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect active dissent");
+        assert_eq!(detail_active["status"], json!("dissented"));
+        assert_eq!(
+            detail_active["endorsement_summary"]["dissented_accepted_participants"],
+            json!(1)
+        );
+
+        // Carol departs -> her historical dissent must NOT permanently veto Alice & Bob!
+        store::write(
+            db,
+            "participation",
+            "w1/carol",
+            1,
+            &json!({
+                "persona": "carol",
+                "work": "w1",
+                "accepted": false,
+                "declined": false,
+                "departure": "departure:c1@1",
+                "closed_by_activity": null
+            }),
+            Some("inv-c"),
+        )
+        .expect("carol departed");
+
+        let detail_after_depart = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag1.clone()),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect after depart");
+        assert_eq!(detail_after_depart["status"], json!("consensus"));
+        assert_eq!(detail_after_depart["endorsement_summary"]["unanimous"], json!(true));
+        assert_eq!(
+            detail_after_depart["endorsement_summary"]["dissented_accepted_participants"],
+            json!(0)
+        );
+        assert_eq!(
+            detail_after_depart["endorsement_summary"]["departed_positions"]["dissent"],
+            json!(1)
+        );
+
+        // Index view must agree with detail view.
+        let index_after_depart = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: None,
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("index after depart");
+        assert_eq!(index_after_depart["items"][0]["status"], json!("consensus"));
+
+        // Operator dissent still vetoes active participants.
+        let op_dissent = respond(
+            db,
+            "w1",
+            Author::Operator("maya"),
+            &Response {
+                agreement: ag1.clone(),
+                position: Position::Dissent,
+                reason: "needs security clause".to_owned(),
+                previous: None,
+            },
+        )
+        .expect("operator dissent");
+        let detail_op_dissent = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag1.clone()),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect op dissent");
+        assert_eq!(detail_op_dissent["status"], json!("dissented"));
+        assert_eq!(detail_op_dissent["endorsement_summary"]["operator_dissented"], json!(1));
+
+        // Operator withdraws dissent -> back to consensus, then author Alice withdraws -> Withdrawn!
+        respond(
+            db,
+            "w1",
+            Author::Operator("maya"),
+            &Response {
+                agreement: ag1.clone(),
+                position: Position::Withdraw,
+                reason: "addressed".to_owned(),
+                previous: op_dissent["reference"].as_str().map(str::to_owned),
+            },
+        )
+        .expect("operator withdraw");
+        write_persona_position(db, &ag1, "alice", Position::Withdraw, 1, "inv-a");
+        let detail_author_withdrew = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag1.clone()),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect author withdrew");
+        assert_eq!(detail_author_withdrew["status"], json!("withdrawn"));
+        assert_eq!(
+            detail_author_withdrew["endorsement_summary"]["author_withdrew"],
+            json!(true)
+        );
+        assert_eq!(
+            detail_author_withdrew["endorsement_summary"]["unanimous"],
+            json!(false)
+        );
+
+        // Solo endorsement test: Bob also departs, leaving only Alice active.
+        let ag2 = store::write(
+            db,
+            "agreement",
+            "ag-2",
+            0,
+            &json!({
+                "work": "w1",
+                "brief": "work:w1@1",
+                "author": Contact::persona("alice"),
+                "previous": null,
+                "title": "Solo test",
+                "scope": "v1",
+                "terms": "Solo terms"
+            }),
+            Some("inv-a"),
+        )
+        .expect("ag-2")
+        .handle();
+        write_persona_position(db, &ag2, "alice", Position::Endorse, 0, "inv-a");
+        write_persona_position(db, &ag2, "bob", Position::Endorse, 0, "inv-b");
+        store::write(
+            db,
+            "participation",
+            "w1/bob",
+            1,
+            &json!({
+                "persona": "bob",
+                "work": "w1",
+                "accepted": false,
+                "declined": false,
+                "departure": "departure:b1@1",
+                "closed_by_activity": null
+            }),
+            Some("inv-b"),
+        )
+        .expect("bob departed");
+
+        // Even though departed Bob endorsed earlier, Alice is the sole active participant
+        // without operator co-sign -> Open (NOT Consensus!), unanimous=false, solo_endorsed=true.
+        let detail_solo = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag2.clone()),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect solo");
+        assert_eq!(detail_solo["status"], json!("open"));
+        assert_eq!(detail_solo["endorsement_summary"]["unanimous"], json!(false));
+        assert_eq!(detail_solo["endorsement_summary"]["solo_endorsed"], json!(true));
+        assert_eq!(
+            detail_solo["endorsement_summary"]["departed_positions"]["endorse"],
+            json!(1)
+        );
+
+        // Once operator co-signs alongside solo active participant Alice -> Consensus!
+        respond(
+            db,
+            "w1",
+            Author::Operator("maya"),
+            &Response {
+                agreement: ag2.clone(),
+                position: Position::Endorse,
+                reason: "co-signing".to_owned(),
+                previous: None,
+            },
+        )
+        .expect("operator co-sign");
+        let detail_cosigned = inspect(
+            db,
+            "w1",
+            &reader,
+            &Lookup {
+                edition: Some(ag2),
+                latest_only: true,
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("inspect cosigned");
+        assert_eq!(detail_cosigned["status"], json!("consensus"));
+        assert_eq!(detail_cosigned["endorsement_summary"]["unanimous"], json!(true));
+        assert_eq!(detail_cosigned["endorsement_summary"]["solo_endorsed"], json!(false));
+    }
+
+    #[test]
+    fn respond_disambiguates_reason_total_bytes_and_terms_total_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(tx, "work", "w1", 0, &json!({"id": "w1", "phase": "open"}), None)?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &store.db;
+
+        let terms = "Exact agreement terms body";
+        let proposed = propose(
+            db,
+            "w1",
+            Author::Operator("maya"),
+            &Proposal {
+                brief: "work:w1@1".to_owned(),
+                base: None,
+                title: "Terms".to_owned(),
+                scope: "scope".to_owned(),
+                terms: terms.to_owned(),
+            },
+        )
+        .expect("propose");
+        let ag_ref = proposed["reference"].as_str().expect("ag ref").to_owned();
+        let long_reason = "r".repeat(MAX_INLINE_TERMS_BYTES + 250);
+        let receipt = respond(
+            db,
+            "w1",
+            Author::Operator("maya"),
+            &Response {
+                agreement: ag_ref,
+                position: Position::Withdraw,
+                reason: long_reason.clone(),
+                previous: None,
+            },
+        )
+        .expect("withdraw with long reason");
+        assert_eq!(receipt["full_reason_supplied"], json!(false));
+        assert_eq!(receipt["reason_total_bytes"], json!(long_reason.len()));
+        assert_eq!(receipt["terms_total_bytes"], json!(terms.len()));
+        assert!(receipt.get("total_bytes").is_none());
+    }
 }

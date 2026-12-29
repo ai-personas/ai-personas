@@ -238,6 +238,9 @@ pub struct ModelPackage {
     pub evidence: Vec<String>,
 }
 
+pub const MAX_HIDDEN_UNITS: usize = 64;
+pub const MAX_WEIGHT: f64 = 32.0;
+
 impl ModelPackage {
     pub fn validate(&self, contract: &FeatureContract) -> Result<()> {
         contract.validate()?;
@@ -249,11 +252,23 @@ impl ModelPackage {
         {
             return Err("invalid model version, owner, intent or feature-contract binding".into());
         }
+        if self.hidden_units > MAX_HIDDEN_UNITS {
+            return Err(format!(
+                "hidden_units ({}) exceeds maximum allowed ({MAX_HIDDEN_UNITS})",
+                self.hidden_units
+            ));
+        }
         let mut seen = BTreeSet::new();
         for p in &self.parameters {
             self.check_coordinate(contract, p.tensor, p.row, p.column)?;
             if !p.value.is_finite() || !seen.insert((p.tensor, p.row, p.column)) {
                 return Err("nonfinite or duplicate model parameter".into());
+            }
+            if p.value.abs() > MAX_WEIGHT {
+                return Err(format!(
+                    "parameter {:?}[{},{}] magnitude {} exceeds maximum allowed ({MAX_WEIGHT})",
+                    p.tensor, p.row, p.column, p.value
+                ));
             }
         }
         Ok(())
@@ -292,41 +307,121 @@ impl ModelPackage {
     }
 
     pub fn digest(&self) -> Result<String> {
+        if self.parameters.iter().any(|p| !p.value.is_finite()) {
+            return Err("nonfinite model parameter cannot be hashed".into());
+        }
         let mut canonical = self.clone();
         canonical.canonicalize();
         digest(&canonical)
     }
 
+    /// Exact closed-form liveness check for each hidden unit across all valid
+    /// appraisals (`value in [-1, 1], known in {0, 1}`, with `value = 0` when
+    /// `known = 0`). A hidden unit with maximum achievable preactivation <= 0
+    /// is globally dead (`ReLU(z) == 0` for every valid appraisal).
+    fn live_hidden_units(&self, contract: &FeatureContract) -> Vec<bool> {
+        if self.hidden_units == 0 {
+            return Vec::new();
+        }
+        let num_inputs = contract.inputs.len();
+        let mut biases = vec![0.0_f64; self.hidden_units];
+        let mut val_weights = vec![vec![0.0_f64; num_inputs]; self.hidden_units];
+        let mut known_weights = vec![vec![0.0_f64; num_inputs]; self.hidden_units];
+        for p in &self.parameters {
+            if p.value == 0.0 {
+                continue;
+            }
+            match p.tensor {
+                Tensor::HiddenBias => biases[p.row] += p.value,
+                Tensor::Hidden => {
+                    let axis_idx = p.column / 2;
+                    if p.column.is_multiple_of(2) {
+                        val_weights[p.row][axis_idx] = p.value;
+                    } else {
+                        known_weights[p.row][axis_idx] = p.value;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (0..self.hidden_units)
+            .map(|unit| {
+                let mut max_pre = biases[unit];
+                for (&val_w, &known_w) in val_weights[unit].iter().zip(&known_weights[unit]) {
+                    let axis_max = val_w.abs() + known_w;
+                    if axis_max > 0.0 {
+                        max_pre += axis_max;
+                    }
+                }
+                max_pre > 0.0
+            })
+            .collect()
+    }
+
     /// Identity of the response function's representation, shared across
-    /// owners when their contract, shape and coordinate values are identical.
+    /// owners when their contract, effective shape and coordinate values are
+    /// identical. Unreachable or globally dead zero-effect hidden units are
+    /// excluded so topology padding cannot forge a numerical change.
     /// It never grants ownership or replaces the immutable package identity.
     pub fn numerical_digest(&self, contract: &FeatureContract) -> Result<String> {
         self.validate(contract)?;
-        let mut coordinates: Vec<_> = self.parameters.iter()
+        let live_units = self.live_hidden_units(contract);
+        let mut has_output = vec![false; self.hidden_units];
+        for p in &self.parameters {
+            if p.tensor == Tensor::Output && p.value != 0.0 {
+                has_output[p.column] = true;
+            }
+        }
+        let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+        for (unit, (&out_connected, &is_live)) in has_output.iter().zip(&live_units).enumerate() {
+            if out_connected && is_live {
+                let new_idx = remap.len();
+                remap.insert(unit, new_idx);
+            }
+        }
+        let effective_hidden_units = remap.len();
+        let mut coordinates: Vec<_> = self
+            .parameters
+            .iter()
             .filter(|p| p.value != 0.0)
-            .map(|p| (p.tensor, p.row, p.column, p.value.to_bits()))
+            .filter_map(|p| {
+                let (row, column) = match p.tensor {
+                    Tensor::Bias | Tensor::Direct => (p.row, p.column),
+                    Tensor::Hidden | Tensor::HiddenBias => (*remap.get(&p.row)?, p.column),
+                    Tensor::Output => (p.row, *remap.get(&p.column)?),
+                };
+                Some((p.tensor, row, column, clean_zero(p.value).to_bits()))
+            })
             .collect();
         coordinates.sort_unstable();
-        digest(&("persona-numerics-v1", &self.contract, self.hidden_units, coordinates))
+        digest(&(
+            "persona-numerics-v1",
+            &self.contract,
+            effective_hidden_units,
+            coordinates,
+        ))
     }
 
     /// Nonzero parameter paths from appraisal value or known-mask columns to
-    /// output axes. A path can be inactive or cancel out at a particular input.
+    /// output axes through live units. Globally dead hidden units are excluded.
     pub fn appraisal_connections(
         &self,
         contract: &FeatureContract,
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         self.validate(contract)?;
+        let live_units = self.live_hidden_units(contract);
         let mut hidden_outputs: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for p in self
             .parameters
             .iter()
-            .filter(|p| p.tensor == Tensor::Output && p.value != 0.)
+            .filter(|p| p.tensor == Tensor::Output && p.value != 0.0)
         {
-            hidden_outputs.entry(p.column).or_default().insert(p.row);
+            if live_units[p.column] {
+                hidden_outputs.entry(p.column).or_default().insert(p.row);
+            }
         }
         let mut connections: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for p in self.parameters.iter().filter(|p| p.value != 0.) {
+        for p in self.parameters.iter().filter(|p| p.value != 0.0) {
             let mut connect = |output: usize| {
                 connections
                     .entry(contract.inputs[p.column / 2].id.clone())
@@ -426,10 +521,16 @@ impl ModelPackage {
         for sum in &mut hidden_sums {
             *sum = relu(*sum);
         }
+        let mut normalized_appraisal = appraisal.clone();
+        for feature in normalized_appraisal.features.values_mut() {
+            if let Some(value) = &mut feature.value {
+                *value = clean_zero(*value);
+            }
+        }
         Ok(Evaluation {
             model: self.digest()?,
             contract: self.contract.clone(),
-            appraisal: appraisal.clone(),
+            appraisal: normalized_appraisal,
             hidden: hidden_sums,
             outputs,
         })
@@ -452,6 +553,11 @@ impl ModelPackage {
                 return Err(format!(
                     "hidden_units ({units}) cannot shrink below current hidden_units ({})",
                     self.hidden_units
+                ));
+            }
+            if units > MAX_HIDDEN_UNITS {
+                return Err(format!(
+                    "hidden_units ({units}) exceeds maximum allowed ({MAX_HIDDEN_UNITS})"
                 ));
             }
             candidate.hidden_units = units;
@@ -493,6 +599,25 @@ impl ModelPackage {
         candidate.evidence = patch.evidence.clone();
         candidate.canonicalize();
         candidate.validate(contract)?;
+        let disconnected_hidden_units: Vec<usize> = (0..candidate.hidden_units)
+            .filter(|&unit| {
+                let has_input = candidate
+                    .parameters
+                    .iter()
+                    .any(|p| p.tensor == Tensor::Hidden && p.row == unit && p.value != 0.0);
+                let has_output = candidate
+                    .parameters
+                    .iter()
+                    .any(|p| p.tensor == Tensor::Output && p.column == unit && p.value != 0.0);
+                !has_input || !has_output
+            })
+            .collect();
+        if !disconnected_hidden_units.is_empty() {
+            return Err(format!(
+                "patch leaves disconnected hidden units {disconnected_hidden_units:?}: every hidden unit in 0..{} must have at least one nonzero input weight and at least one nonzero output weight",
+                candidate.hidden_units
+            ));
+        }
         Ok(candidate)
     }
 }
@@ -999,5 +1124,364 @@ mod tests {
         let parsed: Appraisal =
             serde_json::from_str(valid_map).expect("unique map keys should parse");
         assert_eq!(parsed.features.len(), 2);
+    }
+
+    #[test]
+    fn validate_enforces_max_hidden_units_and_max_weight_and_digest_rejects_nonfinite() {
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().unwrap();
+        let make_pkg = |hidden_units: usize, parameters: Vec<Parameter>| ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract_digest.clone(),
+            predecessor: None,
+            hidden_units,
+            parameters,
+            intent: "bounds check".into(),
+            evidence: Vec::new(),
+        };
+
+        let too_many_hidden = make_pkg(MAX_HIDDEN_UNITS + 1, Vec::new());
+        let err_hidden = too_many_hidden
+            .validate(&contract)
+            .expect_err("hidden_units above MAX_HIDDEN_UNITS must fail");
+        assert!(err_hidden.contains("hidden_units"), "unexpected err: {err_hidden}");
+
+        let ok_hidden = make_pkg(MAX_HIDDEN_UNITS, Vec::new());
+        assert!(ok_hidden.validate(&contract).is_ok());
+
+        let huge_weight = make_pkg(
+            0,
+            vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: MAX_WEIGHT + 0.01,
+            }],
+        );
+        let err_weight = huge_weight
+            .validate(&contract)
+            .expect_err("weight above MAX_WEIGHT must fail");
+        assert!(err_weight.contains("exceeds maximum allowed"), "unexpected err: {err_weight}");
+
+        let neg_huge_weight = make_pkg(
+            0,
+            vec![Parameter {
+                tensor: Tensor::Direct,
+                row: 0,
+                column: 0,
+                value: -1e308,
+            }],
+        );
+        assert!(neg_huge_weight.validate(&contract).is_err());
+
+        let boundary_weight = make_pkg(
+            0,
+            vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: -MAX_WEIGHT,
+            }],
+        );
+        assert!(boundary_weight.validate(&contract).is_ok());
+
+        let nan_pkg = make_pkg(
+            0,
+            vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: f64::NAN,
+            }],
+        );
+        assert!(nan_pkg.digest().is_err());
+
+        let inf_pkg = make_pkg(
+            0,
+            vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: f64::INFINITY,
+            }],
+        );
+        assert!(inf_pkg.digest().is_err());
+    }
+
+    #[test]
+    fn evaluate_normalizes_negative_zero_feature_digest() {
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract.digest().unwrap(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Direct,
+                row: 0,
+                column: 0,
+                value: 0.6,
+            }],
+            intent: "neg zero test".into(),
+            evidence: Vec::new(),
+        };
+        let make_appraisal = |val: f64| {
+            let mut features = BTreeMap::new();
+            features.insert(
+                "uncertainty".to_owned(),
+                FeatureValue {
+                    value: Some(val),
+                    evidence: vec!["event:1".into()],
+                    interpretation: "neutral uncertainty".into(),
+                },
+            );
+            Appraisal {
+                features,
+                reconsideration: None,
+            }
+        };
+
+        let eval_pos = pkg.evaluate(&contract, &make_appraisal(0.0)).unwrap();
+        let eval_neg = pkg.evaluate(&contract, &make_appraisal(-0.0)).unwrap();
+
+        assert_eq!(eval_pos, eval_neg);
+        assert!(
+            eval_neg.appraisal.features["uncertainty"]
+                .value
+                .unwrap()
+                .is_sign_positive()
+        );
+        assert_eq!(digest(&eval_pos).unwrap(), digest(&eval_neg).unwrap());
+    }
+
+    #[test]
+    fn globally_dead_hidden_unit_excluded_from_appraisal_connections_and_numerical_digest() {
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().unwrap();
+        let valence_col = contract
+            .inputs
+            .iter()
+            .position(|a| a.id == "valence")
+            .unwrap()
+            * 2;
+        let warmth_row = contract
+            .outputs
+            .iter()
+            .position(|a| a.id == "warmth")
+            .unwrap();
+
+        let base_direct = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract_digest.clone(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Bias,
+                row: warmth_row,
+                column: 0,
+                value: 0.3,
+            }],
+            intent: "base".into(),
+            evidence: Vec::new(),
+        };
+
+        // Hidden unit 0: max_pre = -2.0 + |0.5| + max(0, 0.2) = -1.3 <= 0 -> globally dead.
+        let dead_hidden = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract_digest.clone(),
+            predecessor: None,
+            hidden_units: 1,
+            parameters: vec![
+                Parameter {
+                    tensor: Tensor::Bias,
+                    row: warmth_row,
+                    column: 0,
+                    value: 0.3,
+                },
+                Parameter {
+                    tensor: Tensor::HiddenBias,
+                    row: 0,
+                    column: 0,
+                    value: -2.0,
+                },
+                Parameter {
+                    tensor: Tensor::Hidden,
+                    row: 0,
+                    column: valence_col,
+                    value: 0.5,
+                },
+                Parameter {
+                    tensor: Tensor::Hidden,
+                    row: 0,
+                    column: valence_col + 1,
+                    value: 0.2,
+                },
+                Parameter {
+                    tensor: Tensor::Output,
+                    row: warmth_row,
+                    column: 0,
+                    value: 1.0,
+                },
+            ],
+            intent: "dead hidden unit".into(),
+            evidence: Vec::new(),
+        };
+
+        let conns_dead = dead_hidden.appraisal_connections(&contract).unwrap();
+        assert!(
+            !conns_dead.contains_key("valence"),
+            "globally dead hidden unit must not register as wired: {conns_dead:?}"
+        );
+        assert_eq!(
+            dead_hidden.numerical_digest(&contract).unwrap(),
+            base_direct.numerical_digest(&contract).unwrap(),
+            "globally dead hidden unit must not alter numerical_digest"
+        );
+
+        // Live unit: max_pre = -0.4 + |0.8| = +0.4 > 0 -> live!
+        let mut live_hidden = dead_hidden;
+        for p in &mut live_hidden.parameters {
+            if p.tensor == Tensor::HiddenBias {
+                p.value = -0.4;
+            } else if p.tensor == Tensor::Hidden && p.column == valence_col {
+                p.value = 0.8;
+            }
+        }
+        let conns_live = live_hidden.appraisal_connections(&contract).unwrap();
+        assert!(
+            conns_live
+                .get("valence")
+                .is_some_and(|outs| outs.contains("warmth")),
+            "live hidden unit must appear in appraisal_connections: {conns_live:?}"
+        );
+        assert_ne!(
+            live_hidden.numerical_digest(&contract).unwrap(),
+            base_direct.numerical_digest(&contract).unwrap(),
+            "live connected hidden unit must alter numerical_digest"
+        );
+    }
+
+    #[test]
+    fn disconnected_hidden_units_rejected_in_patch_and_excluded_from_numerical_digest() {
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().unwrap();
+        let base = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract_digest.clone(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: 0.4,
+            }],
+            intent: "initial".into(),
+            evidence: Vec::new(),
+        };
+        let base_digest = base.digest().unwrap();
+        let base_num = base.numerical_digest(&contract).unwrap();
+
+        // Incrementing hidden_units without wiring it must be rejected by patch.
+        let noop_hidden_bump = ParameterPatch {
+            expected_model: base_digest.clone(),
+            hidden_units: Some(1),
+            edits: vec![Edit::Named(NamedEdit::Bias {
+                bias: "exploration".into(),
+                expected: Some(0.4),
+                value: 0.4,
+            })],
+            reason: "noop bump".into(),
+            evidence: vec!["event:1".into()],
+        };
+        let err_empty = base
+            .patch(&contract, &noop_hidden_bump)
+            .expect_err("disconnected empty hidden unit must be rejected by patch");
+        assert!(err_empty.contains("disconnected hidden units"), "err: {err_empty}");
+
+        // Input-only hidden unit (no output weight) must be rejected by patch.
+        let input_only_patch = ParameterPatch {
+            expected_model: base_digest.clone(),
+            hidden_units: Some(1),
+            edits: vec![Edit::Named(NamedEdit::HiddenInput {
+                hidden_unit: 0,
+                input: "uncertainty".into(),
+                channel: InputChannel::Value,
+                expected: Some(0.0),
+                value: 0.5,
+            })],
+            reason: "input only".into(),
+            evidence: vec!["event:1".into()],
+        };
+        assert!(base.patch(&contract, &input_only_patch).is_err());
+
+        // Properly wired hidden unit (input + output) succeeds and changes numerical_digest.
+        let wired_patch = ParameterPatch {
+            expected_model: base_digest,
+            hidden_units: Some(1),
+            edits: vec![
+                Edit::Named(NamedEdit::HiddenInput {
+                    hidden_unit: 0,
+                    input: "uncertainty".into(),
+                    channel: InputChannel::Value,
+                    expected: Some(0.0),
+                    value: 0.7,
+                }),
+                Edit::Named(NamedEdit::HiddenOutput {
+                    output: "exploration".into(),
+                    hidden_unit: 0,
+                    expected: Some(0.0),
+                    value: 0.6,
+                }),
+            ],
+            reason: "add wired hidden unit".into(),
+            evidence: vec!["event:1".into()],
+        };
+        let patched = base
+            .patch(&contract, &wired_patch)
+            .expect("wired hidden unit patch should succeed");
+        assert_ne!(patched.numerical_digest(&contract).unwrap(), base_num);
+
+        // Even if constructed directly, disconnected hidden units & their weights
+        // must not change numerical_digest.
+        let padded = ModelPackage {
+            version: 1,
+            persona: "maya".into(),
+            contract: contract_digest,
+            predecessor: None,
+            hidden_units: 2,
+            parameters: vec![
+                Parameter {
+                    tensor: Tensor::Bias,
+                    row: 0,
+                    column: 0,
+                    value: 0.4,
+                },
+                Parameter {
+                    tensor: Tensor::Hidden,
+                    row: 1,
+                    column: 0,
+                    value: 0.9,
+                },
+                Parameter {
+                    tensor: Tensor::HiddenBias,
+                    row: 1,
+                    column: 0,
+                    value: 0.5,
+                },
+            ],
+            intent: "padded with disconnected units".into(),
+            evidence: Vec::new(),
+        };
+        assert_eq!(
+            padded.numerical_digest(&contract).unwrap(),
+            base_num,
+            "disconnected hidden units must be excluded from numerical_digest"
+        );
     }
 }

@@ -155,3 +155,128 @@ impl Numerics {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persona_model::{FeatureValue, Parameter, Tensor};
+    use std::collections::BTreeMap;
+
+    fn sample_package(bias: f64, direct_uncertainty: f64) -> ModelPackage {
+        let mut pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: FeatureContract::standard_digest().to_owned(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![
+                Parameter {
+                    tensor: Tensor::Bias,
+                    row: 0,
+                    column: 0,
+                    value: bias,
+                },
+                Parameter {
+                    tensor: Tensor::Direct,
+                    row: 0,
+                    column: 0,
+                    value: direct_uncertainty,
+                },
+            ],
+            intent: "unit test package".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        pkg.canonicalize();
+        pkg
+    }
+
+    fn contextual_appraisal() -> Appraisal {
+        let mut features = BTreeMap::new();
+        features.insert(
+            "uncertainty".to_owned(),
+            FeatureValue {
+                value: Some(0.8),
+                evidence: vec!["experience:event-7@1".to_owned()],
+                interpretation: "Requirements remain ambiguous".to_owned(),
+            },
+        );
+        Appraisal {
+            features,
+            reconsideration: None,
+        }
+    }
+
+    #[test]
+    fn numerics_evaluate_and_verify_strip_identifying_fields_and_reject_leaks() {
+        let contract = FeatureContract::standard_ref();
+        let pkg = sample_package(0.25, 0.5);
+        let model_digest = pkg.digest().expect("model digest");
+        let appraisal = contextual_appraisal();
+
+        let nums = Numerics::evaluate(Condition::Active, contract, Some(&pkg), &appraisal)
+            .expect("evaluate active");
+        let compass = nums.compass.as_ref().expect("active compass present");
+        assert!(!compass_has_leaked_fields(compass));
+        assert!(compass.get("package").is_none());
+        assert!(compass.get("weight_digest").is_none());
+        assert!(compass.get("epoch").is_none());
+        assert!(compass.get("wired_inputs").is_none());
+        assert!(compass["weather"]["features"]["uncertainty"]
+            .get("evidence")
+            .is_none());
+        assert!(compass["weather"]["features"]["uncertainty"]
+            .get("interpretation")
+            .is_none());
+
+        let fixed = json!({"situation": "hello", "resources": [], "output_meanings": contract.outputs});
+        let input_data = nums.data(&fixed);
+        let arm_record = json!({ "evaluation": nums.evaluation });
+        nums.verify(&json!(model_digest), &input_data, &arm_record)
+            .expect("clean active arm verifies");
+
+        // Reject unblinding/blind_label/character metadata on arm input.
+        for forbidden in ["unblinding", "blind_label", "character"] {
+            let mut bad_input = input_data.clone();
+            bad_input[forbidden] = json!("leaked");
+            assert!(nums
+                .verify(&json!(model_digest), &bad_input, &arm_record)
+                .is_err());
+        }
+
+        // OwnBaseline evaluates Appraisal::default() even when given a contextual appraisal.
+        let own_base = Numerics::evaluate(Condition::OwnBaseline, contract, Some(&pkg), &appraisal)
+            .expect("evaluate own_baseline");
+        assert_eq!(
+            own_base.evaluation.as_ref().expect("eval").appraisal,
+            Appraisal::default()
+        );
+        assert_ne!(own_base.compass, nums.compass);
+
+        // Omitted condition must have no package, no compass, and null evaluation.
+        assert!(Numerics::evaluate(Condition::Omitted, contract, Some(&pkg), &appraisal).is_err());
+        let omitted = Numerics::evaluate(Condition::Omitted, contract, None, &appraisal)
+            .expect("evaluate omitted");
+        assert!(omitted.compass.is_none());
+        assert!(omitted.evaluation.is_none());
+        let omitted_data = omitted.data(&fixed);
+        omitted
+            .verify(&Value::Null, &omitted_data, &json!({ "evaluation": null }))
+            .expect("clean omitted arm verifies");
+        let mut leaked_omitted = omitted_data.clone();
+        leaked_omitted["compass"] = compass.clone();
+        assert!(omitted
+            .verify(&Value::Null, &leaked_omitted, &json!({ "evaluation": null }))
+            .is_err());
+
+        // compass_has_leaked_fields detects every forbidden field.
+        for leak_key in ["package", "weight_digest", "epoch", "wired_inputs"] {
+            let mut bad = compass.clone();
+            bad[leak_key] = json!("secret");
+            assert!(compass_has_leaked_fields(&bad));
+        }
+        let mut bad_feat = compass.clone();
+        bad_feat["weather"]["features"]["uncertainty"]["evidence"] =
+            json!(["experience:event-7@1"]);
+        assert!(compass_has_leaked_fields(&bad_feat));
+    }
+}

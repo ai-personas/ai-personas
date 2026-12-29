@@ -1,27 +1,187 @@
 use super::super::*;
+use super::follow_ups::{collect_contrary_evidence, collect_protected_non_goals};
 use super::{
-    disposition_color, paint_identity_triptych, ADOPTION_ANTIQUE_BRASS, ROLLBACK_CORAL_CRIMSON,
+    disposition_color, paint_identity_triptych, short_digest, ADOPTION_ANTIQUE_BRASS,
+    ROLLBACK_CORAL_CRIMSON,
 };
+use ai_personas::neural::revision_uses::staircase::{
+    RungStatus as CanonicalRungStatus, StaircaseReport, StaircaseVerdict,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::desktop::neural) enum RungState {
+    Verified,
+    Failed,
+    MissingEvidence,
+    NotObserved,
+    Unrun,
+}
+
+impl From<CanonicalRungStatus> for RungState {
+    fn from(status: CanonicalRungStatus) -> Self {
+        match status {
+            CanonicalRungStatus::Verified => Self::Verified,
+            CanonicalRungStatus::Failed => Self::Failed,
+            CanonicalRungStatus::MissingEvidence => Self::MissingEvidence,
+            CanonicalRungStatus::NotObserved => Self::NotObserved,
+            CanonicalRungStatus::Unrun => Self::Unrun,
+        }
+    }
+}
+
+impl RungState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Failed => "Failed / Regressed",
+            Self::MissingEvidence => "Missing evidence / confounded",
+            Self::NotObserved => "Not observed",
+            Self::Unrun => "Unrun",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::desktop::neural) struct RungStatus {
     pub(in crate::desktop::neural) number: u8,
     pub(in crate::desktop::neural) title: &'static str,
-    pub(in crate::desktop::neural) evidenced: bool,
+    pub(in crate::desktop::neural) state: RungState,
     pub(in crate::desktop::neural) detail: String,
+}
+
+impl RungStatus {
+    pub(in crate::desktop::neural) fn is_verified(&self) -> bool {
+        self.state == RungState::Verified
+    }
 }
 
 #[derive(Clone)]
 pub(in crate::desktop::neural) struct SixRungProof {
     pub(in crate::desktop::neural) rungs: [RungStatus; 6],
+    pub(in crate::desktop::neural) verdict: Option<StaircaseVerdict>,
+    pub(in crate::desktop::neural) verdict_reason: String,
+    pub(in crate::desktop::neural) provider_changed: bool,
+    pub(in crate::desktop::neural) initial_birth: bool,
+    pub(in crate::desktop::neural) canonical: bool,
+    pub(in crate::desktop::neural) loading: bool,
+    pub(in crate::desktop::neural) backfilling: bool,
 }
 
 impl SixRungProof {
+    pub(in crate::desktop::neural) fn from_report(report: &StaircaseReport) -> Self {
+        Self {
+            rungs: [
+                RungStatus {
+                    number: 1,
+                    title: "Weights Moved",
+                    state: report.rung_1.status.into(),
+                    detail: report.rung_1.reason.clone(),
+                },
+                RungStatus {
+                    number: 2,
+                    title: "Needle Shifted",
+                    state: report.rung_2.status.into(),
+                    detail: report.rung_2.reason.clone(),
+                },
+                RungStatus {
+                    number: 3,
+                    title: "Reached Live Desk",
+                    state: report.rung_3.status.into(),
+                    detail: report.rung_3.reason.clone(),
+                },
+                RungStatus {
+                    number: 4,
+                    title: "Diverged Blind",
+                    state: report.rung_4.status.into(),
+                    detail: report.rung_4.reason.clone(),
+                },
+                RungStatus {
+                    number: 5,
+                    title: "Craft Improved",
+                    state: report.rung_5.status.into(),
+                    detail: report.rung_5.reason.clone(),
+                },
+                RungStatus {
+                    number: 6,
+                    title: "Carried to New Frontier",
+                    state: report.rung_6.status.into(),
+                    detail: report.rung_6.reason.clone(),
+                },
+            ],
+            verdict: Some(report.verdict),
+            verdict_reason: report.verdict_reason.clone(),
+            provider_changed: report.rung_5.provider_changed,
+            initial_birth: report.rung_1.initial_birth,
+            canonical: true,
+            loading: false,
+            backfilling: false,
+        }
+    }
+
+    pub(in crate::desktop::neural) fn unactivated() -> Self {
+        let detail = "Persona is at Epoch 0 (unborn seed) — no character package activated yet."
+            .to_owned();
+        Self {
+            rungs: [
+                RungStatus { number: 1, title: "Weights Moved", state: RungState::Unrun, detail: detail.clone() },
+                RungStatus { number: 2, title: "Needle Shifted", state: RungState::Unrun, detail: detail.clone() },
+                RungStatus { number: 3, title: "Reached Live Desk", state: RungState::Unrun, detail: detail.clone() },
+                RungStatus { number: 4, title: "Diverged Blind", state: RungState::Unrun, detail: detail.clone() },
+                RungStatus { number: 5, title: "Craft Improved", state: RungState::Unrun, detail: detail.clone() },
+                RungStatus { number: 6, title: "Carried to New Frontier", state: RungState::Unrun, detail: detail.clone() },
+            ],
+            verdict: Some(StaircaseVerdict::Unrun),
+            verdict_reason: detail,
+            provider_changed: false,
+            initial_birth: true,
+            canonical: true,
+            loading: false,
+            backfilling: false,
+        }
+    }
+
+    pub(in crate::desktop::neural) fn rolled_back_to_e1(epoch: u64) -> Self {
+        let detail = format!(
+            "Epoch {epoch} rolled back to Epoch 1 weights — no revised post-Epoch-1 package is active."
+        );
+        Self {
+            rungs: [
+                RungStatus { number: 1, title: "Weights Moved", state: RungState::NotObserved, detail: detail.clone() },
+                RungStatus { number: 2, title: "Needle Shifted", state: RungState::NotObserved, detail: detail.clone() },
+                RungStatus { number: 3, title: "Reached Live Desk", state: RungState::NotObserved, detail: detail.clone() },
+                RungStatus { number: 4, title: "Diverged Blind", state: RungState::NotObserved, detail: detail.clone() },
+                RungStatus { number: 5, title: "Craft Improved", state: RungState::NotObserved, detail: detail.clone() },
+                RungStatus { number: 6, title: "Carried to New Frontier", state: RungState::NotObserved, detail: detail.clone() },
+            ],
+            verdict: Some(StaircaseVerdict::Unrun),
+            verdict_reason: detail,
+            provider_changed: false,
+            initial_birth: true,
+            canonical: true,
+            loading: false,
+            backfilling: false,
+        }
+    }
+
+    pub(in crate::desktop::neural) fn has_failure(&self) -> bool {
+        self.verdict == Some(StaircaseVerdict::Regression)
+            || self.rungs.iter().any(|r| r.state == RungState::Failed)
+    }
+
     pub(in crate::desktop::neural) fn highest_evidenced_index(&self) -> Option<usize> {
-        self.rungs.iter().rposition(|r| r.evidenced)
+        self.rungs.iter().rposition(RungStatus::is_verified)
     }
 
     pub(in crate::desktop::neural) fn lens_tab_label(&self, epoch: u64) -> String {
+        if self.has_failure() {
+            return "Revisions · Regressed".to_owned();
+        }
+        if self.backfilling && !self.canonical {
+            return "Revisions · Backfilling…".to_owned();
+        }
+        if epoch <= 1 || self.initial_birth {
+            return "Revisions & Proof".to_owned();
+        }
         match self.highest_evidenced_index() {
             Some(5) => "Revisions · Frontier Carried".to_owned(),
             Some(4) => "Revisions · Craft Evidenced".to_owned(),
@@ -29,30 +189,49 @@ impl SixRungProof {
             Some(2) => "Revisions · Live Desk".to_owned(),
             Some(1) => "Revisions · Needle Shifted".to_owned(),
             Some(0) => "Revisions · Weights Moved".to_owned(),
-            None | Some(_) if epoch > 1 => format!("Revisions · E{epoch} Unproven"),
-            None | Some(_) => "Revisions & Proof".to_owned(),
+            None | Some(_) => format!("Revisions · E{epoch} Unproven"),
         }
     }
 
     pub(in crate::desktop::neural) fn stage_summary(&self, epoch: u64) -> String {
+        if self.has_failure() {
+            if let Some(failed) = self.rungs.iter().rfind(|r| r.state == RungState::Failed) {
+                return format!("R{} · Failed", failed.number);
+            }
+            return "Regressed".to_owned();
+        }
+        if self.backfilling && !self.canonical {
+            return "Backfilling history…".to_owned();
+        }
+        if epoch == 0 {
+            return "Unactivated".to_owned();
+        }
+        if epoch == 1 || self.initial_birth {
+            return if epoch > 1 {
+                format!("E{epoch} · restored E1")
+            } else {
+                "E1 · initial compass".to_owned()
+            };
+        }
+        if self.provider_changed {
+            return "Confounded · provider changed".to_owned();
+        }
         match self.highest_evidenced_index() {
             Some(i) => {
-                let evidenced_count = self.rungs.iter().filter(|r| r.evidenced).count();
+                let evidenced_count = self.rungs.iter().filter(|r| r.is_verified()).count();
                 if evidenced_count == i + 1 {
                     format!("R{} · {}", self.rungs[i].number, self.rungs[i].title)
                 } else {
                     let ids: Vec<String> = self
                         .rungs
                         .iter()
-                        .filter(|r| r.evidenced)
+                        .filter(|r| r.is_verified())
                         .map(|r| format!("R{}", r.number))
                         .collect();
                     format!("{} ({evidenced_count}/6)", ids.join(", "))
                 }
             }
-            None if epoch > 1 => format!("E{epoch} · unproven gates"),
-            None if epoch == 1 => "E1 · no weight change yet".to_owned(),
-            None => "Unactivated".to_owned(),
+            None => format!("E{epoch} · unproven gates"),
         }
     }
 }
@@ -73,6 +252,43 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
                 eyebrow(ui, "Six-rung proof staircase");
+                if proof.backfilling && !proof.canonical {
+                    design::pill_tag(ui, "Backfilling history…", p.amber, false, false);
+                } else if proof.loading && !proof.canonical {
+                    design::pill_tag(ui, "Evaluating proof…", p.muted, false, false);
+                } else if let Some(verdict) = proof.verdict {
+                    let (v_lbl, v_tone) = match verdict {
+                        StaircaseVerdict::SupportedBenefit => {
+                            ("Supported Benefit", ADOPTION_ANTIQUE_BRASS)
+                        }
+                        StaircaseVerdict::Regression => ("Regression", ROLLBACK_CORAL_CRIMSON),
+                        StaircaseVerdict::NoEffect => ("No Effect", p.muted),
+                        StaircaseVerdict::InsufficientOpportunity => {
+                            ("Insufficient Opportunity", p.amber)
+                        }
+                        StaircaseVerdict::MissingEvidence => {
+                            if proof.provider_changed {
+                                ("Confounded · Provider Changed", p.amber)
+                            } else {
+                                ("Missing Evidence", p.amber)
+                            }
+                        }
+                        StaircaseVerdict::Unrun => ("Unrun", p.muted),
+                    };
+                    let tag = design::pill_tag(
+                        ui,
+                        v_lbl,
+                        v_tone,
+                        false,
+                        matches!(
+                            verdict,
+                            StaircaseVerdict::SupportedBenefit | StaircaseVerdict::Regression
+                        ),
+                    );
+                    if !proof.verdict_reason.trim().is_empty() {
+                        tag.on_hover_text(proof.verdict_reason.as_str());
+                    }
+                }
                 ui.label(
                     RichText::new("Independent gates — never a scalar maturity score")
                         .size(10.5_f32)
@@ -99,7 +315,8 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
 
             let tier_color = |number: u8| -> Color32 {
                 match number {
-                    1..=3 => PURPLE,
+                    1..=2 => TEAL,
+                    3 => ADOPTION_ANTIQUE_BRASS,
                     4 => p.blue,
                     5 => TEAL,
                     _ => ADOPTION_ANTIQUE_BRASS,
@@ -118,28 +335,29 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                 );
 
                 let tier_col = tier_color(rung.number);
-                let marker_col = if rung.evidenced {
-                    if rung.number == 3 {
-                        ADOPTION_ANTIQUE_BRASS
-                    } else {
-                        tier_col
+                let active_tone = match rung.state {
+                    RungState::Verified => tier_col,
+                    RungState::Failed => ROLLBACK_CORAL_CRIMSON,
+                    RungState::MissingEvidence => p.amber,
+                    RungState::NotObserved | RungState::Unrun => p.muted,
+                };
+                let lit = matches!(
+                    rung.state,
+                    RungState::Verified | RungState::Failed | RungState::MissingEvidence
+                );
+                let tone_ink = p.ink(active_tone);
+                let fill = match rung.state {
+                    RungState::Verified => p
+                        .panel
+                        .lerp_to_gamma(tone_ink, if dark { 0.14_f32 } else { 0.08_f32 }),
+                    RungState::Failed => p.wash(ROLLBACK_CORAL_CRIMSON),
+                    RungState::MissingEvidence => p.wash(p.amber),
+                    RungState::NotObserved | RungState::Unrun => {
+                        if dark { p.field } else { p.panel }
                     }
-                } else {
-                    p.muted
                 };
-                let tier_ink = p.ink(tier_col);
-                let fill = if rung.evidenced {
-                    p.panel.lerp_to_gamma(
-                        tier_ink,
-                        if dark { 0.14_f32 } else { 0.08_f32 },
-                    )
-                } else if dark {
-                    p.field
-                } else {
-                    p.panel
-                };
-                let border_col = if rung.evidenced {
-                    p.border_for(marker_col)
+                let border_col = if lit {
+                    p.border_for(active_tone)
                 } else if dark {
                     p.hairline
                 } else {
@@ -149,45 +367,70 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                     tread_rect,
                     5.0_f32,
                     fill,
-                    Stroke::new(if rung.evidenced { 1.0_f32 } else { 0.8_f32 }, border_col),
+                    Stroke::new(if lit { 1.05_f32 } else { 0.8_f32 }, border_col),
                     egui::StrokeKind::Inside,
                 );
-                // Top tier color rail
-                let rail_alpha = if rung.evidenced {
-                    0.92_f32
-                } else if dark {
-                    0.42_f32
-                } else {
-                    0.66_f32
+                // Top state/tier color rail
+                let rail_col = if lit { tone_ink } else { p.ink(tier_col) };
+                let rail_alpha = match rung.state {
+                    RungState::Verified | RungState::Failed => 0.94_f32,
+                    RungState::MissingEvidence => 0.80_f32,
+                    RungState::NotObserved | RungState::Unrun => {
+                        if dark { 0.36_f32 } else { 0.52_f32 }
+                    }
                 };
                 painter.line_segment(
                     [
                         egui::pos2(tread_rect.left() + 4.0_f32, tread_rect.top() + 1.5_f32),
                         egui::pos2(tread_rect.right() - 4.0_f32, tread_rect.top() + 1.5_f32),
                     ],
-                    Stroke::new(2.2_f32, tier_ink.gamma_multiply(rail_alpha)),
+                    Stroke::new(2.2_f32, rail_col.gamma_multiply(rail_alpha)),
                 );
 
-                // Status dot + Rung number
+                // Status indicator + Rung number
                 let num_y = tread_rect.top() + 11.5_f32;
                 let dot_c = egui::pos2(tread_rect.left() + 9.0_f32, num_y);
-                let dot_ink = p.ink_on(marker_col, fill);
-                if rung.evidenced {
-                    painter.circle_filled(dot_c, 3.6_f32, dot_ink.gamma_multiply(0.24_f32));
-                    painter.circle_filled(dot_c, 2.3_f32, dot_ink);
-                } else {
-                    painter.circle_stroke(
-                        dot_c,
-                        2.2_f32,
-                        Stroke::new(1.0_f32, p.muted.gamma_multiply(0.75_f32)),
-                    );
+                let dot_ink = p.ink_on(active_tone, fill);
+                match rung.state {
+                    RungState::Verified => {
+                        painter.circle_filled(dot_c, 3.6_f32, dot_ink.gamma_multiply(0.24_f32));
+                        painter.circle_filled(dot_c, 2.3_f32, dot_ink);
+                    }
+                    RungState::Failed => {
+                        painter.circle_filled(dot_c, 3.8_f32, dot_ink.gamma_multiply(0.22_f32));
+                        painter.line_segment(
+                            [
+                                egui::pos2(dot_c.x - 2.1_f32, dot_c.y - 2.1_f32),
+                                egui::pos2(dot_c.x + 2.1_f32, dot_c.y + 2.1_f32),
+                            ],
+                            Stroke::new(1.4_f32, dot_ink),
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(dot_c.x + 2.1_f32, dot_c.y - 2.1_f32),
+                                egui::pos2(dot_c.x - 2.1_f32, dot_c.y + 2.1_f32),
+                            ],
+                            Stroke::new(1.4_f32, dot_ink),
+                        );
+                    }
+                    RungState::MissingEvidence => {
+                        painter.circle_stroke(dot_c, 2.5_f32, Stroke::new(1.15_f32, dot_ink));
+                        painter.circle_filled(dot_c, 1.1_f32, dot_ink);
+                    }
+                    RungState::NotObserved | RungState::Unrun => {
+                        painter.circle_stroke(
+                            dot_c,
+                            2.2_f32,
+                            Stroke::new(1.0_f32, p.muted.gamma_multiply(0.75_f32)),
+                        );
+                    }
                 }
                 painter.text(
                     egui::pos2(tread_rect.left() + 16.0_f32, num_y),
                     egui::Align2::LEFT_CENTER,
                     format!("R{}", rung.number),
                     FontId::monospace(9.5_f32),
-                    if rung.evidenced {
+                    if lit {
                         dot_ink
                     } else {
                         p.ink_on(p.muted, fill)
@@ -195,12 +438,12 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                 );
 
                 // Truncated tread title
-                let title_col = if rung.evidenced {
-                    p.ink_on(p.text, fill)
-                } else {
-                    p.ink_on(p.muted, fill)
+                let title_col = match rung.state {
+                    RungState::Verified | RungState::Failed => p.ink_on(p.text, fill),
+                    RungState::MissingEvidence => p.ink_on(p.amber, fill),
+                    RungState::NotObserved | RungState::Unrun => p.ink_on(p.muted, fill),
                 };
-                let title_rich = if rung.evidenced {
+                let title_rich = if matches!(rung.state, RungState::Verified | RungState::Failed) {
                     design::semibold(rung.title, 10.5_f32).color(title_col)
                 } else {
                     RichText::new(rung.title).size(10.5_f32).color(title_col)
@@ -234,19 +477,20 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                     );
                 }
 
-                let state_text = if rung.evidenced {
-                    "Evidenced"
-                } else {
-                    "Not yet evidenced / unrun"
-                };
+                let state_text = rung.state.label();
                 let resp = ui.interact(
                     tread_rect,
                     ui.id().with(("six-rung-tread", rung.number)),
                     egui::Sense::hover(),
                 );
                 if resp.hovered() {
+                    let verdict_line = if !proof.verdict_reason.trim().is_empty() {
+                        format!("\nVerdict: {}", proof.verdict_reason)
+                    } else {
+                        String::new()
+                    };
                     resp.on_hover_text(format!(
-                        "Rung {} · {}\nStatus: {state_text}\n{}\n\nProving an earlier rung never implies a later rung.",
+                        "Rung {} · {}\nStatus: {state_text}\n{}{verdict_line}\n\nProving an earlier rung never implies a later rung.",
                         rung.number, rung.title, rung.detail
                     ));
                 }
@@ -262,7 +506,10 @@ pub(in crate::desktop::neural) fn paint_six_rung_staircase(
                     egui::pos2(fw_rect.left(), fw_rect.center().y),
                     egui::pos2(fw_rect.right(), fw_rect.center().y),
                 ],
-                Stroke::new(1.25_f32, firewall_col.gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 })),
+                Stroke::new(
+                    1.25_f32,
+                    firewall_col.gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 }),
+                ),
             );
             ui.add_space(2.0_f32);
             ui.label(
@@ -290,6 +537,9 @@ fn archive_maintenance_of(d: &Value) -> Option<&Value> {
 }
 
 fn has_archive_maintenance(d: &Value) -> bool {
+    if d["has_archive_ops"].as_bool() == Some(true) {
+        return true;
+    }
     if archive_maintenance_of(d).is_some() {
         return true;
     }
@@ -366,7 +616,9 @@ fn paint_causal_evolution_arc(
             proof.stage_summary(epoch),
             (epoch > 0).then_some(epoch as usize),
             10,
-            if proof.highest_evidenced_index().is_some() || epoch > 1 {
+            if proof.has_failure() {
+                ROLLBACK_CORAL_CRIMSON
+            } else if proof.highest_evidenced_index().is_some() || epoch > 1 {
                 ADOPTION_ANTIQUE_BRASS
             } else {
                 hue
@@ -850,12 +1102,41 @@ impl App {
                 (epoch > 1 && character.model.predecessor.is_none())
                     .then(|| character.numerical.clone())
             });
+        let current_matches_epoch1 = e1_numerical
+            .as_deref()
+            .is_some_and(|e1_num| e1_num == character.numerical);
+        let current_epoch_restored_epoch1 = current_epoch_is_rollback
+            && (current_epoch_restored_from == Some(1) || current_matches_epoch1);
+        let backfilling = !self.snapshot.hydration.events_complete;
+        if epoch == 0 {
+            return SixRungProof::unactivated();
+        }
+        if current_epoch_restored_epoch1 {
+            let mut rb = SixRungProof::rolled_back_to_e1(epoch);
+            rb.canonical = false;
+            rb.backfilling = backfilling;
+            return rb;
+        }
+        if epoch <= 1 {
+            let mut init = SixRungProof::unactivated();
+            init.canonical = false;
+            init.backfilling = backfilling;
+            init.verdict_reason =
+                "Initial character birth (E1) establishes a starting compass rather than a maturation claim."
+                    .to_owned();
+            for r in &mut init.rungs {
+                r.state = RungState::NotObserved;
+                r.detail = "Initial character birth (E1) — no post-revision weight delta yet."
+                    .to_owned();
+            }
+            return init;
+        }
         if !weights_moved {
             if let Some(prev) = &character.previous {
                 if let Ok(prev_num) = prev.numerical_digest(contract) {
                     if prev_num != character.numerical {
                         weights_moved = true;
-                    } else if epoch > 1 {
+                    } else {
                         metadata_rewrap_only = true;
                     }
                 }
@@ -865,20 +1146,33 @@ impl App {
             if let Some(e1_num) = e1_numerical.as_deref() {
                 if e1_num != character.numerical {
                     weights_moved = true;
-                } else if epoch > 1 {
+                } else {
                     metadata_rewrap_only = true;
                 }
             }
         }
+        let active_epoch_eligible = epoch > 1
+            && weights_moved
+            && !current_epoch_rolled_back
+            && !current_epoch_restored_epoch1
+            && !current_matches_epoch1;
+
+        let rung1_state = if active_epoch_eligible {
+            RungState::Verified
+        } else if metadata_rewrap_only || (epoch > 1 && current_matches_epoch1) {
+            RungState::Failed
+        } else {
+            RungState::NotObserved
+        };
         let rung1 = RungStatus {
             number: 1,
             title: "Weights Moved",
-            evidenced: weights_moved,
-            detail: if weights_moved {
+            state: rung1_state,
+            detail: if rung1_state == RungState::Verified {
                 "Canonical sparse weights (U, c, b, W, V) changed relative to a prior epoch."
                     .to_owned()
-            } else if metadata_rewrap_only {
-                "Not yet evidenced — wrapper hash changed across epochs, but canonical numerical weights remained identical."
+            } else if rung1_state == RungState::Failed {
+                "Failed — wrapper hash changed across epochs, but canonical numerical weights remained identical."
                     .to_owned()
             } else {
                 "Not yet evidenced / unrun — no distinct weight digest recorded beyond initial activation."
@@ -888,20 +1182,27 @@ impl App {
 
         // Rung 2: Needle Shifted (forward inclination outputs moved on a recorded or compared input)
         let mut needle_shifted = false;
-        if let Some(e1_base) = &character.epoch1_baseline {
-            if weights_moved
-                && contract.outputs.iter().any(|ax| {
+        if active_epoch_eligible {
+            if let Some(e1_base) = &character.epoch1_baseline {
+                if contract.outputs.iter().any(|ax| {
                     let a = e1_base.outputs.get(&ax.id).map(|o| o.value);
                     let b = character.baseline.outputs.get(&ax.id).map(|o| o.value);
                     matches!((a, b), (Some(va), Some(vb)) if (vb - va).abs() >= 1e-4_f64)
-                })
-            {
-                needle_shifted = true;
+                }) {
+                    needle_shifted = true;
+                }
             }
         }
-        // Only real weight-revision comparisons (`candidate` vs `active`) may evidence Rung 2
-        // or Rung 4; exclude Passing Weather (`contextual_response`) and bare-engine controls
-        // (`current_character`) that run on unchanged weights.
+        let active_candidate = super::find_adoption(self.records("adoptions"), &self.persona, epoch)
+            .and_then(|rec| {
+                super::adoption_body(rec)["candidate"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
+        // Only real weight-revision comparisons (`candidate` vs `active`) matching the active epoch's
+        // candidate (when known) may evidence Rung 2 or Rung 4.
         let own_assessments: Vec<&Value> = self
             .snapshot
             .assessments
@@ -914,9 +1215,12 @@ impl App {
                         None | Some("candidate_revision") => true,
                         Some(_) => false,
                     }
+                    && active_candidate
+                        .as_deref()
+                        .is_none_or(|cand| r["candidate"].as_str() == Some(cand))
             })
             .collect();
-        if !needle_shifted && weights_moved {
+        if !needle_shifted && active_epoch_eligible {
             'assess_needle: for rec in &own_assessments {
                 for case in rec["cases"].as_array().into_iter().flatten() {
                     let arms = case["arms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -940,15 +1244,27 @@ impl App {
                 }
             }
         }
+        let rung2_state = if needle_shifted {
+            RungState::Verified
+        } else if rung1_state == RungState::Failed {
+            RungState::Failed
+        } else if active_epoch_eligible {
+            RungState::MissingEvidence
+        } else {
+            RungState::NotObserved
+        };
         let rung2 = RungStatus {
             number: 2,
             title: "Needle Shifted",
-            evidenced: needle_shifted,
+            state: rung2_state,
             detail: if needle_shifted {
                 "Forward inclination outputs shifted measurably between compared models on a shared input."
                     .to_owned()
-            } else if weights_moved {
-                "Not yet evidenced on baseline (0.00, known=0) — weights changed, but contextual inputs are needed to verify input-driven needle shifts."
+            } else if rung1_state == RungState::Failed {
+                "Failed — inner numerical weights did not change, so no compass needle can shift."
+                    .to_owned()
+            } else if active_epoch_eligible {
+                "Missing evidence on baseline (0.00, known=0) — contextual inputs or assessments are needed to verify conditional needle shifts."
                     .to_owned()
             } else {
                 "Not yet evidenced / unrun — no forward inclination delta observed."
@@ -957,16 +1273,6 @@ impl App {
         };
 
         // Rung 3: Reached Live Desk (adopted revised package actually supplied to an accepted live decision)
-        let current_matches_epoch1 = e1_numerical
-            .as_deref()
-            .is_some_and(|e1_num| e1_num == character.numerical);
-        let current_epoch_restored_epoch1 = current_epoch_is_rollback
-            && (current_epoch_restored_from == Some(1) || current_matches_epoch1);
-        let active_epoch_eligible = epoch > 1
-            && weights_moved
-            && !current_epoch_rolled_back
-            && !current_epoch_restored_epoch1
-            && !current_matches_epoch1;
         let mut live_desk_count = 0usize;
         if active_epoch_eligible {
             for d in &self.character_decisions {
@@ -985,52 +1291,46 @@ impl App {
                 }
             }
         }
-        let reached_live_desk = epoch > 1
-            && weights_moved
-            && !current_epoch_rolled_back
-            && !current_epoch_restored_epoch1
-            && !current_matches_epoch1
-            && live_desk_count > 0;
+        let reached_live_desk = active_epoch_eligible && live_desk_count > 0;
         let rung3 = RungStatus {
             number: 3,
             title: "Reached Live Desk",
-            evidenced: reached_live_desk,
+            state: if reached_live_desk {
+                RungState::Verified
+            } else {
+                RungState::NotObserved
+            },
             detail: if reached_live_desk {
                 format!(
                     "Epoch {epoch} package was supplied to {} accepted live {}.",
                     live_desk_count,
                     if live_desk_count == 1 { "decision" } else { "decisions" }
                 )
-            } else if epoch <= 1 {
-                "Not yet evidenced — persona is at Epoch 1; no post-revision package has reached the live desk."
-                    .to_owned()
             } else if current_epoch_rolled_back {
                 format!(
-                    "Not yet evidenced — Epoch {epoch} adoption was rolled back and cannot satisfy live-desk proof."
-                )
-            } else if current_epoch_restored_epoch1 {
-                format!(
-                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active on the live desk."
+                    "Not observed — Epoch {epoch} adoption was rolled back and cannot satisfy live-desk proof."
                 )
             } else if !weights_moved || current_matches_epoch1 {
                 format!(
-                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 3)."
+                    "Not observed — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1."
                 )
             } else {
                 format!(
-                    "Not yet evidenced — Epoch {epoch} is active, but no accepted live decision with character_use is recorded after adoption."
+                    "Not observed — Epoch {epoch} is active, but no accepted live decision with character_use is recorded after adoption."
                 )
             },
         };
 
         // Rung 4: Diverged Blind (completed matched blind twin trial where candidate vs active
-        // responses diverged under a real weight revision)
+        // responses diverged under a real weight revision, including remaining_uncertainty)
         let mut diverged_blind = false;
-        if weights_moved {
+        let mut completed_trials = 0usize;
+        if active_epoch_eligible {
             'assess_blind: for rec in &own_assessments {
                 if rec["completed"] != true || rec["interruption"].is_string() {
                     continue;
                 }
+                completed_trials += 1;
                 for case in rec["cases"].as_array().into_iter().flatten() {
                     let arms = case["arms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                     let active_arm = arms.iter().find(|a| a["arm"].as_str() == Some("active"));
@@ -1043,7 +1343,9 @@ impl App {
                             && r1.is_object()
                             && (s(r0, "judgment").trim() != s(r1, "judgment").trim()
                                 || s(r0, "proposed_action").trim() != s(r1, "proposed_action").trim()
-                                || s(r0, "communication").trim() != s(r1, "communication").trim())
+                                || s(r0, "communication").trim() != s(r1, "communication").trim()
+                                || s(r0, "remaining_uncertainty").trim()
+                                    != s(r1, "remaining_uncertainty").trim())
                         {
                             diverged_blind = true;
                             break 'assess_blind;
@@ -1052,22 +1354,34 @@ impl App {
                 }
             }
         }
+        let rung4_state = if diverged_blind {
+            RungState::Verified
+        } else if completed_trials > 0 {
+            RungState::NotObserved
+        } else {
+            RungState::Unrun
+        };
         let rung4 = RungStatus {
             number: 4,
             title: "Diverged Blind",
-            evidenced: diverged_blind,
+            state: rung4_state,
             detail: if diverged_blind {
                 "Completed matched blind twin arms diverged on a shared frozen scenario (divergence alone does not prove craft improvement)."
                     .to_owned()
+            } else if completed_trials > 0 {
+                "Completed blind comparison ran, but structured responses did not diverge."
+                    .to_owned()
             } else {
-                "Not yet evidenced / unrun — no completed matched blind trial shows arm divergence."
+                "Unrun — no completed matched blind trial exists for this revision."
                     .to_owned()
             },
         };
 
         // Rung 5: Craft Improved & Rung 6: Carried to New Frontier
         let mut craft_improved = false;
+        let mut craft_regressed = current_epoch_rolled_back;
         let mut carried_new_frontier = false;
+        let mut frontier_regressed = false;
         let mut skipped_rolled_back_follow_ups = 0usize;
         let mut supported_works: BTreeSet<String> = BTreeSet::new();
         for q in self
@@ -1086,18 +1400,12 @@ impl App {
             };
             for fu in body["follow_ups"].as_array().into_iter().flatten() {
                 let disp = fu["disposition"].as_str().unwrap_or("");
-                let transfer = fu["transfer_classification"]
-                    .as_str()
-                    .or_else(|| fu["interpretation"]["transfer_outcome"].as_str())
-                    .unwrap_or("");
                 let has_outcome = fu["observation"]["outcome"]
                     .as_str()
                     .is_some_and(|o| !o.trim().is_empty());
-                let is_positive = matches!(
-                    disp,
-                    "supported" | "confirmed" | "consistent" | "helpful_transfer"
-                ) || transfer == "helpful_transfer";
-                if !has_outcome || !is_positive {
+                let is_regressed = matches!(disp, "regressed" | "refuted" | "contrary");
+                let is_positive = matches!(disp, "supported" | "confirmed" | "consistent");
+                if !has_outcome || (!is_positive && !is_regressed) {
                     continue;
                 }
                 let fu_adoption_dec = fu["observation"]["adoption"]
@@ -1125,13 +1433,17 @@ impl App {
                 let fu_rolled_back = fu_epoch.is_some_and(|ep| rolled_back_epochs.contains(&ep))
                     || (!fu_adoption_dec.is_empty()
                         && rolled_back_refs.contains(fu_adoption_dec))
-                    || (!fu_transition.is_empty() && rolled_back_refs.contains(fu_transition))
-                    || (fu_epoch.is_none()
-                        && fu_adoption_dec.is_empty()
-                        && fu_transition.is_empty()
-                        && (current_epoch_rolled_back || current_epoch_restored_epoch1));
+                    || (!fu_transition.is_empty() && rolled_back_refs.contains(fu_transition));
                 if fu_rolled_back {
                     skipped_rolled_back_follow_ups += 1;
+                    continue;
+                }
+                let dec_work = s(&fu["observation"], "decision_work");
+                if is_regressed && fu_epoch.is_none_or(|ep| ep == epoch) {
+                    craft_regressed = true;
+                    if !origin_work.is_empty() && !dec_work.is_empty() && dec_work != origin_work {
+                        frontier_regressed = true;
+                    }
                     continue;
                 }
                 if !active_epoch_eligible
@@ -1141,7 +1453,6 @@ impl App {
                     continue;
                 }
                 craft_improved = true;
-                let dec_work = s(&fu["observation"], "decision_work");
                 let fu_work = s(fu, "work");
                 if !dec_work.is_empty() {
                     supported_works.insert(dec_work.to_owned());
@@ -1158,55 +1469,84 @@ impl App {
         if supported_works.len() >= 2 {
             carried_new_frontier = true;
         }
+        let rung5_state = if craft_regressed {
+            RungState::Failed
+        } else if craft_improved {
+            RungState::Verified
+        } else if reached_live_desk {
+            RungState::MissingEvidence
+        } else {
+            RungState::Unrun
+        };
         let rung5 = RungStatus {
             number: 5,
             title: "Craft Improved",
-            evidenced: craft_improved,
-            detail: if craft_improved {
-                "Post-adoption follow-up recorded an independent outcome with a supported / helpful-transfer judgment."
+            state: rung5_state,
+            detail: if craft_regressed {
+                "Failed — regression or rollback recorded under this revision.".to_owned()
+            } else if craft_improved {
+                "Post-adoption follow-up recorded an independent outcome with a supported judgment."
                     .to_owned()
             } else if skipped_rolled_back_follow_ups > 0 {
-                "Not yet evidenced — prior follow-up evidence belonged to a rolled-back epoch and is excluded."
+                "Missing evidence — prior follow-up evidence belonged to a rolled-back epoch and is excluded."
                     .to_owned()
-            } else if current_epoch_restored_epoch1 {
-                format!(
-                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active to satisfy Rung 5."
-                )
-            } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
-                format!(
-                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 5)."
-                )
+            } else if reached_live_desk {
+                "Missing evidence — live turns observed, awaiting canonical verification of follow-ups, delivery acceptances, and peer reviews."
+                    .to_owned()
             } else {
-                "Not yet evidenced / unrun — requires an independent post-adoption outcome and craft judgment."
+                "Unrun — requires an independent post-adoption outcome and craft judgment."
                     .to_owned()
             },
+        };
+        let rung6_state = if frontier_regressed {
+            RungState::Failed
+        } else if carried_new_frontier && !craft_regressed {
+            RungState::Verified
+        } else {
+            RungState::NotObserved
         };
         let rung6 = RungStatus {
             number: 6,
             title: "Carried to New Frontier",
-            evidenced: carried_new_frontier,
-            detail: if carried_new_frontier {
+            state: rung6_state,
+            detail: if frontier_regressed {
+                "Failed — frontier activity recorded regression under this revision.".to_owned()
+            } else if rung6_state == RungState::Verified {
                 "Post-adoption improvement transferred across a distinct activity / frontier beyond the originating task."
                     .to_owned()
             } else if skipped_rolled_back_follow_ups > 0 {
-                "Not yet evidenced — prior transfer evidence belonged to a rolled-back epoch and is excluded."
+                "Not observed — prior transfer evidence belonged to a rolled-back epoch and is excluded."
                     .to_owned()
-            } else if current_epoch_restored_epoch1 {
-                format!(
-                    "Not yet evidenced — Epoch {epoch} rolled back to Epoch 1 weights; no revised post-Epoch-1 package is active to satisfy Rung 6."
-                )
-            } else if epoch > 1 && (!weights_moved || current_matches_epoch1) {
-                format!(
-                    "Not yet evidenced — Epoch {epoch} did not move canonical numerical weights relative to Epoch 1 (metadata-only rewrap cannot satisfy Rung 6)."
-                )
             } else {
-                "Not yet evidenced / unrun — requires evidenced post-adoption transfer on a distinct task or frontier."
+                "Not observed — requires evidenced post-adoption transfer on a distinct task or frontier."
                     .to_owned()
             },
         };
 
+        let verdict = if craft_regressed || frontier_regressed {
+            Some(StaircaseVerdict::Regression)
+        } else if rung1_state == RungState::Failed {
+            Some(StaircaseVerdict::NoEffect)
+        } else if rung1.is_verified()
+            && rung2.is_verified()
+            && rung3.is_verified()
+            && rung4.is_verified()
+            && rung5.is_verified()
+        {
+            Some(StaircaseVerdict::SupportedBenefit)
+        } else {
+            Some(StaircaseVerdict::MissingEvidence)
+        };
+
         SixRungProof {
             rungs: [rung1, rung2, rung3, rung4, rung5, rung6],
+            verdict,
+            verdict_reason: String::new(),
+            provider_changed: false,
+            initial_birth: false,
+            canonical: false,
+            loading: false,
+            backfilling,
         }
     }
 
@@ -1623,9 +1963,10 @@ impl App {
                                         if !other_indices.is_empty() {
                                             design::pill_tag(
                                                 ui,
-                                                &format!(
-                                                    "{} workspace-wide",
-                                                    other_indices.len()
+                                                &counted(
+                                                    other_indices.len() as u64,
+                                                    "other persona",
+                                                    "other personas",
                                                 ),
                                                 p.muted,
                                                 false,
@@ -1636,7 +1977,7 @@ impl App {
                                     ui.add_space(2.0_f32);
                                     ui.label(
                                         RichText::new(
-                                            "Host/organ RFC — 18→12 numerical persona weights remain invariant",
+                                            "Recorded host/organ RFC log — 18→12 numerical persona weights remain invariant",
                                         )
                                         .size(10.5_f32)
                                         .color(p.muted),
@@ -1648,6 +1989,30 @@ impl App {
                                             if row_idx > 0 {
                                                 ui.add_space(4.0_f32);
                                             }
+                                            let inv_lbl = if prop.organ_switch_invariant {
+                                                format!(
+                                                    "{}→{} invariant · {}",
+                                                    prop.input_axes,
+                                                    prop.output_axes,
+                                                    short_digest(&prop.model_numerical_digest)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}→{} invariant unverified",
+                                                    prop.input_axes, prop.output_axes
+                                                )
+                                            };
+                                            let inv_tone = if prop.organ_switch_invariant {
+                                                TEAL
+                                            } else {
+                                                ROLLBACK_CORAL_CRIMSON
+                                            };
+                                            let inv_tip = format!(
+                                                "Contract: {}\nModel wrapper: {}\nNumerical digest: {}",
+                                                prop.feature_contract_digest,
+                                                prop.model_digest,
+                                                prop.model_numerical_digest
+                                            );
                                             let row_resp = egui::Frame::new()
                                                 .fill(p.wash(p.amber))
                                                 .stroke(Stroke::new(
@@ -1675,6 +2040,14 @@ impl App {
                                                             false,
                                                             false,
                                                         );
+                                                        design::pill_tag(
+                                                            ui,
+                                                            &inv_lbl,
+                                                            inv_tone,
+                                                            false,
+                                                            false,
+                                                        )
+                                                        .on_hover_text(inv_tip);
                                                         ui.label(
                                                             RichText::new(
                                                                 prop.source_organ.as_str(),
@@ -1683,6 +2056,9 @@ impl App {
                                                             .size(10.5_f32)
                                                             .color(p.muted),
                                                         );
+                                                        if prop.created_unix > 0 {
+                                                            ui.small(time_label(prop.created_unix));
+                                                        }
                                                     });
                                                     ui.add_space(2.0_f32);
                                                     ui.add(
@@ -1695,6 +2071,41 @@ impl App {
                                                         )
                                                         .wrap(),
                                                     );
+                                                    if !prop.evidence_event_seqs.is_empty() {
+                                                        ui.add_space(2.0_f32);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing =
+                                                                egui::vec2(4.0_f32, 2.0_f32);
+                                                            ui.label(
+                                                                RichText::new("Friction evidence:")
+                                                                    .size(10.0_f32)
+                                                                    .color(p.muted),
+                                                            );
+                                                            for &seq in
+                                                                prop.evidence_event_seqs.iter().take(6)
+                                                            {
+                                                                let ev_ref = format!(
+                                                                    "experience:event-{seq}@1"
+                                                                );
+                                                                if ui
+                                                                    .small_button(format!(
+                                                                        "#{seq}"
+                                                                    ))
+                                                                    .on_hover_text(&ev_ref)
+                                                                    .clicked()
+                                                                {
+                                                                    open_ref = Some(ev_ref);
+                                                                }
+                                                            }
+                                                            if prop.evidence_event_seqs.len() > 6 {
+                                                                ui.small(format!(
+                                                                    "+{} more",
+                                                                    prop.evidence_event_seqs.len()
+                                                                        - 6
+                                                                ));
+                                                            }
+                                                        });
+                                                    }
                                                 })
                                                 .response;
                                             if !prop.rationale.trim().is_empty() {
@@ -1706,7 +2117,7 @@ impl App {
                                         ui.add_space(5.0_f32);
                                         ui.label(
                                             RichText::new(format!(
-                                                "Workspace-wide proposals ({}):",
+                                                "Other personas’ proposals ({}):",
                                                 other_indices.len()
                                             ))
                                             .size(10.5_f32)
@@ -1720,6 +2131,24 @@ impl App {
                                             if row_idx > 0 {
                                                 ui.add_space(3.0_f32);
                                             }
+                                            let actor_lbl = if prop.actor.trim().is_empty() {
+                                                String::new()
+                                            } else {
+                                                self.label(&prop.actor).to_owned()
+                                            };
+                                            let inv_lbl = if prop.organ_switch_invariant {
+                                                format!(
+                                                    "{}→{} invariant · {}",
+                                                    prop.input_axes,
+                                                    prop.output_axes,
+                                                    short_digest(&prop.model_numerical_digest)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}→{} invariant unverified",
+                                                    prop.input_axes, prop.output_axes
+                                                )
+                                            };
                                             let row_resp = egui::Frame::new()
                                                 .fill(p.panel)
                                                 .stroke(Stroke::new(0.85_f32, p.hairline))
@@ -1737,10 +2166,30 @@ impl App {
                                                             true,
                                                             false,
                                                         );
+                                                        if !actor_lbl.is_empty() {
+                                                            design::pill_tag(
+                                                                ui,
+                                                                actor_lbl.as_str(),
+                                                                self.color(&prop.actor),
+                                                                false,
+                                                                false,
+                                                            );
+                                                        }
                                                         design::pill_tag(
                                                             ui,
                                                             &title(prop.trigger_kind.as_str()),
                                                             p.muted,
+                                                            false,
+                                                            false,
+                                                        );
+                                                        design::pill_tag(
+                                                            ui,
+                                                            &inv_lbl,
+                                                            if prop.organ_switch_invariant {
+                                                                TEAL
+                                                            } else {
+                                                                ROLLBACK_CORAL_CRIMSON
+                                                            },
                                                             false,
                                                             false,
                                                         );
@@ -1752,15 +2201,8 @@ impl App {
                                                             .size(10.5_f32)
                                                             .color(p.muted),
                                                         );
-                                                        if !prop.actor.trim().is_empty() {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "· {}",
-                                                                    prop.actor
-                                                                ))
-                                                                .size(10.5_f32)
-                                                                .color(p.muted),
-                                                            );
+                                                        if prop.created_unix > 0 {
+                                                            ui.small(time_label(prop.created_unix));
                                                         }
                                                     });
                                                     ui.add_space(2.0_f32);
@@ -1774,6 +2216,29 @@ impl App {
                                                         )
                                                         .wrap(),
                                                     );
+                                                    if !prop.evidence_event_seqs.is_empty() {
+                                                        ui.add_space(2.0_f32);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing =
+                                                                egui::vec2(4.0_f32, 2.0_f32);
+                                                            for &seq in
+                                                                prop.evidence_event_seqs.iter().take(4)
+                                                            {
+                                                                let ev_ref = format!(
+                                                                    "experience:event-{seq}@1"
+                                                                );
+                                                                if ui
+                                                                    .small_button(format!(
+                                                                        "#{seq}"
+                                                                    ))
+                                                                    .on_hover_text(&ev_ref)
+                                                                    .clicked()
+                                                                {
+                                                                    open_ref = Some(ev_ref);
+                                                                }
+                                                            }
+                                                        });
+                                                    }
                                                 })
                                                 .response;
                                             if !prop.rationale.trim().is_empty() {
@@ -1784,7 +2249,7 @@ impl App {
                                             ui.add_space(2.0_f32);
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "+{} more workspace-wide RFCs",
+                                                    "+{} more proposals for other personas",
                                                     other_indices.len() - 4
                                                 ))
                                                 .size(10.5_f32)
@@ -1993,19 +2458,221 @@ impl App {
                                 );
                                 document::message_markdown(ui, text);
                             }
-                            if let Some(condition) = detail["revisit"]["condition"]
-                                .as_str()
-                                .filter(|t| !t.trim().is_empty())
-                            {
-                                let label = if closed {
-                                    "Previous revisit condition"
-                                } else {
-                                    "Revisit when"
-                                };
+                            let non_goals = collect_protected_non_goals(body);
+                            if !non_goals.is_empty() {
                                 ui.label(
-                                    design::semibold(label, theme::SMALL_TEXT).color(p.muted),
+                                    design::semibold("Protected non-goals", theme::SMALL_TEXT)
+                                        .color(p.muted),
                                 );
-                                document::message_markdown(ui, condition);
+                                ui.horizontal_wrapped(|ui| {
+                                    for item in &non_goals {
+                                        design::pill_tag(ui, item, p.amber, false, false);
+                                    }
+                                });
+                            }
+                            let contrary = collect_contrary_evidence(body);
+                            if !contrary.is_empty() {
+                                ui.label(
+                                    design::semibold(
+                                        "Retained contrary evidence",
+                                        theme::SMALL_TEXT,
+                                    )
+                                    .color(p.muted),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for ev in &contrary {
+                                        if ui.small_button(ev).clicked() {
+                                            self.open_resource(ui.ctx(), ev.clone());
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(reviews) = body["candidate_reviews"]
+                                .as_array()
+                                .filter(|arr| !arr.is_empty())
+                            {
+                                ui.label(
+                                    design::semibold(
+                                        format!("Candidate reviews ({})", reviews.len()),
+                                        theme::SMALL_TEXT,
+                                    )
+                                    .color(p.muted),
+                                );
+                                for rev in reviews {
+                                    let r_disp = rev["disposition"].as_str().unwrap_or("");
+                                    let r_inner = &rev["review"];
+                                    egui::Frame::new()
+                                        .fill(p.field)
+                                        .stroke(Stroke::new(0.8_f32, p.hairline))
+                                        .corner_radius(5)
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                if !r_disp.is_empty() {
+                                                    theme::badge(
+                                                        ui,
+                                                        &title(r_disp),
+                                                        disposition_color(r_disp, p),
+                                                    );
+                                                }
+                                                if let Some(cand) = r_inner["candidate"]
+                                                    .as_str()
+                                                    .filter(|c| !c.trim().is_empty())
+                                                {
+                                                    if ui
+                                                        .small_button("Candidate ↗")
+                                                        .on_hover_text(cand)
+                                                        .clicked()
+                                                    {
+                                                        self.open_resource(
+                                                            ui.ctx(),
+                                                            cand.to_owned(),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(ass) = r_inner["assessment"]
+                                                    .as_str()
+                                                    .filter(|a| !a.trim().is_empty())
+                                                {
+                                                    if ui
+                                                        .small_button("Assessment ↗")
+                                                        .on_hover_text(ass)
+                                                        .clicked()
+                                                    {
+                                                        self.open_resource(
+                                                            ui.ctx(),
+                                                            ass.to_owned(),
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(dec) = rev["decision"]
+                                                    .as_str()
+                                                    .filter(|d| !d.trim().is_empty())
+                                                {
+                                                    let dec_ref = format!("experience:{dec}@1");
+                                                    if ui
+                                                        .small_button("Decision ↗")
+                                                        .on_hover_text(&dec_ref)
+                                                        .clicked()
+                                                    {
+                                                        self.open_resource(ui.ctx(), dec_ref);
+                                                    }
+                                                }
+                                            });
+                                            if let Some(reason) = r_inner["reason"]
+                                                .as_str()
+                                                .filter(|t| !t.trim().is_empty())
+                                            {
+                                                document::message_markdown(ui, reason);
+                                            }
+                                            if let Some(scope) = r_inner["scope"]
+                                                .as_str()
+                                                .filter(|t| !t.trim().is_empty())
+                                            {
+                                                ui.small(format!("Scope: {scope}"));
+                                            }
+                                        });
+                                    ui.add_space(3.0_f32);
+                                }
+                            }
+                            let revisit = &detail["revisit"];
+                            if revisit.is_object() {
+                                let cond = revisit["condition"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty());
+                                let at_unix = revisit["at_unix"].as_i64().filter(|&ts| ts > 0);
+                                let event_kind = revisit["event_kind"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty());
+                                let on_events: Vec<&str> = revisit["on_events"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .collect();
+                                let revisit_work = revisit["work"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty());
+                                if cond.is_some()
+                                    || at_unix.is_some()
+                                    || event_kind.is_some()
+                                    || !on_events.is_empty()
+                                    || revisit_work.is_some()
+                                {
+                                    let label = if closed {
+                                        "Previous revisit trigger"
+                                    } else {
+                                        "Revisit trigger"
+                                    };
+                                    ui.label(
+                                        design::semibold(label, theme::SMALL_TEXT).color(p.muted),
+                                    );
+                                    if let Some(condition) = cond {
+                                        document::message_markdown(ui, condition);
+                                    }
+                                    if at_unix.is_some()
+                                        || event_kind.is_some()
+                                        || !on_events.is_empty()
+                                        || revisit_work.is_some()
+                                    {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing =
+                                                egui::vec2(5.0_f32, 3.0_f32);
+                                            if let Some(ts) = at_unix {
+                                                design::pill_tag(
+                                                    ui,
+                                                    &format!("At {}", time_label(ts)),
+                                                    p.blue,
+                                                    false,
+                                                    false,
+                                                );
+                                            }
+                                            if let Some(ek) = event_kind {
+                                                design::pill_tag(
+                                                    ui,
+                                                    &format!("Event: {ek}"),
+                                                    PURPLE,
+                                                    false,
+                                                    false,
+                                                );
+                                            }
+                                            for ek in on_events {
+                                                design::pill_tag(
+                                                    ui,
+                                                    &format!("On: {ek}"),
+                                                    PURPLE,
+                                                    false,
+                                                    false,
+                                                );
+                                            }
+                                            if let Some(raw_w) = revisit_work {
+                                                let wid = raw_w
+                                                    .strip_prefix("work:")
+                                                    .unwrap_or(raw_w)
+                                                    .split('@')
+                                                    .next()
+                                                    .unwrap_or(raw_w);
+                                                let w_name = self.work_name(wid);
+                                                if ui
+                                                    .link(format!(
+                                                        "Work: {}",
+                                                        excerpt(&w_name, 52)
+                                                    ))
+                                                    .on_hover_text(&w_name)
+                                                    .clicked()
+                                                {
+                                                    self.open_home_activity(wid);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
                             }
                             for r in detail["evidence"]
                                 .as_array()

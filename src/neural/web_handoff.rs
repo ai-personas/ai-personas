@@ -262,10 +262,42 @@ pub fn format_browser_acp_bootstrap_prompt(
     brief: &str,
     expected_output: Option<&str>,
 ) -> String {
+    format_browser_acp_bootstrap_prompt_with_stance(
+        task_id,
+        actor,
+        surface,
+        mode,
+        model,
+        workspace_files,
+        brief,
+        expected_output,
+        None,
+    )
+}
+
+/// Build the Browser-ACP bootstrap prompt with an optional read-only `owner_persona_stance`
+/// summary (label, epoch, dominant/restrained poles, active situational shifts).
+#[allow(clippy::too_many_arguments)]
+pub fn format_browser_acp_bootstrap_prompt_with_stance(
+    task_id: &str,
+    actor: &str,
+    surface: &str,
+    mode: &str,
+    model: Option<&str>,
+    workspace_files: &[String],
+    brief: &str,
+    expected_output: Option<&str>,
+    owner_persona_stance: Option<&str>,
+) -> String {
     let model_note = model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|m| format!(" · preferred model: `{m}`"))
+        .unwrap_or_default();
+    let stance_note = owner_persona_stance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nOwner Persona Stance (read-only):\n{s}\n"))
         .unwrap_or_default();
     let files_note = if workspace_files.is_empty() {
         String::new()
@@ -321,7 +353,7 @@ pub fn format_browser_acp_bootstrap_prompt(
          {{\"tool\":\"personas_complete_task\",\"arguments\":{{\"task_id\":\"{task_id}\",\"summary\":\"<full grounded result>\",\"artifacts\":[]}}}}\n\
          ```\n\
          (Single-line `<acp_call>{{\"tool\":\"...\",\"arguments\":{{...}}}}</acp_call>` is also accepted if code fences are unavailable.)\n\
-         {files_note}{expected_note}\n\
+         {stance_note}{files_note}{expected_note}\n\
          Task Brief:\n{brief}"
     )
 }
@@ -2575,5 +2607,35 @@ mod tests {
         assert!(!encoded.contains(' '));
         assert!(percent_encode_cdp_new_tab_url("http://127.0.0.1:9222/").is_err());
         assert!(percent_encode_cdp_new_tab_url("https://u:p@example.com/").is_err());
+    }
+
+    #[test]
+    fn browser_acp_bootstrap_prompt_with_stance_injects_readonly_owner_stance() {
+        let base = format_browser_acp_bootstrap_prompt(
+            "wc_12345678",
+            "kai",
+            "gemini_web_tasks",
+            "task",
+            None,
+            &[],
+            "Audit parser edge cases.",
+            Some("reports/audit.md"),
+        );
+        assert!(!base.contains("Owner Persona Stance (read-only):"));
+
+        let with_stance = format_browser_acp_bootstrap_prompt_with_stance(
+            "wc_12345678",
+            "kai",
+            "gemini_web_tasks",
+            "task",
+            None,
+            &[],
+            "Audit parser edge cases.",
+            Some("reports/audit.md"),
+            Some("Kai (epoch 2); dominant_poles: rigor (+0.85); restrained_poles: warmth (-0.40)"),
+        );
+        assert!(with_stance.contains("Owner Persona Stance (read-only):"));
+        assert!(with_stance.contains("Kai (epoch 2)"));
+        assert!(with_stance.contains("dominant_poles: rigor (+0.85)"));
     }
 }

@@ -15,9 +15,12 @@ pub const PROPOSAL_EVENT_MEDIA: &str = "application/vnd.ai-personas.evolution-pr
 const MAX_FRICTION_EVENTS_PER_WINDOW: i64 = 1_024;
 const MAX_PROPOSAL_EVIDENCE_SEQS: usize = 64;
 const MAX_RECENT_PROPOSALS_QUERY: i64 = 256;
+const MAX_DIAGNOSTIC_RFCS_PER_24H: usize = 64;
 const MAX_LIST_PROPOSALS_ROWS: i64 = 1_024;
 const MAX_FRICTION_DETAIL_CHARS: usize = 1_024;
+const MAX_FRICTION_CODE_CHARS: usize = 64;
 const MAX_WINDOW_SECS: i64 = 30 * 86_400;
+const BASELINE_ANCHOR_INTENT: &str = "runtime homeostasis baseline contract anchor";
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
     let mut iter = text.chars();
@@ -53,6 +56,13 @@ impl FrictionKind {
             Self::WorkcellFailure => "workcell_failure",
         }
     }
+
+    /// Infrastructure failures (`QuotaExhausted`, `TransportError`, `UnsupportedCapability`,
+    /// `WorkcellFailure`) affect a shared organ across all personas; `DecisionRejectionStreak`
+    /// reflects a single actor's decision-contract loop and stays actor-scoped.
+    pub fn is_actor_scoped(self) -> bool {
+        matches!(self, Self::DecisionRejectionStreak)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +80,11 @@ pub struct FrictionSignal {
 impl FrictionSignal {
     pub fn fingerprint(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.actor.as_bytes());
+        if self.kind.is_actor_scoped() {
+            hasher.update(self.actor.as_bytes());
+        } else {
+            hasher.update(b"infra");
+        }
         hasher.update(b"\0");
         hasher.update(self.kind.as_str().as_bytes());
         hasher.update(b"\0");
@@ -82,7 +96,7 @@ impl FrictionSignal {
 }
 
 fn default_decision_rejection_streak_limit() -> usize {
-    3
+    2
 }
 
 fn default_workcell_failure_limit() -> usize {
@@ -165,6 +179,194 @@ pub struct HomeostasisMonitor {
     pub thresholds: HomeostasisThresholds,
 }
 
+fn is_dummy_baseline_anchor(model: &ModelPackage) -> bool {
+    model.hidden_units == 0
+        && model.parameters.is_empty()
+        && model.predecessor.is_none()
+        && model.intent == BASELINE_ANCHOR_INTENT
+}
+
+fn is_token_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || bytes
+            .get(idx.saturating_sub(1))
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+fn normalize_code_token(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'));
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let token: String = lowered
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(MAX_FRICTION_CODE_CHARS)
+        .collect();
+    if token.len() < 2
+        || matches!(
+            token.as_str(),
+            "redacted" | "none" | "null" | "true" | "false" | "unknown"
+        )
+    {
+        return None;
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return (token.len() == 3)
+            .then(|| token.parse::<u16>().ok())
+            .flatten()
+            .filter(|status| (400..=599).contains(status))
+            .map(|status| format!("http_{status}"));
+    }
+    Some(token)
+}
+
+fn extract_explicit_code_token(lower: &str) -> Option<String> {
+    let bytes = lower.as_bytes();
+    for key in ["error_code", "code"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(key)) {
+            let start = search_from + rel;
+            let after_key = start + key.len();
+            search_from = after_key;
+            if !is_token_boundary(bytes, start) {
+                continue;
+            }
+            let Some(rest) = lower.get(after_key..) else {
+                break;
+            };
+            let rest = rest.strip_prefix('"').unwrap_or(rest).trim_start();
+            let Some(after_delim) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
+                continue;
+            };
+            let candidate = after_delim
+                .trim_start()
+                .trim_start_matches(['"', '\'', '`'])
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '`')
+                })
+                .next()
+                .unwrap_or("");
+            if let Some(tok) = normalize_code_token(candidate) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn extract_http_error_status(lower: &str) -> Option<u16> {
+    let bytes = lower.as_bytes();
+    const MARKERS: &[&str] = &[
+        "http_status",
+        "status_code",
+        "http/1.0",
+        "http/1.1",
+        "http/2",
+        "http_",
+        "http",
+        "status",
+    ];
+    for marker in MARKERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(marker)) {
+            let start = search_from + rel;
+            let after = start + marker.len();
+            search_from = after;
+            if !is_token_boundary(bytes, start) {
+                continue;
+            }
+            let Some(rest) = lower.get(after..) else {
+                break;
+            };
+            // Require a delimiter after word markers (`http`/`status`) so URLs like `https://`
+            // or words like `statusful` never match.
+            let after_sep = if *marker == "http_" {
+                rest
+            } else {
+                let Some(first) = rest.as_bytes().first().copied() else {
+                    break;
+                };
+                if !matches!(first, b' ' | b'\t' | b'=' | b':' | b'/') {
+                    continue;
+                }
+                rest.trim_start_matches([' ', '\t', '=', ':', '/'])
+            };
+            let digits: String = after_sep
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if digits.len() == 3 {
+                if let Some(code) = digits
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|code| (400..=599).contains(code))
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_friction_code(kind: FrictionKind, redacted_detail: &str) -> String {
+    let lower = redacted_detail.to_ascii_lowercase();
+    if let Some(explicit) = extract_explicit_code_token(&lower) {
+        return explicit;
+    }
+
+    const KNOWN_CODES: &[(&str, &str)] = &[
+        ("insufficient_quota", "insufficient_quota"),
+        ("billing_hard_limit_reached", "billing_hard_limit_reached"),
+        ("quota_exceeded", "quota_exceeded"),
+        ("resource_exhausted", "resource_exhausted"),
+        ("rate_limit_exceeded", "rate_limit_exceeded"),
+        ("unsupported_parameter", "unsupported_parameter"),
+        ("unknown_parameter", "unknown_parameter"),
+        ("model_not_found", "model_not_found"),
+        ("context_length_exceeded", "context_length_exceeded"),
+        ("invalid_request_error", "invalid_request_error"),
+        ("not_found_error", "not_found_error"),
+        ("invalid_value", "invalid_value"),
+        ("lease_expired", "lease_expired"),
+        ("lease expired", "lease_expired"),
+    ];
+    for &(needle, canonical) in KNOWN_CODES {
+        if lower.contains(needle) {
+            return canonical.to_owned();
+        }
+    }
+
+    if let Some(status) = extract_http_error_status(&lower) {
+        return format!("http_{status}");
+    }
+
+    if kind != FrictionKind::DecisionRejectionStreak {
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "timeout".to_owned();
+        }
+        if lower.contains("connection refused") {
+            return "connection_refused".to_owned();
+        }
+        if lower.contains("connection reset") {
+            return "connection_reset".to_owned();
+        }
+        if lower.contains("broken pipe") {
+            return "broken_pipe".to_owned();
+        }
+        if lower.contains("exited without final output") {
+            return "empty_final_output".to_owned();
+        }
+    }
+
+    kind.as_str().to_owned()
+}
+
 impl HomeostasisMonitor {
     pub fn new(thresholds: HomeostasisThresholds) -> Self {
         Self { thresholds }
@@ -172,15 +374,27 @@ impl HomeostasisMonitor {
 
     pub fn record_signal(&self, conn: &Connection, signal: &FrictionSignal) -> Result<i64, String> {
         let live = crate::secret_hygiene::collect_live_secrets_for_db(conn, &[]);
+        self.record_signal_with_secrets(conn, signal, &live)
+    }
+
+    fn record_signal_with_secrets(
+        &self,
+        conn: &Connection,
+        signal: &FrictionSignal,
+        live: &crate::secret_hygiene::LiveSecretSet,
+    ) -> Result<i64, String> {
         let sanitized = FrictionSignal {
             work: signal.work.clone(),
             actor: signal.actor.clone(),
             target: signal.target.clone(),
             kind: signal.kind,
-            organ: sanitize_persisted_text(&signal.organ, &live),
-            code: sanitize_persisted_text(&signal.code, &live),
+            organ: sanitize_persisted_text(&signal.organ, live),
+            code: clip_chars(
+                &sanitize_persisted_text(&signal.code, live),
+                MAX_FRICTION_CODE_CHARS,
+            ),
             detail: clip_chars(
-                &sanitize_persisted_text(&signal.detail, &live),
+                &sanitize_persisted_text(&signal.detail, live),
                 MAX_FRICTION_DETAIL_CHARS,
             ),
             occurred_unix: signal.occurred_unix,
@@ -227,19 +441,17 @@ impl HomeostasisMonitor {
                 "SELECT e.seq, o.bytes
                  FROM events e
                  JOIN objects o ON o.digest = e.digest
-                 WHERE e.actor = ?1
-                   AND e.kind = ?2
-                   AND e.created >= ?3
-                   AND e.created <= ?4
+                 WHERE e.kind = ?1
+                   AND e.created >= ?2
+                   AND e.created <= ?3
                  ORDER BY e.seq DESC
-                 LIMIT ?5",
+                 LIMIT ?4",
             )
             .map_err(|e| format!("failed to prepare friction query: {e}"))?;
 
         let mut fetched: Vec<(i64, Vec<u8>)> = stmt
             .query_map(
                 params![
-                    actor,
                     FRICTION_EVENT_KIND,
                     window_start,
                     now_unix,
@@ -259,8 +471,14 @@ impl HomeostasisMonitor {
 
         let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
         for (seq, bytes) in fetched {
-            let signal: FrictionSignal = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("corrupt FrictionSignal at event seq {seq}: {e}"))?;
+            // Skip individual corrupt/unrecognized rows (matching `list_proposals`) so
+            // one bad event never blinds homeostasis evaluation for the entire window.
+            let Ok(signal) = serde_json::from_slice::<FrictionSignal>(&bytes) else {
+                continue;
+            };
+            if signal.kind.is_actor_scoped() && signal.actor != actor {
+                continue;
+            }
             let fp = signal.fingerprint();
             buckets
                 .entry(fp)
@@ -309,6 +527,19 @@ impl HomeostasisMonitor {
         breach: &FrictionBreach,
         now_unix: i64,
     ) -> Result<EvolutionProposal, String> {
+        let verified_invariant = !is_dummy_baseline_anchor(model)
+            && Self::verify_organ_switch_invariance(model, model, contract).is_ok();
+        self.synthesize_proposal_inner(contract, model, breach, now_unix, verified_invariant)
+    }
+
+    fn synthesize_proposal_inner(
+        &self,
+        contract: &FeatureContract,
+        model: &ModelPackage,
+        breach: &FrictionBreach,
+        now_unix: i64,
+        verified_invariant: bool,
+    ) -> Result<EvolutionProposal, String> {
         contract.validate()?;
         if contract.inputs.len() != 18 || contract.outputs.len() != 12 {
             return Err(format!(
@@ -322,6 +553,10 @@ impl HomeostasisMonitor {
         let contract_digest = contract.digest()?;
         let model_digest = model.digest()?;
         let model_numerical_digest = model.numerical_digest(contract)?;
+        let organ_switch_invariant = verified_invariant
+            && !is_dummy_baseline_anchor(model)
+            && Self::verify_organ_switch_invariance(model, model, contract)
+                .is_ok_and(|verified| verified == model_numerical_digest);
 
         let proposed_action = match breach.kind {
             FrictionKind::QuotaExhausted => format!(
@@ -352,8 +587,17 @@ impl HomeostasisMonitor {
             .get(..12)
             .unwrap_or(&model_numerical_digest);
         let rfc_id = format!("rfc-{fp_prefix}-{now_unix}");
+        let invariance_note = if organ_switch_invariant {
+            format!(
+                "Verified 18->12 FeatureContract ({contract_prefix}) and active ModelPackage ({model_prefix}) numerical invariance."
+            )
+        } else {
+            format!(
+                "18->12 FeatureContract ({contract_prefix}) recorded with unverified baseline anchor ({model_prefix}); organ-switch numerical invariance not verified."
+            )
+        };
         let rationale = format!(
-            "Detected {}/{} {} events on organ '{}' (code '{}') for actor '{}' within {}s window. Numerical 18->12 FeatureContract ({}) and ModelPackage ({}) remain invariant.",
+            "Detected {}/{} {} events on organ '{}' (code '{}') for actor '{}' within {}s window. {invariance_note}",
             breach.count,
             breach.threshold,
             breach.kind.as_str(),
@@ -361,8 +605,6 @@ impl HomeostasisMonitor {
             breach.code,
             breach.actor,
             self.thresholds.window_secs,
-            contract_prefix,
-            model_prefix,
         );
 
         Ok(EvolutionProposal {
@@ -378,7 +620,7 @@ impl HomeostasisMonitor {
             output_axes: contract.outputs.len(),
             model_digest,
             model_numerical_digest,
-            organ_switch_invariant: true,
+            organ_switch_invariant,
             created_unix: now_unix,
             rationale,
         })
@@ -406,11 +648,20 @@ pub fn persist_proposal(
     proposal: &EvolutionProposal,
 ) -> Result<i64, String> {
     let live = crate::secret_hygiene::collect_live_secrets_for_db(conn, &[]);
+    persist_proposal_with_secrets(conn, work, proposal, &live)
+}
+
+fn persist_proposal_with_secrets(
+    conn: &Connection,
+    work: &str,
+    proposal: &EvolutionProposal,
+    live: &crate::secret_hygiene::LiveSecretSet,
+) -> Result<i64, String> {
     let mut sanitized = proposal.clone();
-    sanitized.source_organ = sanitize_persisted_text(&sanitized.source_organ, &live);
-    sanitized.proposed_action = sanitize_persisted_text(&sanitized.proposed_action, &live);
+    sanitized.source_organ = sanitize_persisted_text(&sanitized.source_organ, live);
+    sanitized.proposed_action = sanitize_persisted_text(&sanitized.proposed_action, live);
     sanitized.rationale = clip_chars(
-        &sanitize_persisted_text(&sanitized.rationale, &live),
+        &sanitize_persisted_text(&sanitized.rationale, live),
         MAX_FRICTION_DETAIL_CHARS * 2,
     );
     if sanitized.evidence_event_seqs.len() > MAX_PROPOSAL_EVIDENCE_SEQS {
@@ -562,11 +813,14 @@ pub fn hydrate_circuit_breaker(
 
 static HOMEOSTASIS_PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Load an active persona's validated `ModelPackage` from `heads`/`objects`, returning
+/// `(package, true)` when an actual stored persona model is loaded (and matches its
+/// `AdoptionRecord` when present for `epoch > 0`), or `(baseline_anchor, false)` otherwise.
 fn load_model_for_homeostasis(
     db: &Connection,
     actor: &str,
     contract: &FeatureContract,
-) -> Result<ModelPackage, String> {
+) -> Result<(ModelPackage, bool), String> {
     if !actor.trim().is_empty() && actor != "runtime" {
         if let Ok(Some(persona_bytes)) = db
             .query_row(
@@ -595,7 +849,35 @@ fn load_model_for_homeostasis(
                     {
                         if let Ok(pkg) = serde_json::from_slice::<ModelPackage>(&pkg_bytes) {
                             if pkg.validate(contract).is_ok() {
-                                return Ok(pkg);
+                                let mut verified_real = true;
+                                if let Some(epoch) = body
+                                    .get("epoch")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .filter(|&e| e > 0)
+                                {
+                                    let adoption_id = super::adoption::id_for(actor, epoch);
+                                    if let Ok(Some(ab)) = db
+                                        .query_row(
+                                            "SELECT o.bytes FROM heads h JOIN objects o ON o.digest = h.digest
+                                             WHERE h.kind = 'adoption' AND h.id = ?1",
+                                            params![adoption_id],
+                                            |r| r.get::<_, Vec<u8>>(0),
+                                        )
+                                        .optional()
+                                    {
+                                        verified_real = serde_json::from_slice::<
+                                            super::adoption::AdoptionRecord,
+                                        >(&ab)
+                                        .ok()
+                                        .is_some_and(|adoption| {
+                                            pkg.numerical_digest(contract).is_ok_and(|num| {
+                                                adoption.wrapper_digest == digest
+                                                    && adoption.numerical_digest == num
+                                            })
+                                        });
+                                    }
+                                }
+                                return Ok((pkg, verified_real));
                             }
                         }
                     }
@@ -609,26 +891,44 @@ fn load_model_for_homeostasis(
     } else {
         actor.trim().to_owned()
     };
-    Ok(ModelPackage {
-        version: 1,
-        persona: owner,
-        contract: contract.digest()?,
-        predecessor: None,
-        hidden_units: 0,
-        parameters: Vec::new(),
-        intent: "runtime homeostasis baseline contract anchor".to_owned(),
-        evidence: Vec::new(),
-    })
+    Ok((
+        ModelPackage {
+            version: 1,
+            persona: owner,
+            contract: contract.digest()?,
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: BASELINE_ANCHOR_INTENT.to_owned(),
+            evidence: Vec::new(),
+        },
+        false,
+    ))
 }
 
 /// Thread-safe, panic-free live friction recording entrypoint for `runner.rs` and `workcell.rs`.
-/// Records the `FrictionSignal`, evaluates thresholds via the process-wide `HomeostasisMonitor`,
-/// deduplicates against 24h persisted proposals & `ForgeCircuitBreaker`, and persists an
-/// `EvolutionProposal` cleanly on threshold breach.
+/// Records the `FrictionSignal` (extracting structured error codes from `summary`), evaluates
+/// thresholds via `HomeostasisMonitor`, deduplicates diagnostic RFCs over a 24h window
+/// (decoupled from `ForgeCircuitBreaker` PR/retry budgets), and persists an `EvolutionProposal`
+/// on threshold breach while scanning live DB secrets at most once per call.
 pub fn record_runtime_friction(
     db: &Connection,
     kind: FrictionKind,
     pool_or_surface: &str,
+    actor: Option<&str>,
+    work: Option<&str>,
+    summary: &str,
+) {
+    record_runtime_friction_with_code(db, kind, pool_or_surface, None, actor, work, summary);
+}
+
+/// Variant of [`record_runtime_friction`] accepting an explicit structured error `code`
+/// (falling back to structured code extraction from redacted `summary` when `None` or blank).
+pub fn record_runtime_friction_with_code(
+    db: &Connection,
+    kind: FrictionKind,
+    pool_or_surface: &str,
+    code: Option<&str>,
     actor: Option<&str>,
     work: Option<&str>,
     summary: &str,
@@ -643,6 +943,7 @@ pub fn record_runtime_friction(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("runtime");
+    // Collect live secrets once for the entire friction + proposal persistence path.
     let live = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
     let organ_clean = sanitize_persisted_text(pool_or_surface.trim(), &live);
     let organ_id = if organ_clean.is_empty() {
@@ -657,6 +958,12 @@ pub fn record_runtime_friction(
         let redacted = sanitize_persisted_text(raw_summary, &live);
         clip_chars(&redacted, MAX_FRICTION_DETAIL_CHARS)
     };
+    let explicit_code = code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| clip_chars(&sanitize_persisted_text(raw, &live), MAX_FRICTION_CODE_CHARS))
+        .filter(|s| !s.trim().is_empty());
+    let resolved_code = explicit_code.unwrap_or_else(|| extract_friction_code(kind, &detail));
 
     let signal = FrictionSignal {
         work: work_id.to_owned(),
@@ -664,11 +971,14 @@ pub fn record_runtime_friction(
         target: "homeostasis_monitor".to_owned(),
         kind,
         organ: organ_id,
-        code: kind.as_str().to_owned(),
+        code: resolved_code,
         detail,
         occurred_unix: now_unix,
     };
-    if monitor.record_signal(db, &signal).is_err() {
+    if monitor
+        .record_signal_with_secrets(db, &signal, &live)
+        .is_err()
+    {
         return;
     }
 
@@ -693,17 +1003,17 @@ pub fn record_runtime_friction(
     }
 
     let contract = FeatureContract::standard();
-    let Ok(model) = load_model_for_homeostasis(db, actor_id, &contract) else {
+    let Ok((model, is_real_model)) = load_model_for_homeostasis(db, actor_id, &contract) else {
         return;
     };
+    let verified_invariant = is_real_model
+        && HomeostasisMonitor::verify_organ_switch_invariance(&model, &model, &contract).is_ok();
     let cutoff_24h = now_unix.saturating_sub(86_400);
     let Ok(mut existing_proposals) =
         list_recent_proposals_since(db, cutoff_24h, MAX_RECENT_PROPOSALS_QUERY)
     else {
         return;
     };
-    let mut breaker = build_circuit_breaker_from_proposals(&existing_proposals, &[]);
-    let now_u64 = u64::try_from(now_unix).unwrap_or(0);
     let signal_fp = signal.fingerprint();
 
     for breach in breaches {
@@ -717,12 +1027,17 @@ pub fn record_runtime_friction(
         if already_proposed_24h {
             continue;
         }
-        if breaker.can_attempt(&breach.fingerprint, now_u64).is_err() {
-            continue;
+        if existing_proposals.len() >= MAX_DIAGNOSTIC_RFCS_PER_24H {
+            break;
         }
-        if let Ok(proposal) = monitor.synthesize_proposal(&contract, &model, &breach, now_unix) {
-            if persist_proposal(db, work_id, &proposal).is_ok() {
-                breaker.pr_timestamps_unix.push(now_u64);
+        if let Ok(proposal) = monitor.synthesize_proposal_inner(
+            &contract,
+            &model,
+            &breach,
+            now_unix,
+            verified_invariant,
+        ) {
+            if persist_proposal_with_secrets(db, work_id, &proposal, &live).is_ok() {
                 existing_proposals.push(proposal);
             }
         }
@@ -750,12 +1065,20 @@ pub fn record_workcell_friction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persona_model::{Parameter, Tensor};
 
     fn setup_minimal_friction_db() -> Connection {
         let db = Connection::open_in_memory().expect("open in-memory sqlite");
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
+             CREATE TABLE heads(
+                 kind TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 revision INTEGER NOT NULL,
+                 digest TEXT NOT NULL REFERENCES objects(digest),
+                 PRIMARY KEY(kind, id)
+             );
              CREATE TABLE events(
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  work TEXT NOT NULL,
@@ -795,7 +1118,7 @@ mod tests {
         let legacy_json = r#"{"window_secs":3600,"quota_exhausted_limit":3,"transport_error_limit":5,"unsupported_capability_limit":2}"#;
         let parsed: HomeostasisThresholds =
             serde_json::from_str(legacy_json).expect("deserialize legacy HomeostasisThresholds");
-        assert_eq!(parsed.decision_rejection_streak_limit, 3);
+        assert_eq!(parsed.decision_rejection_streak_limit, 2);
         assert_eq!(parsed.workcell_failure_limit, 3);
     }
 
@@ -843,7 +1166,15 @@ mod tests {
         assert_eq!(after_three[0].actor, "maya");
         assert_eq!(after_three[0].input_axes, 18);
         assert_eq!(after_three[0].output_axes, 12);
-        assert!(after_three[0].organ_switch_invariant);
+        // No persona ModelPackage was loaded in this minimal DB, so invariance must be false.
+        assert!(!after_three[0].organ_switch_invariant);
+        assert!(
+            after_three[0]
+                .proposed_action
+                .ends_with(":empty_final_output"),
+            "expected structured extracted code in proposed_action: {}",
+            after_three[0].proposed_action
+        );
 
         // 4th and 5th repeat signals for same fingerprint must be deduplicated within 24h.
         record_runtime_friction(
@@ -869,7 +1200,7 @@ mod tests {
             "repeat friction signals within 24h must not spam duplicate proposals"
         );
 
-        // A distinct friction kind (DecisionRejectionStreak) breaches independently.
+        // A distinct friction kind (DecisionRejectionStreak) breaches at threshold=2.
         for i in 1..=3 {
             record_runtime_friction(
                 &db,
@@ -885,6 +1216,262 @@ mod tests {
         assert_eq!(
             all_proposals[1].trigger_kind,
             FrictionKind::DecisionRejectionStreak
+        );
+    }
+
+    #[test]
+    fn infra_friction_aggregates_and_deduplicates_across_actors_and_extracts_error_codes() {
+        let db = setup_minimal_friction_db();
+
+        // Three distinct actors hit HTTP 503 on the same organ -> must aggregate to threshold=3
+        // (no cross-actor blind spot) and persist exactly 1 shared proposal.
+        record_runtime_friction(
+            &db,
+            FrictionKind::TransportError,
+            "openai",
+            Some("maya"),
+            Some("w_shared"),
+            "HTTP 503 Service Unavailable",
+        );
+        record_runtime_friction(
+            &db,
+            FrictionKind::TransportError,
+            "openai",
+            Some("alex"),
+            Some("w_shared"),
+            "HTTP 503 Service Unavailable",
+        );
+        assert!(list_proposals(&db, Some("w_shared"))
+            .expect("list_proposals")
+            .is_empty());
+
+        record_runtime_friction(
+            &db,
+            FrictionKind::TransportError,
+            "openai",
+            Some("sam"),
+            Some("w_shared"),
+            "HTTP 503 Service Unavailable",
+        );
+        let proposals = list_proposals(&db, Some("w_shared")).expect("list_proposals");
+        assert_eq!(proposals.len(), 1);
+        assert!(
+            proposals[0].proposed_action.ends_with(":http_503"),
+            "expected extracted http_503 code, got: {}",
+            proposals[0].proposed_action
+        );
+
+        // Additional actors hitting the same outage must deduplicate onto the same infra
+        // fingerprint instead of emitting duplicate proposals.
+        for actor in ["maya", "alex", "jordan", "riley"] {
+            record_runtime_friction(
+                &db,
+                FrictionKind::TransportError,
+                "openai",
+                Some(actor),
+                Some("w_shared"),
+                "HTTP 503 Service Unavailable",
+            );
+        }
+        let after_more = list_proposals(&db, Some("w_shared")).expect("list_proposals");
+        assert_eq!(
+            after_more.len(),
+            1,
+            "shared infra outage must deduplicate across actors"
+        );
+
+        // Diagnostic RFCs are decoupled from the 3/day Forge PR cap: 4 distinct incidents
+        // in 24h must all persist cleanly.
+        for organ in ["anthropic", "gemini", "openrouter"] {
+            for _ in 0..3 {
+                record_runtime_friction(
+                    &db,
+                    FrictionKind::TransportError,
+                    organ,
+                    Some("maya"),
+                    Some("w_shared"),
+                    "HTTP 502 Bad Gateway",
+                );
+            }
+        }
+        let all = list_proposals(&db, Some("w_shared")).expect("list_proposals");
+        assert_eq!(
+            all.len(),
+            4,
+            "diagnostic RFC synthesis must not be capped at MAX_FORGE_PRS_PER_DAY=3"
+        );
+    }
+
+    #[test]
+    fn decision_rejection_streak_is_actor_scoped_and_triggers_at_threshold_two() {
+        let db = setup_minimal_friction_db();
+
+        // Single rejection streak signal for maya and alex each stays below threshold=2
+        // (must NOT aggregate across actors).
+        record_runtime_friction(
+            &db,
+            FrictionKind::DecisionRejectionStreak,
+            "direct_wire",
+            Some("maya"),
+            Some("w_rej"),
+            "decision_rejected (streak=3, consecutive=3, auto_paused=false): missing field",
+        );
+        record_runtime_friction(
+            &db,
+            FrictionKind::DecisionRejectionStreak,
+            "direct_wire",
+            Some("alex"),
+            Some("w_rej"),
+            "decision_rejected (streak=3, consecutive=3, auto_paused=false): missing field",
+        );
+        assert!(
+            list_proposals(&db, Some("w_rej"))
+                .expect("list_proposals")
+                .is_empty(),
+            "DecisionRejectionStreak must remain actor-scoped"
+        );
+
+        // 2nd signal for maya (streak=4 auto_paused=true) hits limit=2 and persists 1 proposal.
+        record_runtime_friction(
+            &db,
+            FrictionKind::DecisionRejectionStreak,
+            "direct_wire",
+            Some("maya"),
+            Some("w_rej"),
+            "decision_rejected (streak=4, consecutive=4, auto_paused=true): missing field",
+        );
+        let proposals = list_proposals(&db, Some("w_rej")).expect("list_proposals");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].actor, "maya");
+        assert_eq!(
+            proposals[0].trigger_kind,
+            FrictionKind::DecisionRejectionStreak
+        );
+    }
+
+    #[test]
+    fn evaluate_friction_skips_corrupt_signal_rows_instead_of_aborting_window() {
+        let db = setup_minimal_friction_db();
+        let now_unix = crate::neural::now().max(1);
+
+        // Insert a corrupt FrictionSignal object + event in the active window.
+        db.execute(
+            "INSERT INTO objects(digest, media, bytes) VALUES('corrupt_sig', ?1, ?2)",
+            params![FRICTION_EVENT_MEDIA, b"{not-valid-json".as_slice()],
+        )
+        .expect("insert corrupt object");
+        db.execute(
+            "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+             VALUES('w_corrupt', 'maya', 'homeostasis_monitor', ?1, 'corrupt_sig', NULL, ?2)",
+            params![FRICTION_EVENT_KIND, now_unix],
+        )
+        .expect("insert corrupt event");
+
+        // Record 3 valid transport errors -> must still breach and persist proposal.
+        for _ in 0..3 {
+            record_runtime_friction(
+                &db,
+                FrictionKind::TransportError,
+                "openai",
+                Some("maya"),
+                Some("w_corrupt"),
+                "HTTP 503 upstream failure",
+            );
+        }
+        let proposals = list_proposals(&db, Some("w_corrupt")).expect("list_proposals");
+        assert_eq!(proposals.len(), 1);
+    }
+
+    #[test]
+    fn organ_switch_invariant_is_true_only_for_verified_real_model_not_dummy_anchor() {
+        let db = setup_minimal_friction_db();
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().expect("contract digest");
+
+        // Actor without a stored ModelPackage uses dummy baseline anchor -> invariant=false.
+        for _ in 0..3 {
+            record_runtime_friction(
+                &db,
+                FrictionKind::QuotaExhausted,
+                "openai",
+                Some("unmodeled_actor"),
+                Some("w_inv_dummy"),
+                "error_code=insufficient_quota",
+            );
+        }
+        let dummy_props = list_proposals(&db, Some("w_inv_dummy")).expect("list dummy proposals");
+        assert_eq!(dummy_props.len(), 1);
+        assert!(
+            !dummy_props[0].organ_switch_invariant,
+            "dummy 0-param anchor must not claim organ_switch_invariant=true"
+        );
+
+        // Store a real validated ModelPackage for persona "maya".
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: contract_digest,
+            predecessor: None,
+            hidden_units: 1,
+            parameters: vec![Parameter {
+                tensor: Tensor::Direct,
+                row: 0,
+                column: 0,
+                value: 0.35,
+            }],
+            intent: "real active persona character model".to_owned(),
+            evidence: Vec::new(),
+        };
+        let pkg_digest = pkg.digest().expect("pkg digest");
+        let pkg_num_digest = pkg.numerical_digest(&contract).expect("pkg num digest");
+        let pkg_bytes = serde_json::to_vec(&pkg).expect("serialize pkg");
+        db.execute(
+            "INSERT INTO objects(digest, media, bytes) VALUES(?1, 'application/json', ?2)",
+            params![pkg_digest, pkg_bytes],
+        )
+        .expect("insert pkg object");
+        let persona_json = serde_json::json!({
+            "id": "maya",
+            "model": pkg_digest,
+            "epoch": 0,
+            "lifecycle": "active"
+        });
+        let persona_bytes = serde_json::to_vec(&persona_json).expect("serialize persona");
+        db.execute(
+            "INSERT INTO objects(digest, media, bytes) VALUES('persona_maya_obj', 'application/json', ?1)",
+            params![persona_bytes],
+        )
+        .expect("insert persona object");
+        db.execute(
+            "INSERT INTO heads(kind, id, revision, digest) VALUES('persona', 'maya', 1, 'persona_maya_obj')",
+            [],
+        )
+        .expect("insert persona head");
+
+        for _ in 0..3 {
+            record_runtime_friction(
+                &db,
+                FrictionKind::QuotaExhausted,
+                "anthropic",
+                Some("maya"),
+                Some("w_inv_real"),
+                "error_code=insufficient_quota",
+            );
+        }
+        let real_props = list_proposals(&db, Some("w_inv_real")).expect("list real proposals");
+        assert_eq!(real_props.len(), 1);
+        assert!(
+            real_props[0].organ_switch_invariant,
+            "verified real ModelPackage must report organ_switch_invariant=true"
+        );
+        assert_eq!(real_props[0].model_numerical_digest, pkg_num_digest);
+
+        // Verify direct `verify_organ_switch_invariance` rejects mutated parameters.
+        let mut mutated = pkg.clone();
+        mutated.parameters[0].value = 0.75;
+        assert!(HomeostasisMonitor::verify_organ_switch_invariance(&pkg, &pkg, &contract).is_ok());
+        assert!(
+            HomeostasisMonitor::verify_organ_switch_invariance(&pkg, &mutated, &contract).is_err()
         );
     }
 

@@ -13,7 +13,7 @@ pub(super) struct WhatIfSynthState {
 pub(super) struct CachedWhatIfEval {
     numerical: String,
     model_id: String,
-    has_previous: bool,
+    prev_model_id: Option<String>,
     values: BTreeMap<String, f64>,
     pub(super) current: Result<Arc<Evaluation>, String>,
     comparison: Arc<Evaluation>,
@@ -35,11 +35,11 @@ pub(super) fn resolve_what_if_eval(
     contract: &FeatureContract,
     values: &BTreeMap<String, f64>,
 ) -> CachedWhatIfEval {
-    let has_previous = character.previous.is_some();
+    let prev_model_id = character.previous.as_ref().and_then(|m| m.digest().ok());
     if let Some(cached) = ui.data(|d| d.get_temp::<CachedWhatIfEval>(cache_id)) {
         if cached.numerical == character.numerical
             && cached.model_id == character.baseline.model
-            && cached.has_previous == has_previous
+            && cached.prev_model_id == prev_model_id
             && what_if_values_eq(&cached.values, values)
         {
             return cached;
@@ -56,7 +56,7 @@ pub(super) fn resolve_what_if_eval(
             Ok(v) => (
                 Arc::new(v),
                 "○ Prior",
-                "Prior epoch evaluated on the same live inputs",
+                "Prior active epoch evaluated on the same live inputs",
             ),
             Err(_) => (
                 Arc::new(character.baseline.clone()),
@@ -73,7 +73,7 @@ pub(super) fn resolve_what_if_eval(
     let entry = CachedWhatIfEval {
         numerical: character.numerical.clone(),
         model_id: character.baseline.model.clone(),
-        has_previous,
+        prev_model_id,
         values: values.clone(),
         current,
         comparison,
@@ -663,6 +663,17 @@ impl App {
         let scroll_id = egui::Id::new(("mind-what-if-synth", &self.persona));
         let what_if_cache_id =
             egui::Id::new(("what-if-eval-cache", &self.root, &self.persona));
+        let active_adoption = super::find_adoption(self.records("adoptions"), &self.persona, epoch);
+        let rollback_restored_epoch = active_adoption.and_then(|a| {
+            let b = super::adoption_body(a);
+            (b["transition"].as_str() == Some("rollback"))
+                .then(|| b["restored_from_epoch"].as_u64().filter(|&ep| ep > 0))
+                .flatten()
+        });
+        let active_is_rollback = rollback_restored_epoch.is_some()
+            || active_adoption.is_some_and(|a| {
+                super::adoption_body(a)["transition"].as_str() == Some("rollback")
+            });
         let render_body = |ui: &mut Ui| {
             // Interactive 2D Valence × Arousal Circumplex Pad wired live to valence & arousal channels
             if render_affective_circumplex_pad(
@@ -685,7 +696,25 @@ impl App {
                 &synth.values,
             );
             let comparison_eval = &cached_eval.comparison;
-            let (cmp_short, cmp_full) = (cached_eval.cmp_short, cached_eval.cmp_full);
+            let cmp_short = cached_eval.cmp_short;
+            let cmp_full = if cmp_short == "○ Prior" && epoch > 1 {
+                match rollback_restored_epoch {
+                    Some(anc) => format!(
+                        "Epoch {} → Epoch {epoch} (restored E{anc}) · Prior active epoch evaluated on the same live inputs",
+                        epoch - 1
+                    ),
+                    None if active_is_rollback => format!(
+                        "Epoch {} → Epoch {epoch} (rollback) · Prior active epoch evaluated on the same live inputs",
+                        epoch - 1
+                    ),
+                    None => format!(
+                        "Epoch {} → Epoch {epoch} · Prior active epoch evaluated on the same live inputs",
+                        epoch - 1
+                    ),
+                }
+            } else {
+                cached_eval.cmp_full.to_owned()
+            };
 
             struct WhatIfShift<'a> {
                 axis: &'a ai_personas::persona_model::Axis,
@@ -787,7 +816,7 @@ impl App {
                                         .size(10.5_f32)
                                         .color(p.ink(PURPLE)),
                                 )
-                                .on_hover_text(cmp_full);
+                                .on_hover_text(cmp_full.as_str());
                                 if reversals > 0 {
                                     let rev_tip = format!(
                                         "{} across zero between active and comparison",
@@ -1186,7 +1215,7 @@ impl App {
                                     .size(10.8_f32)
                                     .color(p.ink(PURPLE)),
                             )
-                            .on_hover_text(cmp_full);
+                            .on_hover_text(cmp_full.as_str());
                         });
                         ui.add_space(4.0_f32);
 

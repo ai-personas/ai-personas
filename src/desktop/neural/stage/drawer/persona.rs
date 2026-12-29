@@ -280,16 +280,51 @@ fn resolve_paused_scope(model: &StageModel, person: &PersonaNow) -> String {
     persona_scope
 }
 
+fn paint_dashed_pill_border(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let stroke = Stroke::new(0.85_f32, color);
+    let dash = 3.0_f32;
+    let gap = 2.0_f32;
+    let draw_edge = |a: Pos2, b: Pos2| {
+        let d = b - a;
+        let len = d.length();
+        if len <= 1.0_f32 {
+            return;
+        }
+        let dir = d / len;
+        let mut t = 1.0_f32;
+        while t < len - 1.0_f32 {
+            let t1 = (t + dash).min(len - 1.0_f32);
+            painter.line_segment([a + dir * t, a + dir * t1], stroke);
+            t += dash + gap;
+        }
+    };
+    let r = rect.shrink(0.5_f32);
+    draw_edge(r.left_top(), r.right_top());
+    draw_edge(r.right_top(), r.right_bottom());
+    draw_edge(r.right_bottom(), r.left_bottom());
+    draw_edge(r.left_bottom(), r.left_top());
+}
+
 fn paint_persona_epoch_badge(
     ui: &mut Ui,
     epoch: u64,
-    hue: Color32,
+    _hue: Color32,
     p: theme::Palette,
     dark: bool,
 ) {
-    let lbl = format!("E{epoch}");
-    let tone = if epoch == 0 || epoch > 1 { p.amber } else { hue };
-    let fill = dual_wash(p, dark, tone);
+    let is_seed = epoch == 0;
+    let lbl = if is_seed {
+        "E0 · Seed".to_owned()
+    } else {
+        format!("E{epoch}")
+    };
+    let (tone, fill) = if is_seed {
+        (p.muted, p.field)
+    } else if epoch == 1 {
+        (TEAL, dual_wash(p, dark, TEAL))
+    } else {
+        (p.amber, dual_wash(p, dark, p.amber))
+    };
     let ink = p.ink_on(tone, fill);
     let galley = egui::WidgetText::from(design::mono_bold(&lbl, 10.0_f32).color(ink))
         .into_galley(
@@ -303,13 +338,19 @@ fn paint_persona_epoch_badge(
         vec2((sz.x + 9.0_f32).ceil(), (sz.y + 3.0_f32).max(16.0_f32).ceil()),
         Sense::hover(),
     );
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(5),
-        fill,
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)),
-        egui::StrokeKind::Inside,
-    );
+    if is_seed {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), fill);
+        paint_dashed_pill_border(ui.painter(), rect, ink.gamma_multiply(0.55_f32));
+    } else {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(5),
+            fill,
+            Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().galley(
         pos2(
             rect.center().x - sz.x * 0.5_f32,
@@ -318,7 +359,7 @@ fn paint_persona_epoch_badge(
         galley,
         ink,
     );
-    let tip = if epoch == 0 {
+    let tip = if is_seed {
         "Unborn seed (Epoch 0) — compass not yet adopted".to_owned()
     } else if epoch == 1 {
         "Epoch 1 — initial adopted compass".to_owned()
@@ -2879,19 +2920,28 @@ fn paint_persona_chapter_mind_peers(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
             mono_badge(ui, basis_label, basis_tone);
-            if person.epoch > 0 {
+            if person.epoch == 0 {
+                paint_persona_epoch_badge(ui, 0, hue, p, dark);
+            } else if person.epoch == 1 {
+                mono_badge(ui, "Epoch 1", TEAL);
+            } else {
                 let epoch_tag = format!("Epoch {}", person.epoch);
-                mono_badge(ui, &epoch_tag, hue);
+                mono_badge(ui, &epoch_tag, p.amber);
             }
         });
         ui.add_space(6.0_f32);
 
+        let vad_channels = person
+            .vad_channels
+            .or_else(|| person.vad.map(|[v, a, d]| [Some(v), Some(a), Some(d)]));
         let has_radar = !person.radar_live.is_empty() || !person.radar_base.is_empty();
         let has_drives = !person.top_drives.is_empty();
-        let has_any_mind = has_radar || has_drives || person.vad.is_some();
+        let has_any_mind = has_radar || has_drives || vad_channels.is_some();
 
         if !has_any_mind {
-            let msg = if person.eval_basis == "Pending" {
+            let msg = if person.epoch == 0 {
+                "Unborn seed (E0) — compass has not been adopted yet. Open Character Lab to inspect Seed & Origin or Life & Bonds."
+            } else if person.eval_basis == "Pending" {
                 "Character appraisal pending — baseline not yet initialized."
             } else {
                 "No character radar or drive telemetry recorded yet."
@@ -2941,19 +2991,15 @@ fn paint_persona_chapter_mind_peers(
             }
         }
 
-        if let Some(vad) = person.vad {
+        if let Some(channels) = vad_channels {
             if has_radar || has_drives {
                 hairline_divider(ui);
             }
-            paint_vad_strip(ui, vad, hue, p);
-            let vad_unappraised = !is_contextual
-                || vad
-                    .iter()
-                    .all(|v| !v.is_finite() || v.abs() < 0.005_f32);
-            if vad_unappraised {
+            paint_vad_strip(ui, channels, hue, p);
+            if let Some(caption) = vad_trim_caption(Some(channels), is_contextual) {
                 ui.add_space(3.0_f32);
                 ui.label(
-                    RichText::new("Resting trim (x = 0)")
+                    RichText::new(caption)
                         .monospace()
                         .size(9.5_f32)
                         .color(p.muted_subtle()),
@@ -2962,11 +3008,112 @@ fn paint_persona_chapter_mind_peers(
         } else if !is_contextual && (has_radar || has_drives) {
             hairline_divider(ui);
             ui.label(
-                RichText::new("Resting trim (x = 0)")
+                RichText::new("Resting trim (unobserved)")
                     .monospace()
                     .size(9.5_f32)
                     .color(p.muted_subtle()),
             );
+        }
+
+        // Single crisp hairline maturity line: proof rung / open questions / Homeostasis RFCs.
+        let cached_proof = super::super::super::character::peek_cached_canonical_proof(
+            ui.ctx(),
+            view.root,
+            id,
+            person.epoch,
+        );
+        let proof_cue: Option<(String, bool)> = cached_proof
+            .as_ref()
+            .filter(|_| person.epoch > 1)
+            .map(|pr| (pr.stage_summary(person.epoch), pr.has_failure()))
+            .or_else(|| {
+                person
+                    .proof_badge
+                    .as_ref()
+                    .map(|lbl| (lbl.clone(), person.proof_regressed))
+            });
+        if proof_cue.is_some()
+            || person.open_dev_questions > 0
+            || person.homeostasis_rfc_count > 0
+        {
+            hairline_divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
+                let mut drew_any = false;
+                if let Some((ref cue_lbl, regressed)) = proof_cue {
+                    let tone = if regressed {
+                        CORAL
+                    } else if cue_lbl.starts_with('R') {
+                        TEAL
+                    } else {
+                        p.amber
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                design::mono_bold(cue_lbl.as_str(), 10.0_f32).color(p.ink(tone)),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Open Six-Rung Proof Staircase in Character Lab")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenTool(Tool::Character));
+                    }
+                    drew_any = true;
+                }
+                if person.open_dev_questions > 0 {
+                    if drew_any {
+                        ui.label(RichText::new("·").size(10.0_f32).color(p.muted));
+                    }
+                    let q_lbl = if person.open_dev_questions == 1 {
+                        "1 open Q".to_owned()
+                    } else {
+                        format!("{} open Qs", person.open_dev_questions)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(q_lbl)
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Inspect open development questions in Character Lab")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenTool(Tool::Character));
+                    }
+                    drew_any = true;
+                }
+                if person.homeostasis_rfc_count > 0 {
+                    if drew_any {
+                        ui.label(RichText::new("·").size(10.0_f32).color(p.muted));
+                    }
+                    let rfc_lbl = if person.homeostasis_rfc_count == 1 {
+                        "1 RFC".to_owned()
+                    } else {
+                        format!("{} RFCs", person.homeostasis_rfc_count)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                design::mono_bold(rfc_lbl, 10.0_f32).color(p.ink(p.amber)),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Inspect Homeostasis organ evolution RFCs in Character Lab")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenTool(Tool::Character));
+                    }
+                }
+            });
         }
 
         hairline_divider(ui);
@@ -6439,6 +6586,12 @@ fn paint_compact_radar(
 
     if let Some(i) = hovered_idx {
         if let Some((axis_id, val)) = display_pts.get(i) {
+            let contract = super::super::super::radar::standard_contract();
+            let axis_meta = contract.outputs.get(i);
+            let full_name = axis_meta
+                .map(|ax| super::super::super::title(&ax.id))
+                .unwrap_or_else(|| axis_id.clone());
+            let meaning = axis_meta.map(|ax| ax.meaning.as_str()).unwrap_or("");
             resp.on_hover_ui(|ui| {
                 if is_contextual {
                     let bv = base
@@ -6448,22 +6601,41 @@ fn paint_compact_radar(
                         .map(|(_, v)| *v);
                     match bv {
                         Some(b) => {
-                            ui.label(format!(
-                                "{axis_id}: {:+.2}\nBaseline: {:+.2} (Δ {:+.2})",
-                                *val,
-                                b,
-                                *val - b
-                            ));
+                            ui.label(
+                                design::semibold(format!("{full_name}: {:+.2}", *val), 12.0_f32)
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(format!("Baseline: {:+.2} (Δ {:+.2})", b, *val - b))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
                         }
                         None => {
-                            ui.label(format!("{axis_id}: {:+.2}", *val));
+                            ui.label(
+                                design::semibold(format!("{full_name}: {:+.2}", *val), 12.0_f32)
+                                    .color(p.text),
+                            );
                         }
                     }
                 } else {
-                    ui.label(format!(
-                        "{axis_id}: {:+.2} (Baseline — no contextual appraisal yet)",
-                        *val
-                    ));
+                    ui.label(
+                        design::semibold(format!("{full_name}: {:+.2}", *val), 12.0_f32)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Baseline — no contextual appraisal yet")
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    );
+                }
+                if !meaning.is_empty() {
+                    ui.add_space(2.0_f32);
+                    ui.add(
+                        egui::Label::new(RichText::new(meaning).size(10.5_f32).color(p.muted))
+                            .wrap(),
+                    );
                 }
             });
         }
@@ -6567,28 +6739,104 @@ fn paint_top_drives(ui: &mut Ui, person: &PersonaNow, hue: Color32, p: theme::Pa
     }
 }
 
-fn paint_vad_strip(ui: &mut Ui, vad: [f32; 3], hue: Color32, p: theme::Palette) {
-    let [v, a, d] = vad;
-    let v = if v.is_finite() { v } else { 0.0_f32 };
-    let a = if a.is_finite() { a } else { 0.0_f32 };
-    let d = if d.is_finite() { d } else { 0.0_f32 };
+pub(crate) fn format_vad_channel(val: Option<f32>) -> String {
+    match val.filter(|v| v.is_finite()) {
+        Some(v) => format!("{v:+.2}"),
+        None => "—".to_owned(),
+    }
+}
+
+pub(crate) fn vad_trim_caption(
+    channels: Option<[Option<f32>; 3]>,
+    is_contextual: bool,
+) -> Option<&'static str> {
+    if !is_contextual {
+        return Some("Resting trim (unobserved)");
+    }
+    let ch = channels?;
+    let observed_count = ch.iter().filter(|v| v.is_some_and(f32::is_finite)).count();
+    if observed_count == 0 {
+        return Some("Resting trim (unobserved)");
+    }
+    let all_observed_neutral = ch
+        .iter()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .all(|v| v.abs() < 0.005_f32);
+    if all_observed_neutral {
+        Some("Neutral (observed 0.00)")
+    } else if observed_count < 3 {
+        Some("Partial appraisal — dashed channels unobserved")
+    } else {
+        None
+    }
+}
+
+fn paint_dashed_resting_bar(ui: &mut Ui, height: f32, p: theme::Palette) {
+    let w = ui.available_width().max(24.0_f32);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+    let painter = ui.painter();
+    let cy = rect.center().y;
+    let stroke = Stroke::new(1.0_f32, p.muted.gamma_multiply(0.45_f32));
+    let mut x = rect.left() + 1.0_f32;
+    let right = rect.right() - 1.0_f32;
+    while x < right {
+        let x1 = (x + 3.5_f32).min(right);
+        painter.line_segment([pos2(x, cy), pos2(x1, cy)], stroke);
+        x += 6.5_f32;
+    }
+    let mid_x = rect.center().x;
+    painter.line_segment(
+        [pos2(mid_x, rect.top()), pos2(mid_x, rect.bottom())],
+        Stroke::new(0.8_f32, p.muted.gamma_multiply(0.35_f32)),
+    );
+}
+
+fn paint_vad_strip(
+    ui: &mut Ui,
+    channels: [Option<f32>; 3],
+    hue: Color32,
+    p: theme::Palette,
+) {
+    let [v, a, d] = channels;
     let items = [
-        ("Valence", "Val", v, if v >= 0.0_f32 { theme::GREEN } else { CORAL }),
-        ("Arousal", "Aro", a, if a >= 0.0_f32 { p.amber } else { TEAL }),
-        ("Dominance", "Dom", d, hue),
+        (
+            "Valence",
+            "Val",
+            v.filter(|x| x.is_finite()),
+            v.map_or(p.muted, |x| if x >= 0.0_f32 { theme::GREEN } else { CORAL }),
+        ),
+        (
+            "Arousal",
+            "Aro",
+            a.filter(|x| x.is_finite()),
+            a.map_or(p.muted, |x| if x >= 0.0_f32 { p.amber } else { TEAL }),
+        ),
+        (
+            "Dominance",
+            "Dom",
+            d.filter(|x| x.is_finite()),
+            if d.is_some() { hue } else { p.muted },
+        ),
     ];
     let gap = 8.0_f32;
     let col_w = ((ui.available_width() - gap * 2.0_f32) / 3.0_f32).max(52.0_f32);
     let compact = col_w < 96.0_f32;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for (full_name, short_name, val, col) in items {
+        for (full_name, short_name, val_opt, col) in items {
             let display_name = if compact { short_name } else { full_name };
             let inner = ui.allocate_ui(vec2(col_w, 34.0_f32), |ui| {
                 ui.set_width(col_w);
                 ui.vertical(|ui| {
+                    let val_text = format_vad_channel(val_opt);
+                    let val_col = if val_opt.is_some() {
+                        p.text
+                    } else {
+                        p.muted_subtle()
+                    };
                     let val_galley = egui::WidgetText::from(
-                        design::mono_bold(format!("{val:+.2}"), 10.5_f32).color(p.text),
+                        design::mono_bold(val_text, 10.5_f32).color(val_col),
                     )
                     .into_galley(
                         ui,
@@ -6623,13 +6871,24 @@ fn paint_vad_strip(ui: &mut Ui, vad: [f32; 3], hue: Color32, p: theme::Palette) 
                             rect.center().y - val_galley.size().y * 0.5_f32,
                         ),
                         val_galley,
-                        p.text,
+                        val_col,
                     );
-                    paint_bipolar_bar(ui, val, p.ink(col), 4.0_f32, p);
+                    match val_opt {
+                        Some(val) => paint_bipolar_bar(ui, val, p.ink(col), 4.0_f32, p),
+                        None => paint_dashed_resting_bar(ui, 4.0_f32, p),
+                    }
                 });
             });
-            inner.response.on_hover_ui(|ui| {
-                ui.label(format!("{full_name}: {val:+.2}"));
+            inner.response.on_hover_ui(|ui| match val_opt {
+                Some(val) if val.abs() < 0.005_f32 => {
+                    ui.label(format!("{full_name}: 0.00 (checked neutral, known=1)"));
+                }
+                Some(val) => {
+                    ui.label(format!("{full_name}: {val:+.2} (observed)"));
+                }
+                None => {
+                    ui.label(format!("{full_name}: — (unobserved, known=0)"));
+                }
             });
         }
     });
@@ -6725,4 +6984,36 @@ fn paint_hero_stance_line(ui: &mut Ui, quote: &str, hue: Color32, p: theme::Pale
         egui::CornerRadius::same(1),
         p.ink(hue).gamma_multiply(0.72_f32),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_vad_helpers_distinguish_observed_neutral_from_unobserved_channels() {
+        assert_eq!(format_vad_channel(Some(0.45)), "+0.45");
+        assert_eq!(format_vad_channel(Some(0.0)), "+0.00");
+        assert_eq!(format_vad_channel(None), "—");
+
+        // 1-channel partial appraisal renders populated channel + partial caption
+        assert_eq!(
+            vad_trim_caption(Some([Some(0.6), None, None]), true),
+            Some("Partial appraisal — dashed channels unobserved")
+        );
+        // 2-channel checked neutral (0.00, known=1) is explicitly distinct from unobserved
+        assert_eq!(
+            vad_trim_caption(Some([Some(0.0), Some(0.0), None]), true),
+            Some("Neutral (observed 0.00)")
+        );
+        // Unobserved / baseline is labeled resting trim (unobserved)
+        assert_eq!(
+            vad_trim_caption(Some([None, None, None]), true),
+            Some("Resting trim (unobserved)")
+        );
+        assert_eq!(
+            vad_trim_caption(Some([Some(0.0), Some(0.0), Some(0.0)]), false),
+            Some("Resting trim (unobserved)")
+        );
+    }
 }

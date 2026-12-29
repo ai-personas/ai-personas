@@ -1,17 +1,18 @@
 //! Two-Layer Self-Recursive Evolution Forge (`src/neural/evolution.rs`).
 //!
-//! - Out-of-tree `git worktree` isolation with `Drop` cleanup guard.
+//! - Out-of-tree `git worktree` isolation with scrubbed git environment and `Drop` cleanup guard.
 //! - Online consistent WAL database snapshotting via `rusqlite::backup::Backup` + `PRAGMA quick_check`
 //!   (never raw `fs::copy` on active WAL databases).
-//! - Exact CI compile gate (`RUSTFLAGS="-D warnings" cargo check --locked --release --features desktop --bins`
-//!   and `cargo check --locked --release --bins`).
-//! - Deterministic `forge-verify --shadow-db <path>` canary verification.
+//! - Compile & library test gate (`RUSTFLAGS="-D warnings" cargo check --locked --release --bins`
+//!   and `cargo test --locked --lib`, plus `--features desktop` checks when enabled).
+//! - Deterministic `forge-verify --shadow-db <path>` and `canary-verify --sqlite <path>` gates.
 //! - Circuit breakers (max 1 failed retry per fingerprint / 24h, max 3 PRs/day) and atomic
-//!   `personas-desktop` -> `personas-desktop.prev` swap with 15-second rollback helper.
+//!   `personas-desktop` -> `personas-desktop.prev` swap with rollback helper.
 
 use super::protocol;
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,8 +25,10 @@ pub const BINARY_HEALTH_WATCHDOG_SECS: u64 = 15;
 /// Constitutional Tier-B protected paths that autonomous Level-2 self-evolution may NEVER
 /// modify without explicit out-of-band human PR review.
 pub const PROTECTED_CONSTITUTIONAL_PREFIXES: &[&str] = &[
+    // Self-evolution, homeostasis, bootstrap, and security/secret hygiene core
     "src/neural/evolution.rs",
     "src/secret_hygiene.rs",
+    "src/auth.rs",
     "src/auth/",
     "src/neural/workcell.rs",
     "src/neural/mcp_gateway.rs",
@@ -37,13 +40,43 @@ pub const PROTECTED_CONSTITUTIONAL_PREFIXES: &[&str] = &[
     "src/neural/mod.rs",
     "src/neural/commands/",
     "src/protocol/acp.rs",
+    "src/protocol/mcp.rs",
     "src/persona_model.rs",
     "src/persona_model/",
     "src/host_command.rs",
     "src/platform.rs",
+    "src/process_control.rs",
+    // Level-1 persona maturity, character, assessment, adoption, and read-scope isolation
+    "src/neural/assessment.rs",
+    "src/neural/assessment/",
+    "src/neural/character.rs",
+    "src/neural/character_paths.rs",
+    "src/neural/adoption.rs",
+    "src/neural/development.rs",
+    "src/neural/context/read_scope.rs",
+    "src/neural/revision_uses/",
+    // Fabric, runtime execution, protocol, storage, and browser bridge security core
+    "src/fabric.rs",
+    "src/neural/runner.rs",
+    "src/neural/runner/",
+    "src/neural/operations.rs",
+    "src/neural/operations/",
+    "src/neural/store.rs",
+    "src/store.rs",
+    "src/neural/protocol.rs",
+    "src/neural/web_handoff.rs",
+    "extensions/gemini-acp-bridge/",
+    "scripts/browser_acp_bridge.py",
+    // CLI, library, binary, and canary entrypoints
+    "src/main.rs",
+    "src/lib.rs",
+    "src/bin/",
+    // Build, dependency, toolchain, and CI configuration
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
+    "rust-toolchain",
+    "rust-toolchain.toml",
     ".github/",
     ".cargo/",
 ];
@@ -124,6 +157,103 @@ pub fn assert_patch_respects_constitutional_firewall(changed_paths: &[String]) -
     Ok(())
 }
 
+/// Inspect NUL-delimited `git diff --raw -z` output, rejecting symlinks (`120000`),
+/// gitlinks/submodules (`160000`), malformed records, and any modified/added/deleted
+/// or rename/copy endpoint (`R*`/`C*`) matching the constitutional firewall.
+pub fn assert_git_diff_raw_z_respects_constitutional_firewall(
+    raw_diff_z: &[u8],
+) -> Result<Vec<String>, String> {
+    if raw_diff_z.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !raw_diff_z.ends_with(&[0]) {
+        return Err(
+            "constitutional firewall rejects malformed git diff --raw -z output: missing trailing NUL"
+                .to_owned(),
+        );
+    }
+
+    let mut fields = raw_diff_z[..raw_diff_z.len() - 1].split(|&b| b == 0);
+    let mut changed_paths = Vec::new();
+    while let Some(header_bytes) = fields.next() {
+        let header = std::str::from_utf8(header_bytes).map_err(|e| {
+            format!("constitutional firewall blocks non-UTF-8 git diff header: {e}")
+        })?;
+        let rest = header.strip_prefix(':').ok_or_else(|| {
+            format!(
+                "constitutional firewall rejects malformed git diff --raw -z header: {header:?}"
+            )
+        })?;
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() != 5 {
+            return Err(format!(
+                "constitutional firewall rejects malformed git diff --raw -z header (expected 5 fields): {header:?}"
+            ));
+        }
+        let src_mode = parts[0];
+        let dst_mode = parts[1];
+        let status = parts[4];
+        let Some(&status_code) = status.as_bytes().first() else {
+            return Err(format!(
+                "constitutional firewall rejects git diff --raw -z record with empty status: {header:?}"
+            ));
+        };
+
+        let path1_bytes = fields.next().ok_or_else(|| {
+            format!(
+                "constitutional firewall rejects truncated git diff --raw -z record after header {header:?}"
+            )
+        })?;
+        let path1 = std::str::from_utf8(path1_bytes).map_err(|e| {
+            format!("constitutional firewall blocks non-UTF-8 path in git diff: {e}")
+        })?;
+
+        let mut record_paths = vec![path1.to_owned()];
+        if matches!(status_code, b'R' | b'C') {
+            let path2_bytes = fields.next().ok_or_else(|| {
+                format!(
+                    "constitutional firewall rejects truncated git diff --raw -z rename/copy record after '{path1}'"
+                )
+            })?;
+            let path2 = std::str::from_utf8(path2_bytes).map_err(|e| {
+                format!("constitutional firewall blocks non-UTF-8 destination path in git diff: {e}")
+            })?;
+            record_paths.push(path2.to_owned());
+        }
+
+        if src_mode == "120000" || dst_mode == "120000" {
+            return Err(format!(
+                "constitutional firewall blocks symlink change (mode {src_mode}->{dst_mode}) at '{}'",
+                record_paths.join(" -> ")
+            ));
+        }
+        if src_mode == "160000" || dst_mode == "160000" {
+            return Err(format!(
+                "constitutional firewall blocks gitlink/submodule change (mode {src_mode}->{dst_mode}) at '{}'",
+                record_paths.join(" -> ")
+            ));
+        }
+
+        assert_patch_respects_constitutional_firewall(&record_paths)?;
+        changed_paths.extend(record_paths);
+    }
+
+    Ok(changed_paths)
+}
+
+fn scrubbed_git_command(dir: &Path) -> Command {
+    let clean_env = crate::host_command::command_environment();
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).env_clear().envs(
+        clean_env.into_iter().filter(|(k, _)| {
+            !k.to_string_lossy()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("git_"))
+        }),
+    );
+    cmd
+}
+
 /// Isolated out-of-tree git worktree for candidate self-evolution patches.
 /// Automatically removes the worktree and temporary branch on `Drop`.
 pub struct EvolutionWorktree {
@@ -157,8 +287,7 @@ impl EvolutionWorktree {
             .tempdir()
             .map_err(|e| format!("failed to create private evolution worktree dir: {e}"))?;
         let worktree_path = temp_parent.path().join("wt");
-        let status = Command::new("git")
-            .current_dir(repo_root)
+        let status = scrubbed_git_command(repo_root)
             .args(["worktree", "add", "-b", &branch_name, "--"])
             .arg(&worktree_path)
             .arg("HEAD")
@@ -174,17 +303,54 @@ impl EvolutionWorktree {
             _temp_parent: Some(temp_parent),
         })
     }
+
+    /// Inspect `git diff --raw -z` against `base_ref` inside this worktree, rejecting
+    /// symlinks (`120000`), submodules (`160000`), and any path (including both rename
+    /// endpoints) covered by `PROTECTED_CONSTITUTIONAL_PREFIXES`.
+    pub fn assert_diff_respects_constitutional_firewall(
+        &self,
+        base_ref: &str,
+    ) -> Result<Vec<String>, String> {
+        if base_ref.is_empty()
+            || base_ref.starts_with('-')
+            || base_ref.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(format!(
+                "invalid git base_ref for constitutional firewall diff: {base_ref:?}"
+            ));
+        }
+        let output = scrubbed_git_command(&self.worktree_path)
+            .args([
+                "diff",
+                "--raw",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                base_ref,
+                "--",
+            ])
+            .output()
+            .map_err(|e| format!("failed to run git diff --raw -z in evolution worktree: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "git diff --raw -z failed with status {}: {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        assert_git_diff_raw_z_respects_constitutional_firewall(&output.stdout)
+    }
 }
 
 impl Drop for EvolutionWorktree {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .current_dir(&self.repo_root)
+        let _ = scrubbed_git_command(&self.repo_root)
             .args(["worktree", "remove", "--force", "--"])
             .arg(&self.worktree_path)
             .status();
-        let _ = Command::new("git")
-            .current_dir(&self.repo_root)
+        let _ = scrubbed_git_command(&self.repo_root)
             .args(["branch", "-D", "--", &self.branch_name])
             .status();
     }
@@ -345,14 +511,35 @@ pub fn forge_verify_shadow_db(shadow_db_path: &Path) -> Result<ForgeVerifyReport
     })
 }
 
-/// Run the exact `.github/workflows/ci.yml` compile & test gates inside an isolated evolution worktree
-/// with host secrets scrubbed from the build environment.
+fn ci_compile_gate_commands() -> &'static [&'static [&'static str]] {
+    #[cfg(feature = "desktop")]
+    {
+        &[
+            &[
+                "check",
+                "--locked",
+                "--release",
+                "--features",
+                "desktop",
+                "--bins",
+            ],
+            &["check", "--locked", "--release", "--bins"],
+            &["test", "--locked", "--lib", "--features", "desktop"],
+        ]
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        &[
+            &["check", "--locked", "--release", "--bins"],
+            &["test", "--locked", "--lib"],
+        ]
+    }
+}
+
+/// Run release binary compile checks and library unit tests inside an isolated evolution
+/// worktree with `RUSTFLAGS="-D warnings"` and host secrets scrubbed from the environment.
 pub fn run_ci_compile_gate(worktree_dir: &Path) -> Result<(), String> {
-    let gates: &[&[&str]] = &[
-        &["check", "--locked", "--release", "--features", "desktop", "--bins"],
-        &["check", "--locked", "--release", "--bins"],
-        &["test", "--locked", "--lib"],
-    ];
+    let gates = ci_compile_gate_commands();
     let clean_env = crate::host_command::command_environment();
     for args in gates {
         let status = Command::new("cargo")
@@ -453,14 +640,26 @@ fn stage_copy_in_dir(
         .suffix(".tmp")
         .tempfile_in(parent)?;
     std::io::copy(&mut from, tmp.as_file_mut())?;
-    let _ = tmp.as_file().set_permissions(perms);
+    tmp.as_file().set_permissions(perms)?;
     tmp.as_file().sync_all()?;
     Ok(tmp)
 }
 
 #[cfg(not(windows))]
+struct HardLinkGuard(Option<PathBuf>);
+
+#[cfg(not(windows))]
+impl Drop for HardLinkGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(not(windows))]
 enum PrevStage {
-    HardLink(PathBuf),
+    HardLink(HardLinkGuard),
     TempFile(tempfile::NamedTempFile),
 }
 
@@ -469,7 +668,7 @@ impl PrevStage {
     fn stage(current_bin: &Path, parent: &Path) -> std::io::Result<Self> {
         let link_path = unique_sibling_temp_path(current_bin, "prev");
         if std::fs::hard_link(current_bin, &link_path).is_ok() {
-            Ok(Self::HardLink(link_path))
+            Ok(Self::HardLink(HardLinkGuard(Some(link_path))))
         } else {
             Ok(Self::TempFile(stage_copy_in_dir(
                 current_bin,
@@ -479,22 +678,55 @@ impl PrevStage {
         }
     }
 
-    fn commit(self, dst: &Path) -> std::io::Result<()> {
+    /// Publish staged backup to `dst`. If publishing fails after `current_bin` was already
+    /// replaced, restore `current_bin` from the staged backup before returning the error
+    /// so we never leave `current_bin` swapped with a destroyed backup.
+    fn commit_or_restore(self, dst: &Path, current_bin: &Path) -> Result<(), String> {
         match self {
-            Self::HardLink(path) => {
-                if let Err(err) = std::fs::rename(&path, dst) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(err);
+            Self::HardLink(mut guard) => {
+                let Some(path) = guard.0.take() else {
+                    return Err("previous binary hardlink stage was already consumed".to_owned());
+                };
+                match std::fs::rename(&path, dst) {
+                    Ok(()) => Ok(()),
+                    Err(commit_err) => match std::fs::rename(&path, current_bin) {
+                        Ok(()) => {
+                            sync_parent_dir(current_bin);
+                            Err(format!(
+                                "failed to publish previous binary backup (restored {}): {commit_err}",
+                                current_bin.display()
+                            ))
+                        }
+                        Err(restore_err) => {
+                            guard.0 = Some(path);
+                            Err(format!(
+                                "failed to publish previous binary backup ({commit_err}) and failed to restore {} ({restore_err})",
+                                current_bin.display()
+                            ))
+                        }
+                    },
                 }
-                Ok(())
             }
-            Self::TempFile(tmp) => tmp.persist(dst).map(|_| ()).map_err(|e| e.error),
-        }
-    }
-
-    fn discard(self) {
-        if let Self::HardLink(path) = self {
-            let _ = std::fs::remove_file(&path);
+            Self::TempFile(tmp) => match tmp.persist(dst) {
+                Ok(_) => Ok(()),
+                Err(persist_err) => {
+                    let commit_err = persist_err.error;
+                    match persist_err.file.persist(current_bin) {
+                        Ok(_) => {
+                            sync_parent_dir(current_bin);
+                            Err(format!(
+                                "failed to publish previous binary backup (restored {}): {commit_err}",
+                                current_bin.display()
+                            ))
+                        }
+                        Err(restore_err) => Err(format!(
+                            "failed to publish previous binary backup ({commit_err}) and failed to restore {} ({})",
+                            current_bin.display(),
+                            restore_err.error
+                        )),
+                    }
+                }
+            },
         }
     }
 }
@@ -516,14 +748,47 @@ pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf,
             new_bin.display()
         ));
     }
-    if let Ok(cur_meta) = std::fs::symlink_metadata(current_bin) {
-        if cur_meta.is_dir() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if new_meta.permissions().mode() & 0o111 == 0 {
             return Err(format!(
-                "target binary path {} is a directory",
-                current_bin.display()
+                "new binary {} is not executable (mode {:o})",
+                new_bin.display(),
+                new_meta.permissions().mode() & 0o7777
             ));
         }
     }
+    let current_exists = match std::fs::symlink_metadata(current_bin) {
+        Ok(cur_meta) => {
+            if crate::platform::is_reparse_or_symlink(&cur_meta) {
+                return Err(format!(
+                    "target binary path {} is a symlink or reparse point",
+                    current_bin.display()
+                ));
+            }
+            if cur_meta.is_dir() {
+                return Err(format!(
+                    "target binary path {} is a directory",
+                    current_bin.display()
+                ));
+            }
+            if !cur_meta.is_file() {
+                return Err(format!(
+                    "target binary path {} is not a regular file",
+                    current_bin.display()
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect target binary {}: {err}",
+                current_bin.display()
+            ));
+        }
+    };
     let parent = parent_dir_or_dot(current_bin);
     let prev_bin = prev_binary_path(current_bin);
 
@@ -531,12 +796,29 @@ pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf,
     // `current_bin` or `<current_bin>.prev`, so ENOSPC or read errors never clobber backup.
     let staged = stage_copy_in_dir(new_bin, parent, "bin-stage")
         .map_err(|e| format!("failed to stage new binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let staged_mode = staged
+            .as_file()
+            .metadata()
+            .map_err(|e| format!("failed to inspect staged binary permissions: {e}"))?
+            .permissions()
+            .mode();
+        if staged_mode & 0o111 == 0 {
+            return Err(format!(
+                "staged binary for {} lost executable permissions (mode {:o})",
+                new_bin.display(),
+                staged_mode & 0o7777
+            ));
+        }
+    }
 
     // Step 2 & 3: Install `staged` -> `current_bin` and publish `<current_bin>.prev`
-    // only once install succeeds so install errors never clobber a known-good `.prev`.
+    // only once install succeeds; if publishing `.prev` fails, restore `current_bin`.
     #[cfg(not(windows))]
     {
-        let prev_stage = if current_bin.exists() {
+        let prev_stage = if current_exists {
             Some(
                 PrevStage::stage(current_bin, parent)
                     .map_err(|e| format!("failed to archive previous binary: {e}"))?,
@@ -545,15 +827,10 @@ pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf,
             None
         };
         if let Err(e) = staged.persist(current_bin) {
-            if let Some(ps) = prev_stage {
-                ps.discard();
-            }
             return Err(format!("failed to install new binary: {}", e.error));
         }
         if let Some(ps) = prev_stage {
-            if let Err(e) = ps.commit(&prev_bin) {
-                return Err(format!("failed to publish previous binary backup: {e}"));
-            }
+            ps.commit_or_restore(&prev_bin, current_bin)?;
         }
         sync_parent_dir(current_bin);
     }
@@ -563,7 +840,7 @@ pub fn atomic_swap_binary(current_bin: &Path, new_bin: &Path) -> Result<PathBuf,
         let staged_path = staged.into_temp_path();
         let mut old_prev_aside: Option<PathBuf> = None;
         let mut moved_current_to_prev = false;
-        if current_bin.exists() {
+        if current_exists {
             // On Windows, a running executable cannot be unlinked (`remove_file` fails with
             // access denied), so rename any existing `.prev` aside, then rename `current_bin`
             // to `.prev` before installing `staged`.
@@ -614,6 +891,31 @@ pub fn rollback_binary(current_bin: &Path) -> Result<(), String> {
             prev_bin.display()
         ));
     }
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let current_exists = match std::fs::symlink_metadata(current_bin) {
+        Ok(cur_meta) => {
+            if cur_meta.is_dir() {
+                return Err(format!(
+                    "target binary path {} is a directory",
+                    current_bin.display()
+                ));
+            }
+            if crate::platform::is_reparse_or_symlink(&cur_meta) {
+                return Err(format!(
+                    "target binary path {} is a symlink or reparse point",
+                    current_bin.display()
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect target binary {}: {err}",
+                current_bin.display()
+            ));
+        }
+    };
 
     #[cfg(not(windows))]
     {
@@ -640,7 +942,7 @@ pub fn rollback_binary(current_bin: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut failed_aside: Option<PathBuf> = None;
-        if current_bin.exists() {
+        if current_exists {
             let aside = unique_sibling_temp_path(current_bin, "failed");
             std::fs::rename(current_bin, &aside)
                 .map_err(|e| format!("failed to move current binary aside during rollback: {e}"))?;
@@ -667,14 +969,46 @@ pub struct CanaryVerifyReport {
     pub output_axes: usize,
     pub appraisal_eval_ok: bool,
     pub model_numerical_digest: String,
+    #[serde(default)]
+    pub persona_numerical_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub workspace_numerical_digest: String,
     pub bootstrap_phase: crate::neural::bootstrap::BootstrapPhase,
     pub ephemeral_mcp_port: u16,
     pub require_awake: bool,
 }
 
+#[derive(Debug)]
+struct ContinuitySummary {
+    feature_contract_digest: String,
+    input_axes: usize,
+    output_axes: usize,
+    model_numerical_digest: String,
+    persona_numerical_digests: BTreeMap<String, String>,
+    workspace_numerical_digest: String,
+}
+
+fn compute_workspace_numerical_digest(
+    contract_digest: &str,
+    persona_digests: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"canary-workspace-numerics-v1\0");
+    hasher.update((contract_digest.len() as u64).to_le_bytes());
+    hasher.update(contract_digest.as_bytes());
+    hasher.update((persona_digests.len() as u64).to_le_bytes());
+    for (persona_id, digest) in persona_digests {
+        hasher.update((persona_id.len() as u64).to_le_bytes());
+        hasher.update(persona_id.as_bytes());
+        hasher.update((digest.len() as u64).to_le_bytes());
+        hasher.update(digest.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
 fn verify_numerical_appraisal_continuity(
     shadow_db_path: &Path,
-) -> Result<(String, usize, usize, String), String> {
+) -> Result<ContinuitySummary, String> {
     use crate::persona_model::{
         Appraisal, FeatureContract, FeatureValue, ModelPackage, Parameter, Tensor,
     };
@@ -735,10 +1069,10 @@ fn verify_numerical_appraisal_continuity(
             ));
         }
     }
-    let numerical_digest = model.numerical_digest(&contract)?;
+    let sentinel_numerical_digest = model.numerical_digest(&contract)?;
 
     // Inspect the shadow DB: enforce referential integrity and verify every active
-    // persona's ModelPackage digest, numerical_digest, and finite 12-axis forward pass.
+    // persona's ModelPackage digest, AdoptionRecord continuity, and finite 12-axis forward pass.
     let db = open_readonly_sqlite(shadow_db_path)?;
     {
         let mut fk_stmt = db
@@ -790,19 +1124,33 @@ fn verify_numerical_appraisal_continuity(
         rows
     };
 
+    let mut persona_numerical_digests: BTreeMap<String, String> = BTreeMap::new();
+
     for (persona_id, persona_bytes) in persona_rows {
-        let body: serde_json::Value = serde_json::from_slice(&persona_bytes).map_err(|e| {
+        let persona: protocol::Persona = serde_json::from_slice(&persona_bytes).map_err(|e| {
             format!("canary continuity failed: corrupt persona head '{persona_id}': {e}")
         })?;
-        if body.get("lifecycle").and_then(serde_json::Value::as_str) == Some("retired") {
+        if persona.id != persona_id {
+            return Err(format!(
+                "canary continuity failed: persona head '{persona_id}' declares mismatched id '{}'",
+                persona.id
+            ));
+        }
+        if persona.lifecycle == "retired" {
             continue;
         }
-        let Some(raw_model) = body
-            .get("model")
-            .and_then(serde_json::Value::as_str)
+        let Some(raw_model) = persona
+            .model
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
+            if persona.epoch > 0 {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' has epoch {} without an active model",
+                    persona.epoch
+                ));
+            }
             continue;
         };
         let model_digest = raw_model.strip_prefix("object:").unwrap_or(raw_model);
@@ -848,22 +1196,8 @@ fn verify_numerical_appraisal_continuity(
                 "canary continuity failed: active persona '{persona_id}' numerical_digest failed: {e}"
             )
         })?;
-        if let Some(stored_num) = body
-            .get("numerical_digest")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            if stored_num != computed_num_digest {
-                return Err(format!(
-                    "canary continuity failed: active persona '{persona_id}' numerical_digest mismatch (stored={stored_num}, computed={computed_num_digest})"
-                ));
-            }
-        }
-        if let Some(epoch) = body
-            .get("epoch")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|&e| e > 0)
-        {
+        if persona.epoch > 0 {
+            let epoch = persona.epoch;
             let adoption_id = super::adoption::id_for(&persona_id, epoch);
             let adoption_bytes: Option<Vec<u8>> = db
                 .query_row(
@@ -878,25 +1212,34 @@ fn verify_numerical_appraisal_continuity(
                         "canary continuity failed: adoption lookup for '{persona_id}' epoch {epoch} failed: {e}"
                     )
                 })?;
-            if let Some(ab) = adoption_bytes {
-                let adoption: super::adoption::AdoptionRecord =
-                    serde_json::from_slice(&ab).map_err(|e| {
-                        format!(
-                            "canary continuity failed: corrupt adoption record for '{persona_id}' epoch {epoch}: {e}"
-                        )
-                    })?;
-                if adoption.wrapper_digest != model_digest {
-                    return Err(format!(
-                        "canary continuity failed: active persona '{persona_id}' epoch {epoch} wrapper digest mismatch (adoption={}, persona={model_digest})",
-                        adoption.wrapper_digest
-                    ));
-                }
-                if adoption.numerical_digest != computed_num_digest {
-                    return Err(format!(
-                        "canary continuity failed: active persona '{persona_id}' epoch {epoch} numerical_digest mismatch (adoption={}, computed={computed_num_digest})",
-                        adoption.numerical_digest
-                    ));
-                }
+            let Some(ab) = adoption_bytes else {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' epoch {epoch} is missing required adoption record 'adoption:{adoption_id}'"
+                ));
+            };
+            let adoption: super::adoption::AdoptionRecord =
+                serde_json::from_slice(&ab).map_err(|e| {
+                    format!(
+                        "canary continuity failed: corrupt adoption record for '{persona_id}' epoch {epoch}: {e}"
+                    )
+                })?;
+            if adoption.owner != persona_id || adoption.epoch != epoch {
+                return Err(format!(
+                    "canary continuity failed: adoption record 'adoption:{adoption_id}' identity mismatch (owner={}, epoch={})",
+                    adoption.owner, adoption.epoch
+                ));
+            }
+            if adoption.wrapper_digest != model_digest {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' epoch {epoch} wrapper digest mismatch (adoption={}, persona={model_digest})",
+                    adoption.wrapper_digest
+                ));
+            }
+            if adoption.numerical_digest != computed_num_digest {
+                return Err(format!(
+                    "canary continuity failed: active persona '{persona_id}' epoch {epoch} numerical_digest mismatch (adoption={}, computed={computed_num_digest})",
+                    adoption.numerical_digest
+                ));
             }
         }
         let persona_eval = pkg.evaluate(&contract, &appraisal).map_err(|e| {
@@ -921,15 +1264,51 @@ fn verify_numerical_appraisal_continuity(
                 ));
             }
         }
+        persona_numerical_digests.insert(persona_id, computed_num_digest);
     }
 
-    Ok((contract_digest, inputs, outputs, numerical_digest))
+    let workspace_numerical_digest =
+        compute_workspace_numerical_digest(&contract_digest, &persona_numerical_digests);
+    let model_numerical_digest = if persona_numerical_digests.is_empty() {
+        sentinel_numerical_digest
+    } else {
+        workspace_numerical_digest.clone()
+    };
+
+    Ok(ContinuitySummary {
+        feature_contract_digest: contract_digest,
+        input_axes: inputs,
+        output_axes: outputs,
+        model_numerical_digest,
+        persona_numerical_digests,
+        workspace_numerical_digest,
+    })
+}
+
+fn check_canary_require_awake(
+    phase: crate::neural::bootstrap::BootstrapPhase,
+    sustaining_brain: &crate::neural::bootstrap::SustainingBrainSource,
+) -> Result<(), String> {
+    if phase != crate::neural::bootstrap::BootstrapPhase::PersonaAwake {
+        return Err(format!(
+            "canary bootstrap did not reach PersonaAwake: {phase:?}"
+        ));
+    }
+    if let crate::neural::bootstrap::SustainingBrainSource::DegradedNoWire { reason } =
+        sustaining_brain
+    {
+        return Err(format!(
+            "canary bootstrap reached PersonaAwake in DegradedNoWire state (--require-awake requires a live sustaining brain): {reason}"
+        ));
+    }
+    Ok(())
 }
 
 /// Full self-recursive canary verification (`ai-personas canary-verify --sqlite <path> [--require-awake]`):
 /// 1. Online WAL snapshot via `rusqlite::backup::Backup` + `PRAGMA quick_check`.
 /// 2. `neural-runtime-v3` + `DecisionV5` schema + 18-to-12 `FeatureContract` numerical appraisal continuity.
-/// 3. Ephemeral 5-phase `PersonaBootstrapFsm` boot on port `0` confirming `PersonaAwake`.
+/// 3. Ephemeral 5-phase `PersonaBootstrapFsm` boot on port `0` confirming `PersonaAwake`
+///    (and a live sustaining brain when `require_awake == true`).
 pub async fn canary_verify_shadow_db_async(
     sqlite_path: &Path,
     require_awake: bool,
@@ -944,8 +1323,7 @@ pub async fn canary_verify_shadow_db_async(
 
     snapshot_wal_database(sqlite_path, &shadow_db)?;
     let forge = forge_verify_shadow_db(&shadow_db)?;
-    let (feature_contract_digest, input_axes, output_axes, model_numerical_digest) =
-        verify_numerical_appraisal_continuity(&shadow_db)?;
+    let continuity = verify_numerical_appraisal_continuity(&shadow_db)?;
 
     let mut cfg = crate::neural::bootstrap::AtomicBootstrapConfig::for_workspace(&shadow_dir, 0);
     cfg.probe_timeout_ms = 150;
@@ -953,20 +1331,23 @@ pub async fn canary_verify_shadow_db_async(
     cfg.isolated_fabric_db = Some(isolated_fabric_db);
     let runtime = crate::neural::bootstrap::PersonaBootstrapFsm::new(cfg).run().await?;
     let phase = runtime.report.phase;
+    let sustaining_brain = runtime.report.sustaining_brain.clone();
     let port = runtime.gateway.port();
     runtime.gateway.shutdown();
 
-    if require_awake && phase != crate::neural::bootstrap::BootstrapPhase::PersonaAwake {
-        return Err(format!("canary bootstrap did not reach PersonaAwake: {phase:?}"));
+    if require_awake {
+        check_canary_require_awake(phase, &sustaining_brain)?;
     }
 
     Ok(CanaryVerifyReport {
         forge,
-        feature_contract_digest,
-        input_axes,
-        output_axes,
+        feature_contract_digest: continuity.feature_contract_digest,
+        input_axes: continuity.input_axes,
+        output_axes: continuity.output_axes,
         appraisal_eval_ok: true,
-        model_numerical_digest,
+        model_numerical_digest: continuity.model_numerical_digest,
+        persona_numerical_digests: continuity.persona_numerical_digests,
+        workspace_numerical_digest: continuity.workspace_numerical_digest,
         bootstrap_phase: phase,
         ephemeral_mcp_port: port,
         require_awake,
@@ -977,6 +1358,106 @@ pub async fn canary_verify_shadow_db_async(
 mod tests {
     use super::*;
     use crate::persona_model::{FeatureContract, ModelPackage, Parameter, Tensor};
+    use std::collections::BTreeSet;
+
+    fn mark_executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).expect("chmod 0755");
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
+    fn make_test_persona(
+        id: &str,
+        model: Option<String>,
+        epoch: u64,
+        lifecycle: &str,
+    ) -> protocol::Persona {
+        protocol::Persona {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            seed: "careful engineer".to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: protocol::PersonaOrigin::FreshSeed,
+            model,
+            epoch,
+            lifecycle: lifecycle.to_owned(),
+            provider: crate::provider::DirectSettings {
+                mode: crate::provider::AccessMode::LocalLlm,
+                model: "test-model".to_owned(),
+                effort: "medium".to_owned(),
+                max_output_tokens: None,
+                endpoint_url: Some("http://127.0.0.1:18080/v1".to_owned()),
+                custom_headers: BTreeMap::new(),
+                acp_agent: None,
+                credentials: crate::provider::CredentialReference::ApiKey {
+                    key_env: crate::provider::SecretReference {
+                        env: "OPENAI_API_KEY".to_owned(),
+                    },
+                    account_env: crate::provider::SecretReference {
+                        env: "OPENAI_ACCOUNT".to_owned(),
+                    },
+                },
+                evidence: crate::provider::CapabilityEvidence {
+                    mode: crate::provider::AccessMode::LocalLlm,
+                    model: "test-model".to_owned(),
+                    efforts: BTreeSet::new(),
+                    account_env: crate::provider::AccountBindingReference::Environment(
+                        crate::provider::SecretReference {
+                            env: "OPENAI_ACCOUNT".to_owned(),
+                        },
+                    ),
+                    account_sha256: "0".repeat(64),
+                    transport_profile: "local_llm".to_owned(),
+                    catalog_evidence_sha256: None,
+                    structured_output_evidence_sha256: None,
+                },
+            },
+        }
+    }
+
+    fn make_test_adoption(
+        owner: &str,
+        epoch: u64,
+        wrapper_digest: &str,
+        numerical_digest: &str,
+    ) -> super::super::adoption::AdoptionRecord {
+        super::super::adoption::AdoptionRecord {
+            owner: owner.to_owned(),
+            epoch,
+            transition: super::super::adoption::AdoptionTransition::InitialActivation,
+            status: super::super::adoption::AdoptionStatus::ActiveUnderObservation,
+            decision: "experience:event-1@1".to_owned(),
+            model_changed_event: "experience:event-1@1".to_owned(),
+            work: String::new(),
+            identity: format!("persona:{owner}@1"),
+            wrapper_digest: wrapper_digest.to_owned(),
+            numerical_digest: numerical_digest.to_owned(),
+            prior_wrapper_digest: None,
+            prior_numerical_digest: None,
+            numerical_change: None,
+            candidate: None,
+            development: None,
+            assessment: None,
+            reason: "initial canary activation".to_owned(),
+            inspected_evidence: Vec::new(),
+            follow_up_plan: None,
+            restored_from_epoch: None,
+            invalidated_contextual_evaluations: Vec::new(),
+            status_updated_by: None,
+            status_reason: None,
+            status_evidence: Vec::new(),
+            superseded_by_adoption: None,
+            created_unix: 1_700_000_000,
+        }
+    }
 
     #[test]
     fn atomic_swap_binary_replaces_in_place_preserves_prev_and_rolls_back() {
@@ -985,6 +1466,8 @@ mod tests {
         let staged_new = dir.path().join("personas-desktop.candidate");
         std::fs::write(&current, b"binary-v1").expect("write v1");
         std::fs::write(&staged_new, b"binary-v2").expect("write v2");
+        mark_executable(&current);
+        mark_executable(&staged_new);
 
         let prev = atomic_swap_binary(&current, &staged_new).expect("atomic swap");
         assert_eq!(std::fs::read(&current).expect("read current"), b"binary-v2");
@@ -1006,14 +1489,90 @@ mod tests {
     }
 
     #[test]
-    fn verify_numerical_appraisal_continuity_validates_active_personas_and_fks() {
+    fn atomic_swap_and_rollback_reject_unsafe_targets_and_restore_on_prev_commit_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let candidate = dir.path().join("candidate-bin");
+        std::fs::write(&candidate, b"binary-v2").expect("write candidate");
+
+        // On Unix, swapping a non-executable candidate must fail fast.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&candidate)
+                .expect("metadata")
+                .permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&candidate, perms).expect("chmod 0644");
+            let current = dir.path().join("target-nonexec");
+            std::fs::write(&current, b"binary-v1").expect("write current");
+            mark_executable(&current);
+            let err = atomic_swap_binary(&current, &candidate)
+                .expect_err("non-executable new_bin must be rejected");
+            assert!(err.contains("not executable"), "unexpected error: {err}");
+        }
+
+        mark_executable(&candidate);
+
+        // Symlink `current_bin` must be rejected by atomic_swap_binary.
+        #[cfg(unix)]
+        {
+            let real_bin = dir.path().join("real-bin");
+            std::fs::write(&real_bin, b"binary-v1").expect("write real");
+            mark_executable(&real_bin);
+            let link_bin = dir.path().join("link-bin");
+            std::os::unix::fs::symlink(&real_bin, &link_bin).expect("create symlink");
+            let err = atomic_swap_binary(&link_bin, &candidate)
+                .expect_err("symlink current_bin must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert_eq!(std::fs::read(&real_bin).expect("real intact"), b"binary-v1");
+        }
+
+        // If publishing `.prev` fails on Unix (e.g., `.prev` is a directory), `current_bin`
+        // must be restored to v1 rather than left swapped without a backup.
+        #[cfg(not(windows))]
+        {
+            let current = dir.path().join("restore-bin");
+            std::fs::write(&current, b"binary-v1").expect("write v1");
+            mark_executable(&current);
+            let prev_dir = prev_binary_path(&current);
+            std::fs::create_dir(&prev_dir).expect("create blocking prev dir");
+
+            let err = atomic_swap_binary(&current, &candidate)
+                .expect_err("blocking .prev directory must fail commit");
+            assert!(err.contains("restored"), "unexpected error: {err}");
+            assert_eq!(
+                std::fs::read(&current).expect("current restored to v1"),
+                b"binary-v1"
+            );
+            let leftover: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+        }
+
+        // `rollback_binary` must reject a directory `current_bin`.
+        let target_dir = dir.path().join("rollback-dir-target");
+        std::fs::create_dir(&target_dir).expect("create target dir");
+        let prev_for_dir = prev_binary_path(&target_dir);
+        std::fs::write(&prev_for_dir, b"binary-v1").expect("write prev");
+        mark_executable(&prev_for_dir);
+        let rb_err =
+            rollback_binary(&target_dir).expect_err("rollback into directory must be rejected");
+        assert!(rb_err.contains("directory"), "unexpected error: {rb_err}");
+        assert!(prev_for_dir.is_file(), ".prev must remain intact");
+    }
+
+    #[test]
+    fn verify_numerical_appraisal_continuity_validates_real_personas_adoptions_and_fks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let contract = FeatureContract::standard();
         let contract_digest = contract.digest().expect("contract digest");
         let pkg = ModelPackage {
             version: 1,
             persona: "maya".to_owned(),
-            contract: contract_digest,
+            contract: contract_digest.clone(),
             predecessor: None,
             hidden_units: 1,
             parameters: vec![Parameter {
@@ -1031,57 +1590,74 @@ mod tests {
         let store = crate::neural::store::Store::create(dir.path(), |tx| {
             let stored_digest = crate::neural::store::put(tx, &pkg)?;
             assert_eq!(stored_digest, model_digest);
-            let persona_body = serde_json::json!({
-                "id": "maya",
-                "label": "Maya",
-                "seed": "careful engineer",
-                "seed_author": "operator",
-                "model": model_digest,
-                "numerical_digest": num_digest,
-                "epoch": 1,
-                "lifecycle": "active"
-            });
-            crate::neural::store::write(tx, "persona", "maya", 0, &persona_body, None)?;
+            let persona = make_test_persona("maya", Some(model_digest.clone()), 1, "active");
+            crate::neural::store::write(tx, "persona", "maya", 0, &persona, None)?;
+            let adoption = make_test_adoption("maya", 1, &model_digest, &num_digest);
+            super::super::adoption::record_switch(tx, "", &adoption)?;
             Ok(())
         })
         .expect("create store");
         drop(store);
 
         let db_path = dir.path().join("neural.sqlite");
-        let (_, in_axes, out_axes, _) =
+        let summary =
             verify_numerical_appraisal_continuity(&db_path).expect("valid shadow db passes");
-        assert_eq!((in_axes, out_axes), (18, 12));
+        assert_eq!((summary.input_axes, summary.output_axes), (18, 12));
+        assert_eq!(
+            summary.persona_numerical_digests.get("maya").map(String::as_str),
+            Some(num_digest.as_str())
+        );
+        assert_eq!(
+            summary.model_numerical_digest,
+            summary.workspace_numerical_digest
+        );
+        assert_eq!(
+            summary.workspace_numerical_digest,
+            compute_workspace_numerical_digest(&contract_digest, &summary.persona_numerical_digests)
+        );
 
-        // Corrupt the stored numerical_digest on the persona head -> must fail continuity.
+        // Corrupt the AdoptionRecord numerical_digest -> must fail closed.
         let conn = Connection::open(&db_path).expect("open db");
-        let bad_body = serde_json::json!({
-            "id": "maya",
-            "label": "Maya",
-            "seed": "careful engineer",
-            "seed_author": "operator",
-            "model": model_digest,
-            "numerical_digest": "0000000000000000000000000000000000000000000000000000000000000000",
-            "epoch": 1,
-            "lifecycle": "active"
-        });
-        let bad_bytes = serde_json::to_vec(&bad_body).expect("serialize bad body");
+        let bad_adoption = make_test_adoption(
+            "maya",
+            1,
+            &model_digest,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        let bad_bytes = serde_json::to_vec(&bad_adoption).expect("serialize bad adoption");
         conn.execute(
-            "INSERT OR IGNORE INTO objects(digest, media, bytes) VALUES('bad_head_digest', 'application/json', ?1)",
+            "INSERT OR IGNORE INTO objects(digest, media, bytes) VALUES('bad_adoption_digest', 'application/json', ?1)",
             rusqlite::params![bad_bytes],
         )
-        .expect("insert bad head obj");
+        .expect("insert bad adoption obj");
         conn.execute(
-            "UPDATE heads SET digest = 'bad_head_digest' WHERE kind = 'persona' AND id = 'maya'",
+            "UPDATE heads SET digest = 'bad_adoption_digest' WHERE kind = 'adoption' AND id = 'maya-e1'",
             [],
         )
-        .expect("update head");
+        .expect("update adoption head");
         drop(conn);
 
         let err = verify_numerical_appraisal_continuity(&db_path)
-            .expect_err("mismatched numerical_digest must fail canary continuity");
+            .expect_err("mismatched adoption numerical_digest must fail canary continuity");
         assert!(
             err.contains("numerical_digest mismatch"),
             "unexpected error: {err}"
+        );
+
+        // Remove the AdoptionRecord for active epoch=1 persona -> must fail closed.
+        let conn = Connection::open(&db_path).expect("reopen db");
+        conn.execute(
+            "DELETE FROM heads WHERE kind = 'adoption' AND id = 'maya-e1'",
+            [],
+        )
+        .expect("delete adoption head");
+        drop(conn);
+
+        let missing_err = verify_numerical_appraisal_continuity(&db_path)
+            .expect_err("missing adoption record for epoch > 0 must fail closed");
+        assert!(
+            missing_err.contains("missing required adoption record"),
+            "unexpected missing adoption error: {missing_err}"
         );
 
         // Introduce a foreign-key violation -> PRAGMA foreign_key_check must reject shadow db.
@@ -1103,6 +1679,25 @@ mod tests {
     }
 
     #[test]
+    fn canary_require_awake_rejects_degraded_no_wire() {
+        use crate::neural::bootstrap::{BootstrapPhase, SustainingBrainSource};
+
+        let degraded = SustainingBrainSource::DegradedNoWire {
+            reason: "no wire configured".to_owned(),
+        };
+        let err = check_canary_require_awake(BootstrapPhase::PersonaAwake, &degraded)
+            .expect_err("DegradedNoWire must fail --require-awake");
+        assert!(err.contains("DegradedNoWire"), "unexpected error: {err}");
+
+        let live = SustainingBrainSource::LocalLlmLoopback {
+            endpoint_base: "http://127.0.0.1:18080/v1".to_owned(),
+            model: Some("local-model".to_owned()),
+        };
+        assert!(check_canary_require_awake(BootstrapPhase::PersonaAwake, &live).is_ok());
+        assert!(check_canary_require_awake(BootstrapPhase::Cold, &live).is_err());
+    }
+
+    #[test]
     fn constitutional_firewall_blocks_normalization_bypasses_and_protected_paths() {
         let blocked = [
             "./src/neural/evolution.rs",
@@ -1112,6 +1707,9 @@ mod tests {
             "SRC/NEURAL/EVOLUTION.RS",
             "CARGO.TOML",
             "./Cargo.lock",
+            "src/auth.rs",
+            "SRC/AUTH.RS",
+            "src/auth/vault.rs",
             "src/persona_model/paths.rs",
             "src/persona_model",
             r".\src\persona_model\paths.rs",
@@ -1124,6 +1722,32 @@ mod tests {
             "src/neural/bootstrap.rs",
             "src/neural/mod.rs",
             "src/neural/commands/local.rs",
+            "src/neural/assessment.rs",
+            "src/neural/assessment/arm.rs",
+            "src/neural/character.rs",
+            "src/neural/character_paths.rs",
+            "src/neural/adoption.rs",
+            "src/neural/development.rs",
+            "src/neural/context/read_scope.rs",
+            "src/neural/revision_uses/mod.rs",
+            "src/fabric.rs",
+            "src/neural/runner.rs",
+            "src/neural/runner/pdf.rs",
+            "src/neural/operations.rs",
+            "src/neural/operations/capture.rs",
+            "src/neural/store.rs",
+            "src/store.rs",
+            "src/neural/protocol.rs",
+            "src/neural/web_handoff.rs",
+            "src/protocol/mcp.rs",
+            "src/process_control.rs",
+            "extensions/gemini-acp-bridge/manifest.json",
+            "scripts/browser_acp_bridge.py",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "src/main.rs",
+            "src/lib.rs",
+            "src/bin/personas-desktop.rs",
             "../outside.rs",
             "src/foo/../bar.rs",
             "/etc/passwd",
@@ -1143,5 +1767,48 @@ mod tests {
             "docs/notes.md".to_owned(),
         ];
         assert!(assert_patch_respects_constitutional_firewall(&allowed).is_ok());
+    }
+
+    #[test]
+    fn git_diff_raw_z_firewall_rejects_symlinks_and_checks_both_rename_endpoints() {
+        let allowed_diff = b":100644 100644 1111111 2222222 M\0src/neural/tray.rs\0";
+        let changed = assert_git_diff_raw_z_respects_constitutional_firewall(allowed_diff)
+            .expect("allowed diff passes");
+        assert_eq!(changed, vec!["src/neural/tray.rs".to_owned()]);
+
+        // Symlink creation must be rejected even on an otherwise allowed path.
+        let symlink_add = b":000000 120000 0000000 2222222 A\0src/neural/tray.rs\0";
+        let sym_err = assert_git_diff_raw_z_respects_constitutional_firewall(symlink_add)
+            .expect_err("symlink addition must be rejected");
+        assert!(sym_err.contains("symlink"), "unexpected error: {sym_err}");
+
+        // Rename FROM protected path to allowed path must be rejected.
+        let rename_from_protected =
+            b":100644 100644 1111111 2222222 R100\0src/auth.rs\0src/neural/tray.rs\0";
+        assert!(
+            assert_git_diff_raw_z_respects_constitutional_firewall(rename_from_protected).is_err(),
+            "rename from protected path must be blocked"
+        );
+
+        // Rename FROM allowed path TO protected path must be rejected.
+        let rename_to_protected =
+            b":100644 100644 1111111 2222222 R095\0src/neural/tray.rs\0src/neural/character.rs\0";
+        assert!(
+            assert_git_diff_raw_z_respects_constitutional_firewall(rename_to_protected).is_err(),
+            "rename to protected path must be blocked"
+        );
+
+        // Rename between two allowed paths passes and returns both endpoints.
+        let allowed_rename =
+            b":100644 100644 1111111 2222222 R100\0src/neural/tray.rs\0src/neural/footprint.rs\0";
+        let renamed = assert_git_diff_raw_z_respects_constitutional_firewall(allowed_rename)
+            .expect("allowed rename passes");
+        assert_eq!(
+            renamed,
+            vec![
+                "src/neural/tray.rs".to_owned(),
+                "src/neural/footprint.rs".to_owned()
+            ]
+        );
     }
 }

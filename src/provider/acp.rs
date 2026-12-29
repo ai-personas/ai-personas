@@ -1483,6 +1483,8 @@ fn summarize_output_schema_constraints(schema: &Value) -> Option<String> {
             lines.push(format!("Required top-level keys: {}", keys.join(", ")));
         }
     }
+    let mut nm_has_activate = false;
+    let mut nm_has_rollback = false;
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {
         if let Some(ver) = props.get("version") {
             if let Some(c) = ver.get("const").and_then(Value::as_u64) {
@@ -1496,26 +1498,40 @@ fn summarize_output_schema_constraints(schema: &Value) -> Option<String> {
                 }
             }
         }
+        if let Some(inv_const) = props
+            .get("invocation")
+            .and_then(|v| v.get("const"))
+            .and_then(Value::as_str)
+        {
+            lines.push(format!("`invocation` MUST be `{inv_const}`."));
+        }
         if let Some(next_model) = props.get("next_model") {
             let nm_str = next_model.to_string();
-            if nm_str.contains("\"activate\"") && !nm_str.contains("\"keep\"") {
-                lines.push(
-                    "Beat 2 activation requirement: `next_model.kind` MUST be `\"activate\"`."
-                        .to_owned(),
-                );
-            }
+            nm_has_activate = nm_str.contains("\"activate\"");
+            nm_has_rollback = nm_str.contains("\"rollback\"");
         }
     }
     let compact = serde_json::to_string(schema).unwrap_or_default();
-    if compact.contains("\"persona.initialize\"") {
+    let has_initialize = compact.contains("\"persona.initialize\"");
+    let is_birth_activate = nm_has_activate && !nm_has_rollback;
+    if is_birth_activate && has_initialize {
         lines.push(
-            "Beat 1 birth requirement: include a `persona.initialize` operation in `operations`."
+            "Beat 2 adoption gate: if candidate is faithful, adopt operation-free (`operations: []`, `reply: null`, `next_model: {\"kind\":\"activate\",\"candidate\":\"candidate:<id>@1\",\"expected_model\":null,\"reason\":\"...\"}`); only if saturated or unfaithful, repair it with one `persona.initialize` operation and `next_model: {\"kind\":\"preserve\"}`."
                 .to_owned(),
         );
-    }
-    if compact.contains("\"activate\"")
+    } else if is_birth_activate {
+        lines.push(
+            "Beat 2 activation requirement: `next_model.kind` MUST be `\"activate\"` with `operations: []` and `expected_model: null`."
+                .to_owned(),
+        );
+    } else if has_initialize {
+        lines.push(
+            "Beat 1 birth requirement: include a `persona.initialize` operation in `operations` with `next_model: {\"kind\":\"preserve\"}`, `maintenance: {\"kind\":\"detailed\",\"character\":{\"kind\":\"change\",\"reason\":\"...\"}}`, and `reply: null`."
+                .to_owned(),
+        );
+    } else if compact.contains("\"activate\"")
         && !compact.contains("\"keep\"")
-        && !lines.iter().any(|l| l.contains("activate"))
+        && !compact.contains("\"rollback\"")
     {
         lines.push(
             "Beat 2 activation requirement: set `next_model.kind` to `\"activate\"`.".to_owned(),
@@ -5641,5 +5657,56 @@ mod tests {
             ),
             (Failure::Protocol, "acp_oversized_output")
         );
+    }
+
+    #[test]
+    fn summarize_output_schema_constraints_emits_birth_beat1_and_beat2_guidance() {
+        let mut beat1_schema = crate::neural::protocol::local_llm_decision_schema(
+            &crate::neural::protocol::LocalLlmSchemaContext {
+                active: false,
+                accepted: false,
+                has_birth_candidate: false,
+                context_recovery: false,
+            },
+        );
+        crate::neural::protocol::stamp_invocation_const(&mut beat1_schema, "call-birth-1");
+        let beat1_summary = summarize_output_schema_constraints(&beat1_schema)
+            .expect("beat 1 schema must emit constraints");
+        assert!(beat1_summary.contains("Beat 1 birth requirement"));
+        assert!(beat1_summary.contains("persona.initialize"));
+        assert!(beat1_summary.contains("call-birth-1"));
+        assert!(!beat1_summary.contains("Beat 2"));
+
+        let mut beat2_schema = crate::neural::protocol::local_llm_decision_schema(
+            &crate::neural::protocol::LocalLlmSchemaContext {
+                active: false,
+                accepted: false,
+                has_birth_candidate: true,
+                context_recovery: false,
+            },
+        );
+        crate::neural::protocol::stamp_invocation_const(&mut beat2_schema, "call-birth-2");
+        let beat2_summary = summarize_output_schema_constraints(&beat2_schema)
+            .expect("beat 2 schema must emit constraints");
+        assert!(beat2_summary.contains("Beat 2 adoption gate"));
+        assert!(beat2_summary.contains("\"activate\""));
+        assert!(beat2_summary.contains("persona.initialize"));
+        assert!(!beat2_summary.contains("Beat 1 birth requirement"));
+
+        let req = ProviderRequest {
+            prompt: "BIRTH_CONTRACT\n{}".to_owned(),
+            reusable_prefix_bytes: Some("BIRTH_CONTRACT\n".len()),
+            stable_user_prefix_bytes: None,
+            user_checkpoint_boundaries: Vec::new(),
+            input_history: None,
+            images: Vec::new(),
+            output_schema: beat1_schema,
+            invocation_id: "call-birth-1".to_owned(),
+            max_output_tokens_cap: None,
+            preferred_slot_id: None,
+        };
+        let framed = build_stateless_acp_prompt(&req).expect("framed beat 1 prompt");
+        assert!(framed.contains("[OUTPUT SCHEMA CONSTRAINTS]"));
+        assert!(framed.contains("Beat 1 birth requirement"));
     }
 }

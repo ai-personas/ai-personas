@@ -5,6 +5,7 @@
 use super::{failure, now, protocol::Persona, Result};
 use crate::persona_model::{FeatureContract, ModelPackage};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -12,8 +13,10 @@ use std::{
 };
 
 pub const VAULT_ENTRY_SCHEMA: &str = "ai-personas-vault-entry/v1";
+pub const VAULT_ENTRY_SCHEMA_PREFIX: &str = "ai-personas-vault-entry/";
 const MAX_PERSONA_ID_LEN: usize = 128;
 const MAX_VAULT_ENTRY_BYTES: u64 = 1_048_576;
+const MAX_ANCESTOR_NUMERICAL_DIGESTS: usize = 64;
 const VAULT_LOCK_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +36,8 @@ pub struct VaultEntry {
     pub wrapper_digest: String,
     #[serde(default)]
     pub numerical_digest: String,
+    #[serde(default)]
+    pub ancestor_numerical_digests: Vec<String>,
     pub package: ModelPackage,
     pub updated_unix: i64,
     #[serde(default)]
@@ -287,32 +292,80 @@ pub fn save_adopted_persona_in(
     let _lock = acquire_persona_lock(dir, &export.persona.id)?;
 
     let workspace_epoch = export.persona.epoch;
+    let seed_sha256 = crate::store::sha256_bytes(export.persona.seed.as_bytes());
+    let source_workspace = export.workspace_root.display().to_string();
     let existing = load_entry_from(dir, &export.persona.id)?;
-    let vault_epoch = match existing.as_ref() {
+    if let Some(prev) = existing.as_ref() {
+        // Guard against persona_id cross-contamination when an unrelated seed
+        // shares the same persona slug.
+        if !prev.seed_sha256.is_empty() && !seed_sha256.is_empty() && seed_sha256 != prev.seed_sha256
+        {
+            return Ok(None);
+        }
+    }
+    let (vault_epoch, mut ancestor_numerical_digests) = match existing.as_ref() {
         Some(prev)
             if export.prior_numerical_digest.as_deref()
                 == Some(prev.numerical_digest.as_str())
                 && numerical_digest != prev.numerical_digest
                 && export.transition != "rollback" =>
         {
-            prev.epoch.saturating_add(1).max(workspace_epoch)
+            (
+                prev.epoch.saturating_add(1).max(workspace_epoch),
+                prev.ancestor_numerical_digests.clone(),
+            )
         }
-        Some(prev) if workspace_epoch > prev.epoch && export.transition != "rollback" => {
-            workspace_epoch
+        Some(prev)
+            if export.transition != "rollback"
+                && workspace_epoch > prev.epoch
+                && !prev.source_workspace.is_empty()
+                && prev.source_workspace == source_workspace =>
+        {
+            (workspace_epoch, prev.ancestor_numerical_digests.clone())
         }
         Some(prev)
             if export.transition == "rollback"
-                && workspace_epoch > prev.epoch
                 && export.prior_numerical_digest.as_deref()
-                    == Some(prev.numerical_digest.as_str()) =>
+                    == Some(prev.numerical_digest.as_str())
+                && numerical_digest != prev.numerical_digest
+                && (workspace_epoch > prev.epoch
+                    || prev.ancestor_numerical_digests.contains(&numerical_digest)) =>
         {
-            workspace_epoch
+            (
+                prev.epoch.saturating_add(1).max(workspace_epoch),
+                prev.ancestor_numerical_digests.clone(),
+            )
         }
         Some(_) => {
             return Ok(None);
         }
-        None => workspace_epoch.max(1),
+        None => (workspace_epoch.max(1), Vec::new()),
     };
+
+    if let Some(prev) = existing.as_ref() {
+        if !prev.numerical_digest.is_empty()
+            && prev.numerical_digest != numerical_digest
+            && ancestor_numerical_digests.last().map(String::as_str)
+                != Some(prev.numerical_digest.as_str())
+        {
+            ancestor_numerical_digests.push(prev.numerical_digest.clone());
+        }
+    }
+    if let Some(prior) = export.prior_numerical_digest.as_deref() {
+        if !prior.is_empty()
+            && prior != numerical_digest
+            && existing
+                .as_ref()
+                .is_none_or(|prev| prev.numerical_digest != prior)
+            && ancestor_numerical_digests.last().map(String::as_str) != Some(prior)
+        {
+            ancestor_numerical_digests.push(prior.to_owned());
+        }
+    }
+    if ancestor_numerical_digests.len() > MAX_ANCESTOR_NUMERICAL_DIGESTS {
+        let excess = ancestor_numerical_digests.len() - MAX_ANCESTOR_NUMERICAL_DIGESTS;
+        ancestor_numerical_digests.drain(..excess);
+    }
 
     let entry = VaultEntry {
         schema: VAULT_ENTRY_SCHEMA.to_owned(),
@@ -320,14 +373,15 @@ pub fn save_adopted_persona_in(
         label: export.persona.label.clone(),
         seed: export.persona.seed.clone(),
         seed_author: export.persona.seed_author.clone(),
-        seed_sha256: crate::store::sha256_bytes(export.persona.seed.as_bytes()),
+        seed_sha256,
         epoch: vault_epoch,
         workspace_epoch,
         wrapper_digest,
         numerical_digest,
+        ancestor_numerical_digests,
         package,
         updated_unix: now(),
-        source_workspace: export.workspace_root.display().to_string(),
+        source_workspace,
         last_transition: export.transition.clone(),
         last_reason: export
             .reason
@@ -360,6 +414,109 @@ pub fn save_adopted_persona_in(
         let _ = dir_handle.sync_all();
     }
     Ok(Some(path))
+}
+
+/// Returns `true` when `value` declares a Studio vault entry schema
+/// (supported `v1` or any future `ai-personas-vault-entry/v2+` schema).
+pub fn is_vault_entry_value(value: &Value) -> bool {
+    value
+        .get("schema")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with(VAULT_ENTRY_SCHEMA_PREFIX))
+}
+
+/// Parse and validate a `VaultEntry` JSON value against all schema, identity,
+/// epoch, seed hash, lineage, and `FeatureContract::standard()` invariants.
+///
+/// Explicitly rejects unsupported future `ai-personas-vault-entry/v2+` schemas
+/// before attempting v1 field deserialization.
+pub fn parse_and_validate_entry(
+    value: &Value,
+    expected_id: Option<&str>,
+) -> std::result::Result<VaultEntry, String> {
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Vault entry is missing required string 'schema' field".to_owned())?;
+    if schema != VAULT_ENTRY_SCHEMA {
+        return Err(format!(
+            "Unsupported vault entry schema {schema:?} (expected {VAULT_ENTRY_SCHEMA:?})"
+        ));
+    }
+    let mut entry = VaultEntry::deserialize(value)
+        .map_err(|e| format!("Invalid vault entry JSON: {e}"))?;
+    validate_persona_id(&entry.persona_id).map_err(|e| e.to_string())?;
+    if let Some(expected) = expected_id {
+        if entry.persona_id != expected {
+            return Err(format!(
+                "Vault entry persona_id '{}' does not match expected '{}'",
+                entry.persona_id, expected
+            ));
+        }
+    }
+    if entry.epoch == 0 {
+        return Err(format!(
+            "Vault entry '{}' has invalid epoch 0",
+            entry.persona_id
+        ));
+    }
+    let actual_seed_sha256 = crate::store::sha256_bytes(entry.seed.as_bytes());
+    if !entry.seed_sha256.is_empty() && entry.seed_sha256 != actual_seed_sha256 {
+        return Err(format!(
+            "Vault entry seed_sha256 mismatch for '{}'",
+            entry.persona_id
+        ));
+    }
+    entry.seed_sha256 = actual_seed_sha256;
+    if entry.ancestor_numerical_digests.len() > MAX_ANCESTOR_NUMERICAL_DIGESTS {
+        return Err(format!(
+            "Vault entry '{}' ancestor_numerical_digests exceeds maximum length ({MAX_ANCESTOR_NUMERICAL_DIGESTS})",
+            entry.persona_id
+        ));
+    }
+    if entry
+        .ancestor_numerical_digests
+        .iter()
+        .any(|d| d.trim().is_empty())
+    {
+        return Err(format!(
+            "Vault entry '{}' contains an empty ancestor numerical digest",
+            entry.persona_id
+        ));
+    }
+    if entry.package.predecessor.is_some() {
+        return Err(format!(
+            "Vault entry '{}' package must not retain a workspace predecessor digest",
+            entry.persona_id
+        ));
+    }
+    let contract = FeatureContract::standard();
+    entry.package.validate(&contract)?;
+    if entry.package.persona != entry.persona_id {
+        return Err(format!(
+            "Vault entry package owner '{}' does not match persona_id '{}'",
+            entry.package.persona, entry.persona_id
+        ));
+    }
+    entry.package.canonicalize();
+    entry.package.validate(&contract)?;
+    let actual_numerical = entry.package.numerical_digest(&contract)?;
+    if !entry.numerical_digest.is_empty() && entry.numerical_digest != actual_numerical {
+        return Err(format!(
+            "Vault entry numerical_digest mismatch for '{}'",
+            entry.persona_id
+        ));
+    }
+    entry.numerical_digest = actual_numerical;
+    let actual_wrapper = entry.package.digest()?;
+    if !entry.wrapper_digest.is_empty() && entry.wrapper_digest != actual_wrapper {
+        return Err(format!(
+            "Vault entry wrapper_digest mismatch for '{}'",
+            entry.persona_id
+        ));
+    }
+    entry.wrapper_digest = actual_wrapper;
+    Ok(entry)
 }
 
 /// Load and validate a persona entry from the default vault directory.
@@ -432,67 +589,8 @@ pub fn load_entry_from(dir: &Path, persona_id: &str) -> Result<Option<VaultEntry
     }
     let value = crate::files::parse_json_unique(&bytes)
         .map_err(|e| failure(format!("Vault entry JSON ({}): {e}", path.display())))?;
-    let mut entry: VaultEntry = serde_json::from_value(value)?;
-    if entry.schema != VAULT_ENTRY_SCHEMA {
-        return Err(failure(format!(
-            "Unsupported vault entry schema {:?} in {}",
-            entry.schema,
-            path.display()
-        )));
-    }
-    validate_persona_id(&entry.persona_id)?;
-    if entry.persona_id != persona_id {
-        return Err(failure(format!(
-            "Vault entry persona_id '{}' does not match expected '{}'",
-            entry.persona_id, persona_id
-        )));
-    }
-    if entry.epoch == 0 {
-        return Err(failure(format!(
-            "Vault entry '{}' has invalid epoch 0",
-            entry.persona_id
-        )));
-    }
-    let actual_seed_sha256 = crate::store::sha256_bytes(entry.seed.as_bytes());
-    if !entry.seed_sha256.is_empty() && entry.seed_sha256 != actual_seed_sha256 {
-        return Err(failure(format!(
-            "Vault entry seed_sha256 mismatch for '{}'",
-            entry.persona_id
-        )));
-    }
-    entry.seed_sha256 = actual_seed_sha256;
-    if entry.package.predecessor.is_some() {
-        return Err(failure(format!(
-            "Vault entry '{}' package must not retain a workspace predecessor digest",
-            entry.persona_id
-        )));
-    }
-    let contract = FeatureContract::standard();
-    entry.package.validate(&contract).map_err(failure)?;
-    if entry.package.persona != entry.persona_id {
-        return Err(failure(format!(
-            "Vault entry package owner '{}' does not match persona_id '{}'",
-            entry.package.persona, entry.persona_id
-        )));
-    }
-    entry.package.canonicalize();
-    entry.package.validate(&contract).map_err(failure)?;
-    let actual_numerical = entry.package.numerical_digest(&contract).map_err(failure)?;
-    if !entry.numerical_digest.is_empty() && entry.numerical_digest != actual_numerical {
-        return Err(failure(format!(
-            "Vault entry numerical_digest mismatch for '{}'",
-            entry.persona_id
-        )));
-    }
-    entry.numerical_digest = actual_numerical;
-    let actual_wrapper = entry.package.digest().map_err(failure)?;
-    if !entry.wrapper_digest.is_empty() && entry.wrapper_digest != actual_wrapper {
-        return Err(failure(format!(
-            "Vault entry wrapper_digest mismatch for '{}'",
-            entry.persona_id
-        )));
-    }
-    entry.wrapper_digest = actual_wrapper;
+    let entry = parse_and_validate_entry(&value, Some(persona_id))
+        .map_err(|e| failure(format!("{e} ({})", path.display())))?;
     Ok(Some(entry))
 }
 
@@ -979,5 +1077,234 @@ mod tests {
             !vault_tmp.path().join("giant.json").exists(),
             "oversized entry must not be written to disk"
         );
+    }
+
+    #[test]
+    fn vault_restored_causal_rollback_advances_epoch_and_tracks_ancestors() {
+        let vault_tmp = tempfile::tempdir().expect("vault tempdir");
+        let contract = FeatureContract::standard();
+
+        // Workspace A: E0 -> E1 (d1) -> E2 (d2).
+        let pkg_e1 = sample_package("ada", 0.25, None);
+        let d1 = pkg_e1.numerical_digest(&contract).expect("d1");
+        let export_e1 = VaultAdoptionExport {
+            persona: sample_persona("ada", 1),
+            package: pkg_e1,
+            prior_numerical_digest: None,
+            transition: "initial_activation".to_owned(),
+            reason: Some("Initial activation".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-alpha"),
+        };
+        assert!(save_adopted_persona_in(vault_tmp.path(), &export_e1)
+            .expect("save e1")
+            .is_some());
+
+        let pkg_e2 = sample_package("ada", 0.50, None);
+        let d2 = pkg_e2.numerical_digest(&contract).expect("d2");
+        let export_e2 = VaultAdoptionExport {
+            persona: sample_persona("ada", 2),
+            package: pkg_e2.clone(),
+            prior_numerical_digest: Some(d1.clone()),
+            transition: "activation".to_owned(),
+            reason: Some("Workspace A E2".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-alpha"),
+        };
+        assert!(save_adopted_persona_in(vault_tmp.path(), &export_e2)
+            .expect("save e2")
+            .is_some());
+        let loaded_e2 = load_entry_from(vault_tmp.path(), "ada")
+            .expect("load e2")
+            .expect("e2 present");
+        assert_eq!(loaded_e2.epoch, 2);
+        assert_eq!(loaded_e2.ancestor_numerical_digests, vec![d1.clone()]);
+
+        // Workspace B imports E2 (starts at ws E1 with d2), then patches to ws E2 (d3) -> Vault E3.
+        let pkg_e3 = sample_package("ada", 0.90, None);
+        let d3 = pkg_e3.numerical_digest(&contract).expect("d3");
+        let export_ws_b_patch = VaultAdoptionExport {
+            persona: sample_persona("ada", 2),
+            package: pkg_e3,
+            prior_numerical_digest: Some(d2.clone()),
+            transition: "activation".to_owned(),
+            reason: Some("Workspace B regressed patch".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-beta"),
+        };
+        assert!(save_adopted_persona_in(vault_tmp.path(), &export_ws_b_patch)
+            .expect("save ws b patch")
+            .is_some());
+        let loaded_e3 = load_entry_from(vault_tmp.path(), "ada")
+            .expect("load e3")
+            .expect("e3 present");
+        assert_eq!(loaded_e3.epoch, 3);
+        assert_eq!(loaded_e3.workspace_epoch, 2);
+        assert_eq!(loaded_e3.numerical_digest, d3);
+        assert_eq!(
+            loaded_e3.ancestor_numerical_digests,
+            vec![d1.clone(), d2.clone()]
+        );
+
+        // Workspace B rolls back at ws E3 from d3 -> d2: previously unreachable because ws E3 <= vault E3!
+        let export_ws_b_rollback = VaultAdoptionExport {
+            persona: sample_persona("ada", 3),
+            package: pkg_e2,
+            prior_numerical_digest: Some(d3.clone()),
+            transition: "rollback".to_owned(),
+            reason: Some("Reverting regressed patch".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-beta"),
+        };
+        let saved_rb = save_adopted_persona_in(vault_tmp.path(), &export_ws_b_rollback)
+            .expect("rollback save should succeed");
+        assert!(
+            saved_rb.is_some(),
+            "causal rollback from vault-restored workspace must persist"
+        );
+        let loaded_e4 = load_entry_from(vault_tmp.path(), "ada")
+            .expect("load e4")
+            .expect("e4 present");
+        assert_eq!(loaded_e4.epoch, 4);
+        assert_eq!(loaded_e4.workspace_epoch, 3);
+        assert_eq!(loaded_e4.numerical_digest, d2);
+        assert_eq!(loaded_e4.last_transition, "rollback");
+        assert_eq!(loaded_e4.ancestor_numerical_digests, vec![d1, d2, d3]);
+    }
+
+    #[test]
+    fn vault_blocks_seed_sha256_mismatch_and_parallel_fork_clobbering() {
+        let vault_tmp = tempfile::tempdir().expect("vault tempdir");
+        let contract = FeatureContract::standard();
+
+        // Seed E1 -> E2 for persona "ada" in workspace A.
+        let pkg_e1 = sample_package("ada", 0.25, None);
+        let d1 = pkg_e1.numerical_digest(&contract).expect("d1");
+        assert!(save_adopted_persona_in(
+            vault_tmp.path(),
+            &VaultAdoptionExport {
+                persona: sample_persona("ada", 1),
+                package: pkg_e1,
+                prior_numerical_digest: None,
+                transition: "initial_activation".to_owned(),
+                reason: Some("Initial".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-alpha"),
+            }
+        )
+        .expect("save e1")
+        .is_some());
+
+        let pkg_e2 = sample_package("ada", 0.50, None);
+        let d2 = pkg_e2.numerical_digest(&contract).expect("d2");
+        assert!(save_adopted_persona_in(
+            vault_tmp.path(),
+            &VaultAdoptionExport {
+                persona: sample_persona("ada", 2),
+                package: pkg_e2,
+                prior_numerical_digest: Some(d1),
+                transition: "activation".to_owned(),
+                reason: Some("E2".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-alpha"),
+            }
+        )
+        .expect("save e2")
+        .is_some());
+
+        // 1. Different seed_sha256 sharing persona_id "ada" must never clobber,
+        //    even with higher workspace_epoch or matching prior_numerical_digest.
+        let mut alien = sample_persona("ada", 10);
+        alien.seed = "Completely unrelated persona sharing the ada slug.".to_owned();
+        let pkg_alien = sample_package("ada", -0.99, None);
+        let skipped_alien = save_adopted_persona_in(
+            vault_tmp.path(),
+            &VaultAdoptionExport {
+                persona: alien,
+                package: pkg_alien,
+                prior_numerical_digest: Some(d2.clone()),
+                transition: "activation".to_owned(),
+                reason: Some("Colliding persona_id".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-alien"),
+            },
+        )
+        .expect("seed_sha256 mismatch skips cleanly");
+        assert_eq!(skipped_alien, None);
+
+        // 2. Parallel fork: ws-beta advances d2 -> d_b1 (vault E3); ws-gamma forks
+        //    off d2 and reaches ws E5 without descending from d_b1 -> must NOT clobber ws-beta.
+        let pkg_b1 = sample_package("ada", 0.65, None);
+        let d_b1 = pkg_b1.numerical_digest(&contract).expect("d_b1");
+        assert!(save_adopted_persona_in(
+            vault_tmp.path(),
+            &VaultAdoptionExport {
+                persona: sample_persona("ada", 2),
+                package: pkg_b1,
+                prior_numerical_digest: Some(d2),
+                transition: "activation".to_owned(),
+                reason: Some("Workspace B advance".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-beta"),
+            }
+        )
+        .expect("save ws-beta")
+        .is_some());
+
+        let pkg_c4 = sample_package("ada", -0.40, None);
+        let skipped_fork = save_adopted_persona_in(
+            vault_tmp.path(),
+            &VaultAdoptionExport {
+                persona: sample_persona("ada", 5),
+                package: pkg_c4,
+                prior_numerical_digest: Some("divergent-c3-digest".to_owned()),
+                transition: "activation".to_owned(),
+                reason: Some("Divergent parallel workspace C E5".to_owned()),
+                workspace_root: PathBuf::from("/tmp/ws-gamma"),
+            },
+        )
+        .expect("divergent parallel fork skips cleanly");
+        assert_eq!(skipped_fork, None);
+
+        let preserved = load_entry_from(vault_tmp.path(), "ada")
+            .expect("reload ada")
+            .expect("ada preserved");
+        assert_eq!(preserved.epoch, 3);
+        assert_eq!(preserved.numerical_digest, d_b1);
+        assert_eq!(preserved.source_workspace, "/tmp/ws-beta");
+    }
+
+    #[test]
+    fn parse_and_validate_entry_rejects_future_v2_schema_and_invalid_invariants() {
+        let future_v2 = serde_json::json!({
+            "schema": "ai-personas-vault-entry/v2",
+            "persona_id": "ada",
+            "epoch": 2
+        });
+        assert!(is_vault_entry_value(&future_v2));
+        let err = parse_and_validate_entry(&future_v2, None)
+            .expect_err("future v2 schema must be rejected");
+        assert!(
+            err.contains("Unsupported vault entry schema"),
+            "unexpected error: {err}"
+        );
+
+        let vault_tmp = tempfile::tempdir().expect("vault tempdir");
+        let export = VaultAdoptionExport {
+            persona: sample_persona("ada", 2),
+            package: sample_package("ada", 0.35, None),
+            prior_numerical_digest: None,
+            transition: "activation".to_owned(),
+            reason: Some("Valid v1".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-v1"),
+        };
+        let path = save_adopted_persona_in(vault_tmp.path(), &export)
+            .expect("save v1")
+            .expect("path");
+        let valid_value: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read v1")).expect("json");
+        assert!(is_vault_entry_value(&valid_value));
+        let parsed = parse_and_validate_entry(&valid_value, Some("ada")).expect("valid v1 entry");
+        assert_eq!(parsed.persona_id, "ada");
+        assert_eq!(parsed.epoch, 2);
+
+        // Wrong expected_id rejected.
+        assert!(parse_and_validate_entry(&valid_value, Some("other")).is_err());
+
+        // Non-vault JSON is not classified as a vault entry.
+        let raw_pkg = serde_json::to_value(sample_package("ada", 0.35, None)).expect("pkg json");
+        assert!(!is_vault_entry_value(&raw_pkg));
     }
 }

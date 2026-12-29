@@ -2,11 +2,15 @@ use super::super::*;
 use super::appraisal::Basis;
 use super::stance::{synthesize_decision_v4_stance, LatestStance};
 use ai_personas::{
+    neural::{
+        adoption,
+        revision_uses::staircase::{self, Query as StaircaseQuery},
+    },
     persona_model::{projection, Appraisal, Evaluation},
     store::sha256_bytes,
 };
 use rusqlite::OptionalExtension;
-use std::sync::OnceLock;
+use std::{path::Path, sync::OnceLock};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::desktop::neural) enum InputView {
@@ -88,6 +92,7 @@ struct SixRungProofKey {
     has_epoch1: bool,
     has_epoch1_baseline: bool,
     events_len: usize,
+    events_complete: bool,
     first_event_seq: Option<i64>,
     last_event_seq: Option<i64>,
     decisions_generation: u64,
@@ -102,6 +107,215 @@ struct SixRungProofKey {
 struct CachedSixRungProof {
     key: SixRungProofKey,
     proof: Arc<super::evolution::SixRungProof>,
+}
+
+const CANONICAL_STAIRCASE_CACHE_MAX: usize = 32;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CanonicalStaircaseKey {
+    root: PathBuf,
+    persona: String,
+    epoch: u64,
+    snapshot_generation: u64,
+    decisions_generation: u64,
+    adoptions_len: usize,
+    development_len: usize,
+    assessments_len: usize,
+    candidates_len: usize,
+}
+
+#[derive(Clone)]
+struct CanonicalStaircaseSlot {
+    key: CanonicalStaircaseKey,
+    pending: Arc<OnceLock<Option<Arc<super::evolution::SixRungProof>>>>,
+    last: Option<Arc<super::evolution::SixRungProof>>,
+}
+
+#[derive(Clone, Default)]
+struct CanonicalStaircaseCache {
+    entries: Vec<((PathBuf, String, u64), CanonicalStaircaseSlot)>,
+}
+
+fn canonical_staircase_cache_id() -> egui::Id {
+    egui::Id::new("character-lab-canonical-staircase-cache")
+}
+
+pub(in crate::desktop::neural) fn peek_cached_canonical_proof(
+    ctx: &egui::Context,
+    root: &Path,
+    persona: &str,
+    epoch: u64,
+) -> Option<Arc<super::evolution::SixRungProof>> {
+    ctx.data(|d| {
+        let cache = d.get_temp::<CanonicalStaircaseCache>(canonical_staircase_cache_id())?;
+        let slot = cache
+            .entries
+            .iter()
+            .find(|((r, p, ep), _)| r.as_path() == root && p == persona && *ep == epoch)
+            .map(|(_, s)| s)?;
+        if let Some(Some(proof)) = slot.pending.get() {
+            return Some(Arc::clone(proof));
+        }
+        slot.last.as_ref().map(Arc::clone)
+    })
+}
+
+fn lookup_model_changed_ref_for_epoch(
+    db: &rusqlite::Connection,
+    persona: &str,
+    epoch: u64,
+) -> Option<(String, Option<String>, bool, Option<String>)> {
+    let ep_i64 = i64::try_from(epoch).ok()?;
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT e.seq,
+                    json_extract(CAST(o.bytes AS TEXT), '$.model'),
+                    json_extract(CAST(o.bytes AS TEXT), '$.choice.kind'),
+                    json_extract(CAST(o.bytes AS TEXT), '$.numerical')
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.kind = 'model_changed' AND e.actor = ?1 AND e.target = ?1
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND CASE WHEN json_valid(CAST(o.bytes AS TEXT))
+                        THEN json_extract(CAST(o.bytes AS TEXT), '$.epoch') END = ?2
+             ORDER BY e.seq DESC LIMIT 1",
+        )
+        .ok()?;
+    let (seq, model, choice_kind, numerical) = stmt
+        .query_row(rusqlite::params![persona, ep_i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .optional()
+        .ok()??;
+    Some((
+        format!("experience:event-{seq}@1"),
+        model,
+        choice_kind.as_deref() == Some("rollback"),
+        numerical,
+    ))
+}
+
+fn resolve_epoch_ref(db: &rusqlite::Connection, persona: &str, epoch: u64) -> Option<String> {
+    if let Ok(Some(rec)) = adoption::head_for_epoch(db, persona, epoch) {
+        return Some(rec.reference.handle());
+    }
+    lookup_model_changed_ref_for_epoch(db, persona, epoch).map(|(r, _, _, _)| r)
+}
+
+fn resolve_e1_numerical(db: &rusqlite::Connection, persona: &str) -> Option<String> {
+    if let Ok(Some(rec)) = adoption::head_for_epoch(db, persona, 1) {
+        if let Some(num) = rec.body["numerical_digest"]
+            .as_str()
+            .or_else(|| rec.body["numerical"].as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(num.to_owned());
+        }
+    }
+    lookup_model_changed_ref_for_epoch(db, persona, 1)
+        .and_then(|(_, _, _, num)| num)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn evaluate_canonical_staircase(
+    root: &Path,
+    persona: &str,
+    epoch: u64,
+) -> Option<Arc<super::evolution::SixRungProof>> {
+    if epoch == 0 {
+        return Some(Arc::new(super::evolution::SixRungProof::unactivated()));
+    }
+    let db = data::open(root).ok()?;
+    let active_adoption = adoption::head_for_epoch(&db, persona, epoch).ok().flatten();
+    let active_event = lookup_model_changed_ref_for_epoch(&db, persona, epoch);
+
+    let is_rollback = active_adoption
+        .as_ref()
+        .is_some_and(|rec| rec.body["transition"].as_str() == Some("rollback"))
+        || active_event.as_ref().is_some_and(|(_, _, rb, _)| *rb);
+
+    if is_rollback && epoch > 1 {
+        let restored_from_epoch = active_adoption
+            .as_ref()
+            .and_then(|rec| rec.body["restored_from_epoch"].as_u64().filter(|&ep| ep > 0));
+        let active_num = active_adoption
+            .as_ref()
+            .and_then(|rec| {
+                rec.body["numerical_digest"]
+                    .as_str()
+                    .or_else(|| rec.body["numerical"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                active_event
+                    .as_ref()
+                    .and_then(|(_, _, _, n)| n.clone())
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        let e1_num = resolve_e1_numerical(&db, persona);
+        let matches_e1 = restored_from_epoch == Some(1)
+            || active_num
+                .as_deref()
+                .zip(e1_num.as_deref())
+                .is_some_and(|(a, b)| a == b);
+        if matches_e1 {
+            return Some(Arc::new(
+                super::evolution::SixRungProof::rolled_back_to_e1(epoch),
+            ));
+        }
+        if let Some(restored_ep) = restored_from_epoch.filter(|&ep| ep > 1 && ep < epoch) {
+            if let Some(restored_ref) = resolve_epoch_ref(&db, persona, restored_ep) {
+                let query = StaircaseQuery {
+                    reference: restored_ref,
+                    frontier_work: None,
+                };
+                if let Ok(report) = staircase::evaluate(&db, Some(persona), &query) {
+                    let mut proof = super::evolution::SixRungProof::from_report(&report);
+                    proof.verdict_reason = format!(
+                        "Epoch {epoch} restored Epoch {restored_ep}. {}",
+                        proof.verdict_reason
+                    );
+                    return Some(Arc::new(proof));
+                }
+            }
+        }
+    }
+
+    let reference = active_adoption
+        .map(|rec| rec.reference.handle())
+        .or_else(|| active_event.map(|(r, _, _, _)| r))?;
+    let query = StaircaseQuery {
+        reference,
+        frontier_work: None,
+    };
+    let report = staircase::evaluate(&db, Some(persona), &query).ok()?;
+    Some(Arc::new(super::evolution::SixRungProof::from_report(&report)))
+}
+
+fn spawn_canonical_staircase_eval(
+    root: PathBuf,
+    persona: String,
+    epoch: u64,
+    ctx: egui::Context,
+) -> Arc<OnceLock<Option<Arc<super::evolution::SixRungProof>>>> {
+    let pending = Arc::new(OnceLock::new());
+    let out = Arc::clone(&pending);
+    std::thread::spawn(move || {
+        let proof = evaluate_canonical_staircase(&root, &persona, epoch);
+        let _ = out.set(proof);
+        ctx.request_repaint();
+    });
+    pending
 }
 
 #[derive(Clone)]
@@ -446,6 +660,81 @@ impl App {
         character: &data::Character,
         epoch: u64,
     ) -> Arc<super::evolution::SixRungProof> {
+        let canonical_key = CanonicalStaircaseKey {
+            root: self.root.clone(),
+            persona: self.persona.clone(),
+            epoch,
+            snapshot_generation: self.snapshot_generation,
+            decisions_generation: self.decisions_generation,
+            adoptions_len: self.records("adoptions").len(),
+            development_len: self.records("development").len(),
+            assessments_len: self.snapshot.assessments.len(),
+            candidates_len: self.snapshot.candidates.len(),
+        };
+        let slot_key = (self.root.clone(), self.persona.clone(), epoch);
+        let ctx = ui.ctx().clone();
+        let canonical_result: Option<(Arc<super::evolution::SixRungProof>, bool)> =
+            ui.ctx().data_mut(|data| {
+                let cache = data.get_temp_mut_or_insert_with(
+                    canonical_staircase_cache_id(),
+                    CanonicalStaircaseCache::default,
+                );
+                let idx = if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == slot_key)
+                {
+                    let last_idx = cache.entries.len() - 1;
+                    if pos != last_idx {
+                        let item = cache.entries.remove(pos);
+                        cache.entries.push(item);
+                    }
+                    cache.entries.len() - 1
+                } else {
+                    if cache.entries.len() >= CANONICAL_STAIRCASE_CACHE_MAX {
+                        cache.entries.remove(0);
+                    }
+                    let pending = spawn_canonical_staircase_eval(
+                        self.root.clone(),
+                        self.persona.clone(),
+                        epoch,
+                        ctx.clone(),
+                    );
+                    cache.entries.push((
+                        slot_key,
+                        CanonicalStaircaseSlot {
+                            key: canonical_key.clone(),
+                            pending,
+                            last: None,
+                        },
+                    ));
+                    cache.entries.len() - 1
+                };
+                let slot = &mut cache.entries[idx].1;
+                if let Some(Some(ready)) = slot.pending.get() {
+                    if slot
+                        .last
+                        .as_ref()
+                        .is_none_or(|prev| !Arc::ptr_eq(prev, ready))
+                    {
+                        slot.last = Some(Arc::clone(ready));
+                    }
+                }
+                if slot.key != canonical_key {
+                    slot.key = canonical_key;
+                    slot.pending = spawn_canonical_staircase_eval(
+                        self.root.clone(),
+                        self.persona.clone(),
+                        epoch,
+                        ctx.clone(),
+                    );
+                }
+                let still_loading = slot.pending.get().is_none();
+                slot.last
+                    .as_ref()
+                    .map(|p| (Arc::clone(p), still_loading))
+            });
+        if let Some((proof, _still_loading)) = canonical_result {
+            return proof;
+        }
+
         let key = SixRungProofKey {
             root: self.root.clone(),
             persona: self.persona.clone(),
@@ -456,6 +745,7 @@ impl App {
             has_epoch1: character.epoch1.is_some(),
             has_epoch1_baseline: character.epoch1_baseline.is_some(),
             events_len: self.events.len(),
+            events_complete: self.snapshot.hydration.events_complete,
             first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
             last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
             decisions_generation: self.decisions_generation,
@@ -477,7 +767,9 @@ impl App {
                 return Arc::clone(&cached.proof);
             }
         }
-        let proof = Arc::new(self.six_rung_proof_summary(character, epoch));
+        let mut fallback = self.six_rung_proof_summary(character, epoch);
+        fallback.loading = true;
+        let proof = Arc::new(fallback);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
                 cache_id,

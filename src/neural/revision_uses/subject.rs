@@ -345,8 +345,15 @@ pub(super) fn resolve(db: &Connection, who: Option<&str>, reference: &str) -> Re
                 .unwrap_or(s)
         }
         let expected_decision = resolved.detail["decision"].as_str().unwrap_or("");
+        let expected_transition = match resolved.detail["kind"].as_str() {
+            Some("initial_activation") => Some(AdoptionTransition::InitialActivation),
+            Some("activation") => Some(AdoptionTransition::Activation),
+            Some("rollback") => Some(AdoptionTransition::Rollback),
+            _ => None,
+        };
         if resolved.owner != adoption.owner
             || resolved.epoch != Some(adoption.epoch)
+            || expected_transition != Some(adoption.transition)
             || resolved.supplied != adoption.wrapper_digest
             || resolved.supplied_numerical != adoption.numerical_digest
             || resolved.alternate != adoption.prior_wrapper_digest

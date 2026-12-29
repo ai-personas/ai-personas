@@ -12,6 +12,18 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> CliResult<T> {
         .map_err(|e| format!("failed to decode {}: {e}", path.display()))
 }
 
+fn read_character_package(path: &Path) -> CliResult<ai_personas::persona_model::ModelPackage> {
+    let value: serde_json::Value = read_json_file(path)?;
+    if ai_personas::neural::vault::is_vault_entry_value(&value) {
+        let entry = ai_personas::neural::vault::parse_and_validate_entry(&value, None)
+            .map_err(|e| format!("invalid vault entry in {}: {e}", path.display()))?;
+        Ok(entry.package)
+    } else {
+        serde_json::from_value(value)
+            .map_err(|e| format!("failed to decode {}: {e}", path.display()))
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "ai-personas",
@@ -4373,7 +4385,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
                 let digest = contract.digest().map_err(|e| e.to_string())?;
                 return emit(&serde_json::json!({"contract":contract, "digest":digest}));
             };
-            let model: ModelPackage = read_json_file(package)?;
+            let model = read_character_package(package)?;
             let appraisal: Appraisal = appraisal.as_deref()
                 .map(read_json_file).transpose()?.unwrap_or_default();
             let inspect = |model: &ModelPackage| -> CliResult<_> {
@@ -4385,7 +4397,7 @@ Target URL: {}", out["seed"]["prompt"].as_str().unwrap_or(""), target.url());
             };
             let inspected = inspect(&model)?;
             if let Some(path) = compare {
-                let other: ModelPackage = read_json_file(path)?;
+                let other = read_character_package(path)?;
                 if other.persona != model.persona {
                     return Err("Comparison requires the same persona owner".into());
                 }
@@ -4554,5 +4566,79 @@ mod tests {
         );
         assert!(resolve_lease_token_from(None, None).is_err());
         assert!(resolve_lease_token_from(Some("   ".into()), None).is_err());
+    }
+
+    #[test]
+    fn read_character_package_supports_vault_entries_and_rejects_future_schemas() {
+        use ai_personas::neural::vault::{VaultEntry, VAULT_ENTRY_SCHEMA};
+        use ai_personas::persona_model::{FeatureContract, ModelPackage, Parameter, Tensor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "ada".to_owned(),
+            contract: contract.digest().expect("contract digest"),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: 0.4,
+            }],
+            intent: "vault test package".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let raw_path = dir.path().join("raw.json");
+        std::fs::write(
+            &raw_path,
+            serde_json::to_vec_pretty(&pkg).expect("serialize raw pkg"),
+        )
+        .expect("write raw");
+        assert_eq!(read_character_package(&raw_path).expect("read raw"), pkg);
+
+        let seed = "Architect focused on deterministic invariants.".to_owned();
+        let entry = VaultEntry {
+            schema: VAULT_ENTRY_SCHEMA.to_owned(),
+            persona_id: "ada".to_owned(),
+            label: "Ada".to_owned(),
+            seed_sha256: ai_personas::store::sha256_bytes(seed.as_bytes()),
+            seed,
+            seed_author: "operator".to_owned(),
+            epoch: 2,
+            workspace_epoch: 2,
+            wrapper_digest: pkg.digest().expect("wrapper digest"),
+            numerical_digest: pkg.numerical_digest(&contract).expect("numerical digest"),
+            ancestor_numerical_digests: Vec::new(),
+            package: pkg.clone(),
+            updated_unix: 1_700_000_000,
+            source_workspace: "/tmp/ws".to_owned(),
+            last_transition: "activation".to_owned(),
+            last_reason: Some("calibrated".to_owned()),
+        };
+        let vault_path = dir.path().join("ada.json");
+        std::fs::write(
+            &vault_path,
+            serde_json::to_vec_pretty(&entry).expect("serialize vault"),
+        )
+        .expect("write vault");
+        assert_eq!(
+            read_character_package(&vault_path).expect("read vault"),
+            pkg
+        );
+
+        let future_path = dir.path().join("future.json");
+        std::fs::write(
+            &future_path,
+            br#"{"schema":"ai-personas-vault-entry/v2","persona_id":"ada"}"#,
+        )
+        .expect("write future");
+        let err = read_character_package(&future_path)
+            .expect_err("future vault entry schema must be rejected");
+        assert!(
+            err.contains("Unsupported vault entry schema"),
+            "unexpected error: {err}"
+        );
     }
 }

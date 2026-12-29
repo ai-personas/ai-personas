@@ -283,6 +283,20 @@ fn normalize_revisit(db: &Connection, actor: &str, revisit: &Revisit) -> Result<
             "revisit.event_kind and revisit.on_events entries must be exact nonblank event kind strings without surrounding whitespace",
         ));
     }
+    if let Some(kind) = &revisit.event_kind {
+        if !store::is_known_wait_event_filter(kind) {
+            return Err(failure(format!(
+                "Unknown revisit.event_kind filter {kind:?}; use a known event kind/alias such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"result_review\", \"agreement\", \"request_return\", \"request_status\", or \"delegated_task_completed\""
+            )));
+        }
+    }
+    for kind in &revisit.on_events {
+        if !store::is_known_wait_event_filter(kind) {
+            return Err(failure(format!(
+                "Unknown revisit.on_events filter {kind:?}; use a known event kind/alias such as \"user_message\", \"peer_message\", \"room_update\", \"delivery\", \"result_review\", \"agreement\", \"request_return\", \"request_status\", or \"delegated_task_completed\""
+            )));
+        }
+    }
     let mut normalized = revisit.clone();
     if let Some(work_raw) = &revisit.work {
         let work_id = normalize_revisit_work(work_raw);
@@ -299,6 +313,30 @@ fn normalize_revisit(db: &Connection, actor: &str, revisit: &Revisit) -> Result<
         normalized.work = Some(work_id.to_owned());
     }
     Ok(normalized)
+}
+
+fn reflection_signal_experience_supplied(snapshot: &Snapshot, reference: &str) -> bool {
+    let signals = &tray::decision_continuity(&snapshot.data)["reflection_signals"];
+    if !signals.is_object() {
+        return false;
+    }
+    if signals["latest_rejection_event"].as_str() == Some(reference) {
+        return true;
+    }
+    [
+        "failed_workcells",
+        "peer_review_concerns",
+        "recent_failed_tool_results",
+    ]
+    .iter()
+    .any(|field| {
+        signals[*field].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_str() == Some(reference)
+                    || item["experience"].as_str() == Some(reference)
+            })
+        })
+    })
 }
 
 /// Which observation, if any, accompanied this address in this input? This
@@ -322,8 +360,8 @@ pub(in crate::neural) fn experience_basis(
         Some("reconsidered_message")
     } else if experience::recall::supplied(snapshot, reference) {
         Some("recalled_pair")
-    } else if experience::action::observed(snapshot, reference) {
-        Some("action_with_return")
+    } else if reflection_signal_experience_supplied(snapshot, reference) {
+        Some("reflection_signal")
     } else {
         None
     }
@@ -412,6 +450,13 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     let (key, revision, mut body) = match base.as_deref() {
         Some(reference) => {
             let current = owned(db, &snapshot.actor, reference)?;
+            if let Some(disp @ ("adopted_and_under_observation" | "supported" | "regressed")) =
+                current.body["interpretation"]["disposition"].as_str()
+            {
+                return Err(failure(format!(
+                    "Cannot defer {reference} while its disposition is \"{disp}\"; use development.update to record follow_up observations or revise an adopted/evaluated question without clobbering its status."
+                )));
+            }
             if !observed_development_input(db, snapshot, reference, &current.body)?
                 && examination_source(snapshot, &current).is_none()
             {
@@ -429,6 +474,11 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
             if question.trim().is_empty() {
                 return Err(failure(
                     "A character deferral requires a nonblank question describing what to revisit",
+                ));
+            }
+            if considered_experience.is_empty() {
+                return Err(failure(
+                    "Opening a new deferred development question (base: null) requires at least one observed experience:event-N@1 or experience:call-ID@1 in considered_experience",
                 ));
             }
             (
@@ -602,6 +652,11 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
     }
     let (key, revision, mut body) = if let Some(base) = &update.base {
         let prior = owned(db, &snapshot.actor, base)?;
+        if matches!(update.disposition, Disposition::ClosedNoChange)
+            && prior.body["interpretation"]["disposition"].as_str() == Some("closed_no_change")
+        {
+            return Err(failure("This development question is already closed"));
+        }
         let base_seen = if update.follow_up.is_some() {
             observed_record(snapshot, base) == Some(&prior.body)
         } else if matches!(update.disposition, Disposition::ClosedNoChange) {
@@ -617,6 +672,11 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, mut update: Update) -
         }
         (prior.reference.id, prior.reference.revision, prior.body)
     } else {
+        if matches!(update.disposition, Disposition::ClosedNoChange) {
+            return Err(failure(
+                "Cannot open a brand-new development question (base: null) directly with disposition closed_no_change; pass an existing development base handle or use development.close",
+            ));
+        }
         (
             id("question")?,
             0,
@@ -909,6 +969,17 @@ pub(super) fn follow_up_record(
                 "The later decision must use the model and generation adopted for this question",
             )
         })?;
+    if item["follow_ups"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["observation"]["character_use"].as_str() == Some(follow_up.character_use.as_str())
+                && row["observation"]["outcome"].as_str() == Some(follow_up.outcome.as_str())
+        })
+    }) {
+        return Err(failure(format!(
+            "Follow-up for ({}, {}) is already recorded on this development question; cite a distinct later character_use or new outcome event.",
+            follow_up.character_use, follow_up.outcome
+        )));
+    }
     let call = &usage.reference.id;
     let (event, boundary) = subsequent_event(db, snapshot, call, &follow_up.outcome)?;
     let transition = adoption["decision"]
@@ -927,6 +998,27 @@ pub(super) fn follow_up_record(
         "judgment_author": snapshot.actor,
         "numerical_comparison": exposure
     }))
+}
+
+fn is_disallowed_follow_up_event_kind(kind: &str) -> bool {
+    store::is_runtime_bookkeeping_kind(kind)
+        || matches!(
+            kind,
+            "homeostasis_friction" | "homeostasis_proposal" | "vault_export_failed" | "peer_paused"
+        )
+}
+
+fn is_disallowed_follow_up_internal_tool(tool: &str) -> bool {
+    super::operations::is_auto_ready_internal_query_tool(tool)
+        || matches!(
+            tool,
+            "development.update"
+                | "development.close"
+                | "persona.initialize"
+                | "persona.patch"
+                | "relationship.record"
+                | "relationship.retire"
+        )
 }
 
 fn subsequent_event(
@@ -950,6 +1042,29 @@ fn subsequent_event(
                 "Expected an observed outcome event handle (experience:event-N@1), received {outcome}"
             ))
         })?;
+    let event_kind = event["kind"].as_str().unwrap_or("");
+    if is_disallowed_follow_up_event_kind(event_kind) {
+        return Err(failure(format!(
+            "Runtime bookkeeping event {outcome} ({event_kind}) cannot serve as a post-adoption follow_up outcome; cite a peer response, user feedback, review, delivery check, or external tool result."
+        )));
+    }
+    if event_kind == "tool_result" {
+        let ev_body: Value = event["source"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("object:"))
+            .map(|digest| store::object(db, digest))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        let is_external_outbox = ev_body["effect"].is_string();
+        let tool_name = ev_body["tool"].as_str().unwrap_or("");
+        if !is_external_outbox
+            && (is_disallowed_follow_up_internal_tool(tool_name) || sequence <= after)
+        {
+            return Err(failure(format!(
+                "Same-turn or read-only internal tool_result {outcome} ({tool_name}) cannot serve as a post-adoption follow_up outcome; cite a subsequent external tool result, peer response, user feedback, review, or delivery check."
+            )));
+        }
+    }
     if sequence <= after && !(event["invocation"] == call && event["kind"] == "tool_result") {
         return Err(failure(
             "The cited outcome must be a result of the decision or arrive after that decision. Read the earlier choice and inspect its outcome_sources_now and linked_responses_now, not just the evidence it used before acting.",
@@ -995,6 +1110,38 @@ pub fn deferred_revisions(db: &Connection, call: &str) -> Result<Vec<Value>> {
         }))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+const MAX_INDEX_CANDIDATES_PER_QUESTION: usize = 4;
+
+fn package_review_targets_actor_digest(db: &Connection, digest: &str, actor: &str) -> bool {
+    let Ok(notice) = store::object::<Value>(db, digest) else {
+        return false;
+    };
+    let Some(reference) = notice["reference"].as_str() else {
+        return false;
+    };
+    let Ok(review) = store::exact(db, reference) else {
+        return false;
+    };
+    if review.reference.kind != "package_review" {
+        return false;
+    }
+    let subject = &review.body["subject"];
+    if let Some(delivery_ref) = subject["delivery"].as_str() {
+        if let Ok(delivery) = store::exact(db, delivery_ref) {
+            if delivery.reference.kind == "delivery"
+                && delivery.body["owner"].as_str() == Some(actor)
+            {
+                return true;
+            }
+        }
+    }
+    subject["members"].as_object().is_some_and(|members| {
+        members
+            .values()
+            .any(|member| member["content_author"].as_str() == Some(actor))
+    })
 }
 
 /// Compact cues only. Real arrivals use the actual event sequence. Listing a
@@ -1051,7 +1198,10 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         })? {
             let (id, rev, bytes) = row?;
             let body: Value = serde_json::from_slice(&bytes)?;
-            if body["owner"] != actor || body["model"] == persona.body["model"] {
+            if body["owner"] != actor
+                || body["model"] == persona.body["model"]
+                || body["predecessor"] != persona.body["model"]
+            {
                 continue;
             }
             let Some(origin_dev) = body["development"].as_str() else {
@@ -1075,7 +1225,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                     json!({
                         "candidate": handle,
                         "model": body["model"],
-                        "predecessor_matches_active": body["predecessor"] == persona.body["model"],
+                        "predecessor_matches_active": true,
                         "assessments": assessments,
                     }),
                     origin_dev.to_owned(),
@@ -1104,6 +1254,73 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         }
         parsed
     };
+    let matching_sql = format!(
+        "SELECT e.seq, e.kind, e.actor, e.target, e.invocation, e.digest,
+                CASE WHEN e.kind='tool_result' AND e.invocation IS NOT NULL AND e.actor=?1
+                THEN EXISTS(
+                    SELECT 1 FROM outbox o
+                    WHERE o.invocation=e.invocation AND o.state IN ('completed','superseded')
+                      AND o.id=(SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.effect') END FROM objects WHERE digest=e.digest)
+                )
+                ELSE 0 END
+         FROM events e
+         WHERE e.seq>?2
+           AND (?3 IS NULL OR e.work=?3)
+           AND ({})
+         ORDER BY e.seq ASC",
+        experience::VISIBLE
+    );
+    let feedback_sql = format!(
+        "SELECT MAX(e.seq)
+         FROM events e JOIN objects o ON o.digest=e.digest
+         WHERE e.seq>?2
+           AND (?3 IS NULL OR e.work=?3)
+           AND e.actor<>?1
+           AND ({})
+           AND (
+             e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
+             OR (e.kind='package_review' AND e.actor<>?1)
+             OR (e.kind='delivery_check' AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
+             OR (
+               e.kind='delegated_task_completed'
+               AND e.target=?1
+               AND (
+                 NOT json_valid(CAST(o.bytes AS TEXT))
+                 OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.status'),'')<>'completed'
+                 OR TRIM(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),''))=''
+                 OR instr(lower(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),'')),'interrupted with error:')>0
+               )
+             )
+             OR (e.kind='decision_rejected' AND e.actor='runtime' AND e.target=?1)
+           )",
+        experience::VISIBLE
+    );
+    let later_follow_up_sql = format!(
+        "SELECT e.seq, e.kind
+         FROM events e
+         WHERE e.work=?2 AND e.seq>?3
+           AND ({})
+           AND (
+             (e.actor<>?1 AND e.actor<>'runtime' AND e.kind NOT IN (
+                'appraisal_selected','decision_rejected','control_changed','configuration_changed',
+                'persona_retired','operator_render','inference_recovery_scheduled','provider_failure',
+                'provider_failover','context_recovery_scheduled','output_recovery_scheduled',
+                'character_input_unverified','runner_failure','activity_execution_ended',
+                'model_changed','workspace_connection_changed','initialization_note',
+                'homeostasis_friction','homeostasis_proposal','vault_export_failed','peer_paused'
+             ))
+             OR (
+               e.actor=?1 AND e.target=?1 AND e.kind='tool_result' AND e.invocation=?4
+               AND EXISTS(
+                   SELECT 1 FROM outbox o
+                   WHERE o.invocation=e.invocation AND o.state IN ('completed','superseded')
+                     AND o.id=(SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) THEN json_extract(CAST(bytes AS TEXT),'$.effect') END FROM objects WHERE digest=e.digest)
+               )
+             )
+           )
+         ORDER BY e.seq DESC LIMIT 1",
+        experience::VISIBLE
+    );
     type RecentUsageRow = (String, String, Value, Option<i64>);
     let mut recent_calls_cache: Option<Vec<RecentUsageRow>> = None;
     for (key, revision, digest, record_body) in dev_records {
@@ -1116,6 +1333,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         let mut matching: Option<i64> = None;
         let mut feedback: Option<i64> = None;
         if !is_closed {
+            let revisit_after = record_body["revisit_after_event"].as_i64().unwrap_or(0);
             let revisit_work_norm = revisit["work"].as_str().map(normalize_revisit_work);
             let mut revisit_kinds: Vec<&str> = Vec::new();
             if let Some(kind) = revisit["event_kind"].as_str() {
@@ -1128,71 +1346,64 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                     }
                 }
             }
-            for kind in revisit_kinds {
-                let seq: Option<i64> = db.query_row(
-                    "SELECT MIN(e.seq) FROM events e WHERE e.seq>?1 AND e.kind=?2
-                    AND (?3 IS NULL OR e.work=?3) AND (e.actor=?4 OR e.target=?4 OR (e.target='*'
-                    AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?4 AND j.kind='invitation' AND j.seq<=e.seq)
-                    AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                      OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
-                        WHERE accepted.work=e.work AND accepted.actor=?4 AND accepted.kind='invitation_response'
-                        AND accepted.seq<=e.seq
-                        AND json_valid(CAST(accept_body.bytes AS TEXT))
-                        AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-                        AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-                          AND ended.seq>accepted.seq AND ended.seq<=e.seq
-                          AND ((ended.actor=?4 AND ended.kind IN ('participation_left','invitation_response'))
-                            OR (ended.target=?4 AND ended.kind IN ('invitation','persona_retired'))
-                            OR ended.kind='activity_dissolved'))))))",
-                    params![
-                        record_body["revisit_after_event"].as_i64().unwrap_or(0),
-                        kind,
-                        revisit_work_norm,
-                        actor
-                    ],
-                    |r| r.get(0),
-                )?;
-                if let Some(seq) = seq {
-                    matching = Some(matching.map_or(seq, |prev| prev.min(seq)));
+            if !revisit_kinds.is_empty() {
+                let mut stmt = db.prepare(&matching_sql)?;
+                let mut rows = stmt.query(params![actor, revisit_after, revisit_work_norm])?;
+                while let Some(row) = rows.next()? {
+                    let ev_seq: i64 = row.get(0)?;
+                    let ev_kind: String = row.get(1)?;
+                    let ev_actor: String = row.get(2)?;
+                    let ev_target: String = row.get(3)?;
+                    let ev_invocation: Option<String> = row.get(4)?;
+                    let ev_digest: String = row.get(5)?;
+                    let async_outbox_result: bool = row.get(6)?;
+                    let is_cross_work_return = matches!(
+                        ev_kind.as_str(),
+                        "request_reply"
+                            | "request_delivery"
+                            | "request_joined"
+                            | "request_declined"
+                            | "request_left"
+                            | "requester_message"
+                            | "requester_review"
+                    );
+                    if ev_actor == actor
+                        && !is_cross_work_return
+                        && !(ev_kind == "tool_result" && async_outbox_result)
+                    {
+                        continue;
+                    }
+                    let targeted_package_review = ev_actor != actor
+                        && ev_kind == "package_review"
+                        && (ev_target == actor
+                            || (ev_target == "*"
+                                && revisit_kinds
+                                    .iter()
+                                    .any(|k| matches!(*k, "peer_message" | "result_review"))
+                                && package_review_targets_actor_digest(db, &ev_digest, actor)));
+                    let incoming_peer_message = ev_actor != actor
+                        && (ev_target == actor || targeted_package_review)
+                        && store::is_direct_peer_message_kind(ev_kind.as_str());
+                    let incoming_room_update = (ev_actor != actor || ev_invocation.is_none())
+                        && (ev_target == actor || ev_target == "*")
+                        && store::is_room_coordination_kind(ev_kind.as_str());
+                    if revisit_kinds.iter().any(|requested| {
+                        store::wait_event_matches(
+                            requested,
+                            ev_kind.as_str(),
+                            incoming_peer_message,
+                            incoming_room_update,
+                            targeted_package_review,
+                        )
+                    }) {
+                        matching = Some(ev_seq);
+                        break;
+                    }
                 }
             }
             feedback = db.query_row(
-                "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest=e.digest
-                 WHERE e.work=?1 AND e.seq>?2
-                   AND (e.target=?3 OR (e.target='*'
-                     AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-                     AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                       OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
-                         WHERE accepted.work=e.work AND accepted.actor=?3 AND accepted.kind='invitation_response'
-                         AND accepted.seq<=e.seq
-                         AND json_valid(CAST(accept_body.bytes AS TEXT))
-                         AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-                         AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-                           AND ended.seq>accepted.seq AND ended.seq<=e.seq
-                           AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
-                             OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
-                             OR ended.kind='activity_dissolved'))))))
-                   AND (
-                     e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
-                     OR (e.kind='package_review' AND e.actor<>?3)
-                     OR (e.kind='delivery_check' AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
-                     OR (
-                       e.kind='delegated_task_completed'
-                       AND e.target=?3
-                       AND (
-                         NOT json_valid(CAST(o.bytes AS TEXT))
-                         OR COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.status'),'')<>'completed'
-                         OR TRIM(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),''))=''
-                         OR instr(lower(COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.summary'),'')),'interrupted with error:')>0
-                       )
-                     )
-                     OR (e.kind='decision_rejected' AND e.actor='runtime' AND e.target=?3)
-                   )",
-                params![
-                    record_body["origin_work"].as_str(),
-                    record_body["revisit_after_event"].as_i64().unwrap_or(0),
-                    actor
-                ],
+                &feedback_sql,
+                params![actor, revisit_after, revisit_work_norm],
                 |r| r.get(0),
             )?;
         }
@@ -1233,10 +1444,14 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                          LEFT JOIN heads deh ON deh.kind='decision_effects' AND deh.id=i.id
                          LEFT JOIN objects deo ON deo.digest = deh.digest
                          WHERE i.actor=?1 AND i.state='accepted' AND i.response IS NOT NULL
+                           AND json_valid(CAST(uo.bytes AS TEXT))
+                           AND json_extract(CAST(uo.bytes AS TEXT), '$.owner') = ?1
+                           AND json_extract(CAST(uo.bytes AS TEXT), '$.package') = ?2
+                           AND json_extract(CAST(uo.bytes AS TEXT), '$.epoch') = ?3
                          ORDER BY i.rowid DESC LIMIT 12",
                     )?;
                     let raw: Vec<(String, String, Vec<u8>, Option<i64>)> = stmt
-                        .query_map([actor], |r| {
+                        .query_map(params![actor, model, epoch as i64], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1279,24 +1494,8 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                     if chosen.is_none() {
                         let later: Option<(i64, String)> = db
                             .query_row(
-                                "SELECT e.seq, e.kind FROM events e
-                                 WHERE e.work=?1 AND e.seq>?2
-                                   AND ((e.actor<>?3 AND e.actor<>'runtime' AND (e.target=?3 OR (e.target='*'
-                                       AND EXISTS (SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
-                                       AND (e.kind IN ('requirements_amended','activity_dissolved','activity_reopened','invitation_response')
-                                         OR EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
-                                           WHERE accepted.work=e.work AND accepted.actor=?3 AND accepted.kind='invitation_response'
-                                           AND accepted.seq<=e.seq
-                                           AND json_valid(CAST(accept_body.bytes AS TEXT))
-                                           AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
-                                           AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work
-                                             AND ended.seq>accepted.seq AND ended.seq<=e.seq
-                                             AND ((ended.actor=?3 AND ended.kind IN ('participation_left','invitation_response'))
-                                               OR (ended.target=?3 AND ended.kind IN ('invitation','persona_retired'))
-                                               OR ended.kind='activity_dissolved')))))))
-                                     OR (e.actor=?3 AND e.target=?3 AND e.kind='tool_result' AND e.invocation=?4))
-                                 ORDER BY e.seq DESC LIMIT 1",
-                                params![work_id, last_event, actor, call],
+                                &later_follow_up_sql,
+                                params![actor, work_id, last_event, call],
                                 |r| Ok((r.get(0)?, r.get(1)?)),
                             )
                             .optional()?;
@@ -1350,11 +1549,23 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         }
         if detail["disposition"].as_str() != Some("closed_no_change") {
             let reviews = record_body["candidate_reviews"].as_array();
+            let adopted_candidates: BTreeSet<&str> = record_body["adoptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["candidate"].as_str())
+                .collect();
             let candidates: Vec<Value> = candidates_by_question
                 .get(&key)
                 .into_iter()
                 .flatten()
-                .map(|(cand, origin_dev)| {
+                .filter_map(|(cand, origin_dev)| {
+                    if cand["candidate"]
+                        .as_str()
+                        .is_some_and(|c| adopted_candidates.contains(c))
+                    {
+                        return None;
+                    }
                     let mut cand = cand.clone();
                     if let Some(disp) = reviews.and_then(|rows| {
                         rows.iter()
@@ -1362,13 +1573,17 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
                             .find(|r| r["review"]["candidate"] == cand["candidate"])
                             .map(|r| &r["disposition"])
                     }) {
+                        if disp.as_str() == Some("rejected") {
+                            return None;
+                        }
                         cand["reviewed_disposition"] = disp.clone();
                     }
                     if origin_dev != &current_handle {
                         cand["question_changed_since_proposal"] = json!(true);
                     }
-                    cand
+                    Some(cand)
                 })
+                .take(MAX_INDEX_CANDIDATES_PER_QUESTION)
                 .collect();
             entry["candidates"] = json!(candidates);
         }
@@ -1443,5 +1658,243 @@ mod tests {
         append_json_array_item(&mut missing_field, "follow_ups", json!({"b": 2}))
             .expect("create missing array field safely");
         assert_eq!(missing_field["follow_ups"], json!([{"b": 2}]));
+    }
+
+    #[test]
+    fn reflection_signals_accepted_by_experience_basis() {
+        let snap: Snapshot = serde_json::from_value(json!({
+            "contract_object": "object:contract",
+            "invocation": "call-refl-1",
+            "persona_revision": 1,
+            "participation_revision": 1,
+            "work": "w1",
+            "actor": "alice",
+            "epoch": 1,
+            "model": "active-model",
+            "cursor": 15,
+            "observation_through": 15,
+            "data": {
+                "tray_2_commission": {
+                    "new_events": [],
+                    "decision_continuity": {
+                        "reflection_signals": {
+                            "recent_rejections": 2,
+                            "latest_rejection_event": "experience:event-10@1",
+                            "failed_workcells": [
+                                {"experience": "experience:event-11@1", "task_id": "wt-1"}
+                            ],
+                            "peer_review_concerns": [
+                                {"experience": "experience:event-12@1", "reviewer": "bob"}
+                            ],
+                            "recent_failed_tool_results": [
+                                {"experience": "experience:event-13@1", "tool": "command.run"}
+                            ],
+                            "consecutive_exploratory_turns": 0
+                        }
+                    }
+                },
+                "tray_3_chosen_pages": {
+                    "selected_resources": []
+                },
+                "tray_4_receipt": {}
+            },
+            "data_order": [],
+            "nested_data_order": {},
+            "supplied_references": [],
+            "tool_names": [],
+            "image_blobs": []
+        }))
+        .expect("deserialize test snapshot");
+
+        assert_eq!(
+            experience_basis(&snap, "experience:event-10@1"),
+            Some("reflection_signal")
+        );
+        assert_eq!(
+            experience_basis(&snap, "experience:event-11@1"),
+            Some("reflection_signal")
+        );
+        assert_eq!(
+            experience_basis(&snap, "experience:event-12@1"),
+            Some("reflection_signal")
+        );
+        assert_eq!(
+            experience_basis(&snap, "experience:event-13@1"),
+            Some("reflection_signal")
+        );
+        assert_eq!(experience_basis(&snap, "experience:event-99@1"), None);
+
+        // Context recovery disables reflection_signals supply basis.
+        let mut recovery_snap = snap;
+        recovery_snap.data["tray_4_receipt"]["context_recovery"] = json!({"active": true});
+        assert_eq!(
+            experience_basis(&recovery_snap, "experience:event-10@1"),
+            None
+        );
+    }
+
+    #[test]
+    fn revisit_on_events_alias_matches_peer_message_and_excludes_self_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut peer_msg_seq = 0i64;
+        let store = store::Store::create(dir.path(), |tx| {
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({"id": "w1", "kind": "task", "phase": "open"}),
+                None,
+            )?;
+            store::write(
+                tx,
+                "persona",
+                "alice",
+                0,
+                &json!({
+                    "id": "alice",
+                    "label": "Alice",
+                    "seed": "methodical",
+                    "seed_author": "operator",
+                    "model": "model-e1",
+                    "epoch": 1,
+                    "lifecycle": "active"
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "persona",
+                "bob",
+                0,
+                &json!({
+                    "id": "bob",
+                    "label": "Bob",
+                    "seed": "collaborative",
+                    "seed_author": "operator",
+                    "model": "model-bob",
+                    "epoch": 1,
+                    "lifecycle": "active"
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                0,
+                &json!({"persona": "alice", "work": "w1", "accepted": true, "declined": false}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "operator",
+                "alice",
+                "invitation",
+                &json!({"contribution": "help"}),
+                None,
+            )?;
+            let after_accept = store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true, "commitment": "build", "reason": "ready"}),
+                Some("call-accept"),
+            )?;
+            store::write(
+                tx,
+                "development",
+                "q-peer-alias",
+                0,
+                &json!({
+                    "owner": "alice",
+                    "origin_work": "w1",
+                    "origin_decision": "call-accept",
+                    "origin_experiences": [],
+                    "adoptions": [],
+                    "revisit_after_event": after_accept,
+                    "interpretation": {
+                        "question": "Check whether peer feedback clarifies scope",
+                        "disposition": "awaiting_evidence",
+                        "revisit": {
+                            "condition": "When a peer sends a clarifying message",
+                            "on_events": ["peer_message"],
+                            "work": "w1"
+                        }
+                    }
+                }),
+                Some("call-accept"),
+            )?;
+            // Self-authored message from alice must NOT trigger matching_experience.
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "bob",
+                "message",
+                &json!({"text": "Sending a note to Bob"}),
+                Some("call-self-msg"),
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        // Validate unknown revisit.on_events filters are rejected by normalize_revisit.
+        let bad_revisit = Revisit {
+            condition: "When custom thing happens".to_owned(),
+            at_unix: None,
+            event_kind: None,
+            on_events: vec!["not_a_known_filter".to_owned()],
+            work: Some("w1".to_owned()),
+        };
+        assert!(
+            normalize_revisit(&store.db, "alice", &bad_revisit).is_err(),
+            "unknown revisit.on_events filter must be rejected"
+        );
+        let good_revisit = Revisit {
+            condition: "When a peer sends a clarifying message".to_owned(),
+            at_unix: None,
+            event_kind: None,
+            on_events: vec!["peer_message".to_owned()],
+            work: Some("w1".to_owned()),
+        };
+        assert!(normalize_revisit(&store.db, "alice", &good_revisit).is_ok());
+
+        // Self-authored message must not match.
+        let before = index(&store.db, "alice").expect("index before peer message");
+        assert_eq!(before.len(), 1);
+        assert!(
+            before[0]["matching_experience"].is_null(),
+            "self-authored message must not trigger matching_experience: {}",
+            before[0]
+        );
+
+        // Incoming peer `message` (kind = "message") must match `on_events: ["peer_message"]`.
+        let mut store = store;
+        store
+            .transaction(|tx| {
+                peer_msg_seq = store::event(
+                    tx,
+                    "w1",
+                    "bob",
+                    "alice",
+                    "message",
+                    &json!({"text": "Clarifying the exact interface scope"}),
+                    Some("call-bob-msg"),
+                )?;
+                Ok(())
+            })
+            .expect("insert peer message");
+
+        let after = index(&store.db, "alice").expect("index after peer message");
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0]["matching_experience"],
+            json!(format!("experience:event-{peer_msg_seq}@1")),
+            "revisit.on_events: [\"peer_message\"] must match incoming peer message event"
+        );
     }
 }

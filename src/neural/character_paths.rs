@@ -1,7 +1,7 @@
 //! Reconstruct the numerical inputs of an accepted decision from its provider
 //! receipt. An alternate package is evaluated against that same appraisal.
 use super::{character, experience, failure, store, Result};
-use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
+use crate::persona_model::{clean_zero, Appraisal, FeatureContract, ModelPackage};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,10 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     if supply["model"] != digest
         || supply["contract"] != recorded.contract
         || verified["numerical"] != numerical
-        || serde_json::to_value(&paths.outputs)? != supply["outputs"]
+        || !character::values_close_json(
+            &serde_json::to_value(&paths.outputs)?,
+            &supply["outputs"],
+        )
     {
         return Err(failure(
             "Reconstructed outputs differ from the supplied character projection",
@@ -128,13 +131,31 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
                 query.hidden_unit,
             )
             .map_err(failure)?;
-        let changes: Vec<_> = contract.outputs.iter().filter_map(|axis| {
-            let before = paths.outputs[&axis.id];
-            let after = comparison.outputs[&axis.id];
-            (before != after).then(|| json!({"axis":axis.id,"supplied":before,"alternate":after,"delta":after-before}))
-        }).collect();
-        alternate = json!({"reference":reference,"package":format!("object:{alternate_digest}"),
-            "numerical":other.numerical_digest(&contract).map_err(failure)?,"paths":comparison,"changed_outputs":changes});
+        let changes: Vec<_> = contract
+            .outputs
+            .iter()
+            .filter_map(|axis| {
+                let supplied_val = clean_zero(paths.outputs[&axis.id]);
+                let alternate_val = clean_zero(comparison.outputs[&axis.id]);
+                let delta = clean_zero(alternate_val - supplied_val);
+                (delta.abs() > 1e-12).then(|| {
+                    json!({
+                        "axis": axis.id,
+                        "supplied": supplied_val,
+                        "alternate": alternate_val,
+                        "delta": delta,
+                    })
+                })
+            })
+            .collect();
+        alternate = json!({
+            "reference": reference,
+            "package": format!("object:{alternate_digest}"),
+            "numerical": other.numerical_digest(&contract).map_err(failure)?,
+            "delta_direction": "alternate_minus_supplied",
+            "paths": comparison,
+            "changed_outputs": changes,
+        });
         if let Some(previous) = transition {
             alternate["previous"] = previous;
         }

@@ -1870,6 +1870,7 @@ pub fn complete_task_via_mcp_with_auth(
         summary,
         artifacts,
         None,
+        false,
     )
 }
 
@@ -1908,6 +1909,7 @@ pub fn fail_task_with_partial_via_mcp_with_auth(
         error_summary,
         &[],
         partial_output,
+        false,
     )
 }
 
@@ -1927,6 +1929,7 @@ fn complete_task_internal(
         summary,
         artifacts,
         None,
+        true,
     )
 }
 
@@ -1945,7 +1948,45 @@ fn fail_task_internal(
         error_summary,
         &[],
         None,
+        true,
     )
+}
+
+fn is_harness_or_transport_workcell_failure(is_internal_harness: bool, summary: &str) -> bool {
+    if is_internal_harness {
+        return true;
+    }
+    let low = summary.to_ascii_lowercase();
+    [
+        "acp workcell error:",
+        "acp rpc error",
+        "cli acp failover spawn failed",
+        "browser bridge",
+        "browser_acp",
+        "cdp ",
+        "chrome extension",
+        "transport error",
+        "transport failure",
+        "surface safety gate denied",
+        "circuit breaker",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "timeout",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "rate limit",
+        "quota exhausted",
+        "spawn failed",
+        "failed to spawn",
+        "process exited",
+        "broken pipe",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1959,6 +2000,7 @@ fn complete_task_inner(
     summary: &str,
     artifacts: &[Value],
     partial_output: Option<&str>,
+    is_internal_harness: bool,
 ) -> Result<TaskCompletionReceipt> {
     let summary_trimmed = summary.trim();
     if summary_trimmed.is_empty() {
@@ -2106,7 +2148,9 @@ fn complete_task_inner(
             );
         }
     }
-    if terminal_status == "failed" {
+    if terminal_status == "failed"
+        && is_harness_or_transport_workcell_failure(is_internal_harness, summary_trimmed)
+    {
         let friction_surface = exec_surface.as_deref().unwrap_or(&row.surface);
         super::homeostasis::record_workcell_friction(
             tx,
@@ -2183,7 +2227,7 @@ pub fn cancel_task_conn(
     db.execute(
         "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
          VALUES(?1, ?2, ?3, 'delegated_task_cancelled', ?4, NULL, ?5)",
-        params![work, actor, format!("workcell:{}", input.task_id), digest, ts],
+        params![work, actor, task_owner, digest, ts],
     )?;
     if let Some(root) = workspace_root_from_conn(db) {
         super::live::remove_workcell(&root, &input.task_id);
@@ -2973,7 +3017,105 @@ fn acp_workcell_prompt_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+fn format_owner_persona_stance_snippet(
+    label: &str,
+    epoch: u64,
+    steering_profile: &Value,
+) -> String {
+    let fmt_poles = |key: &str| -> Option<String> {
+        let items = steering_profile.get(key)?.as_array()?;
+        let parts: Vec<String> = items
+            .iter()
+            .take(3)
+            .filter_map(|item| {
+                let axis = item.get("axis")?.as_str()?;
+                let val = item.get("value")?.as_f64()?;
+                Some(format!("{axis} ({val:+.2})"))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    };
+    let fmt_shifts = || -> Option<String> {
+        let items = steering_profile.get("situational_shifts")?.as_array()?;
+        let parts: Vec<String> = items
+            .iter()
+            .take(3)
+            .filter_map(|item| {
+                let axis = item.get("axis")?.as_str()?;
+                let val = item.get("value")?.as_f64()?;
+                let delta = item.get("delta")?.as_f64()?;
+                Some(format!("{axis} ({delta:+.2} -> {val:+.2})"))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    };
+    let mut segments = vec![format!(
+        "{label} (epoch {epoch}) — preserve this voice and priorities without mentioning internal metrics"
+    )];
+    if let Some(dom) = fmt_poles("dominant_poles") {
+        segments.push(format!("dominant_poles: {dom}"));
+    }
+    if let Some(res) = fmt_poles("restrained_poles") {
+        segments.push(format!("restrained_poles: {res}"));
+    }
+    if let Some(shifts) = fmt_shifts() {
+        segments.push(format!("situational_shifts: {shifts}"));
+    }
+    segments.join("; ")
+}
+
+fn load_owner_persona_stance_snippet(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+) -> Option<String> {
+    let persona_rec = store::head(db, "persona", actor).ok().flatten()?;
+    let label = persona_rec.body["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(actor);
+    let epoch = persona_rec.body["epoch"].as_u64().unwrap_or(0);
+    let Some(model_digest) = persona_rec.body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(format!("{label} (epoch {epoch})"));
+    };
+    let Ok(package) = store::object::<crate::persona_model::ModelPackage>(db, model_digest) else {
+        return Some(format!("{label} (epoch {epoch})"));
+    };
+    let contract = crate::persona_model::FeatureContract::standard_ref();
+    let Ok(baseline) = package.evaluate(contract, &crate::persona_model::Appraisal::default())
+    else {
+        return Some(format!("{label} (epoch {epoch})"));
+    };
+    let contextual = store::head(db, "participation", &format!("{work}/{actor}"))
+        .ok()
+        .flatten()
+        .and_then(|part| {
+            part.body["last_evaluation"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+                .map(str::to_owned)
+        })
+        .and_then(|eval_digest| {
+            store::object::<crate::persona_model::Evaluation>(db, &eval_digest).ok()
+        })
+        .filter(|eval| eval.model == model_digest && eval.contract == package.contract);
+    let active_eval = contextual.as_ref().unwrap_or(&baseline);
+    let profile = crate::persona_model::projection::steering_profile(
+        contract,
+        &baseline,
+        active_eval,
+        contextual.is_some(),
+    );
+    Some(format_owner_persona_stance_snippet(label, epoch, &profile))
+}
+
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn format_acp_execution_prompt(
     task_id: &str,
     actor: &str,
@@ -2984,6 +3126,31 @@ fn format_acp_execution_prompt(
     brief: &str,
     expected_output: Option<&str>,
 ) -> String {
+    format_acp_execution_prompt_with_stance(
+        task_id,
+        actor,
+        mode,
+        model,
+        working_directory,
+        workspace_files,
+        brief,
+        expected_output,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_acp_execution_prompt_with_stance(
+    task_id: &str,
+    actor: &str,
+    mode: &str,
+    model: Option<&str>,
+    working_directory: &std::path::Path,
+    workspace_files: &[String],
+    brief: &str,
+    expected_output: Option<&str>,
+    owner_persona_stance: Option<&str>,
+) -> String {
     let model_note = model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2993,6 +3160,11 @@ fn format_acp_execution_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|e| format!("\nExpected output: {e}"))
+        .unwrap_or_default();
+    let stance_note = owner_persona_stance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nOwner Persona Stance (read-only):\n{s}\n"))
         .unwrap_or_default();
     let file_listing = if workspace_files.is_empty() {
         String::new()
@@ -3011,7 +3183,7 @@ fn format_acp_execution_prompt(
          - Keep research and file reads tightly scoped and bounded (avoid exhaustive loops or redundant re-reads); finish within a few focused tool steps so you never hit turn/time limits.\n\
          - Call `personas_claim_delegated_task` with task_id=\"{task_id}\" to claim your lease.\n\
          - Execute the brief below; call `personas_report_progress` on key milestones and `personas_consult_persona` (with target_persona=\"{actor}\", polling via `personas_poll_consultation` if pending) only on genuine open questions.\n\
-         - Call `personas_complete_task` EARLY once you have grounded findings (include your summary and any relative artifact paths written under the working directory), AND ALSO always emit your concise final summary directly as plain assistant text (never end with hidden reasoning alone).\n\n\
+         - Call `personas_complete_task` EARLY once you have grounded findings (include your summary and any relative artifact paths written under the working directory), AND ALSO always emit your concise final summary directly as plain assistant text (never end with hidden reasoning alone).{stance_note}\n\
          Brief:\n{brief}{expected}",
         working_directory.display()
     )
@@ -3055,6 +3227,7 @@ struct StagedWorkcellActuation {
     envelope: crate::protocol::mcp::ApEnvelopeV1,
     web_target: Option<crate::neural::web_handoff::SurfaceTarget>,
     acp_id: Option<String>,
+    owner_persona_stance: Option<String>,
 }
 
 fn staged_actuations() -> &'static std::sync::Mutex<Vec<StagedWorkcellActuation>> {
@@ -4620,7 +4793,10 @@ fn run_honest_cli_acp_failover_hop(
         .ok()
         .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
         .unwrap_or_default();
-    let agent_prompt = format_acp_execution_prompt(
+    let owner_stance_fb = super::store::Store::open_lightweight(root_fb)
+        .ok()
+        .and_then(|st| load_owner_persona_stance_snippet(&st.db, work_fb, actor_fb));
+    let agent_prompt = format_acp_execution_prompt_with_stance(
         task_id_fb,
         actor_fb,
         mode_fb,
@@ -4629,6 +4805,7 @@ fn run_honest_cli_acp_failover_hop(
         &workspace_files,
         brief_fb,
         expected_fb,
+        owner_stance_fb.as_deref(),
     );
 
     let mut stream = AcpStreamState::new();
@@ -5940,7 +6117,7 @@ fn execute_workcell_actuation_with_store(
         Vec::new()
     };
     let acp_bootstrap_prompt = item.web_target.map(|_| {
-        crate::neural::web_handoff::format_browser_acp_bootstrap_prompt(
+        crate::neural::web_handoff::format_browser_acp_bootstrap_prompt_with_stance(
             &item.task_id,
             &item.actor,
             &item.surface,
@@ -5949,6 +6126,7 @@ fn execute_workcell_actuation_with_store(
             &workspace_files_for_web,
             &item.brief,
             item.expected_output.as_deref(),
+            item.owner_persona_stance.as_deref(),
         )
     });
 
@@ -6035,7 +6213,7 @@ fn execute_workcell_actuation_with_store(
                 env_passthrough: Vec::new(),
             };
             let agent_prompt = acp_bootstrap_prompt.clone().unwrap_or_else(|| {
-                crate::neural::web_handoff::format_browser_acp_bootstrap_prompt(
+                crate::neural::web_handoff::format_browser_acp_bootstrap_prompt_with_stance(
                     &item.task_id,
                     &item.actor,
                     &item.surface,
@@ -6044,6 +6222,7 @@ fn execute_workcell_actuation_with_store(
                     &workspace_files_for_web,
                     &item.brief,
                     item.expected_output.as_deref(),
+                    item.owner_persona_stance.as_deref(),
                 )
             });
             let root_owned = root.to_path_buf();
@@ -6624,7 +6803,7 @@ fn execute_workcell_actuation_with_store(
                     .ok()
                     .map(|canon| list_workspace_files_bounded(&canon, &canon, 3, 40))
                     .unwrap_or_default();
-                let agent_prompt = format_acp_execution_prompt(
+                let agent_prompt = format_acp_execution_prompt_with_stance(
                     &item.task_id,
                     &item.actor,
                     &item.effective_mode,
@@ -6633,6 +6812,7 @@ fn execute_workcell_actuation_with_store(
                     &workspace_files,
                     &item.brief,
                     item.expected_output.as_deref(),
+                    item.owner_persona_stance.as_deref(),
                 );
                 let root_owned = root.to_path_buf();
                 let workdir_owned = effective_workdir.to_path_buf();
@@ -8129,6 +8309,7 @@ pub fn dispatch_task_conn_with_root_and_workdir_deferred(
             envelope,
             web_target,
             acp_id,
+            owner_persona_stance: load_owner_persona_stance_snippet(db, work, actor),
         };
         if defer_until_commit {
             manifest_path_out = Some(
@@ -11383,6 +11564,314 @@ mod custom_acp_surface_tests {
             exec_surf.as_deref(),
             Some("antigravity"),
             "losing failover CAS must not overwrite winning execution_surface"
+        );
+    }
+
+    #[test]
+    fn owner_persona_stance_loads_from_store_and_formats_into_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contract = crate::persona_model::FeatureContract::standard();
+        let contract_digest = contract.digest().expect("contract digest");
+        let out_idx = |name: &str| {
+            contract
+                .outputs
+                .iter()
+                .position(|a| a.id == name)
+                .unwrap_or_else(|| panic!("missing output axis {name}"))
+        };
+        let verif_row = out_idx("verification");
+        let clarif_row = out_idx("clarification");
+        let warmth_row = out_idx("warmth");
+        let mut pkg = crate::persona_model::ModelPackage {
+            version: 1,
+            persona: "kai".to_owned(),
+            contract: contract_digest,
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![
+                crate::persona_model::Parameter {
+                    tensor: crate::persona_model::Tensor::Bias,
+                    row: verif_row,
+                    column: 0,
+                    value: 1.1,
+                },
+                crate::persona_model::Parameter {
+                    tensor: crate::persona_model::Tensor::Bias,
+                    row: clarif_row,
+                    column: 0,
+                    value: 0.9,
+                },
+                crate::persona_model::Parameter {
+                    tensor: crate::persona_model::Tensor::Bias,
+                    row: warmth_row,
+                    column: 0,
+                    value: -0.85,
+                },
+                crate::persona_model::Parameter {
+                    tensor: crate::persona_model::Tensor::Direct,
+                    row: clarif_row,
+                    column: 0,
+                    value: 0.7,
+                },
+                crate::persona_model::Parameter {
+                    tensor: crate::persona_model::Tensor::Direct,
+                    row: verif_row,
+                    column: 0,
+                    value: 0.5,
+                },
+            ],
+            intent: "rigorous skeptic".to_owned(),
+            evidence: Vec::new(),
+        };
+        pkg.canonicalize();
+        let pkg_digest = pkg.digest().expect("pkg digest");
+
+        let mut features = std::collections::BTreeMap::new();
+        if let Some(in_axis) = contract.inputs.first() {
+            features.insert(
+                in_axis.id.clone(),
+                crate::persona_model::FeatureValue {
+                    value: Some(0.9),
+                    evidence: vec!["work:w_stance@1".to_owned()],
+                    interpretation: "high situational uncertainty".to_owned(),
+                },
+            );
+        }
+        let eval = pkg
+            .evaluate(
+                &contract,
+                &crate::persona_model::Appraisal {
+                    features,
+                    reconsideration: None,
+                },
+            )
+            .expect("evaluate contextual");
+
+        let st = store::Store::create(dir.path(), |tx| {
+            let stored_pkg_d = store::put(tx, &pkg)?;
+            assert_eq!(stored_pkg_d, pkg_digest);
+            let eval_d = store::put(tx, &eval)?;
+            store::write(
+                tx,
+                "persona",
+                "kai",
+                0,
+                &json!({
+                    "id": "kai",
+                    "label": "Kai Voss",
+                    "seed": "rigorous",
+                    "seed_author": "user",
+                    "model": pkg_digest,
+                    "epoch": 2,
+                    "lifecycle": "active",
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "participation",
+                "w_stance/kai",
+                0,
+                &json!({
+                    "persona": "kai",
+                    "work": "w_stance",
+                    "accepted": true,
+                    "declined": false,
+                    "last_evaluation": format!("object:{eval_d}"),
+                }),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let snippet = load_owner_persona_stance_snippet(&st.db, "w_stance", "kai")
+            .expect("load owner persona stance");
+        assert!(snippet.contains("Kai Voss (epoch 2)"), "got: {snippet}");
+        assert!(snippet.contains("dominant_poles:"), "got: {snippet}");
+        assert!(snippet.contains("verification"), "got: {snippet}");
+        assert!(snippet.contains("restrained_poles:"), "got: {snippet}");
+        assert!(snippet.contains("warmth"), "got: {snippet}");
+        assert!(snippet.contains("situational_shifts:"), "got: {snippet}");
+
+        let acp_prompt = format_acp_execution_prompt_with_stance(
+            "wc_12345678",
+            "kai",
+            "task",
+            None,
+            dir.path(),
+            &[],
+            "Verify parser invariants.",
+            Some("reports/invariants.md"),
+            Some(&snippet),
+        );
+        assert!(acp_prompt.contains("Owner Persona Stance (read-only):"));
+        assert!(acp_prompt.contains("Kai Voss (epoch 2)"));
+
+        let browser_prompt = crate::neural::web_handoff::format_browser_acp_bootstrap_prompt_with_stance(
+            "wc_12345678",
+            "kai",
+            "gemini_web_tasks",
+            "task",
+            None,
+            &[],
+            "Verify parser invariants.",
+            Some("reports/invariants.md"),
+            Some(&snippet),
+        );
+        assert!(browser_prompt.contains("Owner Persona Stance (read-only):"));
+        assert!(browser_prompt.contains("Kai Voss (epoch 2)"));
+    }
+
+    #[test]
+    fn cancel_task_targets_owner_and_mcp_domain_failure_skips_homeostasis_friction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut st = store::Store::create(dir.path(), |tx| {
+            let ts = now();
+            for (call_id, work) in [
+                ("call-cancel-1", "w_cancel"),
+                ("call-fail-domain", "w_fail"),
+                ("call-fail-harness", "w_fail"),
+            ] {
+                let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": work }))?;
+                tx.execute(
+                    "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                     VALUES(?1, ?2, 'maya', 'accepted', ?3, NULL, NULL, ?4, ?4)",
+                    params![call_id, work, snap_digest, ts],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("create store");
+
+        // 1. Cancelled task emits `delegated_task_cancelled` targeted at owning persona (`maya`),
+        // not `"workcell:<task_id>"`.
+        let disp_cancel = st
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_cancel",
+                    "maya",
+                    "call-cancel-1",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "browser_envelope".to_owned(),
+                        title: Some("Cancel target check".to_owned()),
+                        brief: "Check cancel visibility".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: None,
+                        confidential_workspace: false,
+                        mode: None,
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch cancel task");
+        cancel_task_conn(
+            &st.db,
+            "w_cancel",
+            "user",
+            &WorkcellCancelInput {
+                task_id: disp_cancel.task_id.clone(),
+                reason: "operator cancelled".to_owned(),
+            },
+        )
+        .expect("cancel task");
+        let cancel_target: String = st
+            .db
+            .query_row(
+                "SELECT target FROM events WHERE work='w_cancel' AND kind='delegated_task_cancelled' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("cancel event target");
+        assert_eq!(cancel_target, "maya");
+
+        // 2. Normal MCP-reported domain failure does NOT emit `homeostasis.friction`,
+        // whereas internal harness failure (`fail_task_internal`) DOES emit `homeostasis.friction`.
+        let disp_domain = st
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_fail",
+                    "maya",
+                    "call-fail-domain",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "browser_envelope".to_owned(),
+                        title: Some("Domain fail".to_owned()),
+                        brief: "Run suite".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: None,
+                        confidential_workspace: false,
+                        mode: None,
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch domain task");
+        st.transaction(|tx| {
+            fail_task_via_mcp_with_auth(
+                tx,
+                &disp_domain.task_id,
+                &disp_domain.lease_token,
+                false,
+                "Project unit tests failed on assertion mismatch in parser.rs",
+            )
+        })
+        .expect("domain fail via mcp");
+        let friction_after_domain: i64 = st
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='homeostasis.friction'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count friction after domain fail");
+        assert_eq!(
+            friction_after_domain, 0,
+            "normal MCP domain failure must not record homeostasis.friction"
+        );
+
+        let disp_harness = st
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_fail",
+                    "maya",
+                    "call-fail-harness",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "browser_envelope".to_owned(),
+                        title: Some("Harness fail".to_owned()),
+                        brief: "Run suite".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: None,
+                        confidential_workspace: false,
+                        mode: None,
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch harness task");
+        st.transaction(|tx| {
+            fail_task_internal(tx, &disp_harness.task_id, "ACP workcell error: bridge process exited")
+        })
+        .expect("harness fail internal");
+        let friction_after_harness: i64 = st
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind='homeostasis.friction'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count friction after harness fail");
+        assert_eq!(
+            friction_after_harness, 1,
+            "internal harness workcell failure must record homeostasis.friction"
         );
     }
 }

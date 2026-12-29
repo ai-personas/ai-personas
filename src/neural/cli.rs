@@ -992,6 +992,7 @@ struct Seeds {
 #[serde(deny_unknown_fields)]
 struct Seed {
     id: String,
+    #[serde(default)]
     label: String,
     #[serde(default)]
     seed: String,
@@ -1895,6 +1896,14 @@ fn first_non_retired_persona(db: &rusqlite::Connection) -> Result<Persona> {
     Err(failure("This workspace has no non-retired personas"))
 }
 
+struct VaultImportMetadata {
+    label: String,
+    seed: String,
+    seed_author: String,
+    epoch: u64,
+    persona_id: String,
+}
+
 struct LoadedCompass {
     package: crate::persona_model::ModelPackage,
     target_id: String,
@@ -1903,6 +1912,7 @@ struct LoadedCompass {
     original_predecessor: Option<String>,
     numerical_digest: String,
     owner_rebound: bool,
+    vault_metadata: Option<VaultImportMetadata>,
 }
 
 fn resolve_compass_package_path(raw: &Path, seeds_path: Option<&Path>) -> PathBuf {
@@ -1959,6 +1969,7 @@ fn validate_compass_package(
         original_predecessor,
         numerical_digest,
         owner_rebound,
+        vault_metadata: None,
     })
 }
 
@@ -1966,28 +1977,22 @@ fn load_and_validate_compass(path: &Path, target_id: Option<&str>) -> Result<Loa
     let bytes = read_bounded_file(path, MAX_CLI_INPUT_FILE_BYTES, "compass package file")?;
     let value = crate::files::parse_json_unique(&bytes)
         .map_err(|e| failure(format!("JSON: {e}")))?;
-    let package: crate::persona_model::ModelPackage =
-        if value.get("schema").and_then(Value::as_str) == Some(super::vault::VAULT_ENTRY_SCHEMA) {
-            let entry: super::vault::VaultEntry = serde_json::from_value(value)?;
-            let contract = crate::persona_model::FeatureContract::standard();
-            entry.package.validate(&contract).map_err(failure)?;
-            let actual_numerical = entry.package.numerical_digest(&contract).map_err(failure)?;
-            if !entry.numerical_digest.is_empty() && entry.numerical_digest != actual_numerical {
-                return Err(failure(
-                    "Vault entry numerical_digest does not match embedded compass package",
-                ));
-            }
-            let actual_wrapper = entry.package.digest().map_err(failure)?;
-            if !entry.wrapper_digest.is_empty() && entry.wrapper_digest != actual_wrapper {
-                return Err(failure(
-                    "Vault entry wrapper_digest does not match embedded compass package",
-                ));
-            }
-            entry.package
-        } else {
-            serde_json::from_value(value)?
+    let (package, vault_metadata) = if super::vault::is_vault_entry_value(&value) {
+        let entry = super::vault::parse_and_validate_entry(&value, None).map_err(failure)?;
+        let meta = VaultImportMetadata {
+            label: entry.label,
+            seed: entry.seed,
+            seed_author: entry.seed_author,
+            epoch: entry.epoch,
+            persona_id: entry.persona_id,
         };
-    validate_compass_package(package, target_id)
+        (entry.package, Some(meta))
+    } else {
+        (serde_json::from_value(value)?, None)
+    };
+    let mut loaded = validate_compass_package(package, target_id)?;
+    loaded.vault_metadata = vault_metadata;
+    Ok(loaded)
 }
 
 enum PreparedOrigin {
@@ -2008,6 +2013,7 @@ struct PreparedSeed {
     seed_author: String,
     origin: PreparedOrigin,
     reused_from_vault: bool,
+    vault_epoch: Option<u64>,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -2019,17 +2025,13 @@ fn prepare_seed(
     reuse_vault: bool,
 ) -> Result<PreparedSeed> {
     validate_persona_id(&seed.id)?;
-    let label = seed.label.trim().to_owned();
-    if label.is_empty() {
-        return Err(failure("Supply a nonblank persona display name"));
-    }
-    let seed_author = seed
+    let explicit_label = seed.label.trim().to_owned();
+    let explicit_seed_author = seed
         .seed_author
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_author)
-        .to_owned();
+        .map(ToOwned::to_owned);
     let explicit_source = seed
         .origin_source
         .as_deref()
@@ -2108,8 +2110,31 @@ fn prepare_seed(
             }
             if reuse_vault {
                 if let Some(entry) = super::vault::load_entry(&seed.id)? {
+                    if !seed.seed.trim().is_empty() && !entry.seed.is_empty() {
+                        let supplied_seed_sha256 =
+                            crate::store::sha256_bytes(seed.seed.as_bytes());
+                        if supplied_seed_sha256 != entry.seed_sha256 {
+                            return Err(failure(format!(
+                                "Refusing to reuse vault entry '{}' (E{}) because the supplied seed text does not match the vault entry's seed_sha256; omit seed text to inherit the vault persona, supply the matching seed, or omit --reuse-vault",
+                                entry.persona_id, entry.epoch
+                            )));
+                        }
+                    }
                     let loaded = validate_compass_package(entry.package, Some(&seed.id))?;
                     let source = format!("persona-vault:{}@E{}", entry.persona_id, entry.epoch);
+                    let label = if !explicit_label.is_empty() {
+                        explicit_label
+                    } else if !entry.label.trim().is_empty() {
+                        entry.label.trim().to_owned()
+                    } else {
+                        return Err(failure("Supply a nonblank persona display name"));
+                    };
+                    let seed_author = explicit_seed_author
+                        .or_else(|| {
+                            let author = entry.seed_author.trim();
+                            (!author.is_empty()).then(|| author.to_owned())
+                        })
+                        .unwrap_or_else(|| default_author.to_owned());
                     let seed_text = if seed.seed.trim().is_empty() {
                         if !entry.seed.trim().is_empty() {
                             entry.seed
@@ -2133,10 +2158,14 @@ fn prepare_seed(
                             loaded: Box::new(loaded),
                         },
                         reused_from_vault: true,
+                        vault_epoch: Some(entry.epoch),
                         model: seed.model,
                         effort: seed.effort,
                     });
                 }
+            }
+            if explicit_label.is_empty() {
+                return Err(failure("Supply a nonblank persona display name"));
             }
             if seed.seed.trim().is_empty() {
                 return Err(failure(
@@ -2145,11 +2174,12 @@ fn prepare_seed(
             }
             Ok(PreparedSeed {
                 id: seed.id,
-                label,
+                label: explicit_label,
                 seed: seed.seed,
-                seed_author,
+                seed_author: explicit_seed_author.unwrap_or_else(|| default_author.to_owned()),
                 origin: PreparedOrigin::FreshSeed,
                 reused_from_vault: false,
+                vault_epoch: None,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2160,6 +2190,9 @@ fn prepare_seed(
                     "Do not supply compass_package when origin is imported_prose; use imported_compass",
                 ));
             }
+            if explicit_label.is_empty() {
+                return Err(failure("Supply a nonblank persona display name"));
+            }
             if seed.seed.trim().is_empty() {
                 return Err(failure(
                     "Imported prose persona requires nonblank prose text",
@@ -2167,13 +2200,14 @@ fn prepare_seed(
             }
             Ok(PreparedSeed {
                 id: seed.id,
-                label,
+                label: explicit_label,
                 seed: seed.seed,
-                seed_author,
+                seed_author: explicit_seed_author.unwrap_or_else(|| default_author.to_owned()),
                 origin: PreparedOrigin::ImportedProse {
                     source: source.unwrap_or_else(|| "imported_prose".to_owned()),
                 },
                 reused_from_vault: false,
+                vault_epoch: None,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2195,16 +2229,49 @@ fn prepare_seed(
                     ));
                 }
             }
-            let src = source.unwrap_or_else(|| resolved_path.display().to_string());
+            let vault_meta = loaded.vault_metadata.as_ref();
+            let label = if !explicit_label.is_empty() {
+                explicit_label
+            } else if let Some(vault_label) = vault_meta
+                .map(|m| m.label.trim())
+                .filter(|s| !s.is_empty())
+            {
+                vault_label.to_owned()
+            } else {
+                return Err(failure("Supply a nonblank persona display name"));
+            };
+            let seed_author = explicit_seed_author
+                .or_else(|| {
+                    vault_meta
+                        .map(|m| m.seed_author.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| default_author.to_owned());
+            let src = source.unwrap_or_else(|| {
+                if let Some(m) = vault_meta {
+                    format!("persona-vault:{}@E{}", m.persona_id, m.epoch)
+                } else {
+                    resolved_path.display().to_string()
+                }
+            });
             let seed_text = if seed.seed.trim().is_empty() {
-                let short: String = loaded.numerical_digest.chars().take(12).collect();
-                format!(
-                    "Imported compass package (weights {short}) from {src} (original owner: {})",
-                    loaded.original_owner
-                )
+                if let Some(vault_seed) = vault_meta
+                    .map(|m| m.seed.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    vault_seed.to_owned()
+                } else {
+                    let short: String = loaded.numerical_digest.chars().take(12).collect();
+                    format!(
+                        "Imported compass package (weights {short}) from {src} (original owner: {})",
+                        loaded.original_owner
+                    )
+                }
             } else {
                 seed.seed
             };
+            let vault_epoch = vault_meta.map(|m| m.epoch);
             Ok(PreparedSeed {
                 id: seed.id,
                 label,
@@ -2215,6 +2282,7 @@ fn prepare_seed(
                     loaded: Box::new(loaded),
                 },
                 reused_from_vault: false,
+                vault_epoch,
                 model: seed.model,
                 effort: seed.effort,
             })
@@ -2330,30 +2398,34 @@ fn write_prepared_seed(
                 provider: provider.clone(),
             };
             let reference = store::write(db, "persona", &persona.id, 0, &persona, None)?;
+            let mut import_body = json!({
+                "imported": true,
+                "origin": "imported_compass",
+                "source": source,
+                "persona": persona.id,
+                "persona_reference": reference.handle(),
+                "seed_author": persona.seed_author,
+                "original_owner": loaded.original_owner,
+                "owner_rebound": loaded.owner_rebound,
+                "original_wrapper_digest": loaded.original_wrapper_digest,
+                "original_predecessor": loaded.original_predecessor,
+                "wrapper_digest": digest,
+                "numerical_digest": loaded.numerical_digest,
+                "model_object": format!("object:{digest}"),
+                "epoch": 1,
+                "fresh_live_proof_required": true,
+                "backfilled_comparisons": false,
+            });
+            if let Some(vault_epoch) = prepared.vault_epoch {
+                import_body["vault_epoch"] = json!(vault_epoch);
+            }
             let import_event = store::event(
                 db,
                 "",
                 operator,
                 &persona.id,
                 "import",
-                &json!({
-                    "imported": true,
-                    "origin": "imported_compass",
-                    "source": source,
-                    "persona": persona.id,
-                    "persona_reference": reference.handle(),
-                    "seed_author": persona.seed_author,
-                    "original_owner": loaded.original_owner,
-                    "owner_rebound": loaded.owner_rebound,
-                    "original_wrapper_digest": loaded.original_wrapper_digest,
-                    "original_predecessor": loaded.original_predecessor,
-                    "wrapper_digest": digest,
-                    "numerical_digest": loaded.numerical_digest,
-                    "model_object": format!("object:{digest}"),
-                    "epoch": 1,
-                    "fresh_live_proof_required": true,
-                    "backfilled_comparisons": false,
-                }),
+                &import_body,
                 None,
             )?;
             let import_event_handle = format!("experience:event-{import_event}@1");
@@ -2390,10 +2462,11 @@ fn write_prepared_seed(
                 "",
                 &adoption_record,
             )?;
-            Ok(json!({
+            let mut out = json!({
                 "persona": reference.id,
                 "reference": reference.handle(),
                 "origin": persona.origin,
+                "label": persona.label,
                 "seed_author": persona.seed_author,
                 "lifecycle": persona.lifecycle,
                 "epoch": persona.epoch,
@@ -2411,7 +2484,11 @@ fn write_prepared_seed(
                 "backfilled_comparisons": false,
                 "invited": false,
                 "inference_performed": false,
-            }))
+            });
+            if let Some(vault_epoch) = prepared.vault_epoch {
+                out["vault_epoch"] = json!(vault_epoch);
+            }
+            Ok(out)
         }
     }
 }
@@ -4167,30 +4244,8 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     .map_err(|e| failure(format!("JSON: {e}")))?;
                 serde_json::from_value(value)?
             };
-            let mut seen = BTreeSet::new();
             if parsed_seeds.personas.is_empty() {
                 return Err(failure("at least one persona seed is required"));
-            }
-            let mut prepared_seeds = Vec::with_capacity(parsed_seeds.personas.len());
-            let mut compass_digests = std::collections::BTreeMap::<String, String>::new();
-            let mut reused_from_vault = Vec::<String>::new();
-            for seed in parsed_seeds.personas {
-                let prepared = prepare_seed(seed, operator, Some(&seeds), reuse_vault)?;
-                if !seen.insert(prepared.id.clone()) {
-                    return Err(failure("Each seed must have a distinct persona ID"));
-                }
-                if let PreparedOrigin::ImportedCompass {
-                    ref source,
-                    ref loaded,
-                } = prepared.origin
-                {
-                    compass_digests
-                        .insert(prepared.id.clone(), loaded.original_wrapper_digest.clone());
-                    if prepared.reused_from_vault {
-                        reused_from_vault.push(source.clone());
-                    }
-                }
-                prepared_seeds.push(prepared);
             }
             let provider_config_data = provider_config
                 .as_ref()
@@ -4201,25 +4256,36 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     Ok((bytes, digest))
                 })
                 .transpose()?;
-            let init_intent = init_command_json.map(|cmd_json| {
-                let mut intent = json!({
-                    "command": cmd_json,
-                    "seeds_sha256": seeds_sha256,
-                    "compass_packages_sha256": compass_digests,
-                });
-                if let Some((_, ref digest)) = provider_config_data {
-                    intent["provider_config_sha256"] = json!(digest);
-                }
-                intent
-            });
             if root.join("neural.sqlite").exists() {
-                if let (Some(key), Some(intent)) = (request_id, init_intent.as_ref()) {
+                if let (Some(key), Some(cmd_json)) = (request_id, init_command_json.as_ref()) {
+                    // Check existing operator_request BEFORE touching the live mutable host vault,
+                    // hashing only explicit file-backed compass packages from the caller's command.
+                    let mut explicit_compass_digests =
+                        std::collections::BTreeMap::<String, String>::new();
+                    for seed in &parsed_seeds.personas {
+                        if let Some(ref raw_path) = seed.compass_package {
+                            let resolved_path =
+                                resolve_compass_package_path(raw_path, Some(&seeds));
+                            let loaded =
+                                load_and_validate_compass(&resolved_path, Some(&seed.id))?;
+                            explicit_compass_digests
+                                .insert(seed.id.clone(), loaded.original_wrapper_digest);
+                        }
+                    }
+                    let mut replay_intent = json!({
+                        "command": cmd_json,
+                        "seeds_sha256": seeds_sha256,
+                        "compass_packages_sha256": explicit_compass_digests,
+                    });
+                    if let Some((_, ref digest)) = provider_config_data {
+                        replay_intent["provider_config_sha256"] = json!(digest);
+                    }
                     let address = operator_request_address(operator, key)?;
                     let db = store::open_inspection(root)?;
                     if let Some(previous) = store::head(&db, "operator_request", &address)? {
                         if previous.body["operator"] != operator
                             || previous.body["request_id"] != key
-                            || previous.body["command"] != *intent
+                            || previous.body["command"] != replay_intent
                         {
                             return Err(failure(
                                 "This operator request ID already names different content",
@@ -4233,6 +4299,40 @@ pub async fn execute_with_request(root: &Path, operator: &str, command: Command,
                     root.display()
                 )));
             }
+            let mut seen = BTreeSet::new();
+            let mut prepared_seeds = Vec::with_capacity(parsed_seeds.personas.len());
+            let mut compass_digests = std::collections::BTreeMap::<String, String>::new();
+            let mut reused_from_vault = Vec::<String>::new();
+            for seed in parsed_seeds.personas {
+                let prepared = prepare_seed(seed, operator, Some(&seeds), reuse_vault)?;
+                if !seen.insert(prepared.id.clone()) {
+                    return Err(failure("Each seed must have a distinct persona ID"));
+                }
+                if let PreparedOrigin::ImportedCompass {
+                    ref source,
+                    ref loaded,
+                } = prepared.origin
+                {
+                    if prepared.reused_from_vault {
+                        reused_from_vault.push(source.clone());
+                    } else {
+                        compass_digests
+                            .insert(prepared.id.clone(), loaded.original_wrapper_digest.clone());
+                    }
+                }
+                prepared_seeds.push(prepared);
+            }
+            let init_intent = init_command_json.map(|cmd_json| {
+                let mut intent = json!({
+                    "command": cmd_json,
+                    "seeds_sha256": seeds_sha256,
+                    "compass_packages_sha256": compass_digests,
+                });
+                if let Some((_, ref digest)) = provider_config_data {
+                    intent["provider_config_sha256"] = json!(digest);
+                }
+                intent
+            });
             let working_directory = working_directory.canonicalize()?;
             if !working_directory.is_dir() {
                 return Err(failure("working directory must exist"));
@@ -5601,10 +5701,16 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 effort.as_deref(),
             )?;
             let loaded = load_and_validate_compass(&package, requested.as_deref())?;
+            let vault_meta = loaded.vault_metadata.as_ref();
             let label = name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    vault_meta
+                        .map(|m| m.label.trim())
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(&loaded.target_id)
                 .to_owned();
             let src = source
@@ -5612,11 +5718,22 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| package.display().to_string());
+                .unwrap_or_else(|| {
+                    if let Some(m) = vault_meta {
+                        format!("persona-vault:{}@E{}", m.persona_id, m.epoch)
+                    } else {
+                        package.display().to_string()
+                    }
+                });
             let author = seed_author
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    vault_meta
+                        .map(|m| m.seed_author.trim())
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(operator)
                 .to_owned();
             let seed_text = seed
@@ -5624,6 +5741,12 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
+                .or_else(|| {
+                    vault_meta
+                        .map(|m| m.seed.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                })
                 .unwrap_or_else(|| {
                     let short: String = loaded.numerical_digest.chars().take(12).collect();
                     format!(
@@ -5631,6 +5754,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                         loaded.original_owner
                     )
                 });
+            let vault_epoch = vault_meta.map(|m| m.epoch);
             let prepared = PreparedSeed {
                 id: loaded.target_id.clone(),
                 label,
@@ -5641,6 +5765,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
                     loaded: Box::new(loaded),
                 },
                 reused_from_vault: false,
+                vault_epoch,
                 model: None,
                 effort: None,
             };
@@ -5986,5 +6111,388 @@ mod tests {
             err.to_string().contains("nonblank reason"),
             "unexpected error: {err}"
         );
+    }
+
+    struct VaultEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl VaultEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("AI_PERSONAS_VAULT_DIR");
+            std::env::set_var("AI_PERSONAS_VAULT_DIR", path);
+            Self { prev }
+        }
+    }
+
+    impl Drop for VaultEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => std::env::set_var("AI_PERSONAS_VAULT_DIR", v),
+                None => std::env::remove_var("AI_PERSONAS_VAULT_DIR"),
+            }
+        }
+    }
+
+    fn test_vault_package(persona: &str, bias_val: f64) -> crate::persona_model::ModelPackage {
+        let contract = crate::persona_model::FeatureContract::standard();
+        crate::persona_model::ModelPackage {
+            version: 1,
+            persona: persona.to_owned(),
+            contract: contract.digest().expect("standard contract digest"),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![crate::persona_model::Parameter {
+                tensor: crate::persona_model::Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: bias_val,
+            }],
+            intent: format!("test compass ({bias_val})"),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        }
+    }
+
+    #[test]
+    fn reuse_vault_preserves_attribution_and_rejects_mismatched_seed_text() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vault_tmp = tempfile::tempdir().expect("vault tempdir");
+        let _env = VaultEnvGuard::set(vault_tmp.path());
+
+        let original_seed = "Methodical systems architect focused on verifiable invariants.";
+        let persona = Persona {
+            id: "ada".to_owned(),
+            label: "Ada Original".to_owned(),
+            seed: original_seed.to_owned(),
+            seed_author: "chief_architect".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some("deadbeef".to_owned()),
+            epoch: 3,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings::acp("auto", "default"),
+        };
+        let export = super::super::vault::VaultAdoptionExport {
+            persona,
+            package: test_vault_package("ada", 0.45),
+            prior_numerical_digest: None,
+            transition: "activation".to_owned(),
+            reason: Some("Mature E3 calibration".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-origin"),
+        };
+        super::super::vault::save_adopted_persona(&export)
+            .expect("save vault")
+            .expect("saved path");
+
+        // Omitted label, seed, and seed_author inherit from vault entry.
+        let prepared = prepare_seed(
+            Seed {
+                id: "ada".to_owned(),
+                label: String::new(),
+                seed: String::new(),
+                seed_author: None,
+                origin: None,
+                origin_source: None,
+                compass_package: None,
+                model: None,
+                effort: None,
+            },
+            "new_operator",
+            None,
+            true,
+        )
+        .expect("reuse vault with defaults");
+        assert!(prepared.reused_from_vault);
+        assert_eq!(prepared.label, "Ada Original");
+        assert_eq!(prepared.seed_author, "chief_architect");
+        assert_eq!(prepared.seed, original_seed);
+        assert_eq!(prepared.vault_epoch, Some(3));
+        match prepared.origin {
+            PreparedOrigin::ImportedCompass { ref source, .. } => {
+                assert_eq!(source, "persona-vault:ada@E3");
+            }
+            _ => panic!("expected ImportedCompass origin"),
+        }
+
+        // Supplying matching seed text also succeeds and preserves vault seed_author.
+        let matched = prepare_seed(
+            Seed {
+                id: "ada".to_owned(),
+                label: "Ada Override".to_owned(),
+                seed: original_seed.to_owned(),
+                seed_author: None,
+                origin: None,
+                origin_source: None,
+                compass_package: None,
+                model: None,
+                effort: None,
+            },
+            "new_operator",
+            None,
+            true,
+        )
+        .expect("reuse vault with matching seed");
+        assert_eq!(matched.label, "Ada Override");
+        assert_eq!(matched.seed_author, "chief_architect");
+        assert_eq!(matched.vault_epoch, Some(3));
+
+        // Supplying different seed text must be rejected rather than grafting weights.
+        let err = prepare_seed(
+            Seed {
+                id: "ada".to_owned(),
+                label: "Different Ada".to_owned(),
+                seed: "Unrelated persona seed text.".to_owned(),
+                seed_author: None,
+                origin: None,
+                origin_source: None,
+                compass_package: None,
+                model: None,
+                effort: None,
+            },
+            "new_operator",
+            None,
+            true,
+        )
+        .err()
+        .expect("mismatched seed text must be rejected on --reuse-vault");
+        assert!(
+            err.to_string().contains("seed_sha256"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn import_compass_preserves_vault_entry_attribution_and_rejects_future_schema() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_dir = dir.path().join("vault");
+        let original_seed = "Calibrated specialist compass seed prose.";
+        let persona = Persona {
+            id: "ada".to_owned(),
+            label: "Ada Vault".to_owned(),
+            seed: original_seed.to_owned(),
+            seed_author: "original_custodian".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some("deadbeef".to_owned()),
+            epoch: 4,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings::acp("auto", "default"),
+        };
+        let export = super::super::vault::VaultAdoptionExport {
+            persona,
+            package: test_vault_package("ada", 0.60),
+            prior_numerical_digest: None,
+            transition: "activation".to_owned(),
+            reason: Some("Vault E4".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-source"),
+        };
+        let vault_file = super::super::vault::save_adopted_persona_in(&vault_dir, &export)
+            .expect("save vault file")
+            .expect("vault path");
+
+        // Future v2 vault schema must be explicitly rejected by load_and_validate_compass.
+        let future_file = dir.path().join("future.json");
+        std::fs::write(
+            &future_file,
+            br#"{"schema":"ai-personas-vault-entry/v2","persona_id":"ada","epoch":2}"#,
+        )
+        .expect("write future schema");
+        let err = load_and_validate_compass(&future_file, None)
+            .err()
+            .expect("future vault schema must be rejected");
+        assert!(
+            err.to_string().contains("Unsupported vault entry schema"),
+            "unexpected error: {err}"
+        );
+
+        // Import vault JSON via Command::ImportCompass without explicit overrides.
+        let ws_root = dir.path().join("ws");
+        let _store = Store::create(&ws_root, |db| {
+            let base = Persona {
+                id: "base".to_owned(),
+                label: "Base".to_owned(),
+                seed: "Base seed".to_owned(),
+                seed_author: "op".to_owned(),
+                origin: PersonaOrigin::FreshSeed,
+                model: None,
+                epoch: 0,
+                lifecycle: "pending".to_owned(),
+                provider: crate::provider::DirectSettings::acp("auto", "default"),
+            };
+            store::write(db, "persona", "base", 0, &base, None)?;
+            Ok(())
+        })
+        .expect("create workspace");
+
+        let result = execute_mutation_sync(
+            &ws_root,
+            "importing_operator",
+            Command::ImportCompass {
+                id: None,
+                name: None,
+                package: vault_file,
+                seed: None,
+                seed_author: None,
+                source: None,
+                provider_from: Some("base".to_owned()),
+                provider_config: None,
+                model: None,
+                effort: None,
+            },
+            None,
+        )
+        .expect("import-compass from vault entry");
+
+        assert_eq!(result["persona"], "ada");
+        assert_eq!(result["label"], "Ada Vault");
+        assert_eq!(result["seed_author"], "original_custodian");
+        assert_eq!(result["vault_epoch"], 4);
+        assert_eq!(result["origin"]["source"], "persona-vault:ada@E4");
+
+        let db = store::open_inspection(&ws_root).expect("open inspection");
+        let stored_rec = store::required(&db, "persona", "ada").expect("load imported persona");
+        let stored: Persona = serde_json::from_value(stored_rec.body).expect("parse persona");
+        assert_eq!(stored.label, "Ada Vault");
+        assert_eq!(stored.seed_author, "original_custodian");
+        assert_eq!(stored.seed, original_seed);
+        assert_eq!(stored.epoch, 1);
+    }
+
+    #[test]
+    fn init_reuse_vault_request_id_replay_survives_vault_evolution() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_dir = dir.path().join("vault");
+        let _env = VaultEnvGuard::set(&vault_dir);
+
+        let contract = crate::persona_model::FeatureContract::standard();
+        let pkg_e2 = test_vault_package("ada", 0.30);
+        let d2 = pkg_e2.numerical_digest(&contract).expect("d2");
+        let seed_text = "Steady architect persona.";
+        let persona_e2 = Persona {
+            id: "ada".to_owned(),
+            label: "Ada".to_owned(),
+            seed: seed_text.to_owned(),
+            seed_author: "creator".to_owned(),
+            origin: PersonaOrigin::FreshSeed,
+            model: Some("deadbeef".to_owned()),
+            epoch: 2,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings::acp("auto", "default"),
+        };
+        super::super::vault::save_adopted_persona(&super::super::vault::VaultAdoptionExport {
+            persona: persona_e2.clone(),
+            package: pkg_e2,
+            prior_numerical_digest: None,
+            transition: "activation".to_owned(),
+            reason: Some("E2".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-0"),
+        })
+        .expect("save e2")
+        .expect("e2 path");
+
+        let seeds_path = dir.path().join("seeds.json");
+        std::fs::write(
+            &seeds_path,
+            serde_json::to_vec_pretty(&json!({
+                "personas": [{ "id": "ada", "label": "Ada", "seed": seed_text }]
+            }))
+            .expect("serialize seeds"),
+        )
+        .expect("write seeds");
+        let provider_cfg_path = dir.path().join("provider.json");
+        std::fs::write(
+            &provider_cfg_path,
+            serde_json::to_vec_pretty(&crate::provider::DirectSettings::acp("auto", "default"))
+                .expect("serialize provider"),
+        )
+        .expect("write provider");
+        let work_dir = dir.path().join("project");
+        std::fs::create_dir_all(&work_dir).expect("mkdir project");
+        let state_root = dir.path().join("state");
+
+        let make_init_cmd = || Command::Init {
+            seeds: seeds_path.clone(),
+            working_directory: work_dir.clone(),
+            provider_config: Some(provider_cfg_path.clone()),
+            platform_key_file: None,
+            openrouter_key_file: None,
+            anthropic_key_file: None,
+            gemini_key_file: None,
+            remote_endpoint: None,
+            remote_key_file: None,
+            local_llm: false,
+            local_llm_endpoint: None,
+            local_llm_hf_repo: None,
+            local_llm_hf_file: None,
+            local_llm_auto_setup: false,
+            colab: false,
+            colab_endpoint: None,
+            colab_gpu: None,
+            colab_tpu: None,
+            colab_high_mem: false,
+            colab_engine: None,
+            colab_auth: None,
+            colab_session: None,
+            colab_bin: None,
+            colab_hf_repo: None,
+            colab_hf_file: None,
+            colab_auto_setup: false,
+            colab_no_auto_stop: false,
+            colab_strict_accelerator: false,
+            acp: false,
+            acp_agent: None,
+            codex_executable: None,
+            host_home: None,
+            codex_home: None,
+            model: None,
+            effort: None,
+            reuse_vault: true,
+            elastic_pools: false,
+            routing_strategy: None,
+            browser_budget_preset: None,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let first = rt
+            .block_on(execute_with_request(
+                &state_root,
+                "operator",
+                make_init_cmd(),
+                Some("init-req-1"),
+            ))
+            .expect("first init succeeds");
+        assert_eq!(first["reused_from_vault"], json!(["persona-vault:ada@E2"]));
+
+        // Now advance the live host vault from E2 -> E3 (changing weights & epoch).
+        let mut persona_e3 = persona_e2;
+        persona_e3.epoch = 3;
+        super::super::vault::save_adopted_persona(&super::super::vault::VaultAdoptionExport {
+            persona: persona_e3,
+            package: test_vault_package("ada", 0.75),
+            prior_numerical_digest: Some(d2),
+            transition: "activation".to_owned(),
+            reason: Some("E3 after init".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-1"),
+        })
+        .expect("save e3")
+        .expect("e3 path");
+
+        // Replaying the exact same init --reuse-vault --request-id must return the
+        // original receipt instead of failing on the mutated host vault!
+        let replayed = rt
+            .block_on(execute_with_request(
+                &state_root,
+                "operator",
+                make_init_cmd(),
+                Some("init-req-1"),
+            ))
+            .expect("replayed init succeeds after vault evolution");
+        assert_eq!(replayed, first);
     }
 }

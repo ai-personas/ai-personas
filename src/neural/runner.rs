@@ -993,6 +993,7 @@ struct PrioritySemState {
     next_seq: u64,
     waiters: std::collections::BTreeMap<u64, Arc<PriorityWaiter>>,
     tier1_streak: u8,
+    tier2_streak: u8,
 }
 
 impl PrioritySemState {
@@ -1060,21 +1061,57 @@ impl PrioritySemState {
             .map(|w| w.current_tier.load(std::sync::atomic::Ordering::Acquire))
             .min()?;
 
+        let has_tier2 = self.waiters.values().any(|w| {
+            w.current_tier.load(std::sync::atomic::Ordering::Acquire) == DISPATCH_TIER_READY
+        });
+        let has_tier3 = self.waiters.values().any(|w| {
+            w.current_tier.load(std::sync::atomic::Ordering::Acquire) == DISPATCH_TIER_BACKGROUND
+        });
+
         let target_tier = if min_tier == DISPATCH_TIER_DIRECT_OPERATOR {
             Some(DISPATCH_TIER_DIRECT_OPERATOR)
         } else if min_tier == DISPATCH_TIER_URGENT_OR_BROADCAST {
-            let has_tier2 = self.waiters.values().any(|w| {
-                w.current_tier.load(std::sync::atomic::Ordering::Acquire) == DISPATCH_TIER_READY
-            });
-            if self.tier1_streak >= 2 && has_tier2 {
-                self.tier1_streak = 0;
-                Some(DISPATCH_TIER_READY)
+            if self.tier1_streak >= 2 {
+                if self.tier2_streak >= 2 && has_tier3 {
+                    self.tier1_streak = 0;
+                    self.tier2_streak = 0;
+                    Some(DISPATCH_TIER_BACKGROUND)
+                } else if has_tier2 {
+                    self.tier1_streak = 0;
+                    if has_tier3 {
+                        self.tier2_streak = self.tier2_streak.saturating_add(1);
+                    } else {
+                        self.tier2_streak = 0;
+                    }
+                    Some(DISPATCH_TIER_READY)
+                } else if has_tier3 {
+                    self.tier1_streak = 0;
+                    self.tier2_streak = 0;
+                    Some(DISPATCH_TIER_BACKGROUND)
+                } else {
+                    self.tier1_streak = self.tier1_streak.saturating_add(1);
+                    Some(DISPATCH_TIER_URGENT_OR_BROADCAST)
+                }
             } else {
                 self.tier1_streak = self.tier1_streak.saturating_add(1);
                 Some(DISPATCH_TIER_URGENT_OR_BROADCAST)
             }
+        } else if min_tier == DISPATCH_TIER_READY {
+            self.tier1_streak = 0;
+            if self.tier2_streak >= 2 && has_tier3 {
+                self.tier2_streak = 0;
+                Some(DISPATCH_TIER_BACKGROUND)
+            } else {
+                if has_tier3 {
+                    self.tier2_streak = self.tier2_streak.saturating_add(1);
+                } else {
+                    self.tier2_streak = 0;
+                }
+                Some(DISPATCH_TIER_READY)
+            }
         } else {
             self.tier1_streak = 0;
+            self.tier2_streak = 0;
             None
         };
 
@@ -1224,6 +1261,7 @@ impl PrioritySemaphore {
                 next_seq: 0,
                 waiters: std::collections::BTreeMap::new(),
                 tier1_streak: 0,
+                tier2_streak: 0,
             }),
         }
     }
@@ -6207,7 +6245,24 @@ fn provider_failure_friction_kind(
                 } => return Some(FrictionKind::TransportError),
                 provider::acp::SyntheticAcp429BackoffDisposition::NotLocalPacing => {}
             }
-            if recovery::is_hard_quota_provider_error(error) || receipt.http_status == Some(429) {
+            let is_acp_exhausted_429 = receipt.http_status == Some(429)
+                && receipt
+                    .stream_progress
+                    .as_ref()
+                    .and_then(|sp| sp.get("wire"))
+                    .and_then(Value::as_str)
+                    == Some("acp_stdio");
+            let is_quota_429 = receipt.http_status == Some(429)
+                && (is_acp_exhausted_429
+                    || receipt
+                        .http_diagnostic
+                        .as_ref()
+                        .is_some_and(diagnostic_indicates_auth_billing_or_quota)
+                    || receipt
+                        .stream_error_diagnostic
+                        .as_ref()
+                        .is_some_and(diagnostic_indicates_auth_billing_or_quota));
+            if recovery::is_hard_quota_provider_error(error) || is_quota_429 {
                 return Some(FrictionKind::QuotaExhausted);
             }
             let is_context_overflow = receipt.http_diagnostic.as_ref().is_some_and(|d| {
@@ -6217,40 +6272,30 @@ fn provider_failure_friction_kind(
                 d.error_code == Some("context_length_exceeded")
                     || d.error_type == Some("exceed_context_size_error")
             });
+            let is_explicit_capability_diag = |d: &provider::HttpErrorDiagnostic| {
+                d.unsupported_parameter.is_some()
+                    || matches!(d.error_type, Some("not_found_error"))
+                    || matches!(
+                        d.error_code,
+                        Some(
+                            "unsupported_parameter"
+                                | "unknown_parameter"
+                                | "invalid_value"
+                                | "model_not_found"
+                                | "unsupported_value"
+                                | "unsupported_model"
+                        )
+                    )
+            };
             let is_unsupported_capability = !is_context_overflow
-                && (receipt.http_status == Some(400)
-                    || receipt.http_diagnostic.as_ref().is_some_and(|d| {
-                        d.unsupported_parameter.is_some()
-                            || matches!(
-                                d.error_type,
-                                Some("invalid_request_error" | "not_found_error")
-                            )
-                            || matches!(
-                                d.error_code,
-                                Some(
-                                    "unsupported_parameter"
-                                        | "unknown_parameter"
-                                        | "invalid_value"
-                                        | "model_not_found"
-                                )
-                            )
-                    })
-                    || receipt.stream_error_diagnostic.as_ref().is_some_and(|d| {
-                        d.unsupported_parameter.is_some()
-                            || matches!(
-                                d.error_type,
-                                Some("invalid_request_error" | "not_found_error")
-                            )
-                            || matches!(
-                                d.error_code,
-                                Some(
-                                    "unsupported_parameter"
-                                        | "unknown_parameter"
-                                        | "invalid_value"
-                                        | "model_not_found"
-                                )
-                            )
-                    }));
+                && (receipt
+                    .http_diagnostic
+                    .as_ref()
+                    .is_some_and(is_explicit_capability_diag)
+                    || receipt
+                        .stream_error_diagnostic
+                        .as_ref()
+                        .is_some_and(is_explicit_capability_diag));
             if is_unsupported_capability {
                 return Some(FrictionKind::UnsupportedCapability);
             }
@@ -7080,6 +7125,55 @@ fn resolve_multi_surface_binding_settings_blocking(
     }
 }
 
+fn actor_has_active_assessment_outbox(db: &rusqlite::Connection, actor: &str) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM outbox o
+            JOIN objects obj ON obj.digest = o.operation
+            WHERE o.actor = ?1
+              AND o.state IN ('pending', 'dispatched')
+              AND json_valid(CAST(obj.bytes AS TEXT))
+              AND json_extract(CAST(obj.bytes AS TEXT), '$.tool') = 'persona.assess'
+        )",
+    )?;
+    Ok(stmt.query_row([actor], |r| r.get(0))?)
+}
+
+fn load_persona_model_package(
+    db: &rusqlite::Connection,
+    actor: &str,
+) -> Result<Option<ModelPackage>> {
+    let Some(rec) = store::head(db, "persona", actor)? else {
+        return Ok(None);
+    };
+    let persona: Persona = serde_json::from_value(rec.body)?;
+    let Some(digest) = persona.model.as_deref() else {
+        return Ok(None);
+    };
+    Ok(Some(store::object::<ModelPackage>(db, digest)?))
+}
+
+fn verify_organ_switch_invariance_opt(
+    before: Option<&ModelPackage>,
+    after: Option<&ModelPackage>,
+) -> Result<()> {
+    match (before, after) {
+        (Some(b), Some(a)) => {
+            let contract = FeatureContract::standard();
+            super::homeostasis::HomeostasisMonitor::verify_organ_switch_invariance(
+                b, a, &contract,
+            )
+            .map(|_| ())
+            .map_err(failure)
+        }
+        (None, None) => Ok(()),
+        _ => Err(failure(
+            "organ switch unexpectedly added or removed the persona's active numerical model",
+        )),
+    }
+}
+
 struct MultiSurfaceFailoverCommit {
     affected_actors: Vec<String>,
     binding_key: String,
@@ -7129,6 +7223,9 @@ async fn commit_multi_surface_failover_tx(
             let participations = store::list(db, "participation")?;
             let mut personas_changed = 0usize;
             for actor_id in &commit.affected_actors {
+                if actor_has_active_assessment_outbox(db, actor_id)? {
+                    continue;
+                }
                 let Some(record) = store::head(db, "persona", actor_id)? else {
                     continue;
                 };
@@ -7145,6 +7242,11 @@ async fn commit_multi_surface_failover_tx(
                 ) {
                     continue;
                 }
+                let before_model_pkg = p
+                    .model
+                    .as_deref()
+                    .map(|digest| store::object::<ModelPackage>(db, digest))
+                    .transpose()?;
                 let previous_mode = p.provider.mode;
                 let previous_model = p.provider.model.clone();
                 let previous_effort = p.provider.effort.clone();
@@ -7158,6 +7260,11 @@ async fn commit_multi_surface_failover_tx(
                 p.provider = commit.next_settings.clone();
                 let source = record.reference;
                 let new_ref = store::write(db, "persona", &source.id, source.revision, &p, None)?;
+                let after_model_pkg = load_persona_model_package(db, &p.id)?;
+                verify_organ_switch_invariance_opt(
+                    before_model_pkg.as_ref(),
+                    after_model_pkg.as_ref(),
+                )?;
                 let selected_endpoint_url = p.provider.endpoint_url.as_deref().map(|raw| {
                     crate::secret_hygiene::strip_url_userinfo(raw)
                         .unwrap_or_else(|| raw.to_owned())
@@ -7320,12 +7427,15 @@ async fn attempt_direct_wire_quota_failover(
             };
             let mut affected_actors = Vec::new();
             if fresh_cfg.is_multi_surface() {
-                affected_actors.push(actor_check.clone());
+                if !actor_has_active_assessment_outbox(&s.db, &actor_check)? {
+                    affected_actors.push(actor_check.clone());
+                }
                 for rec in store::list(&s.db, "persona")? {
                     let Ok(p) = serde_json::from_value::<Persona>(rec.body) else {
                         continue;
                     };
                     if p.id != actor_check
+                        && !actor_has_active_assessment_outbox(&s.db, &p.id)?
                         && persona_affected_by_failed_surface(
                             &p,
                             failed_mode,
@@ -7538,13 +7648,25 @@ async fn attempt_direct_wire_quota_failover(
                 let binding_owned = binding.clone();
                 match store
                     .retry_busy(move |s| {
-                        super::connection::bind_single_persona_elastic_route(
+                        if actor_has_active_assessment_outbox(&s.db, &actor_owned)? {
+                            return Ok(None);
+                        }
+                        let before_pkg = load_persona_model_package(&s.db, &actor_owned)?;
+                        let res = super::connection::bind_single_persona_elastic_route(
                             s,
                             &actor_owned,
                             &key_owned,
                             &binding_owned,
                             "direct_wire_quota_exhausted",
-                        )
+                        )?;
+                        if res.is_some() {
+                            let after_pkg = load_persona_model_package(&s.db, &actor_owned)?;
+                            verify_organ_switch_invariance_opt(
+                                before_pkg.as_ref(),
+                                after_pkg.as_ref(),
+                            )?;
+                        }
+                        Ok(res)
                     })
                     .await
                 {
@@ -7556,13 +7678,27 @@ async fn attempt_direct_wire_quota_failover(
                             let binding_other = binding.clone();
                             if let Ok(Some(_)) = store
                                 .retry_busy(move |s| {
-                                    super::connection::bind_single_persona_elastic_route(
+                                    if actor_has_active_assessment_outbox(&s.db, &other_owned)? {
+                                        return Ok(None);
+                                    }
+                                    let before_pkg =
+                                        load_persona_model_package(&s.db, &other_owned)?;
+                                    let res = super::connection::bind_single_persona_elastic_route(
                                         s,
                                         &other_owned,
                                         &key_other,
                                         &binding_other,
                                         "direct_wire_quota_exhausted",
-                                    )
+                                    )?;
+                                    if res.is_some() {
+                                        let after_pkg =
+                                            load_persona_model_package(&s.db, &other_owned)?;
+                                        verify_organ_switch_invariance_opt(
+                                            before_pkg.as_ref(),
+                                            after_pkg.as_ref(),
+                                        )?;
+                                    }
+                                    Ok(res)
                                 })
                                 .await
                             {
@@ -7716,22 +7852,54 @@ async fn attempt_direct_wire_quota_failover(
         if let Some(early) = pre_write_check {
             early
         } else {
+            let before_models: Vec<(String, Option<ModelPackage>)> = store
+                .retry_busy(|s| -> Result<_> {
+                    let mut out = Vec::new();
+                    for rec in store::list(&s.db, "persona")? {
+                        let Ok(p) = serde_json::from_value::<Persona>(rec.body) else {
+                            continue;
+                        };
+                        if p.lifecycle == "retired" {
+                            continue;
+                        }
+                        let pkg = p
+                            .model
+                            .as_deref()
+                            .map(|d| store::object::<ModelPackage>(&s.db, d))
+                            .transpose()?;
+                        out.push((p.id, pkg));
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_default();
             let mut single_outcome: Option<FailoverWriteOutcome> = None;
             for candidate in plan.direct_wire_candidates {
                 let root_c = root.to_path_buf();
                 let cand_c = candidate.clone();
                 let inv_c = failed_invocation.to_owned();
                 let rcpt_c = failed_receipt.to_owned();
+                let before_check = before_models.clone();
                 match store
                     .retry_busy(move |s| {
-                        super::connection::failover_to_direct_wire_pool(
+                        let res = super::connection::failover_to_direct_wire_pool(
                             s,
                             &root_c,
                             &cand_c,
                             &inv_c,
                             &rcpt_c,
                             resets_at_unix,
-                        )
+                        )?;
+                        if res.is_some() {
+                            for (pid, before_pkg) in &before_check {
+                                let after_pkg = load_persona_model_package(&s.db, pid)?;
+                                verify_organ_switch_invariance_opt(
+                                    before_pkg.as_ref(),
+                                    after_pkg.as_ref(),
+                                )?;
+                            }
+                        }
+                        Ok(res)
                     })
                     .await
                 {
@@ -7776,9 +7944,10 @@ async fn attempt_direct_wire_quota_failover(
                     let work_c = work.to_owned();
                     let inv_c = failed_invocation.to_owned();
                     let rcpt_c = failed_receipt.to_owned();
+                    let before_check = before_models.clone();
                     match store
                         .retry_busy(move |s| {
-                            super::connection::failover_to_acp(
+                            let res = super::connection::failover_to_acp(
                                 s,
                                 &root_c,
                                 &work_c,
@@ -7786,7 +7955,17 @@ async fn attempt_direct_wire_quota_failover(
                                 &inv_c,
                                 &rcpt_c,
                                 resets_at_unix,
-                            )
+                            )?;
+                            if res.is_some() {
+                                for (pid, before_pkg) in &before_check {
+                                    let after_pkg = load_persona_model_package(&s.db, pid)?;
+                                    verify_organ_switch_invariance_opt(
+                                        before_pkg.as_ref(),
+                                        after_pkg.as_ref(),
+                                    )?;
+                                }
+                            }
+                            Ok(res)
                         })
                         .await
                     {
@@ -8199,6 +8378,37 @@ pub async fn invoke(
         0,
         PreDispatchGuard::None,
         None,
+        None,
+    )
+    .await?;
+    Ok(output)
+}
+
+async fn invoke_probe_with_cancel(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    settings: provider::DirectSettings,
+    request: provider::ProviderRequest,
+    case_cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<provider::ProviderOutput> {
+    let mut store = AsyncStore::open(root).await?;
+    let cfg = store.retry_busy(|s| config(s)).await?;
+    let (output, _, _guard) = invoke_inner(
+        &mut store,
+        work,
+        actor,
+        cfg,
+        settings,
+        request,
+        true,
+        false,
+        DISPATCH_TIER_BACKGROUND,
+        0,
+        0,
+        PreDispatchGuard::None,
+        None,
+        Some(case_cancel_rx),
     )
     .await?;
     Ok(output)
@@ -8666,6 +8876,7 @@ async fn invoke_inner(
     completed_turns: u64,
     pre_guard: PreDispatchGuard,
     decision_meta: Option<DecisionInvokeMeta>,
+    mut case_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(
     provider::ProviderOutput,
     Option<MeasuredSpeedSample>,
@@ -8673,6 +8884,13 @@ async fn invoke_inner(
 )> {
     let root = store.root.clone();
     let call_id = request.invocation_id.clone();
+    if case_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        release_pre_dispatch_guard_async(pre_guard).await;
+        let _ = abandon_prepared_invocation_async(store, &call_id).await;
+        return Err(Box::new(InvocationCanceled(
+            "assessment case canceled by sibling failure".into(),
+        )));
+    }
     let failed_cfg_sha256 = settings.configuration_sha256().ok();
     let failed_access_mode = settings.mode;
     let failed_endpoint_url = settings.endpoint_url.clone();
@@ -8741,7 +8959,7 @@ async fn invoke_inner(
                     wave,
                     completed_turns,
                     DispatchWaitCancel::StoppedOnly,
-                    None,
+                    case_cancel_rx.clone(),
                 )
                 .await
                 {
@@ -8772,7 +8990,7 @@ async fn invoke_inner(
                     wave,
                     completed_turns,
                     DispatchWaitCancel::StoppedOnly,
-                    None,
+                    case_cancel_rx.clone(),
                 )
                 .await
                 {
@@ -8799,7 +9017,7 @@ async fn invoke_inner(
                     wave,
                     completed_turns,
                     DispatchWaitCancel::StoppedOnly,
-                    None,
+                    case_cancel_rx.clone(),
                 )
                 .await
                 {
@@ -8826,7 +9044,7 @@ async fn invoke_inner(
                     Some(&call_id),
                     surface,
                     DispatchWaitCancel::StoppedOnly,
-                    None,
+                    case_cancel_rx.clone(),
                 )
                 .await
                 {
@@ -9161,6 +9379,7 @@ async fn invoke_inner(
     let dispatch_started = std::time::Instant::now();
     let mut last_control_data_version: Option<i64> = None;
     let mut stale_during_stream = false;
+    let mut case_canceled_during_stream = false;
     let mut poll_in_flight: Option<
         tokio::task::JoinHandle<(Option<Store>, StreamPollOutcome)>,
     > = None;
@@ -9174,6 +9393,16 @@ async fn invoke_inner(
     let response = loop {
         tokio::select! {
             value = &mut pending => break value.and_then(|value| value.bound_to(&audit, &intent)),
+            _ = async {
+                if let Some(rx) = case_cancel_rx.as_mut() {
+                    let _ = rx.wait_for(|&c| c).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if case_cancel_rx.is_some() && !cancellation.is_cancelled() => {
+                case_canceled_during_stream = true;
+                cancellation.cancel();
+            }
             joined = async { poll_in_flight.as_mut().expect("guarded").await }, if poll_in_flight.is_some() => {
                 poll_in_flight = None;
                 match joined {
@@ -9619,6 +9848,7 @@ async fn invoke_inner(
                                 .transpose()?
                                 .unwrap_or(false));
                     let cancelled = error_is_cancelled
+                        || case_canceled_during_stream
                         || stale
                         || crate::process_control::signal().is_some()
                         || store::stopped(db, &work_owned, &actor_owned)?.is_some();
@@ -10035,7 +10265,9 @@ fn reject_tx(
         &event_body,
         Some(&snapshot.invocation),
     )?;
-    if same_reason_streak >= 3 || auto_paused {
+    // Emit DecisionRejectionStreak friction on every rejection so a single streak
+    // of 3 breaches homeostasis thresholds before the 4th rejection auto-pauses.
+    {
         let surface_label = source_persona(db, snapshot)
             .ok()
             .map(|p| access_mode_surface_slug(p.provider.mode))
@@ -10061,15 +10293,37 @@ fn reject_tx(
             // never sees a `control` version or `control_changed` event tagged with `snapshot.invocation`.
             pause(db, &snapshot.actor, reason, None)?;
             let clip = clip_reason(reason, 240);
-            store::event(
-                db,
-                &snapshot.work,
-                "runtime",
-                "*",
-                "peer_paused",
-                &json!({"persona": snapshot.actor, "reason": clip}),
-                None,
-            )?;
+            let mut notified_works = BTreeSet::new();
+            notified_works.insert(snapshot.work.clone());
+            for part_rec in store::list(db, "participation")? {
+                if part_rec.body["persona"].as_str() != Some(snapshot.actor.as_str()) {
+                    continue;
+                }
+                if part_rec.body["declined"] == true
+                    || !part_rec.body["departure"].is_null()
+                    || !part_rec.body["closed_by_activity"].is_null()
+                {
+                    continue;
+                }
+                if let Some(w) = part_rec.body["work"].as_str().filter(|s| !s.is_empty()) {
+                    let is_open = store::head(db, "work", w)?
+                        .is_some_and(|wr| wr.body["phase"].as_str() != Some("dissolved"));
+                    if is_open {
+                        notified_works.insert(w.to_owned());
+                    }
+                }
+            }
+            for target_work in notified_works {
+                store::event(
+                    db,
+                    &target_work,
+                    "runtime",
+                    "*",
+                    "peer_paused",
+                    &json!({"persona": snapshot.actor, "reason": clip}),
+                    None,
+                )?;
+            }
         }
     }
     Ok(Some(RejectOutcome {
@@ -10103,6 +10357,223 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE scope='admission' AND state!='running')",[], |r| r.get(0))?)
 }
 
+const DEVELOPMENT_DUE_WAKE_COOLDOWN_SECS: i64 = 300;
+
+struct DevelopmentWake {
+    due_now: bool,
+    next_at_unix: Option<i64>,
+}
+
+fn parse_experience_event_seq(handle: &str) -> Option<i64> {
+    handle
+        .strip_prefix("experience:event-")
+        .and_then(|s| s.strip_suffix("@1"))
+        .and_then(|s| s.parse::<i64>().ok())
+}
+
+fn development_due_wake(
+    db: &rusqlite::Connection,
+    part: &Participation,
+    now_unix: i64,
+) -> Result<DevelopmentWake> {
+    if !part.accepted
+        || part.declined
+        || part.departure.is_some()
+        || part.closed_by_activity.is_some()
+    {
+        return Ok(DevelopmentWake {
+            due_now: false,
+            next_at_unix: None,
+        });
+    }
+    let Some(persona_rec) = store::head(db, "persona", &part.persona)? else {
+        return Ok(DevelopmentWake {
+            due_now: false,
+            next_at_unix: None,
+        });
+    };
+    if persona_rec.body["lifecycle"].as_str() == Some("retired")
+        || persona_rec.body["model"].is_null()
+    {
+        return Ok(DevelopmentWake {
+            due_now: false,
+            next_at_unix: None,
+        });
+    }
+    let has_any_dev: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
+            WHERE h.kind = 'development'
+              AND json_valid(CAST(o.bytes AS TEXT))
+              AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1
+        )",
+        [&part.persona],
+        |r| r.get(0),
+    )?;
+    if !has_any_dev {
+        return Ok(DevelopmentWake {
+            due_now: false,
+            next_at_unix: None,
+        });
+    }
+    let current_epoch = persona_rec.body["epoch"].as_u64().unwrap_or(0);
+    let latest_accepted: Option<(String, i64, String)> = db
+        .query_row(
+            "SELECT id, updated, snapshot
+             FROM invocations
+             WHERE actor = ?1
+               AND state = 'accepted'
+               AND id NOT LIKE 'probe-%'
+               AND id NOT LIKE 'appr-%'
+             ORDER BY rowid DESC
+             LIMIT 1",
+            [&part.persona],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (last_decision_unix, last_seen_seq) =
+        if let Some((inv_id, updated_ts, snap_digest)) = latest_accepted {
+            if let Ok(snap) = store::object::<Snapshot>(db, &snap_digest) {
+                if snap.epoch == current_epoch {
+                    let effects_last: i64 = db
+                        .query_row(
+                            "SELECT COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT), '$.last_event') AS INTEGER), 0)
+                             FROM heads h JOIN objects o ON o.digest = h.digest
+                             WHERE h.kind = 'decision_effects' AND h.id = ?1
+                               AND json_valid(CAST(o.bytes AS TEXT))",
+                            [&inv_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    let seen = snap
+                        .observation_through
+                        .max(snap.cursor)
+                        .max(part.cursor)
+                        .max(effects_last);
+                    (Some(updated_ts), Some(seen))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+    let open_wait_works: BTreeSet<String> = store::list(db, "participation")?
+        .into_iter()
+        .filter_map(|rec| {
+            if rec.body["persona"].as_str() != Some(part.persona.as_str()) {
+                return None;
+            }
+            let p: Participation = serde_json::from_value(rec.body).ok()?;
+            if !p.accepted
+                || p.declined
+                || p.departure.is_some()
+                || p.closed_by_activity.is_some()
+                || !matches!(p.continuation, Continuation::Wait { .. })
+            {
+                return None;
+            }
+            let is_open = store::head(db, "work", &p.work)
+                .ok()
+                .flatten()
+                .is_some_and(|w| w.body["phase"].as_str() != Some("dissolved"));
+            is_open.then_some(p.work)
+        })
+        .collect();
+    let fallback_work = open_wait_works.iter().next().map(String::as_str);
+
+    let items = super::development::index(db, &part.persona)?;
+    let mut due_now = false;
+    let mut next_at_unix: Option<i64> = None;
+    for item in &items {
+        if matches!(
+            item["disposition"].as_str(),
+            Some("closed_no_change" | "rejected")
+        ) {
+            continue;
+        }
+        let preferred_work = item["revisit"]["work"]
+            .as_str()
+            .map(super::development::normalize_revisit_work)
+            .filter(|w| !w.is_empty() && open_wait_works.contains(*w))
+            .or_else(|| {
+                item["follow_up_ready"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|f| f["work"].as_str())
+                    .filter(|w| open_wait_works.contains(*w))
+            })
+            .or_else(|| {
+                item["origin_work"]
+                    .as_str()
+                    .filter(|w| open_wait_works.contains(*w))
+            })
+            .or(fallback_work);
+        if preferred_work != Some(part.work.as_str()) {
+            continue;
+        }
+        if let Some(at_unix) = item["revisit"]["at_unix"].as_i64() {
+            if at_unix > now_unix {
+                next_at_unix = min_timestamp(next_at_unix, Some(at_unix));
+            }
+        }
+
+        let mut has_trigger = false;
+        let mut is_fresh = false;
+
+        if item["due_by_time"] == true {
+            has_trigger = true;
+            if let Some(at_unix) = item["revisit"]["at_unix"].as_i64() {
+                if last_decision_unix.is_none_or(|ts| at_unix > ts) {
+                    is_fresh = true;
+                }
+            } else if last_decision_unix.is_none() {
+                is_fresh = true;
+            }
+        }
+        if let Some(match_seq) = item["matching_experience"]
+            .as_str()
+            .and_then(parse_experience_event_seq)
+        {
+            has_trigger = true;
+            if last_seen_seq.is_none_or(|seen| match_seq > seen) {
+                is_fresh = true;
+            }
+        }
+        if let Some(ready_list) = item["follow_up_ready"].as_array().filter(|a| !a.is_empty()) {
+            has_trigger = true;
+            let max_outcome_seq = ready_list
+                .iter()
+                .filter_map(|f| f["outcome"].as_str().and_then(parse_experience_event_seq))
+                .max();
+            if max_outcome_seq
+                .is_some_and(|seq| last_seen_seq.is_none_or(|seen| seq > seen))
+                || last_decision_unix.is_none()
+            {
+                is_fresh = true;
+            }
+        }
+
+        if has_trigger
+            && (is_fresh
+                || last_decision_unix.is_none_or(|ts| {
+                    now_unix >= ts.saturating_add(DEVELOPMENT_DUE_WAKE_COOLDOWN_SECS)
+                }))
+        {
+            due_now = true;
+            break;
+        }
+    }
+    Ok(DevelopmentWake {
+        due_now,
+        next_at_unix,
+    })
+}
+
 fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -> Result<bool> {
     let Some(record) = store::head(db, "participation", &format!("{work}/{actor}"))? else {
         return Ok(false);
@@ -10123,6 +10594,9 @@ fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -
         |r| r.get(0),
     )?;
     if has_pending_outbox {
+        return Ok(false);
+    }
+    if actor_has_active_assessment_outbox(db, actor)? {
         return Ok(false);
     }
     let has_inflight: bool = db.query_row(
@@ -10147,6 +10621,7 @@ fn continuation_admissible(db: &rusqlite::Connection, work: &str, actor: &str) -
             Continuation::Wait { wake_at_unix, .. } => {
                 (*wake_at_unix).is_some_and(|t| t <= current_unix)
                     || store::waiting_arrival(db, &part)?
+                    || development_due_wake(db, &part, current_unix)?.due_now
             }
         };
     if !continuation_ready {
@@ -10934,6 +11409,43 @@ fn select_elastic_rebind_candidates_blocking(
     select_elastic_rebind_candidates_with_registry(&registry, cfg, current, now_unix_ms())
 }
 
+fn has_active_character_evolution_work(
+    db: &rusqlite::Connection,
+    persona: &Persona,
+) -> Result<bool> {
+    if persona.model.is_none() {
+        return Ok(true);
+    }
+    let active_model = persona.model.as_deref().unwrap_or("");
+    let has_open_candidate: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
+            WHERE h.kind = 'candidate'
+              AND json_valid(CAST(o.bytes AS TEXT))
+              AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1
+              AND json_extract(CAST(o.bytes AS TEXT), '$.predecessor') = ?2
+              AND json_extract(CAST(o.bytes AS TEXT), '$.model') != ?2
+        )",
+        params![persona.id, active_model],
+        |r| r.get(0),
+    )?;
+    if has_open_candidate {
+        return Ok(true);
+    }
+    let has_active_dev: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM heads h JOIN objects o ON o.digest = h.digest
+            WHERE h.kind = 'development'
+              AND json_valid(CAST(o.bytes AS TEXT))
+              AND json_extract(CAST(o.bytes AS TEXT), '$.owner') = ?1
+              AND json_extract(CAST(o.bytes AS TEXT), '$.interpretation.disposition') IN ('proposed', 'assessed')
+        )",
+        [&persona.id],
+        |r| r.get(0),
+    )?;
+    Ok(has_active_dev)
+}
+
 async fn maybe_elastic_rebind_before_snapshot(
     store: &mut AsyncStore,
     work: &str,
@@ -10944,6 +11456,29 @@ async fn maybe_elastic_rebind_before_snapshot(
     if !cfg.elastic_pool_routing {
         return Ok(None);
     }
+    let actor_precheck = actor.to_owned();
+    let (defer_for_assessment, protect_character_evolution, before_model_pkg) = store
+        .retry_busy(move |s| -> Result<_> {
+            if actor_has_active_assessment_outbox(&s.db, &actor_precheck)? {
+                return Ok((true, false, None));
+            }
+            let Some(rec) = store::head(&s.db, "persona", &actor_precheck)? else {
+                return Ok((false, false, None));
+            };
+            let persona: Persona = serde_json::from_value(rec.body)?;
+            let protect = has_active_character_evolution_work(&s.db, &persona)?;
+            let before_pkg = persona
+                .model
+                .as_deref()
+                .map(|digest| store::object::<ModelPackage>(&s.db, digest))
+                .transpose()?;
+            Ok((false, protect, before_pkg))
+        })
+        .await?;
+    if defer_for_assessment {
+        return Ok(None);
+    }
+
     let cfg_clone = cfg.clone();
     let settings_clone = current_settings.clone();
     let candidates = tokio::task::spawn_blocking(move || {
@@ -10952,23 +11487,53 @@ async fn maybe_elastic_rebind_before_snapshot(
     .await
     .unwrap_or_default();
 
+    let current_is_small_local = matches!(
+        current_settings.mode,
+        provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+    );
+
     for (binding_key, binding, reason) in candidates {
+        let target_is_small_local = matches!(
+            binding,
+            WorkspaceProviderBinding::LocalLlm(_) | WorkspaceProviderBinding::ColabCli(_)
+        );
+        let is_mandatory_or_unavailable = reason.starts_with("elastic_rebind:strict_zero_retention_evict_")
+            || reason.starts_with("elastic_rebind:current_surface_unavailable:");
+        if protect_character_evolution
+            && !current_is_small_local
+            && target_is_small_local
+            && !is_mandatory_or_unavailable
+        {
+            continue;
+        }
         let actor_owned = actor.to_owned();
         let key_owned = binding_key.clone();
         let binding_owned = binding.clone();
         let reason_owned = reason.clone();
+        let before_pkg_clone = before_model_pkg.clone();
         // Run via `retry_busy` (not `retry_busy_write`) so `WORKSPACE_DB_WRITE_LOCKS`
         // is never held across slow HTTP probes inside `bind_single_persona_elastic_route`;
         // the underlying SQLite commit remains serialized by `BEGIN IMMEDIATE`.
         match store
             .retry_busy(move |s| {
-                super::connection::bind_single_persona_elastic_route(
+                if actor_has_active_assessment_outbox(&s.db, &actor_owned)? {
+                    return Ok(None);
+                }
+                let res = super::connection::bind_single_persona_elastic_route(
                     s,
                     &actor_owned,
                     &key_owned,
                     &binding_owned,
                     &reason_owned,
-                )
+                )?;
+                if res.is_some() {
+                    let after_pkg = load_persona_model_package(&s.db, &actor_owned)?;
+                    verify_organ_switch_invariance_opt(
+                        before_pkg_clone.as_ref(),
+                        after_pkg.as_ref(),
+                    )?;
+                }
+                Ok(res)
             })
             .await
         {
@@ -11297,6 +11862,7 @@ async fn decision(
         completed_turns,
         handoff_guard,
         Some(decision_meta),
+        None,
     )
     .await
     {
@@ -11631,6 +12197,289 @@ fn render_arm_data_with_split(data: &Value, order: &[String]) -> Result<(String,
     Ok((rendered, split_offset))
 }
 
+fn resolve_pinned_assessment_provider(
+    provider: &provider::DirectSettings,
+) -> provider::DirectSettings {
+    if provider.mode != provider::AccessMode::Acp {
+        return provider.clone();
+    }
+    let is_auto = provider
+        .acp_agent
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|a| a.is_empty() || a.eq_ignore_ascii_case("auto"));
+    if !is_auto {
+        return provider.clone();
+    }
+    let installed = provider::acp::list_installed_acp_brain_agents();
+    if installed.is_empty() {
+        return provider.clone();
+    }
+    let now_ms = now_unix_ms();
+    let now_unix = now_ms / 1000;
+    let registry = crate::fabric::FabricRegistry::open_default().ok();
+    let pools = registry
+        .as_ref()
+        .and_then(|r| r.list_pools().ok())
+        .unwrap_or_default();
+    let safety_map: std::collections::BTreeMap<
+        crate::fabric::PoolSurfaceKind,
+        crate::fabric::SurfaceSafetySnapshot,
+    > = registry
+        .as_ref()
+        .and_then(|r| r.list_surface_safety(now_ms).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.surface, s))
+        .collect();
+
+    let mut chosen_idle: Option<&crate::protocol::acp::AcpAgentDescriptor> = None;
+    let mut chosen_busy: Option<&crate::protocol::acp::AcpAgentDescriptor> = None;
+    for desc in &installed {
+        if let Some(kind) = crate::fabric::parse_installed_cli_acp_surface(&desc.id) {
+            if acp_surface_disabled_by_enrolled_pools(&pools, kind) {
+                continue;
+            }
+            let snap = safety_map.get(&kind).cloned().or_else(|| {
+                registry
+                    .as_ref()
+                    .and_then(|r| r.surface_safety_snapshot(kind, None, now_ms).ok())
+            });
+            let metrics = surface_metrics_from_snapshot(kind, snap.as_ref(), now_unix);
+            if metrics.unavailable {
+                continue;
+            }
+            if metrics.momentarily_busy {
+                if chosen_busy.is_none() {
+                    chosen_busy = Some(desc);
+                }
+            } else if chosen_idle.is_none() {
+                chosen_idle = Some(desc);
+                break;
+            }
+        } else if chosen_idle.is_none() {
+            chosen_idle = Some(desc);
+            break;
+        }
+    }
+    let chosen = chosen_idle.or(chosen_busy).unwrap_or(&installed[0]);
+    let explicit_model = {
+        let m = provider.model.trim();
+        if !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default") {
+            Some(m.to_owned())
+        } else {
+            crate::fabric::parse_installed_cli_acp_surface(&chosen.id).and_then(|kind| {
+                pools
+                    .iter()
+                    .find(|p| p.enabled && crate::fabric::parse_surface_kind(&p.surface) == Some(kind))
+                    .and_then(|p| p.default_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("auto")
+                            && !s.eq_ignore_ascii_case("default")
+                    })
+                    .map(str::to_owned)
+            })
+        }
+    };
+    let pinned_model = explicit_model.unwrap_or_else(|| provider.model.clone());
+    let mut pinned = provider::DirectSettings::acp(&chosen.id, &pinned_model);
+    if !provider.effort.trim().is_empty() {
+        pinned.effort = provider.effort.clone();
+    }
+    if pinned.validate().is_ok() {
+        pinned
+    } else {
+        provider.clone()
+    }
+}
+
+fn is_transient_assess_arm_error(error: &super::Error) -> bool {
+    if error.downcast_ref::<InvocationCanceled>().is_some() {
+        return false;
+    }
+    let Some(pe) = error.downcast_ref::<provider::ProviderError>() else {
+        return false;
+    };
+    if recovery::is_hard_quota_provider_error(pe) || provider_error_is_cancelled(pe) {
+        return false;
+    }
+    match pe {
+        provider::ProviderError::Attempt { failure, receipt } => {
+            matches!(failure, provider::Failure::Timeout | provider::Failure::Network)
+                || receipt
+                    .http_status
+                    .is_some_and(|s| matches!(s, 408 | 429 | 500 | 502 | 503 | 504 | 529))
+        }
+        provider::ProviderError::Rejected(_) => false,
+    }
+}
+
+fn transient_assess_retry_delay_secs(error: &super::Error) -> u64 {
+    if let Some(provider::ProviderError::Attempt { receipt, .. }) =
+        error.downcast_ref::<provider::ProviderError>()
+    {
+        if let Some(secs) = receipt
+            .http_diagnostic
+            .as_ref()
+            .and_then(|d| d.retry_delay_secs.or_else(|| d.retry_after_ms.map(|ms| ms.saturating_add(999) / 1000)))
+            .or_else(|| {
+                receipt.stream_error_diagnostic.as_ref().and_then(|d| {
+                    d.retry_delay_secs
+                        .or_else(|| d.retry_after_ms.map(|ms| ms.saturating_add(999) / 1000))
+                })
+            })
+        {
+            return secs.clamp(1, 5);
+        }
+    }
+    2
+}
+
+fn blinded_assessment_preview(body: &Value) -> Value {
+    let mut preview = body.clone();
+    if let Some(obj) = preview.as_object_mut() {
+        obj.insert("blind_review_view".to_owned(), json!(true));
+        obj.insert(
+            "unblinding_hint".to_owned(),
+            json!("Review anonymous Arm A / Arm B responses first; call persona.read on the assessment handle when ready to inspect the sealed unblinding map, model identifiers, and verified receipts."),
+        );
+    }
+    if let Some(cases) = preview
+        .get_mut("observations")
+        .and_then(Value::as_array_mut)
+    {
+        for case in cases {
+            if let Some(case_obj) = case.as_object_mut() {
+                case_obj.remove("unblinding");
+            }
+            if let Some(arms) = case.get_mut("arms").and_then(Value::as_array_mut) {
+                for arm in arms {
+                    if let Some(arm_obj) = arm.as_object_mut() {
+                        for secret_key in [
+                            "arm",
+                            "model",
+                            "evaluation",
+                            "invocation",
+                            "receipt",
+                        ] {
+                            arm_obj.remove(secret_key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    preview
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_assessment_arm_with_retry(
+    root: PathBuf,
+    work: String,
+    actor: String,
+    source: Snapshot,
+    pinned_provider: provider::DirectSettings,
+    request: provider::ProviderRequest,
+    snapshot_body: Value,
+    mut case_cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> (String, Result<provider::ProviderOutput>) {
+    let initial_call = request.invocation_id.clone();
+    let request_template = serde_json::to_value(&request).ok();
+    let first_outcome = invoke_probe_with_cancel(
+        &root,
+        &work,
+        &actor,
+        pinned_provider.clone(),
+        request,
+        case_cancel_rx.clone(),
+    )
+    .await;
+    let Err(first_err) = first_outcome else {
+        return (initial_call, first_outcome);
+    };
+    if !is_transient_assess_arm_error(&first_err)
+        || *case_cancel_rx.borrow()
+        || crate::process_control::signal().is_some()
+    {
+        return (initial_call, Err(first_err));
+    }
+    let Some(mut retry_request) = request_template
+        .and_then(|v| serde_json::from_value::<provider::ProviderRequest>(v).ok())
+    else {
+        return (initial_call, Err(first_err));
+    };
+    let delay_secs = transient_assess_retry_delay_secs(&first_err);
+    let can_retry = async {
+        let mut retry_store = AsyncStore::open(&root).await.ok()?;
+        let w = work.clone();
+        let a = actor.clone();
+        let src = source.clone();
+        let ok = retry_store
+            .retry_busy(move |s| -> Result<bool> {
+                Ok(store::stopped(&s.db, &w, &a)?.is_none()
+                    && assessment_authority(&s.db, &src).is_ok())
+            })
+            .await
+            .ok()?;
+        ok.then_some(retry_store)
+    }
+    .await;
+    let Some(mut retry_store) = can_retry else {
+        return (initial_call, Err(first_err));
+    };
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => {}
+        _ = case_cancel_rx.wait_for(|&c| c) => {
+            return (initial_call, Err(first_err));
+        }
+    }
+    if *case_cancel_rx.borrow() || crate::process_control::signal().is_some() {
+        return (initial_call, Err(first_err));
+    }
+    let retry_call = match super::id("probe") {
+        Ok(id) => id,
+        Err(_) => return (initial_call, Err(first_err)),
+    };
+    let prepared_retry = {
+        let w = work.clone();
+        let a = actor.clone();
+        let src = source.clone();
+        let rc = retry_call.clone();
+        let body_for_tx = snapshot_body.clone();
+        retry_store
+            .retry_busy_tx(move |db| -> Result<bool> {
+                if store::stopped(db, &w, &a)?.is_some() || assessment_authority(db, &src).is_err() {
+                    return Ok(false);
+                }
+                let snap_digest = store::put(db, &body_for_tx)?;
+                let ts = now();
+                db.execute(
+                    "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
+                    params![rc, w, a, snap_digest, ts],
+                )?;
+                Ok(true)
+            })
+            .await
+            .unwrap_or(false)
+    };
+    if !prepared_retry {
+        return (initial_call, Err(first_err));
+    }
+    retry_request.invocation_id = retry_call.clone();
+    let retry_outcome = invoke_probe_with_cancel(
+        &root,
+        &work,
+        &actor,
+        pinned_provider,
+        retry_request,
+        case_cancel_rx,
+    )
+    .await;
+    (retry_call, retry_outcome)
+}
+
 async fn assess(
     root: &Path,
     work: &str,
@@ -11762,6 +12611,14 @@ async fn assess(
             }));
             break;
         }
+        // Resolve and pin ONE concrete installed (acp_agent, model) across ALL arms of
+        // this case so blind-twin arms never split across different ACP harnesses.
+        let pinned_provider = {
+            let base_provider = persona.provider.clone();
+            tokio::task::spawn_blocking(move || resolve_pinned_assessment_provider(&base_provider))
+                .await
+                .unwrap_or_else(|_| persona.provider.clone())
+        };
         let mut prepared_metas = Vec::with_capacity(assignments.len());
         let mut arm_snapshots = Vec::with_capacity(assignments.len());
         let mut arm_requests = Vec::with_capacity(assignments.len());
@@ -11820,10 +12677,11 @@ async fn assess(
         {
             let work_owned = work.to_owned();
             let actor_owned = actor.to_owned();
+            let snaps_for_tx = arm_snapshots.clone();
             store
                 .retry_busy_tx(move |db| {
                     let ts = now();
-                    for (call, snapshot_body) in &arm_snapshots {
+                    for (call, snapshot_body) in &snaps_for_tx {
                         let snapshot = store::put(db, snapshot_body)?;
                         db.execute(
                             "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
@@ -11834,55 +12692,136 @@ async fn assess(
                 })
                 .await?;
         }
-        // Run independent comparison arms concurrently so multi-arm assessments
-        // pipeline and reuse the shared KV/prompt-cache prefix across arms.
-        let mut arm_tasks = tokio::task::JoinSet::new();
-        let mut task_indices: std::collections::HashMap<tokio::task::Id, usize> =
-            std::collections::HashMap::with_capacity(arm_requests.len());
-        for (idx, request) in arm_requests.into_iter().enumerate() {
-            let root_owned = root.to_owned();
-            let work_owned = work.to_owned();
-            let actor_owned = actor.to_owned();
-            let provider_settings = persona.provider.clone();
-            let handle = arm_tasks.spawn(async move {
-                invoke(
-                    &root_owned,
-                    &work_owned,
-                    &actor_owned,
-                    provider_settings,
-                    request,
-                    true,
-                )
-                .await
-            });
-            task_indices.insert(handle.id(), idx);
-        }
-        let mut outcomes: Vec<Option<Result<provider::ProviderOutput>>> =
+        let (case_cancel_tx, case_cancel_rx) = tokio::sync::watch::channel(false);
+        let mut outcomes: Vec<Option<(String, Result<provider::ProviderOutput>)>> =
             (0..prepared_metas.len()).map(|_| None).collect();
-        while let Some(joined) = arm_tasks.join_next_with_id().await {
-            match joined {
-                Ok((id, outcome)) => {
-                    if let Some(idx) = task_indices.remove(&id) {
-                        outcomes[idx] = Some(outcome);
-                    }
+        if pinned_provider.mode == provider::AccessMode::Acp {
+            // Serialize arms on the pinned ACP harness so Arm B never collides on
+            // single-slot CLI concurrency and spills onto a different LLM backend.
+            for (idx, (request, (_, snap_body))) in arm_requests
+                .into_iter()
+                .zip(arm_snapshots)
+                .enumerate()
+            {
+                if *case_cancel_rx.borrow() {
+                    let canceled_call = request.invocation_id.clone();
+                    outcomes[idx] = Some((
+                        canceled_call,
+                        Err(Box::new(InvocationCanceled(
+                            "assessment case canceled after sibling arm failure".into(),
+                        ))),
+                    ));
+                    continue;
                 }
-                Err(join_err) => {
-                    if let Some(idx) = task_indices.remove(&join_err.id()) {
-                        outcomes[idx] = Some(Err(failure(format!(
-                            "comparison arm task panicked or aborted: {join_err}"
-                        ))));
+                let (final_call, outcome) = run_assessment_arm_with_retry(
+                    root.to_owned(),
+                    work.to_owned(),
+                    actor.to_owned(),
+                    source.clone(),
+                    pinned_provider.clone(),
+                    request,
+                    snap_body,
+                    case_cancel_rx.clone(),
+                )
+                .await;
+                if outcome.is_err() {
+                    let _ = case_cancel_tx.send(true);
+                }
+                outcomes[idx] = Some((final_call, outcome));
+            }
+        } else {
+            // Run independent comparison arms concurrently with shared per-case
+            // cancellation so the first fatal failure aborts sibling arms immediately.
+            let mut arm_tasks = tokio::task::JoinSet::new();
+            let mut task_indices: std::collections::HashMap<tokio::task::Id, usize> =
+                std::collections::HashMap::with_capacity(arm_requests.len());
+            for (idx, (request, (_, snap_body))) in arm_requests
+                .into_iter()
+                .zip(arm_snapshots)
+                .enumerate()
+            {
+                let root_owned = root.to_owned();
+                let work_owned = work.to_owned();
+                let actor_owned = actor.to_owned();
+                let source_owned = source.clone();
+                let provider_settings = pinned_provider.clone();
+                let cancel_rx = case_cancel_rx.clone();
+                let handle = arm_tasks.spawn(async move {
+                    run_assessment_arm_with_retry(
+                        root_owned,
+                        work_owned,
+                        actor_owned,
+                        source_owned,
+                        provider_settings,
+                        request,
+                        snap_body,
+                        cancel_rx,
+                    )
+                    .await
+                });
+                task_indices.insert(handle.id(), idx);
+            }
+            while let Some(joined) = arm_tasks.join_next_with_id().await {
+                match joined {
+                    Ok((id, (final_call, outcome))) => {
+                        if let Some(idx) = task_indices.remove(&id) {
+                            let fatal = match &outcome {
+                                Ok(output) => {
+                                    !output.attempt.response_completed
+                                        || output.attempt.audit.prompt_sha256
+                                            != prepared_metas[idx].expected_prompt
+                                        || output.attempt.audit.image_inputs != image_audit
+                                        || super::assessment::response(output.response.as_bytes())
+                                            .is_err()
+                                }
+                                Err(_) => true,
+                            };
+                            if fatal {
+                                let _ = case_cancel_tx.send(true);
+                            }
+                            outcomes[idx] = Some((final_call, outcome));
+                        }
+                    }
+                    Err(join_err) => {
+                        let _ = case_cancel_tx.send(true);
+                        if let Some(idx) = task_indices.remove(&join_err.id()) {
+                            let call = prepared_metas[idx].call.clone();
+                            outcomes[idx] = Some((
+                                call,
+                                Err(failure(format!(
+                                    "comparison arm task panicked or aborted: {join_err}"
+                                ))),
+                            ));
+                        }
                     }
                 }
             }
         }
         let mut arm_results: Vec<(String, Value, Option<String>)> =
             Vec::with_capacity(prepared_metas.len());
+        let mut observed_acp_identities: Vec<(Option<String>, Option<String>)> = Vec::new();
         for (mut meta, outcome_opt) in prepared_metas.into_iter().zip(outcomes) {
-            let outcome = outcome_opt.unwrap_or_else(|| {
-                Err(failure("comparison arm produced no outcome"))
+            let (final_call, outcome) = outcome_opt.unwrap_or_else(|| {
+                (
+                    meta.call.clone(),
+                    Err(failure("comparison arm produced no outcome")),
+                )
             });
+            meta.call = final_call.clone();
+            meta.arm["invocation"] = json!(final_call);
             let valid = match outcome {
                 Ok(output) => {
+                    if pinned_provider.mode == provider::AccessMode::Acp {
+                        let acp_agent_used = output
+                            .attempt
+                            .stream_progress
+                            .as_ref()
+                            .and_then(|sp| sp.get("acp_agent"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        observed_acp_identities
+                            .push((acp_agent_used, output.reported_model.clone()));
+                    }
                     meta.arm["reported_model"] = json!(output.reported_model);
                     meta.arm["wire_sha256"] = json!(output.attempt.audit.request_sha256);
                     if !output.attempt.response_completed
@@ -11905,6 +12844,8 @@ async fn assess(
             };
             arm_results.push((meta.call, meta.arm, error));
         }
+        let acp_confounded = pinned_provider.mode == provider::AccessMode::Acp
+            && observed_acp_identities.windows(2).any(|pair| pair[0] != pair[1]);
         let arm_results = store
             .retry_busy_tx(move |db| {
                 let mut results = arm_results.clone();
@@ -11943,6 +12884,11 @@ async fn assess(
                 }
             }
             arms.push(arm);
+        }
+        if acp_confounded && interrupted.is_none() {
+            interrupted = Some(
+                "Comparison arms resolved to different ACP agents or models; aborted to prevent cross-model confounding".to_owned(),
+            );
         }
         remove_live_progress_batch_async(&store.root, errored_calls).await;
         observations.push(json!({
@@ -11985,7 +12931,7 @@ async fn assess(
                 "meaning": "Isolated hypothetical choices under matched inputs. A live outcome and its interpretation require their own evidence.",
             });
             let r = store::write(db, "assessment", &assessment_id, 0, &body, Some(&inv_owned))?;
-            Ok(json!({"assessment":r.handle(),"success":completed,"result":body}))
+            Ok(json!({"assessment":r.handle(),"success":completed,"result":blinded_assessment_preview(&body)}))
         })
         .await
 }
@@ -13941,7 +14887,7 @@ fn reconcile_outbox_destination(
                     value: json!({
                         "assessment": record.reference.handle(),
                         "success": completed,
-                        "result": record.body,
+                        "result": blinded_assessment_preview(&record.body),
                     }),
                     workspace_head: None,
                 }));
@@ -15638,6 +16584,21 @@ async fn drive(
                             }
                             actors
                         };
+                        let actors_with_pending_assessment: std::collections::HashSet<String> = {
+                            let mut q = db.prepare_cached(
+                                "SELECT DISTINCT o.actor
+                                 FROM outbox o
+                                 JOIN objects obj ON obj.digest = o.operation
+                                 WHERE o.state = 'pending'
+                                   AND json_valid(CAST(obj.bytes AS TEXT))
+                                   AND json_extract(CAST(obj.bytes AS TEXT), '$.tool') = 'persona.assess'",
+                            )?;
+                            let mut actors = std::collections::HashSet::new();
+                            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                                actors.insert(row?);
+                            }
+                            actors
+                        };
                         let max_seq_by_work: std::collections::HashMap<String, i64> = {
                             let mut map = std::collections::HashMap::new();
                             if let Some(w) = work_filter.as_deref() {
@@ -15721,7 +16682,9 @@ async fn drive(
                                 .and_then(|by_actor| by_actor.get(&part.persona))
                                 .copied()
                                 .unwrap_or(0);
-                            let mut ready = !draining
+                            let mut ready = !(draining
+                                || (pending == 0
+                                    && actors_with_pending_assessment.contains(&part.persona)))
                                 && (part.pending_resume.is_some()
                                     || match &part.continuation {
                                         Continuation::Ready { .. } => true,
@@ -15736,7 +16699,7 @@ async fn drive(
                                             let now_ts = now();
                                             let timer_due =
                                                 wake_at_unix.is_some_and(|t| t <= now_ts);
-                                            let arrived = if timer_due {
+                                            let mut arrived = if timer_due {
                                                 true
                                             } else {
                                                 let max_work_seq = max_seq_by_work
@@ -15753,10 +16716,22 @@ async fn drive(
                                                     store::waiting_arrival(db, &part)?
                                                 }
                                             };
+                                            let mut next_wait_timer =
+                                                wake_at_unix.filter(|t| *t > now_ts);
                                             if !arrived {
-                                                if let Some(t) =
-                                                    wake_at_unix.filter(|t| *t > now_ts)
+                                                let dev_wake =
+                                                    development_due_wake(db, &part, now_ts)?;
+                                                if dev_wake.due_now {
+                                                    arrived = true;
+                                                } else if let Some(dev_t) =
+                                                    dev_wake.next_at_unix.filter(|t| *t > now_ts)
                                                 {
+                                                    next_wait_timer =
+                                                        min_timestamp(next_wait_timer, Some(dev_t));
+                                                }
+                                            }
+                                            if !arrived {
+                                                if let Some(t) = next_wait_timer {
                                                     scan_next_wake =
                                                         min_timestamp(scan_next_wake, Some(t));
                                                     if t.saturating_sub(now_ts)
@@ -19764,6 +20739,291 @@ mod tests {
         assert!(
             final_outcome.auto_paused,
             "runtime_elastic_router configuration_changed must not reset rejection auto-pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_sem_tier3_fairness_aging_prevents_starvation() {
+        let sem = Arc::new(PrioritySemaphore::new(1));
+        let initial = sem.acquire_fair(DISPATCH_TIER_READY, 0, 0, Some("holder")).await;
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let spawn_waiter = |label: &'static str, tier: u8, wave: u64| {
+            let sem_c = Arc::clone(&sem);
+            let order_c = Arc::clone(&order);
+            tokio::spawn(async move {
+                let guard = sem_c.acquire_fair(tier, wave, 0, Some(label)).await;
+                order_c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(label);
+                drop(guard);
+            })
+        };
+
+        let h1 = spawn_waiter("tier2-a", DISPATCH_TIER_READY, 0);
+        let h2 = spawn_waiter("tier2-b", DISPATCH_TIER_READY, 1);
+        let h3 = spawn_waiter("tier2-c", DISPATCH_TIER_READY, 2);
+        let h_bg = spawn_waiter("tier3-assess", DISPATCH_TIER_BACKGROUND, 0);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sem.waiter_count() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for 4 semaphore waiters"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(initial);
+        let _ = tokio::join!(h1, h2, h3, h_bg);
+
+        let recorded = order.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[2], "tier3-assess",
+            "Tier-3 background probe must be admitted after tier2_streak >= 2 before starving behind 3rd Tier-2 waiter; order={recorded:?}"
+        );
+    }
+
+    #[test]
+    fn blinded_assessment_preview_strips_unblinding_while_preserving_db_record() {
+        let full_body = json!({
+            "owner": "alice",
+            "candidate": "candidate:cand-1@1",
+            "completed": true,
+            "format": "matched-behavior-v3",
+            "observations": [{
+                "probe": {"situation": "test"},
+                "unblinding": {
+                    "scheme": "blind-twin-shuffle-v1",
+                    "arms": {"Arm A": "candidate", "Arm B": "active"}
+                },
+                "arms": [
+                    {
+                        "blind_label": "Arm A",
+                        "arm": "candidate",
+                        "model": "digest-cand",
+                        "evaluation": {"outputs": {}},
+                        "invocation": "probe-1",
+                        "receipt": "object:rcpt-1",
+                        "response": {"choice": "A"},
+                        "state": "probe_complete"
+                    },
+                    {
+                        "blind_label": "Arm B",
+                        "arm": "active",
+                        "model": "digest-active",
+                        "evaluation": {"outputs": {}},
+                        "invocation": "probe-2",
+                        "receipt": "object:rcpt-2",
+                        "response": {"choice": "B"},
+                        "state": "probe_complete"
+                    }
+                ]
+            }]
+        });
+
+        let preview = blinded_assessment_preview(&full_body);
+        assert_eq!(preview["blind_review_view"], json!(true));
+        assert_eq!(preview["completed"], json!(true));
+        let case = &preview["observations"][0];
+        assert!(case.get("unblinding").is_none(), "inline preview must strip unblinding");
+        for arm in case["arms"].as_array().expect("arms array") {
+            assert!(arm.get("blind_label").is_some());
+            assert!(arm.get("response").is_some());
+            for stripped in ["arm", "model", "evaluation", "invocation", "receipt"] {
+                assert!(
+                    arm.get(stripped).is_none(),
+                    "inline preview arm must strip {stripped}: {arm}"
+                );
+            }
+        }
+        // Full record remains untouched for DB storage / assessment::verify().
+        assert!(full_body["observations"][0].get("unblinding").is_some());
+        assert_eq!(full_body["observations"][0]["arms"][0]["arm"], json!("candidate"));
+    }
+
+    #[test]
+    fn development_due_wake_wakes_once_and_respects_per_epoch_cooldown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_ts = now();
+        let due_at = now_ts - 30;
+        let mut store = Store::create(dir.path(), |db| {
+            let work = Work {
+                id: "w1".into(),
+                kind: ActivityKind::Task,
+                original_need: "test need".into(),
+                from_edition: None,
+                materials: Vec::new(),
+                requester: "operator".into(),
+                phase: "open".into(),
+                last_dissolution: None,
+                amendments: Vec::new(),
+            };
+            store::write(db, "work", "w1", 0, &work, None)?;
+            let persona = Persona {
+                id: "alice".into(),
+                label: "Alice".into(),
+                seed: "seed".into(),
+                seed_author: "operator".into(),
+                origin: PersonaOrigin::FreshSeed,
+                model: Some("model-e1".into()),
+                epoch: 1,
+                lifecycle: "active".into(),
+                provider: provider::DirectSettings::acp("opencode", "default"),
+            };
+            store::write(db, "persona", "alice", 0, &persona, None)?;
+            let part = Participation {
+                persona: "alice".into(),
+                work: "w1".into(),
+                accepted: true,
+                declined: false,
+                departure: None,
+                closed_by_activity: None,
+                continuation: Continuation::Wait {
+                    reason: "idle".into(),
+                    wake_at_unix: None,
+                    on_events: vec!["user_message".into()],
+                    on_peer_settled: Vec::new(),
+                    on_peer_publication: Vec::new(),
+                },
+                peer_request_cursors: Default::default(),
+                peer_publication_bases: Default::default(),
+                pending_resume: None,
+                cursor: 0,
+                turn: 1,
+                context: Vec::new(),
+                tools: Vec::new(),
+                last_judgment: None,
+                last_evaluation: None,
+                appraisal_use: None,
+            };
+            store::write(db, "participation", "w1/alice", 0, &part, None)?;
+            store::write(
+                db,
+                "development",
+                "q-due-1",
+                0,
+                &json!({
+                    "owner": "alice",
+                    "origin_work": "w1",
+                    "adoptions": [],
+                    "revisit_after_event": 0,
+                    "interpretation": {
+                        "question": "Revisit time-due question",
+                        "disposition": "awaiting_evidence",
+                        "revisit": {
+                            "condition": "Check after deadline",
+                            "at_unix": due_at,
+                            "work": "w1"
+                        }
+                    }
+                }),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let part: Participation =
+            serde_json::from_value(store::required(&store.db, "participation", "w1/alice").expect("part").body)
+                .expect("decode part");
+        let wake_before = development_due_wake(&store.db, &part, now_ts).expect("dev wake");
+        assert!(wake_before.due_now, "due_by_time development item must wake waiting participation");
+        assert!(
+            continuation_admissible(&store.db, "w1", "alice").expect("admissible"),
+            "continuation_admissible must allow due development wake"
+        );
+
+        // Simulate an accepted decision at `now_ts` in the same epoch without clearing the item:
+        // per-epoch cooldown must prevent immediate re-waking (no spin loop).
+        store
+            .transaction(|db| {
+                let snap: Snapshot = serde_json::from_value(json!({
+                    "contract_object": "0".repeat(64),
+                    "invocation": "call-ignored-dev",
+                    "persona_revision": 1,
+                    "participation_revision": 1,
+                    "work": "w1",
+                    "actor": "alice",
+                    "epoch": 1,
+                    "model": "model-e1",
+                    "cursor": 0,
+                    "observation_through": 0,
+                    "data": {},
+                    "supplied_references": [],
+                    "tool_names": [],
+                    "image_blobs": []
+                }))?;
+                let snap_digest = store::put(db, &snap)?;
+                let resp_digest = store::put(db, &json!({}))?;
+                db.execute(
+                    "INSERT INTO invocations VALUES('call-ignored-dev','w1','alice','accepted',?1,?2,NULL,?3,?3)",
+                    params![snap_digest, resp_digest, now_ts],
+                )?;
+                Ok(())
+            })
+            .expect("record accepted decision");
+
+        let wake_cooldown = development_due_wake(&store.db, &part, now_ts + 5).expect("cooldown");
+        assert!(
+            !wake_cooldown.due_now,
+            "per-epoch cooldown must prevent spinning right after a turn"
+        );
+        let wake_after_cooldown = development_due_wake(
+            &store.db,
+            &part,
+            now_ts + DEVELOPMENT_DUE_WAKE_COOLDOWN_SECS,
+        )
+        .expect("after cooldown");
+        assert!(
+            wake_after_cooldown.due_now,
+            "waiting participation should wake again after cooldown elapses"
+        );
+    }
+
+    #[test]
+    fn provider_failure_friction_kind_restricts_transient_429_and_blanket_400() {
+        use super::super::homeostasis::FrictionKind;
+
+        let make_direct_err = |status: u16, diag: Option<provider::HttpErrorDiagnostic>| {
+            let mut err = test_acp_provider_attempt_error(Some(status), json!({}));
+            if let provider::ProviderError::Attempt { receipt, .. } = &mut err {
+                receipt.audit.transport_profile =
+                    provider::AccessMode::PlatformApiKey.profile().to_owned();
+                receipt.stream_progress = None;
+                receipt.http_diagnostic = diag;
+            }
+            err
+        };
+
+        // Transient DirectWire 429 (non-hard-quota, non-ACP) must NOT emit QuotaExhausted.
+        let mut transient_diag = diag_with_resets(None, None);
+        transient_diag.error_type = Some("rate_limit_error");
+        transient_diag.error_code = Some("rate_limit_exceeded");
+        transient_diag.message = Some("Rate limit exceeded; please retry shortly".to_owned());
+        transient_diag.retry_delay_secs = Some(3);
+        assert_eq!(
+            provider_failure_friction_kind(&make_direct_err(429, Some(transient_diag))),
+            None
+        );
+
+        // Blanket HTTP 400 without explicit capability diagnostic must NOT emit UnsupportedCapability.
+        assert_eq!(
+            provider_failure_friction_kind(&make_direct_err(400, None)),
+            None
+        );
+
+        // Explicit unsupported_parameter capability error MUST emit UnsupportedCapability.
+        let mut cap_diag = diag_with_resets(None, None);
+        cap_diag.error_type = Some("invalid_request_error");
+        cap_diag.error_code = Some("unsupported_parameter");
+        cap_diag.message = Some("Unsupported parameter: reasoning_effort".to_owned());
+        cap_diag.unsupported_parameter = Some("reasoning_effort");
+        assert_eq!(
+            provider_failure_friction_kind(&make_direct_err(400, Some(cap_diag))),
+            Some(FrictionKind::UnsupportedCapability)
         );
     }
 }

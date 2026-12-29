@@ -492,7 +492,9 @@ impl RequestWork {
         self.materials.iter().map(|file| super::input_files::Material::selected(db, actor, &file.name, &file.reference)).collect()
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub const MAX_ASSESSMENT_PROBES: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Probe {
     /// Describe a hypothetical situation, or use replay_decision for an earlier real occasion.
@@ -551,7 +553,37 @@ pub struct AssessModel {
     /// For active_model only: omit_inclinations (default) or own_baseline (substitutes baseline for contextual outputs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<ActiveControl>,
+    /// Up to 12 distinct probes per assessment.
     pub probes: Vec<Probe>,
+}
+
+pub(super) fn validate_assess_probes(probes: &[Probe]) -> Result<()> {
+    if probes.is_empty() {
+        return Err(failure(
+            "Assessment requires at least one probe (hypothetical situation or replay_decision) to compare.",
+        ));
+    }
+    if probes.len() > MAX_ASSESSMENT_PROBES {
+        return Err(failure(format!(
+            "persona.assess accepts at most {MAX_ASSESSMENT_PROBES} probes per assessment (got {})",
+            probes.len()
+        )));
+    }
+    for (index, probe) in probes.iter().enumerate() {
+        if let Some(role) = &probe.probe_role {
+            if !matches!(role.as_str(), "target_case" | "counterexample_non_goal") {
+                return Err(failure(
+                    "probe_role must be \"target_case\" or \"counterexample_non_goal\"",
+                ));
+            }
+        }
+        if probes[..index].iter().any(|prior| prior == probe) {
+            return Err(failure(format!(
+                "Duplicate probe at index {index}: each probe in a persona.assess call must be distinct"
+            )));
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1080,16 +1112,7 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "persona.replay_input" => parse::<ReplayInput>(value),
         "persona.assess" => {
             let assess: AssessModel = serde_json::from_value(value.clone())?;
-            for probe in &assess.probes {
-                if let Some(role) = &probe.probe_role {
-                    if !matches!(role.as_str(), "target_case" | "counterexample_non_goal") {
-                        return Err(failure(
-                            "probe_role must be \"target_case\" or \"counterexample_non_goal\"",
-                        ));
-                    }
-                }
-            }
-            Ok(())
+            validate_assess_probes(&assess.probes)
         }
         "persona.create" => parse::<CreatePersona>(value),
         "asset.save" => parse::<Save>(value),
@@ -1581,5 +1604,108 @@ mod tests {
                 "tool {name} missing from describe_cached_ref"
             );
         }
+    }
+
+    #[test]
+    fn validate_persona_assess_enforces_probe_cap_and_deduplication() {
+        // Empty probes rejected.
+        let empty_err = validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": [],
+            }),
+        )
+        .expect_err("empty probes must be rejected")
+        .to_string();
+        assert!(empty_err.contains("at least one probe"), "{empty_err}");
+
+        // Exactly MAX_ASSESSMENT_PROBES (12) distinct probes accepted.
+        let twelve: Vec<Value> = (0..MAX_ASSESSMENT_PROBES)
+            .map(|i| {
+                json!({
+                    "situation": format!("Distinct scenario #{i}"),
+                    "probe_role": if i.is_multiple_of(2) { "target_case" } else { "counterexample_non_goal" },
+                })
+            })
+            .collect();
+        validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": twelve,
+            }),
+        )
+        .expect("12 distinct probes should pass validation");
+
+        // Exceeding MAX_ASSESSMENT_PROBES (13) rejected.
+        let thirteen: Vec<Value> = (0..=MAX_ASSESSMENT_PROBES)
+            .map(|i| json!({ "situation": format!("Distinct scenario #{i}") }))
+            .collect();
+        let cap_err = validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": thirteen,
+            }),
+        )
+        .expect_err("more than MAX_ASSESSMENT_PROBES must be rejected")
+        .to_string();
+        assert!(cap_err.contains("at most 12"), "{cap_err}");
+
+        // Exact duplicate hypothetical probes rejected.
+        let dup_hyp = validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": [
+                    { "situation": "Same scenario", "references": ["asset:a@1"] },
+                    { "situation": "Same scenario", "references": ["asset:a@1"] },
+                ],
+            }),
+        )
+        .expect_err("exact duplicate hypothetical probes must be rejected")
+        .to_string();
+        assert!(dup_hyp.contains("Duplicate probe"), "{dup_hyp}");
+
+        // Exact duplicate replay probes rejected.
+        let dup_replay = validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": [
+                    { "replay_decision": "experience:call-1@1", "references": [] },
+                    { "replay_decision": "experience:call-1@1", "references": [] },
+                ],
+            }),
+        )
+        .expect_err("exact duplicate replay probes must be rejected")
+        .to_string();
+        assert!(dup_replay.contains("Duplicate probe"), "{dup_replay}");
+
+        // Distinct probes with same situation but different probe_role are allowed.
+        validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": [
+                    { "situation": "Same scenario", "probe_role": "target_case" },
+                    { "situation": "Same scenario", "probe_role": "counterexample_non_goal" },
+                ],
+            }),
+        )
+        .expect("distinct probe_role probes should pass");
+
+        // Invalid probe_role rejected.
+        let bad_role = validate(
+            "persona.assess",
+            &json!({
+                "active_model": "deadbeef",
+                "probes": [{ "situation": "Case", "probe_role": "invalid_role" }],
+            }),
+        )
+        .expect_err("invalid probe_role must be rejected")
+        .to_string();
+        assert!(bad_role.contains("probe_role"), "{bad_role}");
     }
 }

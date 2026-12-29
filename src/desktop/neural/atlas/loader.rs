@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -22,6 +22,7 @@ struct LoadedProfile {
     label: String,
     identity: String,
     origin: String,
+    lifecycle: String,
     seed: String,
     seed_author: String,
     persona_origin: PersonaOrigin,
@@ -41,6 +42,7 @@ impl LoadedProfile {
             origin: self.origin.clone(),
             persona_origin: self.persona_origin.clone(),
             compass_package,
+            lifecycle: self.lifecycle.clone(),
             seed: self.seed.clone(),
             seed_author: self.seed_author.clone(),
         }
@@ -77,6 +79,7 @@ struct LoadedPersona {
 }
 
 pub(super) struct LoadedAtlasModels {
+    pub(super) root: PathBuf,
     pub(super) identities: Vec<String>,
     contract_digest: String,
     people: Vec<LoadedPersona>,
@@ -202,6 +205,7 @@ impl LoadedAtlasModels {
 
     pub(super) fn load(
         db: &Connection,
+        root: PathBuf,
         identities: Vec<String>,
         contract: &FeatureContract,
     ) -> Result<Self, String> {
@@ -290,6 +294,7 @@ impl LoadedAtlasModels {
         }
 
         Ok(Self {
+            root,
             identities,
             contract_digest,
             people,
@@ -355,6 +360,7 @@ impl LoadedAtlasModels {
             label: now.label,
             identity: format!("persona:{}@{}", row.id, row.head_rev),
             origin: format!("persona:{}@1", row.id),
+            lifecycle: now.lifecycle,
             seed: seed.seed,
             seed_author: seed.seed_author,
             persona_origin,

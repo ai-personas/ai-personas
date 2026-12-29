@@ -21,6 +21,108 @@ fn supplied_record(snapshot: &Snapshot, reference: &str, record: &Value) -> bool
         })
 }
 
+fn matches_operator_observation(
+    snapshot: &Snapshot,
+    reference: &str,
+    seq: i64,
+    event: &Value,
+    obs: &Value,
+) -> bool {
+    if obs == event {
+        return true;
+    }
+    let full_envelope = obs["reference"] == reference
+        && obs["work"] == event["work"]
+        && obs["work"] == snapshot.work
+        && obs["actor"] == event["actor"]
+        && obs["target"] == event["target"]
+        && obs["kind"] == event["kind"]
+        && obs["invocation"] == event["invocation"]
+        && obs["time"] == event["time"]
+        && obs["source"] == event["source"]
+        && obs["body"] == event["body"];
+    if full_envelope {
+        return true;
+    }
+    obs["experience"] == reference
+        && obs["seq"] == seq
+        && obs["actor"] == event["actor"]
+        && obs["created"] == event["time"]
+        && obs["text"].is_string()
+        && obs["text"] == event["body"]["text"]
+        && event["work"] == snapshot.work
+        && matches!(
+            event["kind"].as_str(),
+            Some("user_message" | "explicit_resume")
+        )
+        && (event["target"] == snapshot.actor || event["target"] == "*")
+        && event["invocation"].is_null()
+        && obs
+            .get("human_request")
+            .is_none_or(|v| v == &event["body"]["human_request"])
+        && obs
+            .get("reply_to")
+            .is_none_or(|v| v == &event["body"]["reply_to"])
+        && obs
+            .get("delivery")
+            .is_none_or(|v| v == &event["body"]["delivery"])
+        && obs
+            .get("attachments")
+            .is_none_or(|v| v == &event["body"]["attachments"])
+}
+
+fn matches_recalled_observation(item: &Value, reference: &str, seq: i64, event: &Value) -> bool {
+    let obs = &item["observation_then"];
+    if let Some(e) = obs.get("event").filter(|v| v.is_object()) {
+        return obs["work"] == event["work"]
+            && e["experience"] == reference
+            && e.get("event").is_none_or(|n| n.as_i64() == Some(seq))
+            && e["digest"]
+                .as_str()
+                .is_some_and(|d| event["source"] == format!("object:{d}"))
+            && e["created"] == event["time"]
+            && ["actor", "target", "kind", "invocation"]
+                .iter()
+                .all(|k| e[*k] == event[*k]);
+    }
+    if let Some(record) = obs.get("record").filter(|v| v.is_object()) {
+        if record == event {
+            return true;
+        }
+        let full_match = [
+            "reference",
+            "source",
+            "work",
+            "actor",
+            "target",
+            "kind",
+            "time",
+            "invocation",
+        ]
+        .iter()
+        .all(|k| record[*k] == event[*k])
+            && record.get("body").is_none_or(|b| b == &event["body"]);
+        if full_match {
+            return true;
+        }
+        let expected_work = item["work"].as_str().unwrap_or("");
+        return record["experience"] == reference
+            && record["seq"] == seq
+            && record["actor"] == event["actor"]
+            && record["created"] == event["time"]
+            && record["text"].is_string()
+            && record["text"] == event["body"]["text"]
+            && !expected_work.is_empty()
+            && event["work"] == expected_work
+            && matches!(
+                event["kind"].as_str(),
+                Some("user_message" | "explicit_resume")
+            )
+            && event["invocation"].is_null();
+    }
+    false
+}
+
 fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Value> {
     let read = experience::read(db, Some(&snapshot.actor), reference)?;
     let event = &read["record"];
@@ -40,17 +142,37 @@ fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Valu
                 && e["actor"] == event["actor"]
                 && e["target"] == event["target"]
                 && e["kind"] == event["kind"]
-                && e.get("invocation") == event.get("invocation")
+                && e["invocation"] == event["invocation"]
                 && e["digest"]
                     .as_str()
                     .is_some_and(|d| event["source"] == format!("object:{d}"))
         });
     let reconsidered =
         crate::neural::context::reconsideration::operator_observation(snapshot, reference)
-            == Some(event);
+            .or_else(|| {
+                snapshot
+                    .data
+                    .pointer("/tray_2_commission/user_messages")
+                    .and_then(Value::as_array)
+                    .and_then(|items| {
+                        items.iter().find(|obs| {
+                            obs.get("experience").and_then(Value::as_str) == Some(reference)
+                                || obs.get("reference").and_then(Value::as_str) == Some(reference)
+                        })
+                    })
+            })
+            .is_some_and(|obs| matches_operator_observation(snapshot, reference, seq, event, obs));
+    let recalled = experience::recall::supplied(snapshot, reference)
+        && crate::neural::tray::selected_resources(&snapshot.data)
+            .iter()
+            .any(|item| {
+                experience::recall::authentic_selection(snapshot, item)
+                    && item["considered"] == reference
+                    && matches_recalled_observation(item, reference, seq, event)
+            });
     if event["reference"] != reference
         || seq > snapshot.observation_through
-        || !(incoming || supplied_record(snapshot, reference, event) || reconsidered)
+        || !(incoming || supplied_record(snapshot, reference, event) || reconsidered || recalled)
     {
         return Err(failure(
             "The exact outcome and its attribution differ from the interpreting input",
@@ -265,4 +387,284 @@ pub fn inspect_follow_up(
     comparison["outcome_kind"] = event["kind"].clone();
     comparison["outcome_invocation"] = event["invocation"].clone();
     Ok(comparison)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_snapshot(work: &str, actor: &str, observation_through: i64, data: Value) -> Snapshot {
+        Snapshot {
+            contract_object: "object:contract".to_owned(),
+            invocation: "call-judge".to_owned(),
+            persona_revision: 2,
+            participation_revision: 1,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            epoch: 2,
+            model: Some("pkg-e2".to_owned()),
+            cursor: observation_through,
+            observation_through,
+            work_delivery_head: None,
+            data,
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn outcome_accepts_compact_user_messages_and_rejects_tampered_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut msg_seq = 0i64;
+        let s = store::Store::create(dir.path(), |tx| {
+            msg_seq = store::event(
+                tx,
+                "w1",
+                "operator",
+                "alice",
+                "user_message",
+                &json!({"text": "Nice catch on the edge case."}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+        let reference = format!("experience:event-{msg_seq}@1");
+        let created: i64 = db
+            .query_row("SELECT created FROM events WHERE seq=?1", [msg_seq], |r| {
+                r.get(0)
+            })
+            .expect("created");
+
+        let compact_snap = test_snapshot(
+            "w1",
+            "alice",
+            msg_seq,
+            json!({
+                "tray_2_commission": {
+                    "user_messages": [{
+                        "experience": reference,
+                        "seq": msg_seq,
+                        "actor": "operator",
+                        "created": created,
+                        "text": "Nice catch on the edge case."
+                    }]
+                }
+            }),
+        );
+        let verified = outcome(db, &compact_snap, &reference).expect("compact user_message");
+        assert_eq!(verified["reference"], reference);
+        assert_eq!(verified["kind"], "user_message");
+
+        // Tampered text must be rejected.
+        let tampered_text = test_snapshot(
+            "w1",
+            "alice",
+            msg_seq,
+            json!({
+                "tray_2_commission": {
+                    "user_messages": [{
+                        "experience": reference,
+                        "seq": msg_seq,
+                        "actor": "operator",
+                        "created": created,
+                        "text": "Different fabricated praise"
+                    }]
+                }
+            }),
+        );
+        assert!(outcome(db, &tampered_text, &reference).is_err());
+
+        // Mismatched work must be rejected.
+        let wrong_work = test_snapshot(
+            "w-other",
+            "alice",
+            msg_seq,
+            json!({
+                "tray_2_commission": {
+                    "user_messages": [{
+                        "experience": reference,
+                        "seq": msg_seq,
+                        "actor": "operator",
+                        "created": created,
+                        "text": "Nice catch on the edge case."
+                    }]
+                }
+            }),
+        );
+        assert!(outcome(db, &wrong_work, &reference).is_err());
+
+        // Full-envelope operator_observation fallback still works.
+        let full_record = experience::read(db, Some("alice"), &reference).expect("read")["record"]
+            .clone();
+        let full_snap = test_snapshot(
+            "w1",
+            "alice",
+            msg_seq,
+            json!({
+                "tray_2_commission": {
+                    "user_messages": [full_record]
+                }
+            }),
+        );
+        assert!(outcome(db, &full_snap, &reference).is_ok());
+    }
+
+    #[test]
+    fn outcome_accepts_recalled_considered_pair_and_rejects_unselected_or_mismatched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut msg_seq = 0i64;
+        let s = store::Store::create(dir.path(), |tx| {
+            msg_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "alice",
+                "message",
+                &json!({"text": "Your revised checklist prevented the outage."}),
+                Some("call-bob-1"),
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+        let db = &s.db;
+        let reference = format!("experience:event-{msg_seq}@1");
+        let (created, digest): (i64, String) = db
+            .query_row(
+                "SELECT created, digest FROM events WHERE seq=?1",
+                [msg_seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("event row");
+
+        let recalled_snap = test_snapshot(
+            "w2",
+            "alice",
+            msg_seq + 5,
+            json!({
+                "tray_2_commission": {
+                    "participation": {
+                        "selection": {
+                            "references": [{
+                                "reference": "experience:call-prev@1",
+                                "considered": reference
+                            }]
+                        }
+                    }
+                },
+                "tray_3_chosen_pages": {
+                    "selected_resources": [{
+                        "view": "own_considered_experience",
+                        "owner": "alice",
+                        "work": "w1",
+                        "reference": "experience:call-prev@1",
+                        "considered": reference,
+                        "observation_then": {
+                            "via": "inbox",
+                            "at_decision": "call-prev",
+                            "work": "w1",
+                            "event": {
+                                "experience": reference,
+                                "event": msg_seq,
+                                "created": created,
+                                "actor": "bob",
+                                "target": "alice",
+                                "kind": "message",
+                                "invocation": "call-bob-1",
+                                "digest": digest
+                            }
+                        },
+                        "choice_then": {"judgment": {"status": "continuing"}}
+                    }]
+                }
+            }),
+        );
+        let verified = outcome(db, &recalled_snap, &reference).expect("recalled pair");
+        assert_eq!(verified["reference"], reference);
+
+        // Missing participation selection fails authentic_selection.
+        let unselected_snap = test_snapshot(
+            "w2",
+            "alice",
+            msg_seq + 5,
+            json!({
+                "tray_3_chosen_pages": {
+                    "selected_resources": [{
+                        "view": "own_considered_experience",
+                        "owner": "alice",
+                        "work": "w1",
+                        "reference": "experience:call-prev@1",
+                        "considered": reference,
+                        "observation_then": {
+                            "via": "inbox",
+                            "at_decision": "call-prev",
+                            "work": "w1",
+                            "event": {
+                                "experience": reference,
+                                "event": msg_seq,
+                                "created": created,
+                                "actor": "bob",
+                                "target": "alice",
+                                "kind": "message",
+                                "invocation": "call-bob-1",
+                                "digest": digest
+                            }
+                        },
+                        "choice_then": {"judgment": {"status": "continuing"}}
+                    }]
+                }
+            }),
+        );
+        assert!(outcome(db, &unselected_snap, &reference).is_err());
+
+        // Tampered digest in observation_then must be rejected.
+        let tampered_recalled = test_snapshot(
+            "w2",
+            "alice",
+            msg_seq + 5,
+            json!({
+                "tray_2_commission": {
+                    "participation": {
+                        "selection": {
+                            "references": [{
+                                "reference": "experience:call-prev@1",
+                                "considered": reference
+                            }]
+                        }
+                    }
+                },
+                "tray_3_chosen_pages": {
+                    "selected_resources": [{
+                        "view": "own_considered_experience",
+                        "owner": "alice",
+                        "work": "w1",
+                        "reference": "experience:call-prev@1",
+                        "considered": reference,
+                        "observation_then": {
+                            "via": "inbox",
+                            "at_decision": "call-prev",
+                            "work": "w1",
+                            "event": {
+                                "experience": reference,
+                                "event": msg_seq,
+                                "created": created,
+                                "actor": "bob",
+                                "target": "alice",
+                                "kind": "message",
+                                "invocation": "call-bob-1",
+                                "digest": "forged-digest"
+                            }
+                        },
+                        "choice_then": {"judgment": {"status": "continuing"}}
+                    }]
+                }
+            }),
+        );
+        assert!(outcome(db, &tampered_recalled, &reference).is_err());
+    }
 }

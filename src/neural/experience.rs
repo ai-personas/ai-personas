@@ -30,7 +30,20 @@ pub(super) const VISIBLE: &str = "((e.actor=?1 AND e.invocation IS NOT NULL) OR 
       AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.kind='activity_dissolved'
        AND ended.seq>accepted.seq AND ended.seq<=e.seq))))
   OR (e.target='user' AND e.kind IN ('reply','message') AND e.invocation IS NOT NULL AND EXISTS
-    (SELECT 1 FROM events inv WHERE inv.work=e.work AND inv.target=?1 AND inv.kind='invitation'))
+    (SELECT 1 FROM events inv WHERE inv.work=e.work AND inv.target=?1 AND inv.kind='invitation' AND inv.seq<=e.seq)
+    AND EXISTS (SELECT 1 FROM events accepted JOIN objects accept_body ON accept_body.digest=accepted.digest
+     WHERE accepted.work=e.work AND accepted.actor=?1 AND accepted.kind='invitation_response'
+     AND accepted.seq<=e.seq
+     AND json_valid(CAST(accept_body.bytes AS TEXT))
+     AND json_type(CAST(accept_body.bytes AS TEXT),'$.accept')='true'
+     AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.actor=?1
+      AND ended.kind IN ('participation_left','invitation_response')
+      AND ended.seq>accepted.seq AND ended.seq<=e.seq)
+     AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.target=?1
+      AND ended.kind IN ('invitation','persona_retired')
+      AND ended.seq>accepted.seq AND ended.seq<=e.seq)
+     AND NOT EXISTS (SELECT 1 FROM events ended WHERE ended.work=e.work AND ended.kind='activity_dissolved'
+      AND ended.seq>accepted.seq AND ended.seq<=e.seq)))
   OR (e.target='*' AND e.kind IN ('invitation_response','participation_left') AND EXISTS
     (SELECT 1 FROM events notice JOIN objects body ON body.digest=notice.digest
      WHERE notice.target=?1 AND notice.actor=e.actor AND notice.invocation=e.invocation
@@ -125,6 +138,9 @@ impl Experience {
             }
             "decision_rejected"
             | "provider_failure"
+            | "provider_failover"
+            | "delegated_task_completed"
+            | "delegated_task_cancelled"
             | "inference_recovery_scheduled"
             | "context_recovery_scheduled"
             | "output_recovery_scheduled"
@@ -197,32 +213,280 @@ impl Experience {
     }
 }
 
+const MAX_SUPPLEMENTAL_TEXT_BYTES: usize = 8192;
+
+pub(super) fn is_missing_object_error(err: &super::Error) -> bool {
+    err.to_string().contains("Missing retained object:")
+}
+
+fn object_exists(db: &Connection, digest: &str) -> Result<bool> {
+    let mut stmt = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)")?;
+    Ok(stmt.query_row([digest], |r| r.get(0))?)
+}
+
+fn push_bounded(out: &mut String, text: &str, max_bytes: usize) {
+    if text.is_empty() || out.len() >= max_bytes {
+        return;
+    }
+    if !out.is_empty() {
+        if out.len() + 1 >= max_bytes {
+            return;
+        }
+        out.push(' ');
+    }
+    let remaining = max_bytes - out.len();
+    if text.len() <= remaining {
+        out.push_str(text);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&text[..end]);
+    }
+}
+
+fn push_value_field(out: &mut String, key: &str, val: &Value, max_bytes: usize) {
+    if out.len() >= max_bytes {
+        return;
+    }
+    match val {
+        Value::String(s) if !s.is_empty() => {
+            push_bounded(out, key, max_bytes);
+            push_bounded(out, s, max_bytes);
+        }
+        Value::Number(n) => {
+            push_bounded(out, key, max_bytes);
+            push_bounded(out, &n.to_string(), max_bytes);
+        }
+        Value::Bool(b) => {
+            push_bounded(out, key, max_bytes);
+            push_bounded(out, if *b { "true" } else { "false" }, max_bytes);
+        }
+        Value::Array(arr) => {
+            for item in arr.iter().take(16) {
+                if out.len() >= max_bytes {
+                    break;
+                }
+                match item {
+                    Value::String(s) if !s.is_empty() => push_bounded(out, s, max_bytes),
+                    Value::Object(obj) => {
+                        for subkey in [
+                            "title",
+                            "summary",
+                            "error",
+                            "finding",
+                            "text",
+                            "path",
+                            "reference",
+                            "status",
+                        ] {
+                            if let Some(subval) = obj.get(subkey) {
+                                push_value_field(out, subkey, subval, max_bytes);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn supplemental_search_text(db: &Connection, experience: &Experience, body: &Value) -> String {
+    let mut out = String::new();
+    match experience.kind.as_str() {
+        "tool_result" => {
+            let Some(digest) = body["result"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+            else {
+                return out;
+            };
+            let Ok(receipt) = store::object::<Value>(db, digest) else {
+                return out;
+            };
+            const RECEIPT_FIELDS: &[&str] = &[
+                "error",
+                "status",
+                "exit_code",
+                "success",
+                "timed_out",
+                "cancelled",
+                "summary",
+                "reason",
+                "message",
+                "note",
+                "title",
+                "verdict",
+                "finding",
+                "criterion",
+                "path",
+                "program",
+                "argv0",
+                "task_id",
+                "surface",
+                "receipt",
+                "reference",
+                "delivery",
+                "purpose",
+                "wake_note",
+                "text",
+                "missing_outputs",
+                "warnings",
+                "errors",
+                "findings",
+                "results",
+            ];
+            for scope in [Some(&receipt), receipt.get("result")].into_iter().flatten() {
+                for &key in RECEIPT_FIELDS {
+                    if let Some(val) = scope.get(key) {
+                        push_value_field(&mut out, key, val, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                    }
+                }
+                for stream in ["stdout", "stderr"] {
+                    if let Some(s) = scope[stream]
+                        .as_str()
+                        .or_else(|| scope[stream]["preview"].as_str())
+                    {
+                        push_bounded(&mut out, stream, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                        push_bounded(&mut out, s, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                    }
+                }
+            }
+        }
+        "package_review" => {
+            let Some(review_ref) = body["reference"].as_str() else {
+                return out;
+            };
+            let Ok(record) = store::exact(db, review_ref) else {
+                return out;
+            };
+            for &key in &[
+                "finding",
+                "criterion",
+                "verdict",
+                "author",
+                "author_kind",
+                "work",
+                "evidence",
+            ] {
+                if let Some(val) = record.body.get(key) {
+                    push_value_field(&mut out, key, val, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                }
+            }
+            if let Some(subject) = record.body.get("subject").and_then(Value::as_object) {
+                for &key in &["delivery", "mandate", "inputs"] {
+                    if let Some(val) = subject.get(key) {
+                        push_value_field(&mut out, key, val, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                    }
+                }
+                if let Some(members) = subject.get("members").and_then(Value::as_object) {
+                    for (path, member) in members.iter().take(32) {
+                        push_bounded(&mut out, path, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                        if let Some(r) = member["reference"].as_str() {
+                            push_bounded(&mut out, r, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                        }
+                    }
+                }
+            }
+        }
+        "delivery" => {
+            if let Some(delivery_ref) = body
+                .get("reference")
+                .and_then(Value::as_str)
+                .filter(|_| body.get("record").is_none())
+            {
+                if let Ok(record) = store::exact(db, delivery_ref) {
+                    for &key in &["supported_use", "remaining", "artifacts"] {
+                        if let Some(val) = record.body.get(key) {
+                            push_value_field(&mut out, key, val, MAX_SUPPLEMENTAL_TEXT_BYTES);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 pub(super) fn search(db: &Connection, actor: &str, query: &ExperienceQuery) -> Result<Value> {
-    if query.considered { return recall::search(db, actor, query); }
+    if query.page_size == 0 {
+        return Err(failure("page size must be positive"));
+    }
+    if query.considered {
+        return recall::search(db, actor, query);
+    }
     let sql = format!(
-        "SELECT * FROM (
-            {EVENTS} WHERE {VISIBLE}
+        "SELECT id, work, actor, target, kind, digest, invocation, created FROM (
+            SELECT 'event-' || e.seq AS id, e.work, e.actor, e.target, e.kind, e.digest,
+                   e.invocation, e.created, e.seq AS sort_seq, 1 AS source_rank
+            FROM events e WHERE {VISIBLE}
               AND (?2 IS NULL OR e.work=?2)
-              AND (?3 IS NULL OR e.actor=?3)
+              AND (?3 IS NULL OR e.actor=?3 OR e.actor='operator:'||?3)
               AND (?4 IS NULL OR e.kind=?4)
             UNION ALL
-            {DECISIONS} AND i.actor=?1
+            SELECT i.id AS id, i.work, i.actor, i.actor AS target, 'accepted_decision' AS kind, i.response AS digest,
+                   i.id AS invocation, i.created, i.rowid AS sort_seq, 0 AS source_rank
+            FROM invocations i WHERE i.state='accepted' AND i.actor=?1
               AND (?2 IS NULL OR i.work=?2)
               AND (?3 IS NULL OR i.actor=?3)
               AND (?4 IS NULL OR ?4='accepted_decision')
-        ) ORDER BY 8 DESC,1"
+        ) ORDER BY created DESC, source_rank DESC, sort_seq DESC, id DESC"
     );
     let regex = query.expression()?;
     let literal = query.query.to_lowercase();
+    let empty_query = regex.is_none() && literal.is_empty();
     let mut statement = db.prepare_cached(&sql)?;
-    let mut count = 0;
+    let mut count = 0usize;
     let mut scanned_bytes: u64 = 0;
+    let mut skipped_missing_blobs: usize = 0;
     let mut items = Vec::new();
-    for row in statement.query_map(params![actor, query.work, query.author, query.kind], Experience::row)? {
+    for row in statement.query_map(
+        params![actor, query.work, query.author, query.kind],
+        Experience::row,
+    )? {
         let experience = row?;
-        let body: Value = store::object(db, &experience.digest)?;
+        if empty_query {
+            if !object_exists(db, &experience.digest)? {
+                skipped_missing_blobs += 1;
+                continue;
+            }
+            if count >= query.offset && items.len() < query.page_size {
+                let body = if experience.kind == "accepted_decision" {
+                    None
+                } else {
+                    match store::object::<Value>(db, &experience.digest) {
+                        Ok(v) => Some(v),
+                        Err(err) if is_missing_object_error(&err) => {
+                            skipped_missing_blobs += 1;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                items.push(experience.metadata_for(Some(actor), body.as_ref()));
+            }
+            count += 1;
+            continue;
+        }
+        let body: Value = match store::object(db, &experience.digest) {
+            Ok(v) => v,
+            Err(err) if is_missing_object_error(&err) => {
+                skipped_missing_blobs += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let metadata = experience.metadata_for(Some(actor), Some(&body));
-        let searchable = format!("{metadata} {body}");
+        let extra = supplemental_search_text(db, &experience, &body);
+        let searchable = if extra.is_empty() {
+            format!("{metadata} {body}")
+        } else {
+            format!("{metadata} {body} {extra}")
+        };
         scanned_bytes = scanned_bytes.saturating_add(searchable.len() as u64);
         let matched = match &regex {
             Some(expression) => expression.is_match(&searchable),
@@ -235,10 +499,15 @@ pub(super) fn search(db: &Connection, actor: &str, query: &ExperienceQuery) -> R
             count += 1;
         }
     }
-    Ok(
-        json!({"items":items,"total":count,"offset":query.offset,"body_supplied":false,"scanned_bytes":scanned_bytes,
-        "scope":"Your accepted decisions and authored or received events across your participations"}),
-    )
+    Ok(json!({
+        "items": items,
+        "total": count,
+        "offset": query.offset,
+        "body_supplied": false,
+        "scanned_bytes": scanned_bytes,
+        "skipped_missing_blobs": skipped_missing_blobs,
+        "scope": "Your accepted decisions and authored or received events across your participations",
+    }))
 }
 
 fn lookup(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Option<Experience>> {
@@ -318,7 +587,7 @@ pub(super) fn linked_history(
         .filter(|r| r.starts_with("experience:"))
     {
         if !links.contains_key(r) {
-            let visible = lookup(db, Some(recipient), r)?.is_some();
+            let visible = exists(db, Some(recipient), r)?;
             links.insert(r.into(), json!(if visible { "in_history" } else { "unavailable" }));
         }
     }
@@ -339,9 +608,9 @@ pub(super) fn incoming_links(db: &Connection, reader: &str, event: &Value) -> Re
 
 pub(super) fn metadata(db: &Connection, actor: Option<&str>, reference: &str) -> Result<Value> {
     let item = locate(db, actor, reference)?;
-    let body = (item.kind == "tool_result")
-        .then(|| store::object::<Value>(db, &item.digest))
-        .transpose()?;
+    let body = (item.kind != "accepted_decision")
+        .then(|| store::object::<Value>(db, &item.digest).ok())
+        .flatten();
     Ok(item.metadata_for(actor, body.as_ref()))
 }
 
@@ -380,10 +649,37 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
     for row in statement.query_map(params![actor, work,after], Experience::row)? {
         let exchange = row?;
         if let Some(recipient) = reply_recipient(&exchange, actor) {
-            let route = if matches!(exchange.kind.as_str(),"request_reply"|"request_delivery") {
-                let body:Value=store::object(db,&exchange.digest)?;
-                format!("{}/{}",body["request"].as_str().unwrap_or(""),exchange.kind)
-            } else { String::new() };
+            let mut loaded_body: Option<Value> = None;
+            let route = match exchange.kind.as_str() {
+                "request_reply"
+                | "request_delivery"
+                | "request_joined"
+                | "request_declined"
+                | "request_left" => {
+                    let body: Value = store::object(db, &exchange.digest)?;
+                    let route = format!(
+                        "{}/{}",
+                        body["request"].as_str().unwrap_or(""),
+                        exchange.kind
+                    );
+                    loaded_body = Some(body);
+                    route
+                }
+                "user_message" => {
+                    let body: Value = store::object(db, &exchange.digest)?;
+                    let route = match body.get("delivery").and_then(Value::as_str) {
+                        Some(delivery) => format!("user_message/delivery:{delivery}"),
+                        None => "user_message".to_owned(),
+                    };
+                    loaded_body = Some(body);
+                    route
+                }
+                "human_request_progress"
+                | "user_acceptance"
+                | "requirements_amended"
+                | "explicit_resume" => exchange.kind.clone(),
+                _ => String::new(),
+            };
             if seen.insert((exchange.actor.clone(), recipient.to_owned(), route)) {
                 let mut target = json!({"experience":format!("experience:{}@1",exchange.id),"author":exchange.actor,
                     "recipient_for_reply":recipient,"kind":exchange.kind,"received_at":exchange.created});
@@ -395,8 +691,7 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
                     target["already_replied_by_you"] =
                         json!(event_seq.is_some_and(|seq| latest_own_user_reply_seq > seq));
                 }
-                if exchange.kind == "user_message" {
-                    let body: Value = store::object(db, &exchange.digest)?;
+                if let Some(body) = loaded_body.filter(|_| exchange.kind == "user_message") {
                     if let Some(reference) = body.get("delivery") {
                         target["delivery"] = reference.clone();
                     }
@@ -500,7 +795,9 @@ pub(super) fn responses_to_call(
     let mut replies = Vec::new();
     for row in statement.query_map(params![actor, work, call], Experience::row)? {
         let e = row?;
-        let body: Value = store::object(db, &e.digest)?;
+        let Ok(body) = store::object::<Value>(db, &e.digest) else {
+            continue;
+        };
         if e.kind == "user_message" && e.invocation.is_none() && body["human_request"].is_string() {
             let experience = format!("experience:{}@1", e.id);
             if let Ok((source, action)) = super::human_requests::report_source(db, actor, work, &experience, &body) {
@@ -511,13 +808,24 @@ pub(super) fn responses_to_call(
             }
             continue;
         }
-        let package = if e.kind=="user_message" && e.invocation.is_none() {
-            body["delivery"].as_str().map(|r| super::delivery_feedback::issued(db,r)).transpose()?
-        } else { None };
         let seq = event_sequence(&e.id)?;
-        let (relation, target) = if let Some(issue)=package.filter(|d| d.invocation == call) {
-            issue.check_message(&body,work,actor,seq)?;
-            ("delivery_feedback",&body["delivery"])
+        let mut is_delivery_feedback = false;
+        if e.kind == "user_message" && e.invocation.is_none() {
+            if let Some(delivery_ref) = body["delivery"].as_str() {
+                match super::delivery_feedback::issued(db, delivery_ref) {
+                    Ok(issue) if issue.invocation == call => {
+                        if issue.check_message(&body, work, actor, seq).is_err() {
+                            continue;
+                        }
+                        is_delivery_feedback = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
+            }
+        }
+        let (relation, target) = if is_delivery_feedback {
+            ("delivery_feedback", &body["delivery"])
         } else if e.kind == "user_acceptance" {
             ("delivery_review", &body["decision"]["delivery"])
         } else if e.kind == "requester_review" {
@@ -561,6 +869,36 @@ pub(super) fn responses_to_call(
                     "author":e.actor,"kind":e.kind,"relation":link.relation,"target":link.edition.issue.record.reference.handle(),"review":link.review}));
             }
         }
+    }
+    // Link delegated workcell completions back to the dispatching decision.
+    let sql = format!(
+        "{EVENTS} JOIN objects b ON b.digest=e.digest
+         JOIN delegated_tasks dt ON dt.task_id=CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.task_id') END
+         WHERE {VISIBLE} AND e.work=?2 AND e.target=?1 AND e.kind='delegated_task_completed' AND e.invocation IS NULL
+           AND e.actor='workcell:'||dt.task_id
+           AND (dt.result_digest IS NULL OR dt.result_digest=e.digest)
+           AND dt.work=?2 AND dt.actor=?1 AND dt.invocation=?3
+         ORDER BY e.seq"
+    );
+    let mut delegated = db.prepare_cached(&sql)?;
+    for row in delegated.query_map(params![actor, work, call], Experience::row)? {
+        let event = row?;
+        let Ok(body) = store::object::<Value>(db, &event.digest) else {
+            continue;
+        };
+        let Some(task_id) = body["task_id"].as_str() else {
+            continue;
+        };
+        replies.push(json!({
+            "experience": event.metadata()["reference"],
+            "sequence": event_sequence(&event.id)?,
+            "author": event.actor,
+            "kind": "delegated_task_completed",
+            "relation": "delegated_task_result",
+            "target": task_id,
+            "surface": body["surface"],
+            "status": body["status"],
+        }));
     }
     replies.extend(super::asset_feedback::responses(db, actor, call)?);
     replies.sort_by_key(|r|r["sequence"].as_i64());
@@ -621,65 +959,72 @@ pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Res
         }
     }
     if item.kind == "tool_result" {
-        if let Some(digest) = event["body"]["result"]
-            .as_str()
-            .and_then(|r| r.strip_prefix("object:"))
-        {
-            if let Ok(receipt) = store::object::<Value>(db, digest) {
-                let mut retained_refs = serde_json::Map::new();
-                let mut add_ref = |key: String, val: Option<&str>| {
-                    if let Some(r) = val.filter(|s| s.starts_with("object:")) {
-                        retained_refs.entry(key).or_insert_with(|| json!(r));
-                    }
-                };
-                for scope in [Some(&receipt), receipt.get("result")].into_iter().flatten() {
-                    add_ref("reference".to_owned(), scope["reference"].as_str());
-                    add_ref("object".to_owned(), scope["object"].as_str());
-                    add_ref("stdout".to_owned(), scope["stdout"]["object"].as_str());
-                    add_ref("stderr".to_owned(), scope["stderr"]["object"].as_str());
-                    add_ref(
-                        "links_reference".to_owned(),
-                        scope["links_reference"].as_str(),
-                    );
-                    add_ref(
-                        "screenshot_reference".to_owned(),
-                        scope["screenshot_reference"].as_str(),
-                    );
-                    if let Some(outputs) = scope["outputs"].as_object() {
-                        for (name, out_val) in outputs {
-                            add_ref(format!("outputs.{name}"), out_val["object"].as_str());
+        if let Some(result_ref) = event["body"]["result"].as_str() {
+            result["envelope_only"] = json!(true);
+            result["result_receipt_reference"] = json!(result_ref);
+            let mut has_retained_refs = false;
+            if let Some(digest) = result_ref.strip_prefix("object:") {
+                if let Ok(receipt) = store::object::<Value>(db, digest) {
+                    let mut retained_refs = serde_json::Map::new();
+                    let mut add_ref = |key: String, val: Option<&str>| {
+                        if let Some(r) = val.filter(|s| s.starts_with("object:")) {
+                            retained_refs.entry(key).or_insert_with(|| json!(r));
+                        }
+                    };
+                    for scope in [Some(&receipt), receipt.get("result")].into_iter().flatten() {
+                        add_ref("reference".to_owned(), scope["reference"].as_str());
+                        add_ref("object".to_owned(), scope["object"].as_str());
+                        add_ref("stdout".to_owned(), scope["stdout"]["object"].as_str());
+                        add_ref("stderr".to_owned(), scope["stderr"]["object"].as_str());
+                        add_ref(
+                            "links_reference".to_owned(),
+                            scope["links_reference"].as_str(),
+                        );
+                        add_ref(
+                            "screenshot_reference".to_owned(),
+                            scope["screenshot_reference"].as_str(),
+                        );
+                        if let Some(outputs) = scope["outputs"].as_object() {
+                            for (name, out_val) in outputs {
+                                add_ref(format!("outputs.{name}"), out_val["object"].as_str());
+                            }
                         }
                     }
-                }
-                if !retained_refs.is_empty() {
-                    let primary = [
-                        "reference",
-                        "object",
-                        "stdout",
-                        "stderr",
-                        "screenshot_reference",
-                        "links_reference",
-                    ]
-                    .iter()
-                    .find_map(|k| retained_refs.get(*k).and_then(Value::as_str))
-                    .or_else(|| retained_refs.values().next().and_then(Value::as_str))
-                    .map(str::to_owned);
-                    result["envelope_only"] = json!(true);
-                    if let Some(body_ref) = primary {
-                        result["retained_body_reference"] = json!(body_ref);
+                    if !retained_refs.is_empty() {
+                        has_retained_refs = true;
+                        let primary = [
+                            "reference",
+                            "object",
+                            "stdout",
+                            "stderr",
+                            "screenshot_reference",
+                            "links_reference",
+                        ]
+                        .iter()
+                        .find_map(|k| retained_refs.get(*k).and_then(Value::as_str))
+                        .or_else(|| retained_refs.values().next().and_then(Value::as_str))
+                        .map(str::to_owned);
+                        if let Some(body_ref) = primary {
+                            result["retained_body_reference"] = json!(body_ref);
+                        }
+                        if let Some(links_ref) = retained_refs
+                            .get("links_reference")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            result["links_reference"] = json!(links_ref);
+                        }
+                        result["retained_body_references"] = Value::Object(retained_refs);
+                        result["read_full_content_via"] = json!(
+                            "Call asset.read on retained_body_reference or any entry in retained_body_references (not this experience:event-* envelope) to read the full content bytes."
+                        );
                     }
-                    if let Some(links_ref) = retained_refs
-                        .get("links_reference")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                    {
-                        result["links_reference"] = json!(links_ref);
-                    }
-                    result["retained_body_references"] = Value::Object(retained_refs);
-                    result["read_full_content_via"] = json!(
-                        "Call asset.read on retained_body_reference or any entry in retained_body_references (not this experience:event-* envelope) to read the full content bytes."
-                    );
                 }
+            }
+            if !has_retained_refs {
+                result["read_full_content_via"] = json!(
+                    "Call asset.read on result_receipt_reference (not this experience:event-* envelope) to read the full tool result JSON."
+                );
             }
         }
     }
@@ -746,6 +1091,178 @@ pub(super) fn read(db: &Connection, actor: Option<&str>, reference: &str) -> Res
 }
 
 #[cfg(test)]
+pub(super) mod test_support {
+    use crate::neural::{context::Snapshot, failure, store, Result};
+    use crate::persona_model::{Appraisal, FeatureContract, ModelPackage, Parameter, Tensor};
+    use rusqlite::{params, Connection};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::neural::experience) fn stage_decision_prefix(
+        db: &Connection,
+        work: &str,
+        actor: &str,
+        call: &str,
+        mut data: Value,
+        operations: Value,
+        maintenance: Value,
+        reply: Option<&str>,
+    ) -> Result<(Snapshot, String, i64)> {
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: actor.to_owned(),
+            contract: contract.digest().map_err(failure)?,
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![Parameter {
+                tensor: Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: 0.1,
+            }],
+            intent: "test character weights".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let model_digest = store::put(db, &pkg)?;
+        let baseline_eval = pkg
+            .evaluate(&contract, &Appraisal::default())
+            .map_err(failure)?;
+        let tray_1 = crate::persona_model::projection::tray_1_compass(
+            &pkg,
+            &contract,
+            1,
+            &baseline_eval,
+            None,
+            "baseline_all_unknown",
+            &[],
+            None,
+            None,
+        );
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("tray_1_compass".to_owned(), tray_1);
+        }
+        let contract_digest = store::put_bytes(db, "text/plain", b"test-contract")?;
+        let first_event_exclusive: i64 =
+            db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        let snapshot = Snapshot {
+            contract_object: contract_digest,
+            invocation: call.to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            epoch: 1,
+            model: Some(model_digest),
+            cursor: first_event_exclusive,
+            observation_through: first_event_exclusive,
+            work_delivery_head: None,
+            data,
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        };
+        let prompt = crate::neural::context::prompt(db, &snapshot)?;
+        let prompt_sha256 = crate::store::sha256_bytes(prompt.as_bytes());
+        let response = json!({
+            "version": 5,
+            "invocation": call,
+            "work": {
+                "status": "ongoing",
+                "reason": "Working through slice",
+                "evidence": [],
+                "remaining": [],
+            },
+            "operations": operations,
+            "maintenance": maintenance,
+            "next_model": {"kind": "preserve"},
+            "next_context": {
+                "appraisal": {"kind": "keep"},
+                "references": [],
+                "tools": [],
+                "working_note": "test",
+            },
+            "continuation": {"kind": "ready", "purpose": "continue"},
+            "reply": reply,
+            "reply_to": null,
+        });
+        let attempt = json!({
+            "response_completed": true,
+            "audit": {
+                "invocation_id": call,
+                "prompt_sha256": prompt_sha256,
+            },
+        });
+        let snap_digest = store::put(db, &snapshot)?;
+        let resp_digest = store::put(db, &response)?;
+        let receipt_digest = store::put(db, &attempt)?;
+        db.execute(
+            "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+             VALUES(?1,?2,?3,'accepted',?4,?5,?6,1000,1000)",
+            params![call, work, actor, snap_digest, resp_digest, receipt_digest],
+        )?;
+        store::write(
+            db,
+            "provider_completion",
+            call,
+            0,
+            &json!({
+                "actor": actor,
+                "work": work,
+                "invocation": call,
+                "response": format!("object:{resp_digest}"),
+                "snapshot": format!("object:{snap_digest}"),
+                "receipt": format!("object:{receipt_digest}"),
+                "disposition": "responded",
+            }),
+            Some(call),
+        )?;
+        store::write(
+            db,
+            "character_use",
+            call,
+            0,
+            &json!({
+                "owner": actor,
+                "work": work,
+                "response": format!("object:{resp_digest}"),
+                "snapshot": format!("object:{snap_digest}"),
+            }),
+            Some(call),
+        )?;
+        Ok((snapshot, resp_digest, first_event_exclusive))
+    }
+
+    pub(in crate::neural::experience) fn finish_decision_effects(
+        db: &Connection,
+        snapshot: &Snapshot,
+        resp_digest: &str,
+        first_event_exclusive: i64,
+        last_event: i64,
+    ) -> Result<()> {
+        store::write(
+            db,
+            "decision_effects",
+            &snapshot.invocation,
+            0,
+            &json!({
+                "owner": snapshot.actor,
+                "work": snapshot.work,
+                "model": snapshot.model,
+                "response": format!("object:{resp_digest}"),
+                "first_event_exclusive": first_event_exclusive,
+                "last_event": last_event,
+            }),
+            Some(&snapshot.invocation),
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -757,7 +1274,7 @@ mod tests {
         let mut peer_reply_seq = 0i64;
         let mut other_work_seq = 0i64;
         let store = store::Store::create(dir.path(), |tx| {
-            // Invite alice so peer replies to "user" in w1 are visible in alice's scope.
+            // Invite and accept alice so peer replies to "user" in w1 are visible in alice's active window.
             store::event(
                 tx,
                 "w1",
@@ -766,6 +1283,15 @@ mod tests {
                 "invitation",
                 &json!({"contribution": "collaborate"}),
                 None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                Some("call-alice-accept"),
             )?;
             user_seq = store::event(
                 tx,
@@ -857,5 +1383,561 @@ mod tests {
             .expect_err("operator reply to wrong persona must fail")
             .to_string();
         assert_eq!(err, expected_prefix);
+    }
+
+    #[test]
+    fn visible_isolates_peer_to_user_replies_to_active_participation_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut before_invite_seq = 0i64;
+        let mut before_accept_seq = 0i64;
+        let mut in_window_seq = 0i64;
+        let mut after_leave_seq = 0i64;
+        let store = store::Store::create(dir.path(), |tx| {
+            before_invite_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "user",
+                "reply",
+                &json!({"text": "before alice invited"}),
+                Some("call-bob-1"),
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "invitation",
+                &json!({"contribution": "review"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "carol",
+                "invitation",
+                &json!({"contribution": "review"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "carol",
+                "*",
+                "invitation_response",
+                &json!({"accept": false}),
+                Some("call-carol-decline"),
+            )?;
+            before_accept_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "user",
+                "reply",
+                &json!({"text": "before alice accepted"}),
+                Some("call-bob-2"),
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                Some("call-alice-accept"),
+            )?;
+            in_window_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "user",
+                "reply",
+                &json!({"text": "during alice active window"}),
+                Some("call-bob-3"),
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "participation_left",
+                &json!({"reason": "done"}),
+                Some("call-alice-leave"),
+            )?;
+            after_leave_seq = store::event(
+                tx,
+                "w1",
+                "bob",
+                "user",
+                "reply",
+                &json!({"text": "after alice departed"}),
+                Some("call-bob-4"),
+            )?;
+            Ok(())
+        })
+        .expect("create visibility window test store");
+
+        let before_invite_ref = format!("experience:event-{before_invite_seq}@1");
+        let before_accept_ref = format!("experience:event-{before_accept_seq}@1");
+        let in_window_ref = format!("experience:event-{in_window_seq}@1");
+        let after_leave_ref = format!("experience:event-{after_leave_seq}@1");
+
+        assert!(!exists(&store.db, Some("alice"), &before_invite_ref).expect("check before invite"));
+        assert!(!exists(&store.db, Some("alice"), &before_accept_ref).expect("check before accept"));
+        assert!(exists(&store.db, Some("alice"), &in_window_ref).expect("check in window"));
+        assert!(!exists(&store.db, Some("alice"), &after_leave_ref).expect("check after leave"));
+
+        // Declined persona carol must not see any of bob's peer-to-user replies.
+        assert!(!exists(&store.db, Some("carol"), &in_window_ref).expect("check declined"));
+        assert!(!exists(&store.db, Some("carol"), &after_leave_ref).expect("check declined 2"));
+    }
+
+    #[test]
+    fn search_indexes_tool_result_and_package_review_skips_missing_blobs_and_orders_intra_second() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tool_seq = 0i64;
+        let mut review_seq = 0i64;
+        let mut intra_seqs = Vec::new();
+        let store = store::Store::create(dir.path(), |tx| {
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "invitation",
+                &json!({"contribution": "build"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                Some("call-accept"),
+            )?;
+
+            // Tool result receipt whose error/exit_code only live inside the receipt blob.
+            let receipt_digest = store::put(
+                tx,
+                &json!({
+                    "result": {
+                        "status": "failed",
+                        "exit_code": 126,
+                        "error": "EACCES permission denied running checker",
+                    },
+                }),
+            )?;
+            tool_seq = store::event(
+                tx,
+                "w1",
+                "alice",
+                "alice",
+                "tool_result",
+                &json!({
+                    "operation": "op1",
+                    "tool": "command.local",
+                    "result": format!("object:{receipt_digest}"),
+                    "context": "complete",
+                }),
+                Some("call-1"),
+            )?;
+
+            // Package review published by operator:alex whose finding lives on package_review:r1@1.
+            store::write(
+                tx,
+                "package_review",
+                "r1",
+                0,
+                &json!({
+                    "reference": "package_review:r1@1",
+                    "criterion": "safety",
+                    "verdict": "concerns",
+                    "author": "alex",
+                    "author_kind": "operator",
+                    "work": "w1",
+                    "finding": "Missing checksum verification on downloaded binary",
+                    "subject": {"delivery": "delivery:d1@1", "mandate": "work:w1@1"},
+                    "evidence": [],
+                }),
+                None,
+            )?;
+            review_seq = store::event(
+                tx,
+                "w1",
+                "operator:alex",
+                "*",
+                "package_review",
+                &json!({
+                    "reference": "package_review:r1@1",
+                    "criterion": "safety",
+                    "verdict": "concerns",
+                }),
+                None,
+            )?;
+
+            // 12 events inserted with the exact same created timestamp to test numeric seq order.
+            for idx in 1..=12 {
+                let d = store::put(tx, &json!({"text": format!("burst item {idx}")}))?;
+                tx.execute(
+                    "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                     VALUES('w1', 'dev', 'alice', 'user_message', ?1, NULL, 2000)",
+                    params![d],
+                )?;
+                intra_seqs.push(tx.last_insert_rowid());
+            }
+
+            // Event whose CAS blob will be pruned after commit.
+            let pruned_digest = store::put(tx, &json!({"text": "pruned secret"}))?;
+            tx.execute(
+                "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                 VALUES('w1', 'dev', 'alice', 'user_message', ?1, NULL, 1500)",
+                params![pruned_digest],
+            )?;
+            Ok(())
+        })
+        .expect("create search test store");
+        let pruned_digest: String = store
+            .db
+            .query_row(
+                "SELECT digest FROM events WHERE work='w1' AND created=1500 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("pruned digest");
+        store.db.execute_batch("PRAGMA foreign_keys = OFF;").expect("fk off");
+        store
+            .db
+            .execute("DELETE FROM objects WHERE digest=?1", [pruned_digest])
+            .expect("delete pruned blob");
+        store.db.execute_batch("PRAGMA foreign_keys = ON;").expect("fk on");
+
+        // page_size == 0 must fail cleanly.
+        search(
+            &store.db,
+            "alice",
+            &ExperienceQuery {
+                query: String::new(),
+                regex: false,
+                considered: false,
+                work: None,
+                author: None,
+                kind: None,
+                offset: 0,
+                page_size: 0,
+            },
+        )
+        .expect_err("page_size == 0 must be rejected");
+
+        // Search inside tool_result receipt error & exit_code.
+        let tool_hits = search(
+            &store.db,
+            "alice",
+            &ExperienceQuery {
+                query: "EACCES".to_owned(),
+                regex: false,
+                considered: false,
+                work: None,
+                author: None,
+                kind: Some("tool_result".to_owned()),
+                offset: 0,
+                page_size: 10,
+            },
+        )
+        .expect("tool_result search");
+        assert_eq!(tool_hits["total"], json!(1));
+        assert_eq!(
+            tool_hits["items"][0]["reference"],
+            json!(format!("experience:event-{tool_seq}@1"))
+        );
+
+        // Search inside package_review finding using bare operator name "alex".
+        let review_hits = search(
+            &store.db,
+            "alice",
+            &ExperienceQuery {
+                query: "checksum verification".to_owned(),
+                regex: false,
+                considered: false,
+                work: None,
+                author: Some("alex".to_owned()),
+                kind: None,
+                offset: 0,
+                page_size: 10,
+            },
+        )
+        .expect("package_review search with bare operator author");
+        assert_eq!(review_hits["total"], json!(1));
+        assert_eq!(
+            review_hits["items"][0]["reference"],
+            json!(format!("experience:event-{review_seq}@1"))
+        );
+
+        // Empty query short-circuits body serialization, skips pruned blob, and orders intra-second numerically DESC.
+        let listed = search(
+            &store.db,
+            "alice",
+            &ExperienceQuery {
+                query: String::new(),
+                regex: false,
+                considered: false,
+                work: Some("w1".to_owned()),
+                author: None,
+                kind: Some("user_message".to_owned()),
+                offset: 0,
+                page_size: 20,
+            },
+        )
+        .expect("empty query search must skip pruned blobs");
+        assert_eq!(listed["skipped_missing_blobs"], json!(1));
+        assert_eq!(listed["scanned_bytes"], json!(0));
+        assert_eq!(listed["total"], json!(12));
+        let got_refs: Vec<&str> = listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["reference"].as_str())
+            .collect();
+        let expected_refs: Vec<String> = intra_seqs
+            .iter()
+            .rev()
+            .map(|seq| format!("experience:event-{seq}@1"))
+            .collect();
+        let expected_strs: Vec<&str> = expected_refs.iter().map(String::as_str).collect();
+        assert_eq!(got_refs, expected_strs);
+    }
+
+    #[test]
+    fn read_exposes_envelope_only_on_pure_json_tool_result_and_classifies_system_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tool_seq = 0i64;
+        let mut failover_seq = 0i64;
+        let mut wc_seq = 0i64;
+        let mut receipt_ref = String::new();
+        let store = store::Store::create(dir.path(), |tx| {
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "invitation",
+                &json!({"contribution": "build"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                Some("call-accept"),
+            )?;
+            let receipt_digest = store::put(
+                tx,
+                &json!({"status": "ok", "summary": "pure json receipt without sub-object refs"}),
+            )?;
+            receipt_ref = format!("object:{receipt_digest}");
+            tool_seq = store::event(
+                tx,
+                "w1",
+                "alice",
+                "alice",
+                "tool_result",
+                &json!({
+                    "operation": "op1",
+                    "tool": "persona.assess",
+                    "result": receipt_ref,
+                    "context": "complete",
+                }),
+                Some("call-1"),
+            )?;
+            failover_seq = store::event(
+                tx,
+                "w1",
+                "dev",
+                "*",
+                "provider_failover",
+                &json!({"reason": "quota exhausted"}),
+                None,
+            )?;
+            wc_seq = store::event(
+                tx,
+                "w1",
+                "workcell:wc_abc",
+                "alice",
+                "delegated_task_completed",
+                &json!({"task_id": "wc_abc", "status": "uncertain", "summary": "timed out"}),
+                None,
+            )?;
+            Ok(())
+        })
+        .expect("create read/classify test store");
+
+        let read_out = read(&store.db, Some("alice"), &format!("experience:event-{tool_seq}@1"))
+            .expect("read pure-json tool_result");
+        assert_eq!(read_out["envelope_only"], json!(true));
+        assert_eq!(read_out["result_receipt_reference"], json!(receipt_ref));
+
+        let failover_meta =
+            metadata(&store.db, Some("alice"), &format!("experience:event-{failover_seq}@1"))
+                .expect("provider_failover metadata");
+        assert_eq!(failover_meta["epistemic_source"], json!("observed_outcome"));
+        assert_eq!(failover_meta["testimony_origin"], json!("system_receipt"));
+
+        let wc_meta = metadata(&store.db, Some("alice"), &format!("experience:event-{wc_seq}@1"))
+            .expect("delegated_task_completed metadata");
+        assert_eq!(wc_meta["epistemic_source"], json!("observed_outcome"));
+        assert_eq!(wc_meta["testimony_origin"], json!("system_receipt"));
+    }
+
+    #[test]
+    fn reply_targets_linked_history_and_responses_to_call_are_resilient() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut user_msg_seq = 0i64;
+        let mut wc_seq = 0i64;
+        let store = store::Store::create(dir.path(), |tx| {
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "invitation",
+                &json!({"contribution": "build"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "alice",
+                "*",
+                "invitation_response",
+                &json!({"accept": true}),
+                Some("call-accept"),
+            )?;
+
+            // user_message with delivery tag followed by human_request_progress, user_acceptance, requirements_amended.
+            user_msg_seq = store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "user_message",
+                &json!({"text": "Review feedback on d1", "delivery": "delivery:d1@1"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "*",
+                "human_request_progress",
+                &json!({"state": "claimed"}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "*",
+                "user_acceptance",
+                &json!({"decision": {"delivery": "delivery:d1@1", "accepted": false}}),
+                None,
+            )?;
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "*",
+                "requirements_amended",
+                &json!({"amendment": "tighten spec"}),
+                None,
+            )?;
+
+            // Set up call-1 with a delivery (broken public notice -> delivery_feedback::issued fails)
+            // plus a valid delegated_task_completed row.
+            let snap_d = store::put(tx, &json!({"invocation": "call-1"}))?;
+            let resp_d = store::put(tx, &json!({"invocation": "call-1"}))?;
+            tx.execute(
+                "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                 VALUES('call-1','w1','alice','accepted',?1,?2,NULL,1000,1000)",
+                params![snap_d, resp_d],
+            )?;
+            store::write(
+                tx,
+                "delivery",
+                "d_bad",
+                0,
+                &json!({"title": "Corrupt", "owner": "alice", "work": "w1", "artifacts": []}),
+                Some("call-1"),
+            )?;
+            // Note: intentionally omit public delivery event so delivery_feedback::issued errors.
+            store::event(
+                tx,
+                "w1",
+                "dev",
+                "alice",
+                "user_message",
+                &json!({"text": "Broken delivery ref", "delivery": "delivery:d_bad@1", "delivery_title": "Corrupt"}),
+                None,
+            )?;
+
+            let brief_d = store::put(tx, &json!({"brief": "run test"}))?;
+            let wc_d = store::put(
+                tx,
+                &json!({"task_id": "wc_resp1", "surface": "claude", "status": "completed", "summary": "done"}),
+            )?;
+            tx.execute(
+                "INSERT INTO delegated_tasks(
+                    task_id, work, actor, invocation, outbox_id, surface, status,
+                    brief_digest, result_digest, lease_token_hash, lease_expires_at,
+                    pid, proc_start_ticks, revision, created, updated
+                 ) VALUES('wc_resp1','w1','alice','call-1',NULL,'claude','completed',?1,?2,'h',9999,NULL,NULL,2,1000,1001)",
+                params![brief_d, wc_d],
+            )?;
+            tx.execute(
+                "INSERT INTO events(work, actor, target, kind, digest, invocation, created)
+                 VALUES('w1','workcell:wc_resp1','alice','delegated_task_completed',?1,NULL,1001)",
+                params![wc_d],
+            )?;
+            wc_seq = tx.last_insert_rowid();
+            Ok(())
+        })
+        .expect("create resilience test store");
+
+        // reply_targets must retain user_message and its delivery tag despite later non-chat events.
+        let targets = reply_targets(&store.db, "alice", "w1").expect("reply_targets");
+        let user_msg_target = targets
+            .iter()
+            .find(|t| t["experience"] == format!("experience:event-{user_msg_seq}@1"))
+            .expect("user_message must not be masked by progress/acceptance/amendment");
+        assert_eq!(user_msg_target["delivery"], json!("delivery:d1@1"));
+
+        // linked_history must classify malformed experience: refs as unavailable instead of erroring.
+        let links = linked_history(
+            &store.db,
+            "alice",
+            &json!({"references": ["experience:not-canonical", format!("experience:event-{user_msg_seq}@1")]}),
+        )
+        .expect("linked_history must not error on malformed refs")
+        .expect("some links");
+        assert_eq!(links["experience:not-canonical"], json!("unavailable"));
+        assert_eq!(
+            links[format!("experience:event-{user_msg_seq}@1")],
+            json!("in_history")
+        );
+
+        // responses_to_call must survive corrupt delivery_feedback and still link delegated_task_completed.
+        let responses = responses_to_call(&store.db, "alice", "w1", "call-1")
+            .expect("responses_to_call must degrade gracefully on bad delivery_feedback");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            responses[0]["experience"],
+            json!(format!("experience:event-{wc_seq}@1"))
+        );
+        assert_eq!(responses[0]["relation"], json!("delegated_task_result"));
+        assert_eq!(responses[0]["target"], json!("wc_resp1"));
     }
 }

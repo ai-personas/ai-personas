@@ -639,6 +639,7 @@ pub(super) const RESOLVABLE_OBJECT_KEYS: &[&str] = &[
     "from_edition",
     "evidence",
     "development",
+    "candidate",
     "agreement",
     "previous",
     "outcome",
@@ -861,7 +862,7 @@ fn unavailable_alias_diagnostic(
             "unavailable local reference {raw_ref}: operation {id:?} ({tool}) is an external effect whose output is produced after adoption and arrives on the next decision; wait for its receipt before referencing its output (for same-turn references, use an internal write like asset.save / asset.register)"
         ),
         tool if !returns_alias(tool) => return format!(
-            "unavailable local reference {raw_ref}: internal operation {id:?} ({tool}) does not return a reusable $id reference; only internal writes that issue a handle (such as asset.save, asset.register, asset.organize, work.outcome, result.deliver, human.request, development.update) bind a same-turn $id alias"
+            "unavailable local reference {raw_ref}: internal operation {id:?} ({tool}) does not return a reusable $id reference; only internal writes that issue a handle (such as asset.save, asset.register, asset.organize, work.outcome, result.deliver, human.request, development.update, persona.patch) bind a same-turn $id alias"
         ),
         _ => {}
     }
@@ -984,7 +985,6 @@ pub(super) fn is_auto_ready_internal_query_tool(tool: &str) -> bool {
             | "result.after_issue"
             | "result.prior_checks"
             | "workcell.status"
-            | "development.update"
             | "persona.patch"
     )
 }
@@ -1017,6 +1017,7 @@ pub(super) fn returns_alias(tool: &str) -> bool {
             | "work.handoff"
             | "asset.feedback"
             | "development.update"
+            | "persona.patch"
             | "relationship.record"
             | "relationship.retire"
             | "result.review"
@@ -1634,6 +1635,179 @@ fn axis_diffs_map(
     (diffs, changed)
 }
 
+const MAX_UNADOPTED_BIRTH_CANDIDATES: usize = 2;
+
+fn unadopted_initial_birth_candidates(
+    db: &Connection,
+    actor: &str,
+) -> Result<Vec<store::Record>> {
+    let mut existing: Vec<(i64, store::Record)> = store::list(db, "candidate")?
+        .into_iter()
+        .filter(|rec| rec.body["owner"] == actor && rec.body["predecessor"].is_null())
+        .map(|rec| {
+            let rowid = db
+                .query_row(
+                    "SELECT rowid FROM versions WHERE kind='candidate' AND id=?1 AND revision=?2",
+                    params![rec.reference.id, rec.reference.revision],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0);
+            (rowid, rec)
+        })
+        .collect();
+    existing.sort_by_key(|(rowid, _)| *rowid);
+    Ok(existing.into_iter().map(|(_, rec)| rec).collect())
+}
+
+fn validate_network_connectivity_and_wires(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    tool: &str,
+) -> Result<(Vec<usize>, usize)> {
+    let disconnected_hidden_units: Vec<usize> = (0..package.hidden_units)
+        .filter(|&unit| {
+            let has_input = package.parameters.iter().any(|p| {
+                p.tensor == crate::persona_model::Tensor::Hidden
+                    && p.row == unit
+                    && p.value != 0.0
+            });
+            let has_output = package.parameters.iter().any(|p| {
+                p.tensor == crate::persona_model::Tensor::Output
+                    && p.column == unit
+                    && p.value != 0.0
+            });
+            !has_input || !has_output
+        })
+        .collect();
+    if !disconnected_hidden_units.is_empty() {
+        return Err(failure(format!(
+            "{tool} rejected disconnected_hidden_units {disconnected_hidden_units:?}: every hidden unit in 0..{} must have at least one nonzero input weight (hidden_unit + input) and at least one nonzero output weight (output + hidden_unit), or set hidden_units: 0 with biases + direct output<-input entries so no unit is left disconnected.",
+            package.hidden_units
+        )));
+    }
+    let wired_inputs = package.appraisal_connections(contract).map_err(failure)?;
+    let conditional_wire_count: usize = wired_inputs.values().map(BTreeSet::len).sum();
+    if conditional_wire_count < 2 {
+        return Err(failure(format!(
+            "{tool} requires a non-degenerate compass with at least 2 conditional situational input wires (not static biases only) so passing weather moves your compass needles — include at least two direct entries like {{\"output\":\"<output_axis>\",\"input\":\"<input_axis>\",\"value\":<weight>}} or connected hidden_unit input+output entries."
+        )));
+    }
+    Ok((disconnected_hidden_units, conditional_wire_count))
+}
+
+const STANDARD_DIAGNOSTIC_CASES: &[(&str, &[(&str, f64)])] = &[
+    (
+        "high_uncertainty_consequence",
+        &[
+            ("uncertainty", 0.75),
+            ("ambiguity", 0.75),
+            ("consequence", 0.8),
+            ("reversibility", -0.5),
+            ("arousal", 0.4),
+        ],
+    ),
+    (
+        "peer_collaboration_conflict",
+        &[
+            ("peer_relevance", 0.8),
+            ("social_opportunity", 0.6),
+            ("evidence_conflict", 0.7),
+            ("criticism", 0.6),
+            ("integration_gap", 0.5),
+            ("valence", -0.3),
+        ],
+    ),
+    (
+        "calm_routine_clear",
+        &[
+            ("uncertainty", -0.7),
+            ("ambiguity", -0.7),
+            ("urgency", -0.6),
+            ("reversibility", 0.7),
+            ("progress", 0.6),
+            ("valence", 0.3),
+            ("arousal", -0.4),
+            ("dominance", 0.4),
+        ],
+    ),
+];
+
+type DiagnosticProbesResult = (serde_json::Map<String, Value>, Vec<usize>, Vec<String>);
+
+fn run_standard_diagnostic_probes(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    extra_evaluations: &[&crate::persona_model::Evaluation],
+) -> Result<DiagnosticProbesResult> {
+    let make_probe = |pairs: &[(&str, f64)]| -> Appraisal {
+        let mut features = BTreeMap::new();
+        for &(axis, val) in pairs {
+            features.insert(
+                axis.to_owned(),
+                crate::persona_model::FeatureValue {
+                    value: Some(val),
+                    evidence: vec![],
+                    interpretation: format!("diagnostic probe: {axis}={val}"),
+                },
+            );
+        }
+        Appraisal {
+            features,
+            reconsideration: None,
+        }
+    };
+    let mut diagnostic_probes = serde_json::Map::new();
+    let mut fired_hidden = BTreeSet::new();
+    let mut saturated_axes_set = BTreeSet::<String>::new();
+    for ev in extra_evaluations {
+        for (idx, &act) in ev.hidden.iter().enumerate() {
+            if act > 0.0 {
+                fired_hidden.insert(idx);
+            }
+        }
+        for (axis, out) in &ev.outputs {
+            if out.value.abs() >= 0.90 {
+                saturated_axes_set.insert(axis.clone());
+            }
+        }
+    }
+    for (name, pairs) in STANDARD_DIAGNOSTIC_CASES {
+        let probe = make_probe(pairs);
+        let ev = package.evaluate(contract, &probe).map_err(failure)?;
+        for (idx, &act) in ev.hidden.iter().enumerate() {
+            if act > 0.0 {
+                fired_hidden.insert(idx);
+            }
+        }
+        for (axis, out) in &ev.outputs {
+            if out.value.abs() >= 0.90 {
+                saturated_axes_set.insert(axis.clone());
+            }
+        }
+        let rounded: BTreeMap<String, f64> = ev
+            .outputs
+            .iter()
+            .map(|(k, o)| (k.clone(), round3(o.value)))
+            .collect();
+        let hidden_activations: Vec<f64> = ev.hidden.iter().map(|&v| round3(v)).collect();
+        let probe_inputs: BTreeMap<String, f64> =
+            pairs.iter().map(|&(axis, val)| (axis.to_owned(), val)).collect();
+        diagnostic_probes.insert(
+            (*name).to_owned(),
+            json!({
+                "inputs": probe_inputs,
+                "outputs": rounded,
+                "hidden_activations": hidden_activations,
+            }),
+        );
+    }
+    let dead_hidden_units: Vec<usize> = (0..package.hidden_units)
+        .filter(|idx| !fired_hidden.contains(idx))
+        .collect();
+    let saturated_axes: Vec<String> = saturated_axes_set.into_iter().collect();
+    Ok((diagnostic_probes, dead_hidden_units, saturated_axes))
+}
+
 pub(super) fn candidate(
     db: &Connection,
     actor: &str,
@@ -1642,9 +1816,10 @@ pub(super) fn candidate(
     probes: Value,
     development: Option<&str>,
 ) -> Result<Value> {
-    write_candidate(db, actor, invocation, package, probes, development, None)
+    write_candidate(db, actor, invocation, package, probes, development, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_candidate(
     db: &Connection,
     actor: &str,
@@ -1653,6 +1828,7 @@ fn write_candidate(
     probes: Value,
     development: Option<&str>,
     non_goals: Option<&[String]>,
+    diagnostics: Option<Value>,
 ) -> Result<Value> {
     let contract = FeatureContract::standard();
     package.validate(&contract).map_err(failure)?;
@@ -1681,6 +1857,9 @@ fn write_candidate(
     if let Some(goals) = non_goals {
         body["non_goals"] = json!(goals);
     }
+    if let Some(diag) = &diagnostics {
+        body["diagnostics"] = diag.clone();
+    }
     let record = store::write(
         db,
         "candidate",
@@ -1700,6 +1879,9 @@ fn write_candidate(
     });
     if let Some(goals) = non_goals {
         receipt["non_goals"] = json!(goals);
+    }
+    if let Some(diag) = diagnostics {
+        receipt["diagnostics"] = diag;
     }
     Ok(receipt)
 }
@@ -4325,33 +4507,17 @@ fn internal(
                     "persona.initialize is only for an uninitialized persona (your identity already has an active model); use persona.patch to propose revisions",
                 ));
             }
-            // Strict 2-beat birth gate: once an unadopted initial (predecessor == null)
-            // birth candidate exists for this persona, reject any further
-            // persona.initialize calls and direct Beat 2 straight to activation.
-            let existing_initial = {
-                let mut existing: Vec<(i64, store::Record)> = store::list(db, "candidate")?
-                    .into_iter()
-                    .filter(|rec| {
-                        rec.body["owner"] == *actor && rec.body["predecessor"].is_null()
-                    })
-                    .map(|rec| {
-                        let rowid = db
-                            .query_row(
-                                "SELECT rowid FROM versions WHERE kind='candidate' AND id=?1 AND revision=?2",
-                                params![rec.reference.id, rec.reference.revision],
-                                |r| r.get::<_, i64>(0),
-                            )
-                            .unwrap_or(0);
-                        (rowid, rec)
-                    })
-                    .collect();
-                existing.sort_by_key(|(rowid, _)| *rowid);
-                existing.pop().map(|(_, rec)| rec)
-            };
-            if let Some(existing) = existing_initial {
-                let existing_handle = existing.reference.handle();
+            // Bounded Beat-2 birth repair gate: allow at most 2 unadopted initial
+            // (predecessor == null) birth candidates total (Beat 1 initial + at most
+            // 1 Beat 2 repair if Beat 1 diagnostics are saturated/dead-unit/unfaithful).
+            let existing_initials = unadopted_initial_birth_candidates(db, actor)?;
+            if existing_initials.len() >= MAX_UNADOPTED_BIRTH_CANDIDATES {
+                let latest_handle = existing_initials
+                    .last()
+                    .map(|rec| rec.reference.handle())
+                    .unwrap_or_default();
                 return Err(failure(format!(
-                    "Initial birth candidate {existing_handle} already exists for {actor}; do not call persona.initialize again. Complete Beat 2 in an operation-free activation turn with operations: [], reply: null, next_model: {{\"kind\":\"activate\",\"candidate\":\"{existing_handle}\",\"expected_model\":null,\"reason\":\"...\"}} (use persona.patch only after activation if later evidence warrants a character revision)."
+                    "Maximum of {MAX_UNADOPTED_BIRTH_CANDIDATES} unadopted initial birth candidates already exist for {actor} (latest: {latest_handle}); do not call persona.initialize again. Complete Beat 2 in an operation-free activation turn with operations: [], reply: null, next_model: {{\"kind\":\"activate\",\"candidate\":\"{latest_handle}\",\"expected_model\":null,\"reason\":\"...\"}} (use persona.patch only after activation if later evidence warrants a character revision)."
                 )));
             }
             if x.package.persona != *actor {
@@ -4369,33 +4535,12 @@ fn internal(
             let mut package = resolved.package;
             check_references_with_supplied(
                 db,
-                persona.model.is_some().then_some(actor.as_str()),
+                Some(actor.as_str()),
                 &package.evidence,
                 &snapshot.supplied_references,
             )?;
             package.validate(&contract).map_err(failure)?;
             package.canonicalize();
-            let disconnected_hidden_units: Vec<usize> = (0..package.hidden_units)
-                .filter(|&unit| {
-                    let has_input = package.parameters.iter().any(|p| {
-                        p.tensor == crate::persona_model::Tensor::Hidden
-                            && p.row == unit
-                            && p.value != 0.0
-                    });
-                    let has_output = package.parameters.iter().any(|p| {
-                        p.tensor == crate::persona_model::Tensor::Output
-                            && p.column == unit
-                            && p.value != 0.0
-                    });
-                    !has_input || !has_output
-                })
-                .collect();
-            if !disconnected_hidden_units.is_empty() {
-                return Err(failure(format!(
-                    "persona.initialize rejected disconnected_hidden_units {disconnected_hidden_units:?}: every hidden unit in 0..{} must have at least one nonzero input weight (hidden_unit + input) and at least one nonzero output weight (output + hidden_unit), or set hidden_units: 0 with biases + direct output<-input entries so no unit is left disconnected.",
-                    package.hidden_units
-                )));
-            }
             let mut output_biases = vec![0.0_f64; contract.outputs.len()];
             let mut nonzero_bias_axes = 0usize;
             for p in &package.parameters {
@@ -4413,91 +4558,20 @@ fn internal(
                     "persona.initialize requires a non-degenerate initial compass with at least 3 distinct output biases (at least 3 nonzero output bias axes and at least 3 distinct bias values across your outputs; supply them via the biases map or {\"bias\":\"<output_axis>\",\"value\":<weight>} in named_parameters) rather than a flat or nearly-zero compass.",
                 ));
             }
-            let wired_inputs = package.appraisal_connections(&contract).map_err(failure)?;
-            let conditional_wire_count: usize = wired_inputs.values().map(BTreeSet::len).sum();
-            if conditional_wire_count < 2 {
-                return Err(failure(
-                    "persona.initialize requires a non-degenerate initial compass with at least 2 conditional situational input wires (not static biases only) so passing weather moves your compass needles — include at least two direct entries like {\"output\":\"<output_axis>\",\"input\":\"<input_axis>\",\"value\":<weight>} or connected hidden_unit input+output entries in named_parameters.",
-                ));
-            }
+            let (disconnected_hidden_units, conditional_wire_count) =
+                validate_network_connectivity_and_wires(&package, &contract, "persona.initialize")?;
             let wrapper_hash = package.digest().map_err(failure)?;
             let weight_digest = package.numerical_digest(&contract).map_err(failure)?;
             let baseline = package
                 .evaluate(&contract, &Appraisal::default())
                 .map_err(failure)?;
-            let make_probe = |pairs: &[(&str, f64)]| -> Appraisal {
-                let mut features = BTreeMap::new();
-                for &(axis, val) in pairs {
-                    features.insert(
-                        axis.to_owned(),
-                        crate::persona_model::FeatureValue {
-                            value: Some(val),
-                            evidence: vec![],
-                            interpretation: format!("diagnostic probe: {axis}={val}"),
-                        },
-                    );
-                }
-                Appraisal { features, reconsideration: None }
-            };
-            let diagnostic_cases: &[(&str, &[(&str, f64)])] = &[
-                ("high_uncertainty_consequence", &[("uncertainty", 0.75), ("ambiguity", 0.75), ("consequence", 0.8), ("reversibility", -0.5), ("arousal", 0.4)]),
-                ("peer_collaboration_conflict", &[("peer_relevance", 0.8), ("social_opportunity", 0.6), ("evidence_conflict", 0.7), ("criticism", 0.6), ("integration_gap", 0.5), ("valence", -0.3)]),
-                ("calm_routine_clear", &[("uncertainty", -0.7), ("ambiguity", -0.7), ("urgency", -0.6), ("reversibility", 0.7), ("progress", 0.6), ("valence", 0.3), ("arousal", -0.4), ("dominance", 0.4)]),
-            ];
-            let mut diagnostic_probes = serde_json::Map::new();
-            let mut fired_hidden = BTreeSet::new();
-            let mut saturated_axes_set = BTreeSet::<String>::new();
-            for (idx, &act) in baseline.hidden.iter().enumerate() {
-                if act > 0.0 {
-                    fired_hidden.insert(idx);
-                }
-            }
-            for (axis, out) in &baseline.outputs {
-                if out.value.abs() >= 0.90 {
-                    saturated_axes_set.insert(axis.clone());
-                }
-            }
-            for (name, pairs) in diagnostic_cases {
-                let probe = make_probe(pairs);
-                let ev = package.evaluate(&contract, &probe).map_err(failure)?;
-                for (idx, &act) in ev.hidden.iter().enumerate() {
-                    if act > 0.0 {
-                        fired_hidden.insert(idx);
-                    }
-                }
-                for (axis, out) in &ev.outputs {
-                    if out.value.abs() >= 0.90 {
-                        saturated_axes_set.insert(axis.clone());
-                    }
-                }
-                let rounded: BTreeMap<String, f64> = ev
-                    .outputs
-                    .iter()
-                    .map(|(k, o)| (k.clone(), round3(o.value)))
-                    .collect();
-                let hidden_activations: Vec<f64> =
-                    ev.hidden.iter().map(|&v| round3(v)).collect();
-                let probe_inputs: BTreeMap<String, f64> = pairs
-                    .iter()
-                    .map(|&(axis, val)| (axis.to_owned(), val))
-                    .collect();
-                diagnostic_probes.insert(
-                    (*name).to_owned(),
-                    json!({
-                        "inputs": probe_inputs,
-                        "outputs": rounded,
-                        "hidden_activations": hidden_activations,
-                    }),
-                );
-            }
-            let dead_hidden_units: Vec<usize> = (0..package.hidden_units)
-                .filter(|idx| !fired_hidden.contains(idx))
-                .collect();
-            let saturated_axes: Vec<String> = saturated_axes_set.into_iter().collect();
+            let (diagnostic_probes, dead_hidden_units, saturated_axes) =
+                run_standard_diagnostic_probes(&package, &contract, &[&baseline])?;
             let diagnostics = json!({
                 "wrapper_hash": wrapper_hash,
                 "weight_digest": weight_digest,
                 "hidden_units": package.hidden_units,
+                "conditional_wire_count": conditional_wire_count,
                 "disconnected_hidden_units": disconnected_hidden_units,
                 "pruned_zero_effect_hidden_units": resolved.pruned_hidden_units,
                 "trimmed_unused_hidden_units": x.package.hidden_units.saturating_sub(package.hidden_units),
@@ -4570,7 +4644,10 @@ fn internal(
                     "No-op character patch rejected: wrapper-only edits without literal numerical weight changes (identical numerical_digest) are not real character revisions. Modify at least one literal weight, bias, or hidden_units, or choose maintenance.character kind=\"no_change\".",
                 ));
             }
+            let (disconnected_hidden_units, conditional_wire_count) =
+                validate_network_connectivity_and_wires(&new, &contract, "persona.patch")?;
             let mut probes = Vec::with_capacity(x.probes.len() + 1);
+            let mut after_evals = Vec::with_capacity(x.probes.len() + 1);
             let baseline_appraisal = Appraisal::default();
             let baseline_before = old.evaluate(&contract, &baseline_appraisal).map_err(failure)?;
             let baseline_after = new.evaluate(&contract, &baseline_appraisal).map_err(failure)?;
@@ -4583,6 +4660,7 @@ fn internal(
                 "axis_diffs": baseline_diffs,
                 "changed_outputs_on_this_appraisal": baseline_changed,
             }));
+            after_evals.push(baseline_after);
             for appraisal in x.probes {
                 let is_contextual = appraisal.features.values().any(|f| f.value.is_some());
                 let before = old.evaluate(&contract, &appraisal).map_err(failure)?;
@@ -4595,7 +4673,18 @@ fn internal(
                     "axis_diffs": axis_diffs,
                     "changed_outputs_on_this_appraisal": changed,
                 }));
+                after_evals.push(after);
             }
+            let eval_refs: Vec<&crate::persona_model::Evaluation> = after_evals.iter().collect();
+            let (_diagnostic_probes, dead_hidden_units, saturated_axes) =
+                run_standard_diagnostic_probes(&new, &contract, &eval_refs)?;
+            let diagnostics = json!({
+                "hidden_units": new.hidden_units,
+                "conditional_wire_count": conditional_wire_count,
+                "disconnected_hidden_units": disconnected_hidden_units,
+                "dead_hidden_units": dead_hidden_units,
+                "saturated_axes": saturated_axes,
+            });
             write_candidate(
                 db,
                 actor,
@@ -4604,6 +4693,7 @@ fn internal(
                 json!(probes),
                 x.development.as_deref(),
                 Some(&x.non_goals),
+                Some(diagnostics),
             )
         }
         "peer.respond" => {
@@ -5326,6 +5416,10 @@ pub fn invite(
         member.accepted=false;
         member.declined=false;
         member.cursor=cursor;
+        member.turn=0;
+        member.context.clear();
+        member.tools.clear();
+        member.last_judgment=None;
         member.last_evaluation=None;
         member.appraisal_use=None;
         member.pending_resume=None;
@@ -5350,6 +5444,167 @@ pub fn invite(
     }
     store::event(db,work,from,actor,"invitation",&invitation,invocation)?;
     Ok(())
+}
+
+fn validate_activation_development_gate(
+    db: &Connection,
+    persona_id: &str,
+    candidate: &str,
+    question: &str,
+    current_development: Option<&str>,
+    snapshot: &Snapshot,
+) -> Result<store::Record> {
+    let origin = store::exact(db, question)?;
+    let current = store::required(db, "development", &origin.reference.id)?;
+    if origin.reference.kind != "development" || current.body["owner"] != persona_id {
+        return Err(failure(
+            "The proposal and development question must belong to this persona",
+        ));
+    }
+    if let Some(disp @ ("closed_no_change" | "rejected")) =
+        current.body["interpretation"]["disposition"].as_str()
+    {
+        return Err(failure(format!(
+            "Cannot activate candidate {candidate} on development question {} whose disposition is \"{disp}\"; revise or reopen the development question first.",
+            current.reference.handle()
+        )));
+    }
+    let latest_candidate_review_disposition = current.body["candidate_reviews"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .rev()
+                .find(|row| row["review"]["candidate"].as_str() == Some(candidate))
+                .and_then(|row| row["disposition"].as_str())
+        });
+    if latest_candidate_review_disposition == Some("rejected") {
+        return Err(failure(format!(
+            "Cannot activate candidate {candidate} because it is marked \"rejected\" in candidate_reviews on {}; propose and assess a fresh candidate revision instead.",
+            current.reference.handle()
+        )));
+    }
+    if current.body["adoptions"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row["candidate"].as_str() == Some(candidate))
+    }) {
+        return Err(failure(format!(
+            "Candidate {candidate} is already recorded in adoptions on {}; cannot re-activate a previously adopted candidate.",
+            current.reference.handle()
+        )));
+    }
+    if current_development.is_some_and(|r| r != current.reference.handle())
+        || (origin.reference != current.reference
+            && (current_development != Some(current.reference.handle().as_str())
+                || (!super::development::observed(snapshot, &current.reference.handle())
+                    && super::character::observed_input(
+                        db,
+                        snapshot,
+                        &current.reference.handle(),
+                        "development",
+                    )?
+                    .is_none())))
+    {
+        return Err(failure(
+            "Read the updated development question and supply its latest handle in current_development when activating",
+        ));
+    }
+    Ok(current)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_development_activation(
+    db: &Connection,
+    mut current: store::Record,
+    candidate: &str,
+    question: &str,
+    snapshot: &Snapshot,
+    model_val: &Value,
+    candidate_input: &Value,
+    assessment: Option<&Value>,
+    new_epoch: u64,
+    reason: &str,
+    follow_up: Option<&str>,
+) -> Result<String> {
+    current.body["adoptions"]
+        .as_array_mut()
+        .ok_or_else(|| failure("Invalid development history"))?
+        .push(json!({
+            "candidate": candidate,
+            "origin": question,
+            "reviewed_question": current.reference.handle(),
+            "decision": snapshot.invocation,
+            "work": snapshot.work,
+            "model": model_val,
+            "candidate_input": candidate_input,
+            "assessment": assessment.map(|s| &s["reference"]),
+            "assessment_input": assessment,
+            "epoch": new_epoch,
+            "reason": reason,
+            "follow_up": follow_up,
+        }));
+    if let Some(fields) = current.body.as_object_mut() {
+        fields.remove("closure");
+    }
+    current.body["interpretation"]["disposition"] = json!("adopted_and_under_observation");
+    if current.body["interpretation"]["revisit"].is_null() {
+        if let Some(plan) = follow_up.map(str::trim).filter(|s| !s.is_empty()) {
+            current.body["interpretation"]["revisit"] = json!({"condition": plan});
+        }
+    }
+    current.body["revisit_after_event"] = json!(snapshot.observation_through);
+    let written_dev = store::write(
+        db,
+        "development",
+        &current.reference.id,
+        current.reference.revision,
+        &current.body,
+        Some(&snapshot.invocation),
+    )?;
+    Ok(written_dev.handle())
+}
+
+fn build_vault_adoption_export(
+    db: &Connection,
+    switching: bool,
+    prior_epoch_for_vault: u64,
+    persona: &Persona,
+    next_model: &NextModel,
+    prior_numerical_digest: Option<String>,
+    workspace_root: &Path,
+) -> Result<Option<super::vault::VaultAdoptionExport>> {
+    let confidential_workspace = store::head(db, "config", "runtime")?
+        .and_then(|c| c.body["confidential_workspace"].as_bool())
+        .unwrap_or(false);
+    if !switching || persona.epoch < 1 || confidential_workspace {
+        return Ok(None);
+    }
+    let Some(package) = persona
+        .model
+        .as_deref()
+        .and_then(|digest| store::object::<ModelPackage>(db, digest).ok())
+    else {
+        return Ok(None);
+    };
+    let (transition, reason) = match next_model {
+        NextModel::Activate { reason, .. } => (
+            if prior_epoch_for_vault == 0 {
+                "initial_activation".to_owned()
+            } else {
+                "activation".to_owned()
+            },
+            Some(reason.clone()),
+        ),
+        NextModel::Rollback { reason, .. } => ("rollback".to_owned(), Some(reason.clone())),
+        NextModel::Preserve => ("preserve".to_owned(), None),
+    };
+    Ok(Some(super::vault::VaultAdoptionExport {
+        persona: persona.clone(),
+        package,
+        prior_numerical_digest,
+        transition,
+        reason,
+        workspace_root: workspace_root.to_path_buf(),
+    }))
 }
 
 fn switch_model(
@@ -5420,6 +5675,14 @@ fn switch_model(
             {
                 return Err(failure("candidate owner or predecessor mismatch"));
             }
+            if let Some(prev_adoption) =
+                adoption::candidate_already_adopted(db, &persona.id, candidate)?
+            {
+                return Err(failure(format!(
+                    "Candidate {candidate} was already adopted in epoch {} (status: {:?}); cannot re-activate a previously adopted or rolled-back candidate. Propose and assess a fresh candidate revision instead.",
+                    prev_adoption.epoch, prev_adoption.status
+                )));
+            }
             let candidate_input = super::character::observed_input(
                 db, snapshot, candidate, "candidate",
             )?
@@ -5456,6 +5719,28 @@ fn switch_model(
                             "assessment",
                         )?;
                         if observed.is_some() {
+                            let authored_epoch: Option<u64> = db
+                                .query_row(
+                                    "SELECT i.snapshot
+                                     FROM versions v
+                                     JOIN invocations i ON i.id = v.invocation
+                                     WHERE v.kind = 'assessment' AND v.id = ?1 AND v.revision = ?2",
+                                    params![r.reference.id, r.reference.revision],
+                                    |row| row.get::<_, String>(0),
+                                )
+                                .optional()?
+                                .and_then(|snap_digest| store::object::<Snapshot>(db, &snap_digest).ok())
+                                .map(|auth_snap| auth_snap.epoch);
+                            if let Some(auth_epoch) = authored_epoch {
+                                if auth_epoch != persona.epoch {
+                                    verify_err = Some(format!(
+                                        "Assessment {} was authored in epoch {auth_epoch}, not current epoch {}; run a fresh persona.assess in the current epoch before activating.",
+                                        r.reference.handle(),
+                                        persona.epoch
+                                    ));
+                                    continue;
+                                }
+                            }
                             match super::assessment::verify(db, &r) {
                                 Ok(_) => {
                                     assessment = observed;
@@ -5484,51 +5769,28 @@ fn switch_model(
                 .map(str::to_owned);
             let mut development_handle = None;
             if let Some(question) = record.body["development"].as_str() {
-                let origin = store::exact(db, question)?;
-                let mut current = store::required(db, "development", &origin.reference.id)?;
-                if origin.reference.kind != "development" || current.body["owner"] != persona.id {
-                    return Err(failure("The proposal and development question must belong to this persona"));
-                }
-                if current_development.as_ref().is_some_and(|r| r != &current.reference.handle())
-                    || (origin.reference != current.reference
-                        && (current_development.as_deref() != Some(current.reference.handle().as_str())
-                            || (!super::development::observed(snapshot, &current.reference.handle())
-                                && super::character::observed_input(
-                                    db,
-                                    snapshot,
-                                    &current.reference.handle(),
-                                    "development",
-                                )?
-                                .is_none())))
-                {
-                    return Err(failure("Read the updated development question and supply its latest handle in current_development when activating"));
-                }
-                current.body["adoptions"]
-                    .as_array_mut()
-                    .ok_or_else(|| failure("Invalid development history"))?
-                    .push(json!({
-                        "candidate": candidate,
-                        "origin": question,
-                        "reviewed_question": current.reference.handle(),
-                        "decision": snapshot.invocation,
-                        "work": snapshot.work,
-                        "model": record.body["model"],
-                        "candidate_input": candidate_input,
-                        "assessment": assessment.as_ref().map(|s| &s["reference"]),
-                        "assessment_input": assessment,
-                        "epoch": new_epoch,
-                        "reason": reason,
-                        "follow_up": follow_up,
-                    }));
-                let written_dev = store::write(
+                let current = validate_activation_development_gate(
                     db,
-                    "development",
-                    &current.reference.id,
-                    current.reference.revision,
-                    &current.body,
-                    Some(&snapshot.invocation),
+                    &persona.id,
+                    candidate,
+                    question,
+                    current_development.as_deref(),
+                    snapshot,
                 )?;
-                development_handle = Some(written_dev.handle());
+                let written_handle = apply_development_activation(
+                    db,
+                    current,
+                    candidate,
+                    question,
+                    snapshot,
+                    &record.body["model"],
+                    &candidate_input,
+                    assessment.as_ref(),
+                    new_epoch,
+                    reason,
+                    follow_up.as_deref(),
+                )?;
+                development_handle = Some(written_handle);
             }
             let replacement = record.body["model"]
                 .as_str()
@@ -5625,10 +5887,12 @@ fn switch_model(
                     continue;
                 }
                 let mut changed = false;
-                if question.body["adoptions"].as_array().is_some_and(|rows| {
-                    rows.iter()
-                        .any(|a| a["model"] == expected_norm && a["epoch"] == prior_epoch)
-                }) {
+                let rolled_back_this_question =
+                    question.body["adoptions"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|a| a["model"] == expected_norm && a["epoch"] == prior_epoch)
+                    });
+                if rolled_back_this_question {
                     let rollback_entry = json!({
                         "decision": snapshot.invocation,
                         "from": expected_norm,
@@ -5648,6 +5912,12 @@ fn switch_model(
                     } else {
                         return Err(failure("Development record body is not a JSON object"));
                     }
+                    if question.body["interpretation"]["disposition"].as_str()
+                        != Some("closed_no_change")
+                    {
+                        question.body["interpretation"]["disposition"] = json!("regressed");
+                    }
+                    question.body["revisit_after_event"] = json!(snapshot.observation_through);
                     changed = true;
                 }
                 if let Some(prev) = question.body["adoptions"]
@@ -5671,6 +5941,13 @@ fn switch_model(
                             "kind": "rollback_restore",
                             "reason": reason,
                         }));
+                        if !rolled_back_this_question
+                            && question.body["interpretation"]["disposition"].as_str()
+                                == Some("regressed")
+                        {
+                            question.body["interpretation"]["disposition"] = json!("uncertain");
+                        }
+                        question.body["revisit_after_event"] = json!(snapshot.observation_through);
                         changed = true;
                     }
                 }
@@ -7044,6 +7321,21 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                 "Closed-curtain birth requires continuation {\"kind\":\"ready\",\"purpose\":\"...\"} until your initial character model is activated (cannot wait or stop while identity.active_model is null).",
             ));
         }
+        if snapshot.model.is_none()
+            && decision.operations.is_empty()
+            && matches!(decision.next_model, NextModel::Preserve)
+        {
+            let existing_initials = unadopted_initial_birth_candidates(db, &snapshot.actor)?;
+            if let Some(latest) = existing_initials.last() {
+                let latest_handle = latest.reference.handle();
+                return Err(failure(format!(
+                    "Closed-curtain birth cannot take a no-op turn (operations: [], next_model: preserve) while identity.active_model is null. Beat 2: inspect candidate {latest_handle} and either activate it in an operation-free turn with maintenance: {{\"kind\":\"detailed\",\"character\":{{\"kind\":\"change\",\"reason\":\"...\"}}}}, next_model: {{\"kind\":\"activate\",\"candidate\":\"{latest_handle}\",\"expected_model\":null,\"reason\":\"...\"}}, reply: null, continuation: {{\"kind\":\"ready\",\"purpose\":\"...\"}}, or forge one repaired birth candidate via persona.initialize if Beat 1 diagnostics are flawed."
+                )));
+            }
+            return Err(failure(
+                "Closed-curtain birth cannot take a no-op turn (operations: [], next_model: preserve) while identity.active_model is null. Beat 1: call persona.initialize with maintenance: {\"kind\":\"detailed\",\"character\":{\"kind\":\"change\",\"reason\":\"...\"}}, reply: null, continuation: {\"kind\":\"ready\",\"purpose\":\"...\"} to forge your initial character compass candidate.",
+            ));
+        }
         let mut auto_ready_purpose: Option<String> = None;
         let mut strip_dead_workcell_wait_events = false;
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
@@ -7280,9 +7572,26 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                             && work_deliveries_count == 0
                             && work_active_workcells_count == 0
                         {
-                            return Err(failure(
-                                "Do not wait passively after sending only peer.message while the activity has zero claimed outcomes, zero deliveries, and zero active workcells. Claim ONE distinct slice now via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"remaining\":[\"...\"]}) and continue with continuation:{\"kind\":\"ready\",\"purpose\":\"...\"} (or dispatch an idle workcell via workcell.dispatch and wait on [\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]); you can include your peer.message in the same turn without waiting for permission.",
-                            ));
+                            let active_turns = super::context::active_turns_since_invitation(
+                                db,
+                                &snapshot.work,
+                                &snapshot.actor,
+                            )?;
+                            let has_active_peer =
+                                store::in_work(db, "participation", &snapshot.work)?
+                                    .into_iter()
+                                    .any(|rec| {
+                                        rec.body["persona"].as_str()
+                                            != Some(snapshot.actor.as_str())
+                                            && rec.body["declined"] != true
+                                            && rec.body["departure"].is_null()
+                                            && rec.body["closed_by_activity"].is_null()
+                                    });
+                            if !(active_turns == 1 && has_active_peer) {
+                                return Err(failure(
+                                    "Do not wait passively after sending only peer.message while the activity has zero claimed outcomes, zero deliveries, and zero active workcells. Claim ONE distinct slice now via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"remaining\":[\"...\"]}) and continue with continuation:{\"kind\":\"ready\",\"purpose\":\"...\"} (or dispatch an idle workcell via workcell.dispatch and wait on [\"delegated_task_completed\",\"delegated_consultation\",\"peer_message\",\"user_message\"]); you can include your peer.message in the same turn without waiting for permission.",
+                                ));
+                            }
                         }
                     }
                 }
@@ -7619,7 +7928,16 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
                         ));
                     }
                 }
-                if returns_alias(&op.tool) {if let Some(r)=result["reference"].as_str(){aliases.insert(op.id.clone(),r.to_owned());}}
+                if returns_alias(&op.tool) {
+                    let alias_ref = result["reference"].as_str().or_else(|| {
+                        (op.tool == "persona.patch")
+                            .then(|| result["candidate"].as_str())
+                            .flatten()
+                    });
+                    if let Some(r) = alias_ref {
+                        aliases.insert(op.id.clone(), r.to_owned());
+                    }
+                }
                 let digest=store::put(db,&result)?;
                 store::event(db,&snapshot.work,&snapshot.actor,&snapshot.actor,"tool_result",&json!({"operation":op.id,"tool":op.tool,"result":format!("object:{digest}"),"context":"complete","bootstrap":snapshot.model.is_none()}),Some(&snapshot.invocation))?;
             }
@@ -7647,38 +7965,15 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
             prior_eval.as_deref(),
             prior_use.as_ref(),
         )?;
-        let vault_export = if switching && persona.epoch >= 1 {
-            persona
-                .model
-                .as_deref()
-                .and_then(|digest| store::object::<ModelPackage>(db, digest).ok())
-                .map(|package| {
-                    let (transition, reason) = match &decision.next_model {
-                        NextModel::Activate { reason, .. } => (
-                            if prior_epoch_for_vault == 0 {
-                                "initial_activation".to_owned()
-                            } else {
-                                "activation".to_owned()
-                            },
-                            Some(reason.clone()),
-                        ),
-                        NextModel::Rollback { reason, .. } => {
-                            ("rollback".to_owned(), Some(reason.clone()))
-                        }
-                        NextModel::Preserve => ("preserve".to_owned(), None),
-                    };
-                    super::vault::VaultAdoptionExport {
-                        persona: persona.clone(),
-                        package,
-                        prior_numerical_digest,
-                        transition,
-                        reason,
-                        workspace_root: workspace_root.clone(),
-                    }
-                })
-        } else {
-            None
-        };
+        let vault_export = build_vault_adoption_export(
+            db,
+            switching,
+            prior_epoch_for_vault,
+            &persona,
+            &decision.next_model,
+            prior_numerical_digest,
+            &workspace_root,
+        )?;
         let initial_activation = snapshot.model.is_none() && persona.model.is_some();
         let prior_context = std::mem::take(&mut part.context);
         if !initial_activation {
@@ -7867,7 +8162,35 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV5> {
         Ok((retained, vault_export)) => {
             super::workcell::flush_staged_workcell_effects(store, call);
             if let Some(export) = vault_export {
-                let _ = super::vault::save_adopted_persona(&export);
+                if let Err(vault_err) = super::vault::save_adopted_persona(&export) {
+                    let raw_err = vault_err.to_string();
+                    let fallback_live = crate::secret_hygiene::collect_live_secrets(&[]);
+                    let safe_stderr =
+                        crate::secret_hygiene::redact_text(&raw_err, &fallback_live).text;
+                    eprintln!(
+                        "[ai-personas] warning: vault export failed for persona={} epoch={}: {safe_stderr}",
+                        export.persona.id, export.persona.epoch
+                    );
+                    let _ = store.transaction(|db| {
+                        let live = crate::secret_hygiene::collect_live_secrets_for_db(db, &[]);
+                        let safe_db = crate::secret_hygiene::redact_text(&raw_err, &live).text;
+                        store::event(
+                            db,
+                            &work,
+                            "runtime",
+                            &actor,
+                            "vault_export_failed",
+                            &json!({
+                                "persona": export.persona.id,
+                                "epoch": export.persona.epoch,
+                                "transition": export.transition,
+                                "error": safe_db,
+                            }),
+                            None,
+                        )?;
+                        Ok(())
+                    });
+                }
             }
             Ok(retained)
         }
@@ -8067,6 +8390,12 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
             let x: tools::AssessModel = decode(&op.input)?;
             if x.probes.is_empty() {
                 return Err(failure("Assessment requires at least one probe (hypothetical situation or replay_decision) to compare."));
+            }
+            if x.probes.len() > 12 {
+                return Err(failure(format!(
+                    "persona.assess accepts at most 12 probes per assessment (received {}); split larger suites across focused assessments.",
+                    x.probes.len()
+                )));
             }
             let subject = super::assessment::Subject::resolve(db, persona, &x)?;
             for p in &x.probes {
@@ -10531,5 +10860,725 @@ mod tests {
             withdraw_err.contains("human.withdraw.reason"),
             "expected human.withdraw.reason finding, got: {withdraw_err}"
         );
+    }
+
+    fn setup_e0_birth_store(dir: &Path, confidential_workspace: bool) -> Store {
+        store::Store::create(dir, |tx| {
+            store::write(
+                tx,
+                "config",
+                "runtime",
+                0,
+                &json!({
+                    "working_directory": dir.to_string_lossy(),
+                    "confidential_workspace": confidential_workspace,
+                }),
+                None,
+            )?;
+            store::write(
+                tx,
+                "work",
+                "w1",
+                0,
+                &json!({
+                    "id": "w1",
+                    "phase": "open",
+                    "kind": "task"
+                }),
+                None,
+            )?;
+            let mut alice = test_persona("alice", "Alice");
+            alice.model = None;
+            alice.epoch = 0;
+            alice.lifecycle = "pending".to_owned();
+            store::write(tx, "persona", "alice", 0, &alice, None)?;
+            let mut part = test_participation(
+                "alice",
+                Continuation::Ready {
+                    purpose: "birth".to_owned(),
+                },
+            );
+            part.accepted = false;
+            part.turn = 0;
+            store::write(tx, "participation", "w1/alice", 0, &part, None)?;
+            Ok(())
+        })
+        .expect("create E0 birth store")
+    }
+
+    fn valid_initialize_input(actor: &str, bias_shift: f64) -> Value {
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().expect("standard contract digest");
+        json!({
+            "package": {
+                "version": 1,
+                "persona": actor,
+                "contract": contract_digest,
+                "predecessor": null,
+                "hidden_units": 0,
+                "parameters": [],
+                "intent": format!("Calibrated E1 compass ({bias_shift})"),
+                "evidence": [format!("persona:{actor}@1")],
+            },
+            "biases": {
+                "exploration": 0.25 + bias_shift,
+                "verification": -0.15 + bias_shift,
+                "clarification": 0.40 + bias_shift,
+            },
+            "named_parameters": [
+                {"output": "exploration", "input": "uncertainty", "value": 0.30},
+                {"output": "verification", "input": "ambiguity", "value": -0.25},
+            ]
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_verified_e0_decision(
+        store: &mut Store,
+        dir: &Path,
+        call: &str,
+        selected_resources: Value,
+        operations: Value,
+        maintenance: Value,
+        next_model: Value,
+        continuation: Value,
+    ) {
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE invocations SET state='rejected'
+                     WHERE actor='alice' AND state IN ('prepared','dispatched','responded')",
+                    [],
+                )?;
+                let persona_rec = store::required(tx, "persona", "alice")?;
+                let persona: Persona = decode(&persona_rec.body)?;
+                let part_rec = store::required(tx, "participation", "w1/alice")?;
+                let work_rec = store::required(tx, "work", "w1")?;
+                let control_versions = store::control_versions(tx, "w1", "alice")?;
+                let max_seq: i64 =
+                    tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+                let contract_digest =
+                    store::put_bytes(tx, "text/plain; charset=utf-8", b"test-birth-contract")?;
+                let snapshot = Snapshot {
+                    contract_object: contract_digest,
+                    invocation: call.to_owned(),
+                    persona_revision: persona_rec.reference.revision,
+                    participation_revision: part_rec.reference.revision,
+                    work: "w1".to_owned(),
+                    actor: "alice".to_owned(),
+                    epoch: persona.epoch,
+                    model: persona.model,
+                    cursor: max_seq,
+                    observation_through: max_seq,
+                    work_delivery_head: None,
+                    data: json!({
+                        "now_unix": 1_000,
+                        "control_versions": control_versions,
+                        "host_working_directory": dir.to_string_lossy(),
+                        "work": {
+                            "reference": work_rec.reference.handle(),
+                            "record": work_rec.body,
+                        },
+                        "tray_2_commission": {
+                            "new_events": [],
+                            "peers": [],
+                        },
+                        "tray_3_chosen_pages": {
+                            "selected_resources": selected_resources,
+                        },
+                        "tray_4_receipt": {},
+                    }),
+                    data_order: Vec::new(),
+                    nested_data_order: BTreeMap::new(),
+                    supplied_references: Vec::new(),
+                    tool_names: Vec::new(),
+                    image_blobs: Vec::new(),
+                };
+                let prompt = context::prompt(tx, &snapshot)?;
+                let prompt_sha = crate::store::sha256_bytes(prompt.as_bytes());
+                let decision_json = json!({
+                    "version": 5,
+                    "invocation": call,
+                    "work": {
+                        "status": "ongoing",
+                        "reason": "Closed-curtain birth step",
+                        "evidence": [],
+                        "remaining": ["complete birth"],
+                    },
+                    "operations": operations,
+                    "maintenance": maintenance,
+                    "next_model": next_model,
+                    "next_context": {
+                        "appraisal": {"kind": "baseline", "reason": "birth"},
+                        "references": [],
+                        "tools": [],
+                        "working_note": "birth step",
+                    },
+                    "continuation": continuation,
+                    "reply": null,
+                    "reply_to": null,
+                });
+                let receipt_json = json!({
+                    "response_completed": true,
+                    "audit": {
+                        "invocation_id": call,
+                        "prompt_sha256": prompt_sha,
+                        "image_inputs": [],
+                    }
+                });
+                let snap_digest = store::put(tx, &snapshot)?;
+                let resp_digest = store::put(tx, &decision_json)?;
+                let receipt_digest = store::put(tx, &receipt_json)?;
+                tx.execute(
+                    "INSERT INTO invocations(id,work,actor,state,snapshot,response,receipt,created,updated)
+                     VALUES(?1,'w1','alice','responded',?2,?3,?4,1000,1000)",
+                    params![call, snap_digest, resp_digest, receipt_digest],
+                )?;
+                store::write(
+                    tx,
+                    "provider_completion",
+                    call,
+                    0,
+                    &json!({
+                        "actor": "alice",
+                        "work": "w1",
+                        "invocation": call,
+                        "response": format!("object:{resp_digest}"),
+                        "snapshot": format!("object:{snap_digest}"),
+                        "receipt": format!("object:{receipt_digest}"),
+                        "disposition": "responded",
+                    }),
+                    Some(call),
+                )?;
+                Ok(())
+            })
+            .expect("stage verified E0 decision");
+    }
+
+    #[test]
+    fn e0_noop_spin_rejected_with_beat1_and_beat2_guidance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_e0_birth_store(dir.path(), true);
+
+        // Beat 1 no-op spin must be rejected with Beat 1 persona.initialize guidance.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-e0-noop-beat1",
+            json!([]),
+            json!([]),
+            json!({"kind": "no_change"}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "thinking"}),
+        );
+        let beat1_err = adopt(&mut store, "call-e0-noop-beat1")
+            .expect_err("E0 Beat 1 no-op spin must be rejected")
+            .to_string();
+        assert!(beat1_err.contains("Beat 1"), "got: {beat1_err}");
+        assert!(beat1_err.contains("persona.initialize"), "got: {beat1_err}");
+
+        // After Beat 1 creates a birth candidate, a no-op spin must guide to Beat 2 activation.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-e0-beat1-init",
+            json!([]),
+            json!([{
+                "id": "init1",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.0),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "initial birth"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "audit Beat 1 candidate"}),
+        );
+        adopt(&mut store, "call-e0-beat1-init").expect("Beat 1 persona.initialize must succeed");
+
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-e0-noop-beat2",
+            json!([]),
+            json!([]),
+            json!({"kind": "no_change"}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "stalling"}),
+        );
+        let beat2_err = adopt(&mut store, "call-e0-noop-beat2")
+            .expect_err("E0 Beat 2 no-op spin must be rejected")
+            .to_string();
+        assert!(beat2_err.contains("Beat 2"), "got: {beat2_err}");
+        assert!(beat2_err.contains("candidate:"), "got: {beat2_err}");
+    }
+
+    #[test]
+    fn beat2_bounded_persona_initialize_repair_capped_at_two() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_e0_birth_store(dir.path(), true);
+
+        // Beat 1 initial candidate succeeds.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-birth-1",
+            json!([]),
+            json!([{
+                "id": "i1",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.0),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "beat 1"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "audit beat 1"}),
+        );
+        adopt(&mut store, "call-birth-1").expect("Beat 1 candidate should succeed");
+
+        // Bounded Beat 2 repair (2nd candidate) succeeds.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-birth-2",
+            json!([]),
+            json!([{
+                "id": "i2",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.05),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "beat 2 repair"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "activate repaired candidate"}),
+        );
+        adopt(&mut store, "call-birth-2").expect("Beat 2 repair candidate should succeed");
+
+        // 3rd persona.initialize exceeds the cap of 2 and must be rejected.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-birth-3",
+            json!([]),
+            json!([{
+                "id": "i3",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.10),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "third try"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "excessive init"}),
+        );
+        let err = adopt(&mut store, "call-birth-3")
+            .expect_err("3rd unadopted birth candidate must be rejected")
+            .to_string();
+        assert!(
+            err.contains("Maximum of 2 unadopted initial birth candidates"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn reinvite_clears_stale_context_tools_judgment_and_resets_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_adopt_store(dir.path(), false, |tx| {
+            let mut departed = test_participation(
+                "alice",
+                Continuation::Stop {
+                    reason: "left".to_owned(),
+                },
+            );
+            departed.departure = Some("experience:event-99@1".to_owned());
+            departed.turn = 9;
+            departed.context = vec![ContextResource::Full("asset:asset-stale000001@1".to_owned())];
+            departed.tools = vec!["workspace.open".to_owned(), "asset.read".to_owned()];
+            departed.last_judgment = Some(WorkJudgment {
+                status: Judgment::IndividualSufficient,
+                reason: "old judgment".to_owned(),
+                evidence: Vec::new(),
+                remaining: Vec::new(),
+            });
+            let head = store::required(tx, "participation", "w1/alice")?;
+            store::write(
+                tx,
+                "participation",
+                "w1/alice",
+                head.reference.revision,
+                &departed,
+                None,
+            )?;
+            Ok(())
+        });
+
+        store
+            .transaction(|tx| invite(tx, "w1", "alice", "operator", "Fresh re-invite", None))
+            .expect("re-invite must succeed");
+
+        let refreshed_rec = store::required(&store.db, "participation", "w1/alice").expect("part");
+        let refreshed: Participation = decode(&refreshed_rec.body).expect("decode participation");
+        assert!(refreshed.context.is_empty(), "re-invite must clear stale context");
+        assert!(refreshed.tools.is_empty(), "re-invite must clear stale tools");
+        assert!(
+            refreshed.last_judgment.is_none(),
+            "re-invite must clear stale last_judgment"
+        );
+        assert_eq!(refreshed.turn, 0, "re-invite must reset turn to 0");
+        assert!(!refreshed.accepted && !refreshed.declined && refreshed.departure.is_none());
+    }
+
+    #[test]
+    fn switch_model_blocks_stale_candidate_reactivation_and_closed_no_change_and_updates_disposition()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_e0_birth_store(dir.path(), true);
+
+        // 1. Forge and activate a real E0 -> E1 birth candidate via adopt().
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-sw-init",
+            json!([]),
+            json!([{
+                "id": "init1",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.0),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "beat 1"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "audit"}),
+        );
+        adopt(&mut store, "call-sw-init").expect("Beat 1 init");
+
+        let cand_rec = unadopted_initial_birth_candidates(&store.db, "alice")
+            .expect("birth candidates")
+            .pop()
+            .expect("one birth candidate");
+        let cand_handle = cand_rec.reference.handle();
+
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-sw-activate",
+            json!([{
+                "reference": cand_handle,
+                "record": cand_rec.body,
+            }]),
+            json!([]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "activate E1"}}),
+            json!({
+                "kind": "activate",
+                "candidate": cand_handle,
+                "expected_model": null,
+                "reason": "Activate calibrated E1 compass",
+            }),
+            json!({"kind": "ready", "purpose": "start active work"}),
+        );
+        adopt(&mut store, "call-sw-activate").expect("Beat 2 activation must succeed");
+
+        // 2. Attempting to re-activate the already-adopted candidate must be blocked by switch_model.
+        let reactivate_err = store
+            .transaction(|tx| {
+                let mut persona: Persona = decode(&store::required(tx, "persona", "alice")?.body)?;
+                persona.model = None; // simulate predecessor match after rollback/reset
+                let mut part: Participation =
+                    decode(&store::required(tx, "participation", "w1/alice")?.body)?;
+                let snap: Snapshot = serde_json::from_value(json!({
+                    "contract_object": "object:c",
+                    "invocation": "call-sw-reactivate",
+                    "persona_revision": 2,
+                    "participation_revision": 2,
+                    "work": "w1",
+                    "actor": "alice",
+                    "epoch": 1,
+                    "model": null,
+                    "cursor": 10,
+                    "observation_through": 10,
+                    "data": {},
+                    "data_order": [],
+                    "nested_data_order": {},
+                    "supplied_references": [],
+                    "tool_names": [],
+                    "image_blobs": []
+                }))?;
+                switch_model(
+                    tx,
+                    &snap,
+                    &mut persona,
+                    &mut part,
+                    &NextModel::Activate {
+                        candidate: cand_handle.clone(),
+                        current_development: None,
+                        follow_up: None,
+                        expected_model: None,
+                        reason: "Attempting stale re-activation".to_owned(),
+                    },
+                    None,
+                    None,
+                )
+            })
+            .expect_err("re-activating an already-adopted candidate must be rejected")
+            .to_string();
+        assert!(
+            reactivate_err.contains("already adopted in epoch 1"),
+            "got: {reactivate_err}"
+        );
+
+        // 3. ClosedNoChange and rejected candidate_review block activation; valid open development
+        //    transitions to adopted_and_under_observation and updates revisit_after_event.
+        store
+            .transaction(|tx| {
+                store::write(
+                    tx,
+                    "development",
+                    "q-closed",
+                    0,
+                    &json!({
+                        "owner": "alice",
+                        "origin_work": "w1",
+                        "adoptions": [],
+                        "interpretation": {
+                            "question": "Closed question",
+                            "disposition": "closed_no_change"
+                        }
+                    }),
+                    None,
+                )?;
+                store::write(
+                    tx,
+                    "development",
+                    "q-open",
+                    0,
+                    &json!({
+                        "owner": "alice",
+                        "origin_work": "w1",
+                        "adoptions": [],
+                        "candidate_reviews": [
+                            {
+                                "review": {"candidate": "candidate:cand-rej@1", "reason": "worse", "scope": "all"},
+                                "disposition": "rejected"
+                            }
+                        ],
+                        "revisit_after_event": 2,
+                        "interpretation": {
+                            "question": "Open assessed question",
+                            "disposition": "assessed"
+                        }
+                    }),
+                    None,
+                )?;
+                let snap: Snapshot = serde_json::from_value(json!({
+                    "contract_object": "object:c",
+                    "invocation": "call-dev-gate",
+                    "persona_revision": 2,
+                    "participation_revision": 2,
+                    "work": "w1",
+                    "actor": "alice",
+                    "epoch": 1,
+                    "model": "m1",
+                    "cursor": 25,
+                    "observation_through": 25,
+                    "data": {},
+                    "data_order": [],
+                    "nested_data_order": {},
+                    "supplied_references": [],
+                    "tool_names": [],
+                    "image_blobs": []
+                }))?;
+
+                let closed_err = validate_activation_development_gate(
+                    tx,
+                    "alice",
+                    "candidate:cand-1@1",
+                    "development:q-closed@1",
+                    None,
+                    &snap,
+                )
+                .expect_err("ClosedNoChange development question must block activation")
+                .to_string();
+                assert!(closed_err.contains("closed_no_change"), "got: {closed_err}");
+
+                let rej_cand_err = validate_activation_development_gate(
+                    tx,
+                    "alice",
+                    "candidate:cand-rej@1",
+                    "development:q-open@1",
+                    None,
+                    &snap,
+                )
+                .expect_err("candidate marked rejected in candidate_reviews must block activation")
+                .to_string();
+                assert!(rej_cand_err.contains("rejected"), "got: {rej_cand_err}");
+
+                let open_rec = validate_activation_development_gate(
+                    tx,
+                    "alice",
+                    "candidate:cand-good@1",
+                    "development:q-open@1",
+                    None,
+                    &snap,
+                )?;
+                let updated_handle = apply_development_activation(
+                    tx,
+                    open_rec,
+                    "candidate:cand-good@1",
+                    "development:q-open@1",
+                    &snap,
+                    &json!("m2"),
+                    &json!({"reference": "candidate:cand-good@1"}),
+                    Some(&json!({"reference": "assessment:a1@1"})),
+                    2,
+                    "Promote assessed revision",
+                    Some("Observe next peer review outcome"),
+                )?;
+                assert_eq!(updated_handle, "development:q-open@2");
+                let updated = store::required(tx, "development", "q-open")?;
+                assert_eq!(
+                    updated.body["interpretation"]["disposition"],
+                    json!("adopted_and_under_observation")
+                );
+                assert_eq!(updated.body["revisit_after_event"], json!(25));
+                Ok(())
+            })
+            .expect("development gate assertions");
+    }
+
+    #[test]
+    fn confidential_workspace_suppresses_vault_export() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = setup_e0_birth_store(dir.path(), false);
+
+        // Activate E0 -> E1 so alice has a valid ModelPackage in objects.
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-vault-init",
+            json!([]),
+            json!([{
+                "id": "init1",
+                "tool": "persona.initialize",
+                "input": valid_initialize_input("alice", 0.0),
+            }]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "beat 1"}}),
+            json!({"kind": "preserve"}),
+            json!({"kind": "ready", "purpose": "audit"}),
+        );
+        adopt(&mut store, "call-vault-init").expect("init");
+        let cand_rec = unadopted_initial_birth_candidates(&store.db, "alice")
+            .expect("birth candidates")
+            .pop()
+            .expect("candidate");
+        let cand_handle = cand_rec.reference.handle();
+        stage_verified_e0_decision(
+            &mut store,
+            dir.path(),
+            "call-vault-activate",
+            json!([{
+                "reference": cand_handle,
+                "record": cand_rec.body,
+            }]),
+            json!([]),
+            json!({"kind": "detailed", "character": {"kind": "change", "reason": "activate E1"}}),
+            json!({
+                "kind": "activate",
+                "candidate": cand_handle,
+                "expected_model": null,
+                "reason": "Activate E1",
+            }),
+            json!({"kind": "ready", "purpose": "begin"}),
+        );
+        adopt(&mut store, "call-vault-activate").expect("activate");
+
+        let persona: Persona =
+            decode(&store::required(&store.db, "persona", "alice").expect("persona").body)
+                .expect("decode persona");
+        let next_model = NextModel::Activate {
+            candidate: cand_handle,
+            current_development: None,
+            follow_up: None,
+            expected_model: None,
+            reason: "Activate E1".to_owned(),
+        };
+
+        // When confidential_workspace == false, vault export is produced.
+        let normal_export = build_vault_adoption_export(
+            &store.db,
+            true,
+            0,
+            &persona,
+            &next_model,
+            None,
+            dir.path(),
+        )
+        .expect("build normal export");
+        assert!(
+            normal_export.is_some(),
+            "non-confidential workspace should build a VaultAdoptionExport"
+        );
+
+        // When confidential_workspace == true, automatic host-global vault export is suppressed.
+        store
+            .transaction(|tx| {
+                let cfg = store::required(tx, "config", "runtime")?;
+                store::write(
+                    tx,
+                    "config",
+                    "runtime",
+                    cfg.reference.revision,
+                    &json!({
+                        "working_directory": dir.path().to_string_lossy(),
+                        "confidential_workspace": true,
+                    }),
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("enable confidential_workspace");
+
+        let suppressed = build_vault_adoption_export(
+            &store.db,
+            true,
+            0,
+            &persona,
+            &next_model,
+            None,
+            dir.path(),
+        )
+        .expect("build confidential export");
+        assert!(
+            suppressed.is_none(),
+            "confidential_workspace == true must suppress automatic vault export"
+        );
+    }
+
+    #[test]
+    fn persona_patch_alias_and_development_update_auto_ready_flags() {
+        assert!(
+            RESOLVABLE_OBJECT_KEYS.contains(&"candidate"),
+            "candidate must be in RESOLVABLE_OBJECT_KEYS"
+        );
+        assert!(
+            returns_alias("persona.patch"),
+            "persona.patch must return a same-turn $alias"
+        );
+        assert!(
+            !is_auto_ready_internal_query_tool("development.update"),
+            "development.update must not forcibly rewrite Continuation::Wait into Ready"
+        );
+        let ops = vec![
+            Operation {
+                id: "assess1".to_owned(),
+                tool: "persona.assess".to_owned(),
+                input: json!({"candidate": "$p1", "probes": []}),
+            },
+            Operation {
+                id: "p1".to_owned(),
+                tool: "persona.patch".to_owned(),
+                input: json!({}),
+            },
+        ];
+        let order =
+            order_operations_for_aliases(&ops).expect("persona.patch -> persona.assess ordering");
+        assert_eq!(order, vec![1, 0]);
+        let mut assess_op = ops[0].clone();
+        let mut aliases = BTreeMap::new();
+        aliases.insert("p1".to_owned(), "candidate:cand-abc123@1".to_owned());
+        resolve_operation(&mut assess_op, &aliases).expect("resolve candidate alias");
+        assert_eq!(assess_op.input["candidate"], json!("candidate:cand-abc123@1"));
     }
 }

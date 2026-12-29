@@ -3609,11 +3609,18 @@ fn paint_live_telemetry_bar(
         (g, bf, bi)
     });
 
-    // Priority 2: 16×16 VAD Circumplex micro-dot
-    let finite_vad = person
-        .vad
-        .filter(|[v, a, d]| v.is_finite() && a.is_finite() && d.is_finite())
-        .map(|[v, a, d]| [v.clamp(-1.0_f32, 1.0_f32), a.clamp(-1.0_f32, 1.0_f32), d.clamp(-1.0_f32, 1.0_f32)]);
+    // Priority 2: 16×16 VAD Circumplex micro-dot (supports partial 1–2 channel appraisals)
+    let finite_vad_channels: Option<[Option<f32>; 3]> = person
+        .vad_channels
+        .or_else(|| person.vad.map(|[v, a, d]| [Some(v), Some(a), Some(d)]))
+        .map(|[v, a, d]| {
+            [
+                v.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+                a.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+                d.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+            ]
+        })
+        .filter(|chs| chs.iter().any(Option::is_some));
 
     // Priority 3: Inline active compass pull pill (`Verification +0.38 ↑`) when contextual weather shifted it!
     let compass_pull_chip = person
@@ -3658,7 +3665,7 @@ fn paint_live_telemetry_bar(
         let pad = if bf.is_some() { 11.0_f32 } else { 2.0_f32 };
         take_if_fits(&mut used, g.size().x.ceil() + pad)
     });
-    let show_vad = finite_vad.is_some() && take_if_fits(&mut used, 16.0_f32);
+    let show_vad = finite_vad_channels.is_some() && take_if_fits(&mut used, 16.0_f32);
     let show_pull = compass_pull_chip
         .as_ref()
         .is_some_and(|(g, ..)| take_if_fits(&mut used, g.size().x.ceil() + 10.0_f32));
@@ -3715,8 +3722,8 @@ fn paint_live_telemetry_bar(
                 }
             }
             if show_vad {
-                if let Some(vad) = finite_vad {
-                    vad_hit = Some(paint_vad_micro_dot(ui, vad, persona_col, p, dark));
+                if let Some(channels) = finite_vad_channels {
+                    vad_hit = Some(paint_vad_micro_dot(ui, channels, persona_col, p, dark));
                 }
             }
             if show_pull {
@@ -3740,12 +3747,16 @@ fn paint_live_telemetry_bar(
 
 fn paint_vad_micro_dot(
     ui: &mut Ui,
-    vad: [f32; 3],
+    channels: [Option<f32>; 3],
     persona_col: Color32,
     p: theme::Palette,
     dark: bool,
 ) -> (Rect, String) {
-    let [v, a, d] = vad;
+    let [v_opt, a_opt, d_opt] = channels;
+    let v = v_opt.unwrap_or(0.0_f32);
+    let a = a_opt.unwrap_or(0.0_f32);
+    let d = d_opt.unwrap_or(0.0_f32);
+    let vad = [v, a, d];
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0_f32), Sense::hover());
     let c = rect.center();
     let well_r = 7.2_f32;
@@ -3774,12 +3785,24 @@ fn paint_vad_micro_dot(
     painter.circle_stroke(
         dot_pt,
         dom_r,
-        Stroke::new(0.85_f32, dot_hue.gamma_multiply(0.62_f32)),
+        Stroke::new(
+            0.85_f32,
+            dot_hue.gamma_multiply(if d_opt.is_some() { 0.62_f32 } else { 0.25_f32 }),
+        ),
     );
     painter.circle_filled(dot_pt, 1.9_f32, dot_hue);
+    let fmt_ch = |opt: Option<f32>| match opt {
+        Some(val) => format!("{val:+.2}"),
+        None => "—".to_owned(),
+    };
     (
         rect,
-        format!("Affect (VAD)\nValence {v:+.2} · Arousal {a:+.2} · Dominance {d:+.2}"),
+        format!(
+            "Affect (VAD)\nValence {} · Arousal {} · Dominance {}",
+            fmt_ch(v_opt),
+            fmt_ch(a_opt),
+            fmt_ch(d_opt)
+        ),
     )
 }
 
@@ -3792,10 +3815,17 @@ fn paint_character_telemetry_row(
     p: theme::Palette,
     dark: bool,
 ) -> Option<(Rect, String)> {
-    let finite_vad = person
-        .vad
-        .filter(|[v, a, d]| v.is_finite() && a.is_finite() && d.is_finite())
-        .map(|[v, a, d]| [v.clamp(-1.0_f32, 1.0_f32), a.clamp(-1.0_f32, 1.0_f32), d.clamp(-1.0_f32, 1.0_f32)]);
+    let finite_vad_channels: Option<[Option<f32>; 3]> = person
+        .vad_channels
+        .or_else(|| person.vad.map(|[v, a, d]| [Some(v), Some(a), Some(d)]))
+        .map(|[v, a, d]| {
+            [
+                v.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+                a.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+                d.filter(|x| x.is_finite()).map(|x| x.clamp(-1.0_f32, 1.0_f32)),
+            ]
+        })
+        .filter(|chs| chs.iter().any(Option::is_some));
     let top_drive = if person.eval_basis == "Contextual" {
         person
             .top_drives
@@ -3804,7 +3834,7 @@ fn paint_character_telemetry_row(
     } else {
         person.top_drives.first()
     };
-    if finite_vad.is_none() && top_drive.is_none() {
+    if finite_vad_channels.is_none() && top_drive.is_none() {
         return None;
     }
 
@@ -3813,8 +3843,8 @@ fn paint_character_telemetry_row(
         ui.spacing_mut().item_spacing.x = 6.0_f32;
         let mut used = 0.0_f32;
 
-        if let Some(vad) = finite_vad {
-            vad_hit = Some(paint_vad_micro_dot(ui, vad, persona_col, p, dark));
+        if let Some(channels) = finite_vad_channels {
+            vad_hit = Some(paint_vad_micro_dot(ui, channels, persona_col, p, dark));
             used += 22.0_f32;
         }
 
@@ -3965,7 +3995,7 @@ fn paint_optical_loupe_popover(
                             );
                         }
 
-                        // Baseline ghost polygon
+                        // Baseline ghost polygon (subtly tinted with persona hue for crisp figure/ground)
                         if is_ctx && person.radar_base.len() >= n && n >= 3 {
                             let mut bpts = [Pos2::ZERO; 12];
                             for (i, (slot, (_, val))) in
@@ -3974,13 +4004,13 @@ fn paint_optical_loupe_popover(
                                 let r = radar::radar_val_radius(radius, f64::from(*val));
                                 *slot = center + radar::radar_dir(i, n) * r;
                             }
-                            let bstroke = Stroke::new(1.0_f32, p.muted.gamma_multiply(0.55_f32));
+                            let bstroke = Stroke::new(1.0_f32, ink.gamma_multiply(0.35_f32));
                             for i in 0..n {
                                 cp.line_segment([bpts[i], bpts[(i + 1) % n]], bstroke);
                             }
                         }
 
-                        // Live polygon mesh + outline
+                        // Live polygon mesh + outline (Baseline tinted softly with persona hue, never dead gray)
                         if n >= 3 {
                             let mut lpts = [Pos2::ZERO; 12];
                             for (i, (slot, (_, val))) in
@@ -3989,15 +4019,25 @@ fn paint_optical_loupe_popover(
                                 let r = radar::radar_val_radius(radius, f64::from(*val));
                                 *slot = center + radar::radar_dir(i, n) * r;
                             }
-                            let poly_fill =
-                                (if is_ctx { ink } else { p.muted }).gamma_multiply(0.22_f32);
+                            let poly_fill = if is_ctx {
+                                ink.gamma_multiply(0.22_f32)
+                            } else {
+                                ink.gamma_multiply(0.14_f32)
+                            };
                             radar::paint_radar_polygon_mesh(
                                 &cp,
                                 center,
                                 poly_fill,
                                 lpts[..n].iter().map(|&pt| Some((pt, poly_fill))),
                             );
-                            let stroke = Stroke::new(1.5_f32, if is_ctx { ink } else { p.muted });
+                            let stroke = Stroke::new(
+                                1.5_f32,
+                                if is_ctx {
+                                    ink
+                                } else {
+                                    ink.gamma_multiply(0.55_f32)
+                                },
+                            );
                             for i in 0..n {
                                 cp.line_segment([lpts[i], lpts[(i + 1) % n]], stroke);
                             }
@@ -4890,22 +4930,57 @@ fn model_epoch_tag(epoch: u64) -> String {
     format!("E{epoch}")
 }
 
+fn model_epoch_pill_label(epoch: u64) -> String {
+    if epoch == 0 {
+        "E0 · Seed".to_owned()
+    } else {
+        model_epoch_tag(epoch)
+    }
+}
+
+fn paint_dashed_rect_outline(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(0.85_f32, color);
+    let dash = 3.0_f32;
+    let gap = 2.0_f32;
+    let draw_edge = |a: Pos2, b: Pos2| {
+        let d = b - a;
+        let len = d.length();
+        if len <= 1.0_f32 {
+            return;
+        }
+        let dir = d / len;
+        let mut t = 1.0_f32;
+        while t < len - 1.0_f32 {
+            let t1 = (t + dash).min(len - 1.0_f32);
+            painter.line_segment([a + dir * t, a + dir * t1], stroke);
+            t += dash + gap;
+        }
+    };
+    let r = rect.shrink(0.5_f32);
+    draw_edge(r.left_top(), r.right_top());
+    draw_edge(r.right_top(), r.right_bottom());
+    draw_edge(r.right_bottom(), r.left_bottom());
+    draw_edge(r.left_bottom(), r.left_top());
+}
+
 fn paint_model_epoch_pill(
     ui: &mut Ui,
     epoch: u64,
-    is_birth: bool,
-    persona_col: Color32,
+    _is_birth: bool,
+    _persona_col: Color32,
     p: theme::Palette,
     dark: bool,
 ) {
-    let tone = if is_birth || epoch == 0 || epoch > 1 {
-        p.amber
+    let is_seed = epoch == 0;
+    let (tone, fill) = if is_seed {
+        (p.muted, p.field)
+    } else if epoch == 1 {
+        (TEAL, widgets::dual_wash(p, dark, TEAL))
     } else {
-        persona_col
+        (p.amber, widgets::dual_wash(p, dark, p.amber))
     };
-    let fill = widgets::dual_wash(p, dark, tone);
     let ink = p.ink_on(tone, fill);
-    let lbl = model_epoch_tag(epoch);
+    let lbl = model_epoch_pill_label(epoch);
     let galley = WidgetText::from(design::mono_bold(&lbl, 9.6_f32).color(ink))
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let sz = galley.size();
@@ -4913,29 +4988,36 @@ fn paint_model_epoch_pill(
         vec2((sz.x + 9.0_f32).ceil(), (sz.y + 3.0_f32).max(15.5_f32).ceil()),
         Sense::hover(),
     );
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(5),
-        fill,
-        Stroke::new(
-            if dark { 0.7_f32 } else { 0.85_f32 },
-            if dark {
-                ink.gamma_multiply(0.32_f32)
-            } else {
-                p.border_for(tone)
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    if is_seed {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        paint_dashed_rect_outline(ui.painter(), rect, ink.gamma_multiply(0.55_f32));
+    } else {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            fill,
+            Stroke::new(
+                if dark { 0.7_f32 } else { 0.85_f32 },
+                if dark {
+                    ink.gamma_multiply(0.32_f32)
+                } else {
+                    p.border_for(tone)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
     ui.painter().galley(
         pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
         galley,
         ink,
     );
-    let tip = if epoch == 0 {
+    let tip = if is_seed {
         "Unborn seed (Epoch 0) — compass not yet adopted".to_owned()
+    } else if epoch == 1 {
+        "Epoch 1 — initial adopted compass".to_owned()
     } else {
-        format!("Adopted compass Epoch {epoch} (E{epoch})")
+        format!("Evolved compass Epoch {epoch} (E{epoch})")
     };
     resp.on_hover_text(tip);
 }
@@ -5025,10 +5107,10 @@ fn paint_persona_header(
     let row_h = if compact_hdr { 19.0_f32 } else { 20.5_f32 };
     let name_sz = if compact_hdr { 13.5_f32 } else { 14.0_f32 };
 
-    // Always show `E0` for unborn seeds and `E{epoch}` for adopted epochs (`epoch >= 1`).
+    // Always show `E0 · Seed` for unborn seeds and `E{epoch}` for adopted epochs (`epoch >= 1`).
     let has_epoch_badge = true;
     let epoch_w = if has_epoch_badge {
-        let eg = WidgetText::from(design::mono_bold(model_epoch_tag(person.epoch), 9.6_f32))
+        let eg = WidgetText::from(design::mono_bold(model_epoch_pill_label(person.epoch), 9.6_f32))
             .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
         (eg.size().x + 9.0_f32).ceil()
     } else {

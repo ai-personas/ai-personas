@@ -286,9 +286,7 @@ impl Book {
         snapshot_generation: u64,
         decisions_generation: u64,
         decisions: &[Value],
-        participations: &[Value],
         evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-        characters: &BTreeMap<String, Arc<data::Character>>,
     ) {
         let key = (self.report_serial, decisions_generation, snapshot_generation);
         if self.stance_cache_key == Some(key) {
@@ -315,7 +313,7 @@ impl Book {
             if !pending_keys.remove(inv) {
                 continue;
             }
-            if let Some(cue) = parse_stance_cue(decision, participations, evaluations, characters) {
+            if let Some(cue) = parse_stance_cue(decision, evaluations) {
                 self.stances.insert(inv.to_owned(), cue);
             }
             if pending_keys.is_empty() {
@@ -802,17 +800,11 @@ impl App {
         self.agreement_book
             .refresh(ui.ctx(), &self.root, self.operator.trim(), self.cursor);
         self.ensure_agreements_snapshot_cache();
-        let participations = self.snapshot.status["participation"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
         self.agreement_book.ensure_stance_cache(
             self.snapshot_generation,
             self.decisions_generation,
             &self.character_decisions,
-            participations,
             &self.snapshot.evaluations,
-            &self.snapshot.characters,
         );
         let page_action = {
             let active_in_work = collect_active_in_work(
@@ -1534,16 +1526,28 @@ fn extract_state_leading_drives(state: &Value) -> Vec<String> {
 
 fn parse_stance_cue(
     decision: &Value,
-    participations: &[Value],
     evaluations: &BTreeMap<String, ai_personas::persona_model::Evaluation>,
-    characters: &BTreeMap<String, Arc<data::Character>>,
 ) -> Option<StanceCue> {
-    // Synthesize a concise DecisionV5 stance cue from `character_state`,
-    // inline or cached `evaluations` / baseline `characters`, and `judgment.reason`.
-    let mut leading = decision
-        .get("character_state")
-        .map(extract_state_leading_drives)
-        .unwrap_or_default();
+    // Synthesize a concise historical stance cue strictly from the recorded decision's own
+    // preserved `leading_drives`, inline `character_state`, or explicit decision `evaluation`.
+    // Never fall back to current `participations.last_evaluation` or current `characters.baseline`
+    // on historical signatures!
+    let mut leading: Vec<String> = decision
+        .get("leading_drives")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(clean_stance_axis)
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect();
+    if leading.is_empty() {
+        leading = decision
+            .get("character_state")
+            .map(extract_state_leading_drives)
+            .unwrap_or_default();
+    }
     if leading.is_empty() {
         if let Some(outputs) = decision
             .get("evaluation")
@@ -1554,28 +1558,10 @@ fn parse_stance_cue(
         }
     }
     if leading.is_empty() {
-        let actor = s(decision, "actor");
-        let work = s(decision, "work");
-        let eval = decision["evaluation"]
+        if let Some(ev) = decision["evaluation"]
             .as_str()
             .and_then(|eref| evaluations.get(eref))
-            .or_else(|| {
-                if actor.is_empty() {
-                    return None;
-                }
-                if decision["basis"].as_str() == Some("baseline") {
-                    characters.get(actor).map(|c| &c.baseline)
-                } else {
-                    participations
-                        .iter()
-                        .map(|r| &r["body"])
-                        .find(|b| b["work"] == work && b["persona"] == actor)
-                        .and_then(|b| b["last_evaluation"].as_str())
-                        .and_then(|eref| evaluations.get(eref))
-                        .or_else(|| characters.get(actor).map(|c| &c.baseline))
-                }
-            });
-        if let Some(ev) = eval {
+        {
             leading = widgets::top_drives(ev, 3)
                 .into_iter()
                 .filter(|(_, val)| val.is_finite() && *val > 0.0)
@@ -2277,5 +2263,39 @@ fn reader(
     widgets::pager(ui, &mut page, total, PAGE, "responses");
     if page != old_page {
         *action = Some(Action::ResponsePage(page * PAGE));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_stance_cue_uses_preserved_historical_drives_and_never_fabricates() {
+        let empty_evals = BTreeMap::new();
+        let with_historical = json!({
+            "actor": "ada",
+            "work": "w1",
+            "basis": "contextual",
+            "leading_drives": ["verification", "clarification"],
+            "judgment": {"reason": "Endorsed after checking tolerances"}
+        });
+        let cue = parse_stance_cue(&with_historical, &empty_evals).expect("historical cue");
+        assert_eq!(cue.leading, vec!["verification", "clarification"]);
+        assert!(cue.effect.contains("Endorsed"));
+
+        let missing_drives = json!({
+            "actor": "ada",
+            "work": "w1",
+            "basis": "contextual",
+            "judgment": {"reason": "Signed earlier"}
+        });
+        let cue_missing =
+            parse_stance_cue(&missing_drives, &empty_evals).expect("reason-only cue");
+        assert!(
+            cue_missing.leading.is_empty(),
+            "must never fabricate current baseline/evaluation drives on historical signatures"
+        );
     }
 }

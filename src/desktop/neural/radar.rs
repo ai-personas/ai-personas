@@ -118,9 +118,10 @@ pub(super) fn eval_axes(eval: &Evaluation) -> Option<[f32; 12]> {
     (count > 0).then_some(out)
 }
 
-/// Extract the `[valence, arousal, dominance]` appraisal triad from an evaluation,
-/// each clamped to `[-1.0, 1.0]`. Returns `None` if any component is missing or non-finite.
-pub(super) fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+/// Extract per-channel `[valence, arousal, dominance]` appraisal values from an evaluation,
+/// each clamped to `[-1.0, 1.0]`. Preserves partial 1–2 channel appraisals (`Some(v)` vs `None`)
+/// and returns `None` only when all three channels are missing or non-finite.
+pub(super) fn eval_vad_partial(eval: &Evaluation) -> Option<[Option<f32>; 3]> {
     let read = |key: &str| {
         eval.appraisal
             .features
@@ -129,7 +130,17 @@ pub(super) fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
             .filter(|v| v.is_finite())
             .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
     };
-    Some([read("valence")?, read("arousal")?, read("dominance")?])
+    let channels = [read("valence"), read("arousal"), read("dominance")];
+    channels.iter().any(Option::is_some).then_some(channels)
+}
+
+/// Extract the `[valence, arousal, dominance]` appraisal triad from an evaluation,
+/// each clamped to `[-1.0, 1.0]`. Supports partial 1–2 channel appraisals by filling
+/// unobserved channels with `0.0`; returns `None` only when all three channels are missing
+/// or non-finite.
+pub(super) fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+    let [v, a, d] = eval_vad_partial(eval)?;
+    Some([v.unwrap_or(0.0_f32), a.unwrap_or(0.0_f32), d.unwrap_or(0.0_f32)])
 }
 
 /// Paint a single-draw-call GPU triangle-fan radar polygon mesh centered at `center`.
@@ -450,4 +461,61 @@ pub(super) fn paint_axis_code_legend(
             }
         });
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_personas::persona_model::{Appraisal, FeatureValue};
+    use std::collections::BTreeMap;
+
+    fn make_eval(features: &[(&str, Option<f64>)]) -> Evaluation {
+        let map: BTreeMap<String, FeatureValue> = features
+            .iter()
+            .map(|(k, v)| {
+                (
+                    (*k).to_owned(),
+                    FeatureValue {
+                        value: *v,
+                        evidence: Vec::new(),
+                        interpretation: String::new(),
+                    },
+                )
+            })
+            .collect();
+        Evaluation {
+            model: "test-model".to_owned(),
+            contract: "test-contract".to_owned(),
+            appraisal: Appraisal {
+                features: map,
+                reconsideration: None,
+            },
+            hidden: Vec::new(),
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn eval_vad_partial_preserves_one_and_two_channel_appraisals() {
+        let one = make_eval(&[("valence", Some(0.65))]);
+        assert_eq!(eval_vad_partial(&one), Some([Some(0.65_f32), None, None]));
+        assert_eq!(eval_vad(&one), Some([0.65_f32, 0.0_f32, 0.0_f32]));
+
+        let two = make_eval(&[("valence", Some(-0.4)), ("dominance", Some(0.8))]);
+        assert_eq!(
+            eval_vad_partial(&two),
+            Some([Some(-0.4_f32), None, Some(0.8_f32)])
+        );
+        assert_eq!(eval_vad(&two), Some([-0.4_f32, 0.0_f32, 0.8_f32]));
+
+        let checked_neutral = make_eval(&[("valence", Some(0.0)), ("arousal", Some(0.0))]);
+        assert_eq!(
+            eval_vad_partial(&checked_neutral),
+            Some([Some(0.0_f32), Some(0.0_f32), None])
+        );
+
+        let empty = make_eval(&[("valence", None), ("arousal", Some(f64::NAN))]);
+        assert_eq!(eval_vad_partial(&empty), None);
+        assert_eq!(eval_vad(&empty), None);
+    }
 }

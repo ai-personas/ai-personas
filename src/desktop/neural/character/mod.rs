@@ -14,6 +14,7 @@ mod what_if;
 use appraisal::Basis;
 use compass::{paint_hero_compass, resolve_hero_e1_eval};
 pub(super) use data_cache::InputView;
+pub(in crate::desktop::neural) use data_cache::peek_cached_canonical_proof;
 pub(super) use super::geom::{
     cubic_bezier_point, paint_arc, paint_bezier_arrowhead, point_to_bezier_dist_sq,
     sample_bezier_into,
@@ -581,18 +582,22 @@ impl App {
                                         design::semibold(sel_label.as_str(), 12.5_f32)
                                             .color(p.ink_on(p.text, btn_fill)),
                                     );
-                                    if sel_ep > 0 {
-                                        ui.label(
-                                            RichText::new(format!("E{sel_ep}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(if sel_ep > 1 {
-                                                    p.ink_on(TEAL, btn_fill)
-                                                } else {
-                                                    p.ink_on(p.muted, btn_fill)
-                                                }),
-                                        );
-                                    }
+                                    let (ep_lbl, ep_col) = if sel_ep == 0 {
+                                        ("E0 · Seed".to_owned(), p.ink_on(p.muted, btn_fill))
+                                    } else if sel_ep == 1 {
+                                        ("E1".to_owned(), p.ink_on(TEAL, btn_fill))
+                                    } else {
+                                        (
+                                            format!("E{sel_ep}"),
+                                            p.ink_on(ADOPTION_ANTIQUE_BRASS, btn_fill),
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(ep_lbl)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(ep_col),
+                                    );
                                     ui.label(
                                         RichText::new(format!("· {} ▾", personas.len()))
                                             .size(11.0_f32)
@@ -677,30 +682,38 @@ impl App {
                                                                     p.ink_on(row_hue, row_fill)
                                                                 }),
                                                         );
-                                                        if ep > 0 {
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(format!(
-                                                                            "E{ep}"
-                                                                        ))
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                let (ep_lbl, ep_col) = if ep == 0 {
+                                                                    (
+                                                                        "E0 · Seed".to_owned(),
+                                                                        p.ink_on(p.muted, row_fill),
+                                                                    )
+                                                                } else if ep == 1 {
+                                                                    (
+                                                                        "E1".to_owned(),
+                                                                        p.ink_on(TEAL, row_fill),
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        format!("E{ep}"),
+                                                                        p.ink_on(
+                                                                            ADOPTION_ANTIQUE_BRASS,
+                                                                            row_fill,
+                                                                        ),
+                                                                    )
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(ep_lbl)
                                                                         .monospace()
                                                                         .size(10.5_f32)
-                                                                        .color(if ep > 1 {
-                                                                            p.ink_on(TEAL, row_fill)
-                                                                        } else {
-                                                                            p.ink_on(
-                                                                                p.muted,
-                                                                                row_fill,
-                                                                            )
-                                                                        }),
-                                                                    );
-                                                                },
-                                                            );
-                                                        }
+                                                                        .color(ep_col),
+                                                                );
+                                                            },
+                                                        );
                                                     });
                                                 })
                                                 .response;
@@ -759,18 +772,22 @@ impl App {
                                                 },
                                             ),
                                         );
-                                        if ep > 0 {
-                                            ui.label(
-                                                RichText::new(format!("E{ep}"))
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(if ep > 1 {
-                                                        p.ink_on(TEAL, chip_fill)
-                                                    } else {
-                                                        p.ink_on(p.muted, chip_fill)
-                                                    }),
-                                            );
-                                        }
+                                        let (ep_lbl, ep_col) = if ep == 0 {
+                                            ("E0 · Seed".to_owned(), p.ink_on(p.muted, chip_fill))
+                                        } else if ep == 1 {
+                                            ("E1".to_owned(), p.ink_on(TEAL, chip_fill))
+                                        } else {
+                                            (
+                                                format!("E{ep}"),
+                                                p.ink_on(ADOPTION_ANTIQUE_BRASS, chip_fill),
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(ep_lbl)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(ep_col),
+                                        );
                                     });
                                 })
                                 .response;
@@ -907,14 +924,97 @@ impl App {
 
         let person = self.selected_person();
         let Some(character) = self.snapshot.characters.get(&self.persona).map(Arc::clone) else {
-            ui.add_space(12.0_f32);
-            design::state_card(
+            ui.add_space(6.0_f32);
+            let mut e0_lens = if matches!(self.character_tab, 6 | 8) {
+                1usize
+            } else {
+                0usize
+            };
+            let e0_tabs: [(usize, &str, Option<usize>); 2] = [
+                (0, "Seed & Origin", None),
+                (1, "Life & Bonds", None),
+            ];
+            if design::segmented_tabs(
                 ui,
-                design::StateKind::Empty,
-                "No active character model yet",
-                "The selected persona has not activated a numerical character model yet.",
-                |_| {},
-            );
+                ("character-lab-e0-lenses", &self.persona),
+                &mut e0_lens,
+                &e0_tabs,
+                Some(self.color(&self.persona)),
+            ) {
+                self.character_tab = if e0_lens == 1 { 6 } else { 0 };
+            }
+            ui.add_space(6.0_f32);
+            if e0_lens == 1 {
+                let avail_h = ui.available_height().max(180.0_f32);
+                let split = ui.available_width() >= 920.0_f32 && avail_h >= 420.0_f32;
+                self.character_life_bonds_lens(ui, avail_h, split);
+                return;
+            }
+            let hue = self.color(&self.persona);
+            let label = s(&person, "label");
+            let display_name = if label.is_empty() {
+                self.label(&self.persona).to_owned()
+            } else {
+                label.to_owned()
+            };
+            let seed_text = s(&person, "seed").trim().to_owned();
+            let seed_author = s(&person, "seed_author").trim().to_owned();
+            let provider_model = s(&person["provider"], "model").trim().to_owned();
+            let origin = parse_persona_origin(&person);
+            let origin_desc = match &origin {
+                ai_personas::neural::protocol::PersonaOrigin::FreshSeed => {
+                    "Fresh seed (Birth Sanctum — awaiting initial E1 compass activation)".to_owned()
+                }
+                ai_personas::neural::protocol::PersonaOrigin::ImportedProse { source } => {
+                    format!("Imported prose seed ({source})")
+                }
+                ai_personas::neural::protocol::PersonaOrigin::ImportedCompass {
+                    package_digest,
+                    source,
+                } => format!(
+                    "Imported compass ({source} · {})",
+                    short_digest(package_digest)
+                ),
+            };
+            card(ui)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+                        ui.label(
+                            design::semibold(display_name.as_str(), 16.0_f32).color(p.ink(hue)),
+                        );
+                        design::pill_tag(ui, "E0 · Seed", p.muted, true, false);
+                        if !provider_model.is_empty() {
+                            design::pill_tag(ui, provider_model.as_str(), p.blue, false, false);
+                        }
+                    });
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(origin_desc)
+                            .size(12.0_f32)
+                            .color(p.muted),
+                    );
+                    if !seed_author.is_empty() {
+                        ui.small(format!("Seed author: {seed_author}"));
+                    }
+                    if !seed_text.is_empty() {
+                        ui.add_space(8.0_f32);
+                        eyebrow(ui, "Seed & initial orientation");
+                        ui.add_space(3.0_f32);
+                        document::message_markdown(ui, &seed_text);
+                    } else {
+                        ui.add_space(6.0_f32);
+                        ui.weak("This unborn persona has not adopted its Epoch 1 numerical character model yet. Once activated, its 18→12 Synaptic Cathedral, Compass, and What-If Synth will unlock here.");
+                    }
+                    ui.add_space(8.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Open Life & Bonds →").clicked() {
+                            self.character_tab = 6;
+                        }
+                    });
+                });
             return;
         };
 
@@ -962,6 +1062,12 @@ impl App {
         };
         let proof_summary = self.cached_six_rung_proof(ui, &character, epoch);
         let revision_lens_label = proof_summary.lens_tab_label(epoch);
+        let matching_rfc_count = self
+            .fabric
+            .pending_proposals
+            .iter()
+            .filter(|prop| prop.actor == self.persona)
+            .count();
         let mut selected_lens = active_lens;
         let lens_items: [(usize, &str, Option<usize>); 5] = [
             (0, "Stance & Voice", None),
@@ -970,7 +1076,11 @@ impl App {
                 "Synaptic Cathedral",
                 Some(character.model.parameters.len()),
             ),
-            (2, revision_lens_label.as_str(), None),
+            (
+                2,
+                revision_lens_label.as_str(),
+                (matching_rfc_count > 0).then_some(matching_rfc_count),
+            ),
             (3, "What-If Synth", None),
             (4, "Life & Bonds", None),
         ];
@@ -985,7 +1095,7 @@ impl App {
                 0 => 0,
                 1 => 1,
                 2 => {
-                    if comparison_count > 0 || epoch > 1 {
+                    if comparison_count > 0 || epoch > 1 || matching_rfc_count > 0 {
                         10
                     } else {
                         4

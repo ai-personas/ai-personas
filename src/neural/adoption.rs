@@ -170,6 +170,30 @@ pub fn update_follow_up_status(
     Ok(Some(reference))
 }
 
+pub fn candidate_already_adopted(
+    db: &Connection,
+    owner: &str,
+    candidate: &str,
+) -> Result<Option<AdoptionRecord>> {
+    let mut matched: Option<AdoptionRecord> = None;
+    for record in store::list(db, "adoption")? {
+        if record.body["owner"].as_str() != Some(owner) {
+            continue;
+        }
+        if record.body["candidate"].as_str() != Some(candidate) {
+            continue;
+        }
+        let parsed: AdoptionRecord = serde_json::from_value(record.body)?;
+        if matched
+            .as_ref()
+            .is_none_or(|prev| parsed.epoch >= prev.epoch)
+        {
+            matched = Some(parsed);
+        }
+    }
+    Ok(matched)
+}
+
 pub fn list_for(db: &Connection, owner: Option<&str>) -> Result<Vec<Value>> {
     let mut records: Vec<store::Record> = store::list(db, "adoption")?
         .into_iter()

@@ -118,48 +118,153 @@ fn short_hash(raw: &str) -> String {
     }
 }
 
-fn classify_follow_up_transfer(row: &Value, note: &Value) -> Option<usize> {
-    let explicit = row
-        .get("transfer_classification")
-        .or_else(|| row.get("transfer_gauge"))
-        .or_else(|| note.get("transfer_outcome"))
-        .or_else(|| note.get("transfer_classification"))
-        .and_then(Value::as_str);
-    if let Some(tag) = explicit {
-        return match tag {
-            "helpful_transfer" => Some(0),
-            "no_shift" => Some(1),
-            "overcorrection" => Some(2),
-            "missed_cue" => Some(3),
-            _ => None,
-        };
-    }
-    match row["disposition"].as_str() {
-        Some("helpful_transfer" | "supported" | "confirmed" | "consistent") => Some(0),
-        Some("no_shift" | "unchanged" | "no_effect") => Some(1),
-        Some("overcorrection" | "regressed" | "contrary") => Some(2),
-        Some("missed_cue" | "refuted") => Some(3),
-        _ => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FollowUpTransfer {
+    CrossFrontierTransfer,
+    SupportedSameTask,
+    NoObservableShift,
+    Regressed,
+    Unclassified,
+}
+
+impl FollowUpTransfer {
+    pub(super) fn chip_label(self) -> Option<&'static str> {
+        match self {
+            Self::CrossFrontierTransfer => Some("● Cross-Frontier Transfer"),
+            Self::SupportedSameTask => Some("● Supported (Same Task)"),
+            Self::NoObservableShift => Some("● No Observable Shift"),
+            Self::Regressed => Some("● Regressed"),
+            Self::Unclassified => None,
+        }
     }
 }
 
-fn render_transfer_gauges_strip(ui: &mut Ui, active_idx: Option<usize>, p: theme::Palette) {
-    const GAUGES: [(&str, &str); 4] = [
+pub(super) fn classify_follow_up_transfer(
+    row: &Value,
+    parent_body: &Value,
+    verified_report: Option<&Value>,
+) -> FollowUpTransfer {
+    let disposition = row["disposition"].as_str().unwrap_or("");
+    if matches!(
+        disposition,
+        "regressed" | "refuted" | "contrary" | "overcorrection"
+    ) {
+        return FollowUpTransfer::Regressed;
+    }
+
+    let changed_outputs = verified_report
+        .and_then(|r| r["changed_outputs"].as_array())
+        .or_else(|| {
+            row["observation"]["numerical_comparison"]["changed_outputs"].as_array()
+        });
+    let numerical_unchanged = verified_report
+        .and_then(|r| r["numerical_change"].as_bool())
+        .or_else(|| row["observation"]["numerical_comparison"]["numerical_change"].as_bool())
+        == Some(false);
+    if changed_outputs.is_some_and(Vec::is_empty)
+        || numerical_unchanged
+        || matches!(
+            disposition,
+            "no_observable_shift" | "no_shift" | "unchanged" | "no_effect"
+        )
+    {
+        return FollowUpTransfer::NoObservableShift;
+    }
+
+    if matches!(
+        disposition,
+        "supported" | "confirmed" | "consistent" | "helpful_transfer"
+    ) {
+        let origin_work = parent_body["origin_work"]
+            .as_str()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .or_else(|| {
+                parent_body["work"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+            });
+        let decision_work = row["observation"]["decision_work"]
+            .as_str()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .or_else(|| {
+                verified_report
+                    .and_then(|r| r["decision_work"].as_str())
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+            });
+        return match (origin_work, decision_work) {
+            (Some(origin), Some(dec)) if origin != dec => FollowUpTransfer::CrossFrontierTransfer,
+            _ => FollowUpTransfer::SupportedSameTask,
+        };
+    }
+
+    FollowUpTransfer::Unclassified
+}
+
+pub(super) fn collect_protected_non_goals(body: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for src in [
+        body["protected_non_goals"].as_array(),
+        body["interpretation"]["protected_non_goals"].as_array(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in src {
+            if let Some(text) = item.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                if !out.iter().any(|existing| existing == text) {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn collect_contrary_evidence(body: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for src in [
+        body["retained_contrary_evidence"].as_array(),
+        body["interpretation"]["contrary_evidence"].as_array(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in src {
+            if let Some(text) = item.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                if !out.iter().any(|existing| existing == text) {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_transfer_gauges_strip(ui: &mut Ui, active: FollowUpTransfer, p: theme::Palette) {
+    const GAUGES: [(FollowUpTransfer, &str, &str); 4] = [
         (
-            "Helpful Transfer",
-            "Adopted revision improved craft on the target cue without harming guardrails.",
+            FollowUpTransfer::CrossFrontierTransfer,
+            "Cross-Frontier Transfer",
+            "Supported craft outcome on a distinct activity (decision_work != origin_work) with shifted inclinations.",
         ),
         (
-            "No Shift",
-            "Observed behavior stayed equivalent to the prior epoch on this encounter.",
+            FollowUpTransfer::SupportedSameTask,
+            "Supported (Same Task)",
+            "Supported craft outcome within the originating activity — does not yet prove transfer to a distinct frontier.",
         ),
         (
-            "Overcorrection",
-            "Revision overshot or degraded a non-goal / counterexample constraint.",
+            FollowUpTransfer::NoObservableShift,
+            "No Observable Shift",
+            "Revised weights produced zero inclination delta (changed_outputs empty) or no observable shift on this encounter.",
         ),
         (
-            "Missed Cue",
-            "Revision failed to respond to the situational cue it was meant to catch.",
+            FollowUpTransfer::Regressed,
+            "Regressed",
+            "Observed behavior regressed or degraded under the adopted revision.",
         ),
     ];
     ui.horizontal_wrapped(|ui| {
@@ -169,26 +274,30 @@ fn render_transfer_gauges_strip(ui: &mut Ui, active_idx: Option<usize>, p: theme
                 .size(11.0_f32)
                 .color(p.muted),
         );
-        for (idx, (label, tip)) in GAUGES.iter().enumerate() {
-            let is_active = active_idx == Some(idx);
+        for (variant, label, tip) in GAUGES {
+            let is_active = active == variant;
             let tone = if !is_active {
                 p.muted
             } else {
-                match idx {
-                    0 => TEAL,
-                    1 => p.muted,
-                    2 => theme::ACCENT,
-                    _ => p.amber,
+                match variant {
+                    FollowUpTransfer::CrossFrontierTransfer => TEAL,
+                    FollowUpTransfer::SupportedSameTask => ADOPTION_ANTIQUE_BRASS,
+                    FollowUpTransfer::NoObservableShift => p.amber,
+                    FollowUpTransfer::Regressed => ROLLBACK_CORAL_CRIMSON,
+                    FollowUpTransfer::Unclassified => p.muted,
                 }
             };
             let chip_text = if is_active {
-                format!("● {label}")
+                variant
+                    .chip_label()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("● {label}"))
             } else {
                 format!("○ {label}")
             };
-            design::pill_tag(ui, &chip_text, tone, false, is_active).on_hover_text(*tip);
+            design::pill_tag(ui, &chip_text, tone, false, is_active).on_hover_text(tip);
         }
-        if active_idx.is_none() {
+        if active == FollowUpTransfer::Unclassified {
             ui.label(
                 RichText::new("unclassified")
                     .size(10.5_f32)
@@ -492,7 +601,12 @@ impl App {
             document::message_markdown(ui, text);
         }
         ui.add_space(3.0_f32);
-        render_transfer_gauges_strip(ui, classify_follow_up_transfer(row, note), theme::palette(ui));
+        let verified_report = read.get().and_then(|res| res.as_ref().ok());
+        render_transfer_gauges_strip(
+            ui,
+            classify_follow_up_transfer(row, body, verified_report),
+            theme::palette(ui),
+        );
         ui.add_space(4.);
         match read.get() {
             None => {
@@ -531,11 +645,7 @@ impl App {
             Some(Ok(report)) => self.follow_up_evidence(ui, body, row, report),
         }
         ui.collapsing("Scope limits, guardrails & other explanations", |ui| {
-            let scope_val = note
-                .get("scope_limits")
-                .or_else(|| row.get("scope_limits"))
-                .or_else(|| note.get("scope"))
-                .unwrap_or(&Value::Null);
+            let scope_val = note.get("scope").unwrap_or(&Value::Null);
             if scope_val.as_str().is_some_and(|s| !s.trim().is_empty()) {
                 paragraph(ui, "Scope limits", scope_val);
             } else {
@@ -545,26 +655,31 @@ impl App {
                         .color(theme::palette(ui).muted),
                 );
             }
-            if let Some(ce) = note
-                .get("counterexamples")
-                .or_else(|| note.get("non_goals"))
-                .or_else(|| row.get("non_goals"))
-            {
-                if let Some(arr) = ce.as_array().filter(|a| !a.is_empty()) {
-                    ui.label(
-                        design::semibold("Counterexamples & non-goals", theme::SMALL_TEXT)
-                            .color(theme::palette(ui).text),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for item in arr {
-                            if let Some(text) = item.as_str().filter(|t| !t.trim().is_empty()) {
-                                design::pill_tag(ui, text, theme::palette(ui).amber, false, false);
-                            }
+            let non_goals = collect_protected_non_goals(body);
+            if !non_goals.is_empty() {
+                ui.label(
+                    design::semibold("Protected non-goals", theme::SMALL_TEXT)
+                        .color(theme::palette(ui).text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for item in &non_goals {
+                        design::pill_tag(ui, item, theme::palette(ui).amber, false, false);
+                    }
+                });
+            }
+            let contrary = collect_contrary_evidence(body);
+            if !contrary.is_empty() {
+                ui.label(
+                    design::semibold("Retained contrary evidence", theme::SMALL_TEXT)
+                        .color(theme::palette(ui).text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for ev in &contrary {
+                        if ui.small_button(ev).clicked() {
+                            self.open_resource(ui.ctx(), ev.clone());
                         }
-                    });
-                } else {
-                    paragraph(ui, "Counterexamples & non-goals", ce);
-                }
+                    }
+                });
             }
             paragraph(ui, "Retained strengths", &note["retained_strengths"]);
             paragraph(ui, "Other explanations", &row["alternative_explanations"]);
@@ -695,5 +810,87 @@ impl App {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classify_follow_up_transfer_distinguishes_same_task_cross_frontier_no_shift_and_regressed() {
+        let parent = json!({
+            "origin_work": "work-origin",
+            "protected_non_goals": ["Keep conciseness"],
+            "retained_contrary_evidence": ["experience:event-9@1"]
+        });
+
+        let same_task = json!({
+            "disposition": "supported",
+            "observation": {
+                "decision_work": "work-origin",
+                "numerical_comparison": {
+                    "changed_outputs": [{"axis": "verification", "delta": 0.25}]
+                }
+            }
+        });
+        let same_res = classify_follow_up_transfer(&same_task, &parent, None);
+        assert_eq!(same_res, FollowUpTransfer::SupportedSameTask);
+        assert_eq!(same_res.chip_label(), Some("● Supported (Same Task)"));
+
+        let cross_frontier = json!({
+            "disposition": "supported",
+            "observation": {
+                "decision_work": "work-frontier-2",
+                "numerical_comparison": {
+                    "changed_outputs": [{"axis": "verification", "delta": 0.30}]
+                }
+            }
+        });
+        let cross_res = classify_follow_up_transfer(&cross_frontier, &parent, None);
+        assert_eq!(cross_res, FollowUpTransfer::CrossFrontierTransfer);
+        assert_eq!(cross_res.chip_label(), Some("● Cross-Frontier Transfer"));
+
+        let no_shift = json!({
+            "disposition": "supported",
+            "observation": {
+                "decision_work": "work-frontier-2",
+                "numerical_comparison": {
+                    "changed_outputs": []
+                }
+            }
+        });
+        let no_shift_res = classify_follow_up_transfer(&no_shift, &parent, None);
+        assert_eq!(no_shift_res, FollowUpTransfer::NoObservableShift);
+        assert_eq!(no_shift_res.chip_label(), Some("● No Observable Shift"));
+
+        let regressed = json!({
+            "disposition": "regressed",
+            "observation": {
+                "decision_work": "work-frontier-2",
+                "numerical_comparison": {
+                    "changed_outputs": [{"axis": "challenge", "delta": 0.40}]
+                }
+            }
+        });
+        let reg_res = classify_follow_up_transfer(&regressed, &parent, None);
+        assert_eq!(reg_res, FollowUpTransfer::Regressed);
+        assert_eq!(reg_res.chip_label(), Some("● Regressed"));
+
+        // Nonexistent legacy keys must not fabricate transfer outcomes.
+        let bogus_fields = json!({
+            "disposition": "uncertain",
+            "transfer_classification": "helpful_transfer",
+            "transfer_gauge": "helpful_transfer",
+            "observation": {"decision_work": "work-frontier-2"}
+        });
+        assert_eq!(
+            classify_follow_up_transfer(&bogus_fields, &parent, None),
+            FollowUpTransfer::Unclassified
+        );
+
+        assert_eq!(collect_protected_non_goals(&parent), vec!["Keep conciseness"]);
+        assert_eq!(collect_contrary_evidence(&parent), vec!["experience:event-9@1"]);
     }
 }

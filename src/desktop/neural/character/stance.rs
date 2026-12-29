@@ -995,12 +995,22 @@ fn stance_axis_id(raw: &str) -> String {
 }
 
 fn decision_operations_summary(decision: &Value) -> String {
-    let tools: Vec<&str> = decision["operations"]
+    let categories: Vec<&str> = decision["op_categories"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|op| op["tool"].as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .filter_map(|t| t.as_str().map(str::trim).filter(|t| !t.is_empty()))
         .collect();
+    let tools: Vec<&str> = if !categories.is_empty() {
+        categories
+    } else {
+        decision["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|op| op["tool"].as_str().map(str::trim).filter(|t| !t.is_empty()))
+            .collect()
+    };
     if tools.is_empty() {
         String::new()
     } else if tools.len() <= 3 {
@@ -1018,9 +1028,11 @@ pub(super) fn synthesize_decision_v4_stance(decision: &Value) -> Option<Behavior
     let judgment_reason = s(&decision["judgment"], "reason").trim();
     let reply_text = decision
         .get("reply")
+        .or_else(|| decision.get("reply_excerpt"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    let has_reply = reply_text.is_some() || decision["has_reply"].as_bool() == Some(true);
     let ops_summary = decision_operations_summary(decision);
     let cont_text = decision["continuation"]["purpose"]
         .as_str()
@@ -1036,23 +1048,47 @@ pub(super) fn synthesize_decision_v4_stance(decision: &Value) -> Option<Behavior
         ops_summary
     } else if let Some(cont) = cont_text {
         cont.to_owned()
+    } else if has_reply {
+        "Published a reply".to_owned()
     } else {
         String::new()
     };
 
-    let mut leading_drives = Vec::new();
-    let mut restrained_axes = Vec::new();
-    if let Some(st) = decision.get("character_state").filter(|v| v.is_object()) {
-        leading_drives = parse_poles(st, "dominant_poles")
-            .into_iter()
-            .take(3)
-            .map(|(axis, _)| axis.to_owned())
-            .collect();
-        restrained_axes = parse_poles(st, "restrained_poles")
-            .into_iter()
-            .take(2)
-            .map(|(axis, _)| axis.to_owned())
-            .collect();
+    let mut leading_drives: Vec<String> = decision
+        .get("leading_drives")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    let mut restrained_axes: Vec<String> = decision
+        .get("restrained_axes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .map(str::to_owned)
+        .collect();
+    if leading_drives.is_empty() && restrained_axes.is_empty() {
+        if let Some(st) = decision.get("character_state").filter(|v| v.is_object()) {
+            leading_drives = parse_poles(st, "dominant_poles")
+                .into_iter()
+                .take(3)
+                .map(|(axis, _)| axis.to_owned())
+                .collect();
+            restrained_axes = parse_poles(st, "restrained_poles")
+                .into_iter()
+                .take(2)
+                .map(|(axis, _)| axis.to_owned())
+                .collect();
+        }
     }
 
     if discretionary_effect.is_empty()

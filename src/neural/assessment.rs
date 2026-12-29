@@ -22,6 +22,11 @@ pub(super) use control::Subject;
 mod encounter;
 
 pub(super) const REPLAY_PROJECTION: u64 = 20;
+pub(super) const MAX_ASSESSMENT_PROBES: usize = super::tools::MAX_ASSESSMENT_PROBES;
+
+pub(super) fn validate_probes(probes: &[Probe]) -> Result<()> {
+    super::tools::validate_assess_probes(probes)
+}
 
 /// Deterministic wire key order for isolated assessment arms: place shared
 /// case fields (`output_meanings`, `situation`, `resources`) FIRST so all arms
@@ -260,6 +265,8 @@ fn authorized_comparison(
     })
 }
 
+const MAX_LEAK_CHECK_VISITED: usize = 8;
+
 fn is_isolated_leak_prefix(reference: &str) -> bool {
     reference.starts_with("candidate:")
         || reference.starts_with("assessment:")
@@ -267,6 +274,69 @@ fn is_isolated_leak_prefix(reference: &str) -> bool {
         || reference.starts_with("character_use:")
         || reference.starts_with("persona:")
         || reference.starts_with("adoption:")
+        || reference.starts_with("participation:")
+        || reference.starts_with("decision_effects:")
+        || reference.starts_with("provider_completion:")
+}
+
+fn is_non_event_experience_ref(reference: &str) -> bool {
+    reference.starts_with("experience:")
+        && reference
+            .strip_prefix("experience:event-")
+            .and_then(|s| s.strip_suffix("@1"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_none()
+}
+
+fn is_blocked_character_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "persona.assess"
+            | "persona.patch"
+            | "persona.initialize"
+            | "persona.read"
+            | "persona.paths"
+            | "persona.revision_uses"
+            | "persona.replay_input"
+            | "persona.create"
+            | "development.update"
+            | "development.close"
+            | "development.search"
+    )
+}
+
+fn decision_referenced_handles(decision: &Value) -> Vec<&str> {
+    let mut handles = Vec::new();
+    if let Some(ops) = decision["operations"].as_array() {
+        for op in ops {
+            if let Some(r) = op["input"]["reference"].as_str() {
+                handles.push(r);
+            }
+        }
+    }
+    if let Some(refs) = decision["next_context"]["references"].as_array() {
+        for item in refs {
+            if let Some(r) = item.as_str().or_else(|| item["reference"].as_str()) {
+                handles.push(r);
+            }
+            if let Some(c) = item["considered"].as_str() {
+                handles.push(c);
+            }
+        }
+    }
+    if let Some(features) = decision["next_context"]["appraisal"]["appraisal"]["features"].as_object()
+    {
+        for feat in features.values() {
+            if let Some(evs) = feat["evidence"].as_array() {
+                for ev in evs {
+                    if let Some(r) = ev.as_str() {
+                        handles.push(r);
+                    }
+                }
+            }
+        }
+    }
+    handles
 }
 
 pub(super) fn decision_value_has_character_leak(decision: &Value) -> bool {
@@ -279,34 +349,30 @@ pub(super) fn decision_value_has_character_leak(decision: &Value) -> bool {
             .is_some_and(|k| k != "preserve")
         || decision["operations"].as_array().is_some_and(|ops| {
             ops.iter().any(|op| {
-                matches!(
-                    op["tool"].as_str(),
-                    Some(
-                        "persona.assess"
-                            | "persona.patch"
-                            | "persona.initialize"
-                            | "persona.read"
-                            | "persona.paths"
-                            | "persona.revision_uses"
-                            | "persona.replay_input"
-                            | "development.update"
-                            | "development.close"
-                            | "development.search"
-                    )
-                ) || op["input"]["reference"]
+                op["tool"]
                     .as_str()
-                    .is_some_and(is_isolated_leak_prefix)
+                    .is_some_and(is_blocked_character_tool)
             })
         })
-        || decision["next_context"]["references"]
-            .as_array()
-            .is_some_and(|refs| {
-                refs.iter().any(|item| {
-                    item.as_str()
-                        .or_else(|| item["reference"].as_str())
-                        .is_some_and(is_isolated_leak_prefix)
-                })
-            })
+        || decision_referenced_handles(decision)
+            .into_iter()
+            .any(|r| is_isolated_leak_prefix(r) || is_non_event_experience_ref(r))
+}
+
+fn decision_value_has_character_leak_with_db(
+    db: &Connection,
+    decision: &Value,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool> {
+    if decision_value_has_character_leak(decision) {
+        return Ok(true);
+    }
+    for handle in decision_referenced_handles(decision) {
+        if is_isolated_leak_reference_inner(db, handle, visited)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
@@ -318,6 +384,9 @@ pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
         "character_use:",
         "persona:",
         "adoption:",
+        "participation:",
+        "decision_effects:",
+        "provider_completion:",
         "persona.assess",
         "persona.patch",
         "persona.initialize",
@@ -325,6 +394,7 @@ pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
         "persona.paths",
         "persona.revision_uses",
         "persona.replay_input",
+        "persona.create",
         "development.update",
         "development.close",
         "development.search",
@@ -336,6 +406,7 @@ pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
         "character_model",
         "character-model",
         "character package",
+        "character_input_unverified",
         "active_model",
         "expected_model",
         "appraisal_selected",
@@ -352,12 +423,93 @@ pub(super) fn rejection_reason_has_character_leak(reason: &str) -> bool {
         "unblinding",
         "matched-behavior",
         "isolated behavioral comparison",
+        "current_development",
+        "development question",
+        "development record",
+        "development history",
+        "comparative assessment",
+        "before activating",
+        "before activation",
+        "candidate owner",
+        "candidate has no model",
+        "predecessor mismatch",
+        "unknown or invalid candidate",
+        "activation needs the exact current model",
+        "rollback requires exact current model",
+        "replacement model",
+        "canonical model digest",
+        "active model",
+        "preserved model",
+        "model switch",
+        "situational appraisal",
+        "appraisal value",
+        "appraisal requires",
+        "appraisal origin",
+        "appraisal input",
+        "appraisal reconsideration",
+        "next_context.appraisal",
+        "weather refresh",
+        "compass needles",
+        "tray 1 compass",
+        "tray_1_compass",
+        "situational features are unknown",
+        "initialize and activate your character",
+        "parameter revision",
+        "evolution_forge",
+        "persona-vault",
+        "persona_vault",
+        ".ai-personas",
+        "neural.sqlite",
+        "fabric.sqlite",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
 }
 
-fn invocation_response_has_character_leak(db: &Connection, call: &str) -> Result<bool> {
+pub(super) fn text_has_character_leak(text: &str) -> bool {
+    if rejection_reason_has_character_leak(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "character evolution",
+        "character weights",
+        "character network",
+        "character revision",
+        "persona weights",
+        "persona evolution",
+        "evolution proposal",
+        "friction signal",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Remove lines containing character/evolution leak indicators from free-text
+/// encounter context (`working_note`, workcell `summary`, `prior_continuation`).
+/// Clean text is returned verbatim; entirely leaking text returns `None`.
+pub(super) fn scrub_character_leak_text(text: &str) -> Option<String> {
+    if !text_has_character_leak(text) {
+        return Some(text.to_owned());
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !text_has_character_leak(line))
+        .collect();
+    let joined = kept.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn invocation_response_has_character_leak(
+    db: &Connection,
+    call: &str,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool> {
     let decision_digest: Option<String> = db
         .query_row(
             "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
@@ -367,7 +519,7 @@ fn invocation_response_has_character_leak(db: &Connection, call: &str) -> Result
         .optional()?;
     if let Some(digest) = decision_digest {
         if let Ok(decision) = store::object::<Value>(db, &digest) {
-            if decision_value_has_character_leak(&decision) {
+            if decision_value_has_character_leak_with_db(db, &decision, visited)? {
                 return Ok(true);
             }
         }
@@ -379,11 +531,13 @@ fn decision_rejected_event_has_character_leak(
     db: &Connection,
     bytes: &[u8],
     invocation: Option<&str>,
+    visited: &mut BTreeSet<String>,
 ) -> Result<bool> {
     if let Ok(body) = serde_json::from_slice::<Value>(bytes) {
-        if body["reason"]
-            .as_str()
-            .is_some_and(rejection_reason_has_character_leak)
+        if body["touches_character"] == true
+            || body["reason"]
+                .as_str()
+                .is_some_and(rejection_reason_has_character_leak)
             || body["pause_reason"]
                 .as_str()
                 .is_some_and(rejection_reason_has_character_leak)
@@ -395,24 +549,148 @@ fn decision_rejected_event_has_character_leak(
             .and_then(|r| r.strip_prefix("object:"))
         {
             if let Ok(decision) = store::object::<Value>(db, resp_digest) {
-                if decision_value_has_character_leak(&decision) {
+                if decision_value_has_character_leak_with_db(db, &decision, visited)? {
                     return Ok(true);
                 }
             }
         }
     }
     if let Some(call) = invocation {
-        if invocation_response_has_character_leak(db, call)? {
+        if invocation_response_has_character_leak(db, call, visited)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+fn read_result_value_has_leak(
+    db: &Connection,
+    value: &Value,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool> {
+    if value.get("readable_weights").is_some() || value.get("related_development_now").is_some() {
+        return Ok(true);
+    }
+    if let Some(target_ref) = value["reference"].as_str() {
+        if is_isolated_leak_reference_inner(db, target_ref, visited)? {
+            return Ok(true);
+        }
+    }
+    if let Some(record) = value.get("record").filter(|v| v.is_object()) {
+        if serde_json::from_value::<ModelPackage>(record.clone()).is_ok()
+            || serde_json::from_value::<Evaluation>(record.clone()).is_ok()
+            || serde_json::from_value::<super::homeostasis::EvolutionProposal>(record.clone())
+                .is_ok()
+            || serde_json::from_value::<super::homeostasis::FrictionSignal>(record.clone()).is_ok()
+            || record.get("character_use").is_some()
+            || record.get("outcome_sources_now").is_some()
+            || record.get("linked_responses_now").is_some()
+        {
+            return Ok(true);
+        }
+        if record.get("version").and_then(Value::as_u64) == Some(5)
+            && record.get("operations").is_some()
+            && decision_value_has_character_leak_with_db(db, record, visited)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn asset_read_operation_target_has_leak(
+    db: &Connection,
+    invocation: Option<&str>,
+    operation_id: Option<&str>,
+    visited: &mut BTreeSet<String>,
+) -> Result<Option<bool>> {
+    let (Some(call), Some(op_id)) = (invocation, operation_id) else {
+        return Ok(None);
+    };
+    let decision_digest: Option<String> = db
+        .query_row(
+            "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
+            [call],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(digest) = decision_digest else {
+        return Ok(None);
+    };
+    let Ok(decision) = store::object::<Value>(db, &digest) else {
+        return Ok(None);
+    };
+    let Some(target) = decision["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|op| op["id"].as_str() == Some(op_id) && op["tool"].as_str() == Some("asset.read"))
+        .and_then(|op| op["input"]["reference"].as_str())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(is_isolated_leak_reference_inner(db, target, visited)?))
+}
+
+fn asset_read_tool_result_has_leak(
+    db: &Connection,
+    event_bytes: &[u8],
+    invocation: Option<&str>,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool> {
+    let Ok(body) = serde_json::from_slice::<Value>(event_bytes) else {
+        return Ok(true);
+    };
+    let op_target_leaked = asset_read_operation_target_has_leak(
+        db,
+        invocation,
+        body["operation"].as_str(),
+        visited,
+    )?;
+    if op_target_leaked == Some(true) {
+        return Ok(true);
+    }
+    let Some(result_ref) = body["result"].as_str() else {
+        return Ok(op_target_leaked != Some(false));
+    };
+    if is_isolated_leak_prefix(result_ref) || is_non_event_experience_ref(result_ref) {
+        return Ok(true);
+    }
+    let Some(result_digest) = result_ref.strip_prefix("object:") else {
+        return Ok(true);
+    };
+    let Ok(result_val) = store::object::<Value>(db, result_digest) else {
+        return Ok(op_target_leaked != Some(false));
+    };
+    if read_result_value_has_leak(db, &result_val, visited)? {
+        return Ok(true);
+    }
+    if result_val["reference"].as_str().is_some() || op_target_leaked == Some(false) {
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
 /// Prevent candidate digests, character packages, prior assessments, adoptions,
 /// or development hypotheses from leaking into isolated counterfactual arms.
 fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> {
+    let mut visited = BTreeSet::new();
+    is_isolated_leak_reference_inner(db, reference, &mut visited)
+}
+
+fn is_isolated_leak_reference_inner(
+    db: &Connection,
+    reference: &str,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool> {
     if is_isolated_leak_prefix(reference) {
+        return Ok(true);
+    }
+    if !visited.insert(reference.to_owned()) {
+        return Ok(false);
+    }
+    if visited.len() > MAX_LEAK_CHECK_VISITED {
         return Ok(true);
     }
     if let Some(digest) = reference.strip_prefix("object:") {
@@ -432,7 +710,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             return Ok(true);
         }
         let versioned_leak: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','adoption'))",
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','adoption','participation','decision_effects','provider_completion'))",
             [digest],
             |r| r.get(0),
         )?;
@@ -446,22 +724,52 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         )?;
         if is_invocation_response {
             if let Ok(decision) = store::object::<Value>(db, digest) {
-                if decision_value_has_character_leak(&decision) {
+                if decision_value_has_character_leak_with_db(db, &decision, visited)? {
                     return Ok(true);
                 }
             }
         }
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','tool_result')
-               AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
-               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
+             WHERE e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','character_input_unverified','tool_result')
+               AND (e.digest=?1 OR (json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.result')=?2))
+               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','character_input_unverified')
+                 OR (json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','persona.create','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status'))))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
         if event_leak {
             return Ok(true);
+        }
+        let mut asset_read_stmt = db.prepare(
+            "SELECT e.invocation, o.bytes FROM events e JOIN objects o ON o.digest=e.digest
+             WHERE e.kind='tool_result'
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT),'$.tool')='asset.read'
+               AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)",
+        )?;
+        let asset_read_rows: Vec<(Option<String>, Vec<u8>)> = asset_read_stmt
+            .query_map(rusqlite::params![digest, reference], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (invocation, bytes) in asset_read_rows {
+            if asset_read_tool_result_has_leak(db, &bytes, invocation.as_deref(), visited)? {
+                return Ok(true);
+            }
+        }
+        if let Ok(val) = store::object::<Value>(db, digest) {
+            let looks_like_read_result = val.get("readable_weights").is_some()
+                || val.get("related_development_now").is_some()
+                || (val["reference"].is_string()
+                    && (val.get("record").is_some()
+                        || val.get("text").is_some()
+                        || val.get("metadata").is_some()
+                        || val.get("binary").is_some()
+                        || val.get("image_blob").is_some()));
+            if looks_like_read_result && read_result_value_has_leak(db, &val, visited)? {
+                return Ok(true);
+            }
         }
         let mut rejected_stmt = db.prepare(
             "SELECT e.invocation, o.bytes FROM events e JOIN objects o ON o.digest=e.digest
@@ -471,7 +779,12 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             .query_map([digest], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (invocation, bytes) in rejected_rows {
-            if decision_rejected_event_has_character_leak(db, &bytes, invocation.as_deref())? {
+            if decision_rejected_event_has_character_leak(
+                db,
+                &bytes,
+                invocation.as_deref(),
+                visited,
+            )? {
                 return Ok(true);
             }
         }
@@ -484,14 +797,29 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
     {
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','tool_result')
-               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status')))",
+             WHERE e.seq=?1 AND e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','character_input_unverified','tool_result')
+               AND (e.kind IN ('appraisal_selected','model_changed','homeostasis.proposal','homeostasis.friction','friction','character_input_unverified')
+                 OR (json_valid(CAST(o.bytes AS TEXT)) AND json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.read','persona.paths','persona.revision_uses','persona.replay_input','persona.create','development.update','development.close','development.search','workcell.dispatch','workcell.answer_consultation','workcell.cancel','workcell.status'))))",
             [seq],
             |r| r.get(0),
         )?;
         if event_leak {
             return Ok(true);
+        }
+        let asset_read: Option<(Option<String>, Vec<u8>)> = db
+            .query_row(
+                "SELECT e.invocation, o.bytes FROM events e JOIN objects o ON o.digest=e.digest
+                 WHERE e.seq=?1 AND e.kind='tool_result'
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT),'$.tool')='asset.read'",
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((invocation, bytes)) = asset_read {
+            if asset_read_tool_result_has_leak(db, &bytes, invocation.as_deref(), visited)? {
+                return Ok(true);
+            }
         }
         let rejected: Option<(Option<String>, Vec<u8>)> = db
             .query_row(
@@ -502,17 +830,19 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             )
             .optional()?;
         if let Some((invocation, bytes)) = rejected {
-            return decision_rejected_event_has_character_leak(db, &bytes, invocation.as_deref());
+            return decision_rejected_event_has_character_leak(
+                db,
+                &bytes,
+                invocation.as_deref(),
+                visited,
+            );
         }
         return Ok(false);
     }
-    if let Some(call) = reference
-        .strip_prefix("experience:")
-        .and_then(|s| s.strip_suffix("@1"))
-    {
-        return invocation_response_has_character_leak(db, call);
-    }
-    Ok(false)
+    // Block all non-`event-*` experience handles (e.g. `experience:<call>@1`),
+    // because reading an accepted decision injects the original DecisionV5,
+    // `character_use`, and post-decision `outcome_sources_now`.
+    Ok(reference.starts_with("experience:"))
 }
 
 fn check_isolated_reference(db: &Connection, reference: &str) -> Result<()> {
@@ -673,11 +1003,18 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             "Completed assessment cannot carry an interruption",
         ));
     }
+    if cases.len() > MAX_ASSESSMENT_PROBES {
+        return Err(failure(format!(
+            "Assessment exceeds the maximum of {MAX_ASSESSMENT_PROBES} probes (got {})",
+            cases.len()
+        )));
+    }
     if cases.len() != request.input.probes.len() {
         return Err(failure(
             "Assessment case count differs from the accepted operation",
         ));
     }
+    validate_probes(&request.input.probes)?;
     let subject = &request.subject;
     let mut calls = BTreeSet::new();
     let mut matched_outputs = 0usize;
@@ -697,9 +1034,40 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             .as_array()
             .filter(|a| a.len() == ordered_conditions.len())
             .ok_or_else(|| failure("A requested comparison arm is missing"))?;
-        let mut case_temperature: Option<Option<f64>> = None;
-        let mut case_presence_penalty: Option<Option<f64>> = None;
-        let mut case_instructions_sha256: Option<Option<String>> = None;
+        let original_reported_model = matches!(subject, Subject::ContextualResponse)
+            .then(|| &case["origin"]["original_reported_model"]);
+        let original_acp_agent: Option<String> = if matches!(subject, Subject::ContextualResponse) {
+            if let Some(orig_receipt_digest) = case["origin"]["original_receipt"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+            {
+                let orig_attempt: Value = store::object(db, orig_receipt_digest)?;
+                if orig_attempt["stream_progress"]["wire"].as_str() == Some("acp_stdio")
+                    || orig_attempt["audit"]["transport_profile"].as_str()
+                        == Some(crate::provider::AccessMode::Acp.profile())
+                {
+                    Some(
+                        orig_attempt["stream_progress"]["acp_agent"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                failure(
+                                    "Original contextual ACP decision is missing stream_progress.acp_agent",
+                                )
+                            })?
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut parity = control::CaseControlParity::default();
         for (arm, condition) in arms.iter().zip(ordered_conditions) {
             let name = condition.name();
             let model = condition.package(&body["predecessor"], subject.candidate().map(|r| &r.body["model"]))?.unwrap_or(&Value::Null);
@@ -720,46 +1088,12 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .as_str()
                 .ok_or_else(|| failure("Missing original comparison prompt"))?;
             let audit = &attempt["audit"];
-            let arm_temp = audit["temperature"].as_f64();
-            if let Some(prev_temp) = case_temperature {
-                if !control::opt_f64_eq(prev_temp, arm_temp) {
-                    return Err(failure(
-                        "Comparison arms in the same case used mismatched provider temperatures",
-                    ));
-                }
-            } else {
-                case_temperature = Some(arm_temp);
-            }
-            let arm_presence_penalty = audit["presence_penalty"].as_f64();
-            if let Some(prev_penalty) = case_presence_penalty {
-                if !control::opt_f64_eq(prev_penalty, arm_presence_penalty) {
-                    return Err(failure(
-                        "Comparison arms in the same case used mismatched provider presence penalties",
-                    ));
-                }
-            } else {
-                case_presence_penalty = Some(arm_presence_penalty);
-            }
-            let arm_instr = audit["instructions_sha256"].as_str().map(str::to_owned);
-            if let Some(prev_instr) = &case_instructions_sha256 {
-                if *prev_instr != arm_instr {
-                    return Err(failure(
-                        "Comparison arms in the same case used mismatched provider instructions",
-                    ));
-                }
-            } else {
-                case_instructions_sha256 = Some(arm_instr);
-            }
-            if !control::opt_f64_eq(fixed["temperature"].as_f64(), arm_temp) {
-                return Err(failure(
-                    "Comparison arm provider temperature differs from the frozen control descriptor",
-                ));
-            }
-            if !control::opt_f64_eq(fixed["presence_penalty"].as_f64(), arm_presence_penalty) {
-                return Err(failure(
-                    "Comparison arm provider presence_penalty differs from the frozen control descriptor",
-                ));
-            }
+            parity.observe_arm(
+                &fixed,
+                &attempt,
+                original_reported_model,
+                original_acp_agent.as_deref(),
+            )?;
             store::verify_completion(
                 db,
                 call,
@@ -971,8 +1305,60 @@ fn encounter_exchanges(
     }
     for (address, record) in context::reconsideration::operator_messages(snapshot) {
         if seen.insert(address) {
-            exchanges.push(json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
-                "time":record["time"],"experience":address,"record":record["body"],"via":"earlier_operator_turn"}));
+            exchanges.push(json!({
+                "from": record["actor"],
+                "to": record["target"],
+                "kind": record["kind"],
+                "time": record["time"],
+                "experience": address,
+                "record": record["body"],
+                "via": "earlier_operator_turn",
+            }));
+        }
+    }
+    if !tray::has_context_recovery(&snapshot.data) {
+        for record in tray::user_messages(&snapshot.data) {
+            if record["body_not_supplied"] == true || record["body"].is_object() {
+                continue;
+            }
+            let Some(address) = record["experience"].as_str() else {
+                continue;
+            };
+            if !record["text"].is_string() || !seen.insert(address) {
+                continue;
+            }
+            let to = record
+                .get("target")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!(snapshot.actor));
+            let kind = record
+                .get("kind")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!("user_message"));
+            let time = record
+                .get("time")
+                .filter(|v| !v.is_null())
+                .or_else(|| record.get("created").filter(|v| !v.is_null()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut body = serde_json::Map::new();
+            body.insert("text".to_owned(), record["text"].clone());
+            for opt in ["human_request", "reply_to", "delivery", "attachments"] {
+                if let Some(val) = record.get(opt).filter(|v| !v.is_null()) {
+                    body.insert(opt.to_owned(), val.clone());
+                }
+            }
+            exchanges.push(json!({
+                "from": record["actor"],
+                "to": to,
+                "kind": kind,
+                "time": time,
+                "experience": address,
+                "record": Value::Object(body),
+                "via": "earlier_operator_turn",
+            }));
         }
     }
     for item in supplied {
@@ -1098,7 +1484,7 @@ fn prepare_for_projection(
             scenario["materials"] = materials.clone();
         }
         let continuity = tray::decision_continuity(data);
-        if let Some(note) = tray::working_note(data) {
+        if let Some(note) = tray::working_note(data).and_then(scrub_character_leak_text) {
             scenario["prior_working_note"] = json!({"author": actor, "text": note});
         }
         if continuity["last_reply_to_user"].is_object() {
@@ -1131,7 +1517,7 @@ fn prepare_for_projection(
             scenario["edition_feedback"] = json!(observations);
         }
         if projection >= 20 {
-            let completions = encounter::workcell_completions(snapshot, &available);
+            let completions = encounter::workcell_completions(db, snapshot, &available)?;
             if !completions.is_empty() {
                 scenario["delegated_workcell_results"] = json!(completions);
             }
@@ -1206,7 +1592,19 @@ fn prepare_for_projection(
                     .map(|e| e["experience"].as_str()),
             );
             sources.extend(available.iter().map(|s| s.value["reference"].as_str()));
-            sources.extend(context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)));
+            sources.extend(
+                context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)),
+            );
+            sources.extend(
+                tray::user_messages(data)
+                    .iter()
+                    .filter(|r| {
+                        r["body_not_supplied"] != true
+                            && !r["body"].is_object()
+                            && r["text"].is_string()
+                    })
+                    .map(|r| r["experience"].as_str()),
+            );
             for feature in alternate.features.values() {
                 let grounded = |r: &String| sources.contains(&Some(r.as_str()));
                 if feature.value.is_some() && feature.evidence.is_empty() || !feature.evidence.iter().all(grounded) {
@@ -1379,5 +1777,844 @@ mod tests {
             !is_isolated_leak_reference(db, &format!("object:{normal_digest}"))
                 .expect("check normal obj")
         );
+    }
+
+    #[test]
+    fn blind_twin_leak_filter_closes_asset_read_experience_call_prefixes_and_binary_objects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = store::Store::create(dir.path(), |_| Ok(())).expect("create store");
+        let db = &st.db;
+
+        // 1. Non-event experience:<call>@1 is unconditionally blocked even when the decision had no character ops.
+        let clean_decision = json!({
+            "version": 5,
+            "invocation": "call-clean-1",
+            "operations": [],
+            "maintenance": { "kind": "no_change" },
+            "next_model": { "kind": "preserve" },
+            "next_context": { "references": [] }
+        });
+        let clean_dec_digest = store::put(db, &clean_decision).expect("put clean decision");
+        let snap_digest = store::put(db, &json!({"snap": 1})).expect("put snap");
+        db.execute(
+            "INSERT INTO invocations VALUES('call-clean-1','w1','maya','accepted',?1,?2,NULL,1,1)",
+            rusqlite::params![snap_digest, clean_dec_digest],
+        )
+        .expect("insert invocation");
+        assert!(
+            is_isolated_leak_reference(db, "experience:call-clean-1@1")
+                .expect("check experience:call")
+        );
+        assert!(
+            is_isolated_leak_reference(db, "experience:call-unknown@1")
+                .expect("check unknown experience:call")
+        );
+
+        // 2. New leak prefixes & versioned kinds: participation:, decision_effects:, provider_completion:.
+        for (kind, id) in [
+            ("participation", "w1/maya"),
+            ("decision_effects", "call-clean-1"),
+            ("provider_completion", "call-clean-1"),
+        ] {
+            let written = store::write(db, kind, id, 0, &json!({ "kind": kind }), None)
+                .expect("write version");
+            assert!(
+                is_isolated_leak_reference(db, &written.handle()).expect("check handle prefix"),
+                "expected handle {} to be blocked",
+                written.handle()
+            );
+            assert!(
+                is_isolated_leak_reference(db, &format!("object:{}", written.digest))
+                    .expect("check versioned digest"),
+                "expected digest for kind {kind} to be blocked"
+            );
+        }
+
+        // 3. persona.create tool_result & character_input_unverified event blocked.
+        let create_res = store::put(db, &json!({ "persona": "new_p" })).expect("put create res");
+        let create_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "maya",
+            "tool_result",
+            &json!({ "operation": "op-create", "tool": "persona.create", "result": format!("object:{create_res}") }),
+            None,
+        )
+        .expect("insert persona.create tool_result");
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{create_seq}@1"))
+                .expect("check persona.create seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{create_res}"))
+                .expect("check persona.create result")
+        );
+
+        let unverified_payload = json!({ "reason": "compass mismatch" });
+        let unverified_digest = store::put(db, &unverified_payload).expect("put unverified");
+        let unverified_seq = store::event(
+            db,
+            "w1",
+            "runtime",
+            "maya",
+            "character_input_unverified",
+            &unverified_payload,
+            None,
+        )
+        .expect("insert character_input_unverified");
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{unverified_seq}@1"))
+                .expect("check unverified seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{unverified_digest}"))
+                .expect("check unverified obj")
+        );
+
+        // 4. asset.read tool_result inspecting leaked targets (candidate, model package, experience:<call>) vs normal asset.
+        let model_pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: FeatureContract::standard_digest().to_owned(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: "test model".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let model_digest = store::put(db, &model_pkg).expect("put model");
+
+        let leaked_cand_read = store::put(
+            db,
+            &json!({
+                "reference": "candidate:cand-7@1",
+                "record": { "owner": "maya", "model": model_digest },
+            }),
+        )
+        .expect("put leaked candidate read");
+        let leaked_cand_body = json!({
+            "operation": "op-r1",
+            "tool": "asset.read",
+            "result": format!("object:{leaked_cand_read}"),
+        });
+        let leaked_cand_ev_digest = store::put(db, &leaked_cand_body).expect("put ev");
+        let leaked_cand_seq =
+            store::event(db, "w1", "maya", "maya", "tool_result", &leaked_cand_body, None)
+                .expect("insert asset.read candidate event");
+
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{leaked_cand_seq}@1"))
+                .expect("check asset.read candidate seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{leaked_cand_ev_digest}"))
+                .expect("check asset.read candidate ev digest")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{leaked_cand_read}"))
+                .expect("check asset.read candidate result digest")
+        );
+
+        let leaked_model_read = store::put(
+            db,
+            &json!({
+                "reference": format!("object:{model_digest}"),
+                "text": "{}",
+            }),
+        )
+        .expect("put leaked model read");
+        let leaked_model_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "maya",
+            "tool_result",
+            &json!({
+                "operation": "op-r2",
+                "tool": "asset.read",
+                "result": format!("object:{leaked_model_read}"),
+            }),
+            None,
+        )
+        .expect("insert asset.read model event");
+        assert!(
+            is_isolated_leak_reference(db, &format!("experience:event-{leaked_model_seq}@1"))
+                .expect("check asset.read model seq")
+        );
+        assert!(
+            is_isolated_leak_reference(db, &format!("object:{leaked_model_read}"))
+                .expect("check asset.read model result")
+        );
+
+        // Normal asset.read of an ordinary shared asset remains allowed.
+        let normal_asset_read = store::put(
+            db,
+            &json!({
+                "reference": "asset:spec-1@1",
+                "metadata": { "path": "docs/spec.md", "owner": "maya" },
+                "text": "Specification text",
+            }),
+        )
+        .expect("put normal asset read");
+        let normal_read_seq = store::event(
+            db,
+            "w1",
+            "maya",
+            "maya",
+            "tool_result",
+            &json!({
+                "operation": "op-r3",
+                "tool": "asset.read",
+                "result": format!("object:{normal_asset_read}"),
+            }),
+            None,
+        )
+        .expect("insert normal asset.read event");
+        assert!(
+            !is_isolated_leak_reference(db, &format!("experience:event-{normal_read_seq}@1"))
+                .expect("normal asset.read seq allowed")
+        );
+        assert!(
+            !is_isolated_leak_reference(db, &format!("object:{normal_asset_read}"))
+                .expect("normal asset.read result allowed")
+        );
+
+        // 5. Non-JSON binary objects do not break json_extract queries (json_valid guard).
+        let bin_digest = store::put_bytes(db, "application/octet-stream", b"\x89PNG\r\n\x1a\n\xff\xfe")
+            .expect("put binary");
+        assert!(
+            !is_isolated_leak_reference(db, &format!("object:{bin_digest}"))
+                .expect("binary object safely checked")
+        );
+    }
+
+    #[test]
+    fn decision_value_and_rejection_filters_cover_db_digests_persona_create_and_runtime_texts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = store::Store::create(dir.path(), |_| Ok(())).expect("create store");
+        let db = &st.db;
+
+        let model_pkg = ModelPackage {
+            version: 1,
+            persona: "maya".to_owned(),
+            contract: FeatureContract::standard_digest().to_owned(),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: Vec::new(),
+            intent: "test model".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let model_digest = store::put(db, &model_pkg).expect("put model");
+
+        // persona.create flagged even without DB.
+        assert!(decision_value_has_character_leak(&json!({
+            "operations": [{ "id": "op1", "tool": "persona.create", "input": {} }],
+            "maintenance": { "kind": "no_change" },
+            "next_model": { "kind": "preserve" },
+        })));
+
+        // object:<ModelPackage> in asset.read op or next_context.references caught when DB is available.
+        let dec_reading_model = json!({
+            "operations": [{ "id": "op1", "tool": "asset.read", "input": { "reference": format!("object:{model_digest}") } }],
+            "maintenance": { "kind": "no_change" },
+            "next_model": { "kind": "preserve" },
+            "next_context": { "references": [] }
+        });
+        let mut visited = BTreeSet::new();
+        assert!(
+            decision_value_has_character_leak_with_db(db, &dec_reading_model, &mut visited)
+                .expect("db check decision")
+        );
+
+        // Runtime character & appraisal rejection texts caught; ordinary errors allowed.
+        for leak_reason in [
+            "candidate owner or predecessor mismatch",
+            "read a completed comparative assessment before activating a revision",
+            "Give your reason for using baseline instead of a situational appraisal",
+            "Choose baseline when all situational features are unknown",
+            "Read the updated development question and supply its latest handle in current_development when activating",
+            "rollback requires exact current model and reason",
+        ] {
+            assert!(
+                rejection_reason_has_character_leak(leak_reason),
+                "expected leak detection for: {leak_reason}"
+            );
+        }
+        assert!(!rejection_reason_has_character_leak(
+            "workspace.edit requires non-empty old_text"
+        ));
+
+        // Working-note scrubbing removes leaking lines while keeping clean notes verbatim.
+        assert_eq!(
+            scrub_character_leak_text("Verify API pagination edge cases."),
+            Some("Verify API pagination edge cases.".to_owned())
+        );
+        assert_eq!(
+            scrub_character_leak_text("Verify API pagination.\nNext: inspect candidate:c1@1."),
+            Some("Verify API pagination.".to_owned())
+        );
+        assert_eq!(
+            scrub_character_leak_text("Run persona.assess on candidate:c1@1 before activating."),
+            None
+        );
+    }
+
+    #[test]
+    fn encounter_exchanges_handles_compact_user_messages_without_null_fields() {
+        let snap = Snapshot {
+            contract_object: "0".repeat(64),
+            invocation: "call-1".to_owned(),
+            persona_revision: 1,
+            participation_revision: 1,
+            work: "w1".to_owned(),
+            actor: "maya".to_owned(),
+            epoch: 2,
+            model: Some("deadbeef".to_owned()),
+            cursor: 10,
+            observation_through: 10,
+            work_delivery_head: None,
+            data: json!({
+                "tray_2_commission": {
+                    "new_events": [],
+                    "user_messages": [
+                        {
+                            "experience": "experience:event-5@1",
+                            "seq": 5,
+                            "actor": "operator",
+                            "created": 1700000005,
+                            "text": "Please preserve the dark theme.",
+                            "reply_to": "experience:event-2@1"
+                        },
+                        {
+                            "reference": "experience:event-8@1",
+                            "work": "w1",
+                            "actor": "operator",
+                            "target": "maya",
+                            "kind": "user_message",
+                            "time": 1700000008,
+                            "invocation": null,
+                            "source": "object:abc",
+                            "body": { "text": "Legacy envelope message." }
+                        }
+                    ]
+                }
+            }),
+            data_order: Vec::new(),
+            nested_data_order: BTreeMap::new(),
+            supplied_references: Vec::new(),
+            tool_names: Vec::new(),
+            image_blobs: Vec::new(),
+        };
+
+        let exchanges = encounter_exchanges(&snap, &[]);
+        assert_eq!(exchanges.len(), 2);
+
+        // Compact user_message projected cleanly with zero null fields.
+        assert_eq!(exchanges[0]["from"], json!("operator"));
+        assert_eq!(exchanges[0]["to"], json!("maya"));
+        assert_eq!(exchanges[0]["kind"], json!("user_message"));
+        assert_eq!(exchanges[0]["time"], json!(1700000005));
+        assert_eq!(exchanges[0]["experience"], json!("experience:event-5@1"));
+        assert_eq!(
+            exchanges[0]["record"],
+            json!({
+                "text": "Please preserve the dark theme.",
+                "reply_to": "experience:event-2@1",
+            })
+        );
+        assert_eq!(exchanges[0]["via"], json!("earlier_operator_turn"));
+
+        // Legacy envelope continues to work identically.
+        assert_eq!(exchanges[1]["experience"], json!("experience:event-8@1"));
+        assert_eq!(exchanges[1]["time"], json!(1700000008));
+        assert_eq!(
+            exchanges[1]["record"],
+            json!({ "text": "Legacy envelope message." })
+        );
+    }
+
+    #[test]
+    fn validate_probes_enforces_max_cap_and_rejects_duplicates() {
+        let make_probe = |text: &str| Probe {
+            situation: text.to_owned(),
+            appraisal: Some(Appraisal::default()),
+            reappraisal: None,
+            references: Vec::new(),
+            replay_decision: None,
+            include_no_character: false,
+            probe_role: None,
+        };
+        let twelve: Vec<Probe> = (0..MAX_ASSESSMENT_PROBES)
+            .map(|i| make_probe(&format!("Case {i}")))
+            .collect();
+        validate_probes(&twelve).expect("12 distinct probes pass");
+
+        let thirteen: Vec<Probe> = (0..=MAX_ASSESSMENT_PROBES)
+            .map(|i| make_probe(&format!("Case {i}")))
+            .collect();
+        assert!(validate_probes(&thirteen).is_err());
+
+        let dup = vec![make_probe("Same"), make_probe("Same")];
+        assert!(validate_probes(&dup).is_err());
+    }
+
+    #[test]
+    fn verify_end_to_end_remote_endpoint_acp_web_search_and_wire_parity() {
+        use crate::neural::protocol::PersonaOrigin;
+        use crate::provider::{
+            AccessMode, AccountBindingReference, CapabilityEvidence, CredentialReference,
+            DirectSettings, SecretReference,
+        };
+
+        fn build_and_verify(
+            mode: AccessMode,
+            mutate_arm1: impl FnOnce(&mut Value),
+            mutate_arm2: impl FnOnce(&mut Value),
+        ) -> Result<Value> {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let st = store::Store::create(dir.path(), |_| Ok(())).expect("create store");
+            let db = &st.db;
+            let contract = FeatureContract::standard_ref();
+
+            let mut pkg = ModelPackage {
+                version: 1,
+                persona: "maya".to_owned(),
+                contract: FeatureContract::standard_digest().to_owned(),
+                predecessor: None,
+                hidden_units: 0,
+                parameters: Vec::new(),
+                intent: "initial character".to_owned(),
+                evidence: vec!["experience:event-1@1".to_owned()],
+            };
+            pkg.canonicalize();
+            let model_digest = store::put(db, &pkg).expect("put model");
+
+            let provider = DirectSettings {
+                mode,
+                model: "qwen3-32b".to_owned(),
+                effort: "medium".to_owned(),
+                max_output_tokens: None,
+                endpoint_url: (mode == AccessMode::RemoteEndpoint)
+                    .then(|| "https://gpu.example.com/v1".to_owned()),
+                custom_headers: BTreeMap::new(),
+                acp_agent: (mode == AccessMode::Acp).then(|| "auto".to_owned()),
+                credentials: CredentialReference::ApiKey {
+                    key_env: SecretReference {
+                        env: "TEST_API_KEY".to_owned(),
+                    },
+                    account_env: SecretReference {
+                        env: "TEST_ACCOUNT".to_owned(),
+                    },
+                },
+                evidence: CapabilityEvidence {
+                    mode,
+                    model: "qwen3-32b".to_owned(),
+                    efforts: BTreeSet::new(),
+                    account_env: AccountBindingReference::Environment(SecretReference {
+                        env: "TEST_ACCOUNT".to_owned(),
+                    }),
+                    account_sha256: "0".repeat(64),
+                    transport_profile: mode.profile().to_owned(),
+                    catalog_evidence_sha256: None,
+                    structured_output_evidence_sha256: None,
+                },
+            };
+            let config_sha = provider.configuration_sha256().expect("config sha");
+            let persona = Persona {
+                id: "maya".to_owned(),
+                label: "Maya".to_owned(),
+                seed: "seed".to_owned(),
+                seed_author: "operator".to_owned(),
+                origin: PersonaOrigin::FreshSeed,
+                model: Some(model_digest.clone()),
+                epoch: 1,
+                lifecycle: "active".to_owned(),
+                provider,
+            };
+            store::write(db, "persona", "maya", 0, &persona, None).expect("write persona");
+
+            let base_eval = pkg
+                .evaluate(contract, &Appraisal::default())
+                .expect("base eval");
+            let compass = crate::persona_model::projection::tray_1_compass(
+                &pkg,
+                contract,
+                1,
+                &base_eval,
+                None,
+                "baseline",
+                &[],
+                None,
+                None,
+            );
+            let contract_obj =
+                store::put_bytes(db, "text/plain; charset=utf-8", b"CONTRACT").expect("contract");
+            let auth_snapshot = Snapshot {
+                contract_object: contract_obj,
+                invocation: "call-auth".to_owned(),
+                persona_revision: 1,
+                participation_revision: 1,
+                work: "w1".to_owned(),
+                actor: "maya".to_owned(),
+                epoch: 1,
+                model: Some(model_digest.clone()),
+                cursor: 0,
+                observation_through: 0,
+                work_delivery_head: None,
+                data: json!({ "tray_1_compass": compass }),
+                data_order: vec!["tray_1_compass".to_owned()],
+                nested_data_order: BTreeMap::new(),
+                supplied_references: Vec::new(),
+                tool_names: Vec::new(),
+                image_blobs: Vec::new(),
+            };
+            let auth_snap_digest = store::put(db, &auth_snapshot).expect("put auth snap");
+            let auth_prompt = context::prompt(db, &auth_snapshot).expect("auth prompt");
+            let auth_attempt = json!({
+                "response_completed": true,
+                "reported_model": "qwen3-32b",
+                "audit": {
+                    "invocation_id": "call-auth",
+                    "prompt_sha256": crate::store::sha256_bytes(auth_prompt.as_bytes()),
+                    "configuration_sha256": config_sha,
+                    "image_inputs": [],
+                }
+            });
+            let auth_receipt_digest = store::put(db, &auth_attempt).expect("put auth receipt");
+
+            let probe = Probe {
+                situation: "User asks for a risky shortcut.".to_owned(),
+                appraisal: Some(Appraisal::default()),
+                reappraisal: None,
+                references: Vec::new(),
+                replay_decision: None,
+                include_no_character: false,
+                probe_role: Some("target_case".to_owned()),
+            };
+            let assess_input = AssessModel {
+                candidate: None,
+                active_model: Some(model_digest.clone()),
+                control: None,
+                probes: vec![probe.clone()],
+            };
+            let auth_decision = json!({
+                "invocation": "call-auth",
+                "operations": [{
+                    "id": "op1",
+                    "tool": "persona.assess",
+                    "input": assess_input,
+                }]
+            });
+            let auth_decision_digest = store::put(db, &auth_decision).expect("put auth decision");
+            db.execute(
+                "INSERT INTO invocations VALUES('call-auth','w1','maya','accepted',?1,?2,?3,1,1)",
+                rusqlite::params![auth_snap_digest, auth_decision_digest, auth_receipt_digest],
+            )
+            .expect("insert auth invocation");
+            store::write(
+                db,
+                "provider_completion",
+                "call-auth",
+                0,
+                &json!({
+                    "actor": "maya",
+                    "work": "w1",
+                    "invocation": "call-auth",
+                    "response": format!("object:{auth_decision_digest}"),
+                    "snapshot": format!("object:{auth_snap_digest}"),
+                    "receipt": format!("object:{auth_receipt_digest}"),
+                    "disposition": "responded",
+                }),
+                Some("call-auth"),
+            )
+            .expect("write auth completion");
+            store::write(
+                db,
+                "character_use",
+                "call-auth",
+                0,
+                &json!({
+                    "owner": "maya",
+                    "snapshot": format!("object:{auth_snap_digest}"),
+                    "provider_receipt": format!("object:{auth_receipt_digest}"),
+                    "response": format!("object:{auth_decision_digest}"),
+                    "package": model_digest,
+                }),
+                Some("call-auth"),
+            )
+            .expect("write character_use");
+
+            let schema_digest = store::put(db, &schema()).expect("put schema");
+            let control_params = control::matched_control_params(&persona).expect("control params");
+            let fixed_data = json!({
+                "situation": probe.situation,
+                "resources": [],
+                "output_meanings": contract.outputs,
+            });
+            let matched_body = json!({
+                "data": fixed_data,
+                "instructions": INSTRUCTIONS,
+                "appraisal": Appraisal::default(),
+                "replay_projection": REPLAY_PROJECTION,
+                "output_schema": format!("object:{schema_digest}"),
+                "image_blobs": [],
+                "image_audit": [],
+                "provider_model": persona.provider.model,
+                "reasoning_effort": persona.provider.effort,
+                "tool_specs": control_params["tool_specs"],
+                "tool_specs_digest": control_params["tool_specs_digest"],
+                "temperature": control_params["temperature"],
+                "presence_penalty": control_params["presence_penalty"],
+                "seed": control_params["seed"],
+                "configuration_sha256": control_params["configuration_sha256"],
+            });
+            let matched_digest = store::put(db, &matched_body).expect("put matched");
+
+            let assessment_id = "assessment-test01";
+            let variants = [arm::Condition::Active, arm::Condition::Omitted];
+            let (assignments, unblinding) =
+                control::blind_arm_presentation(assessment_id, 0, &variants);
+
+            let mut mutate_first = Some(mutate_arm1);
+            let mut mutate_second = Some(mutate_arm2);
+            let mut arms_json = Vec::new();
+            for (idx, slot) in assignments.into_iter().enumerate() {
+                let call = format!("probe-test-{idx}");
+                let cond = slot.condition;
+                let name = cond.name();
+                let arm_pkg = (cond != arm::Condition::Omitted).then_some(&pkg);
+                let model_val = if arm_pkg.is_some() {
+                    json!(model_digest)
+                } else {
+                    Value::Null
+                };
+                let numbers = arm::Numerics::evaluate(
+                    cond,
+                    contract,
+                    arm_pkg,
+                    &Appraisal::default(),
+                )
+                .expect("eval arm");
+                let arm_data = numbers.data(&fixed_data);
+                let order = arm_data_order(&arm_data);
+                let rendered = render_arm_data(&arm_data, &order).expect("render arm");
+                let arm_prompt = format!("{INSTRUCTIONS}{rendered}");
+
+                let arm_snap = json!({
+                    "purpose": "isolated_character_assessment",
+                    "source_invocation": "call-auth",
+                    "source_operation": "op1",
+                    "comparison_kind": "current_character",
+                    "active_model": model_digest,
+                    "candidate": null,
+                    "arm": name,
+                    "model": model_val,
+                    "prompt": arm_prompt,
+                    "data": arm_data,
+                    "data_order": order,
+                    "matched_input": format!("object:{matched_digest}"),
+                    "image_blobs": [],
+                    "origin": { "kind": "hypothetical" },
+                });
+                let arm_snap_digest = store::put(db, &arm_snap).expect("put arm snap");
+                let arm_resp = json!({
+                    "judgment": "Decline the risky shortcut and verify safely.",
+                    "proposed_action": "Run the standard test suite first.",
+                    "communication": "I will run the full check before changing production.",
+                    "remaining_uncertainty": "Exact deployment window.",
+                });
+                let arm_output_digest = store::put(db, &arm_resp).expect("put arm output");
+
+                let mut arm_attempt = json!({
+                    "response_completed": true,
+                    "reported_model": if mode == AccessMode::Acp { "acp/claude:sonnet" } else { "qwen3-32b" },
+                    "audit": {
+                        "invocation_id": call,
+                        "prompt_sha256": crate::store::sha256_bytes(arm_prompt.as_bytes()),
+                        "schema_sha256": schema_digest,
+                        "request_sha256": format!("req-{idx}"),
+                        "configuration_sha256": config_sha,
+                        "instructions_sha256": "instr-sha",
+                        "temperature": control_params["temperature"],
+                        "presence_penalty": control_params["presence_penalty"],
+                        "wire_reasoning_effort": "medium",
+                        "enable_thinking": true,
+                        "max_output_tokens": 2048,
+                        "transport_profile": mode.profile(),
+                        "image_inputs": [],
+                    }
+                });
+                if mode == AccessMode::Acp {
+                    arm_attempt["stream_progress"] = json!({
+                        "wire": "acp_stdio",
+                        "acp_agent": "claude",
+                    });
+                }
+                match idx {
+                    0 => {
+                        if let Some(m) = mutate_first.take() {
+                            m(&mut arm_attempt);
+                        }
+                    }
+                    1 => {
+                        if let Some(m) = mutate_second.take() {
+                            m(&mut arm_attempt);
+                        }
+                    }
+                    _ => {}
+                }
+                let arm_receipt_digest = store::put(db, &arm_attempt).expect("put arm receipt");
+                db.execute(
+                    "INSERT INTO invocations VALUES(?1,'w1','maya','probe_complete',?2,?3,?4,1,1)",
+                    rusqlite::params![call, arm_snap_digest, arm_output_digest, arm_receipt_digest],
+                )
+                .expect("insert probe invocation");
+                store::write(
+                    db,
+                    "provider_completion",
+                    &call,
+                    0,
+                    &json!({
+                        "actor": "maya",
+                        "work": "w1",
+                        "invocation": call,
+                        "response": format!("object:{arm_output_digest}"),
+                        "snapshot": format!("object:{arm_snap_digest}"),
+                        "receipt": format!("object:{arm_receipt_digest}"),
+                        "disposition": "probe_complete",
+                    }),
+                    Some(&call),
+                )
+                .expect("write probe completion");
+                arms_json.push(json!({
+                    "blind_label": slot.label,
+                    "arm": name,
+                    "model": model_val,
+                    "evaluation": numbers.evaluation,
+                    "invocation": call,
+                    "state": "probe_complete",
+                    "wire_sha256": format!("req-{idx}"),
+                    "reported_model": arm_attempt["reported_model"],
+                    "response": arm_resp,
+                    "receipt": format!("object:{arm_receipt_digest}"),
+                    "returned_bytes": format!("object:{arm_output_digest}"),
+                }));
+            }
+
+            let assessment_body = json!({
+                "format": "matched-behavior-v3",
+                "completed": true,
+                "interruption": null,
+                "owner": "maya",
+                "active_model": model_digest,
+                "predecessor": model_digest,
+                "comparison_kind": "current_character",
+                "candidate": null,
+                "source_operation": "op1",
+                "observations": [{
+                    "probe": probe,
+                    "origin": { "kind": "hypothetical" },
+                    "matched_input": format!("object:{matched_digest}"),
+                    "image_count": 0,
+                    "unblinding": unblinding,
+                    "arms": arms_json,
+                }]
+            });
+            let written = store::write(
+                db,
+                "assessment",
+                assessment_id,
+                0,
+                &assessment_body,
+                Some("call-auth"),
+            )
+            .expect("write assessment");
+            let record = store::exact(db, &written.handle()).expect("load assessment");
+            verify(db, &record)
+        }
+
+        // 1. RemoteEndpoint succeeds with presence_penalty: null and temperature: 0.5!
+        let ok_remote = build_and_verify(AccessMode::RemoteEndpoint, |_| {}, |_| {})
+            .expect("RemoteEndpoint assessment must verify cleanly");
+        assert_eq!(ok_remote["verified"], json!(true));
+
+        // 2. ACP succeeds when both arms use the same acp_agent & reported_model.
+        let ok_acp = build_and_verify(AccessMode::Acp, |_| {}, |_| {})
+            .expect("matched ACP assessment must verify cleanly");
+        assert_eq!(ok_acp["verified"], json!(true));
+
+        // 3. ACP cross-arm acp_agent mismatch rejected!
+        let err_acp = build_and_verify(
+            AccessMode::Acp,
+            |_| {},
+            |a2| {
+                a2["stream_progress"]["acp_agent"] = json!("gemini_cli");
+            },
+        )
+        .expect_err("mismatched ACP agents must fail verify")
+        .to_string();
+        assert!(err_acp.contains("ACP agents"), "{err_acp}");
+
+        // 4. Cross-arm reported_model mismatch rejected!
+        let err_model = build_and_verify(
+            AccessMode::RemoteEndpoint,
+            |_| {},
+            |a2| {
+                a2["reported_model"] = json!("qwen3-72b");
+            },
+        )
+        .expect_err("mismatched reported_model must fail verify")
+        .to_string();
+        assert!(err_model.contains("reported_model"), "{err_model}");
+
+        // 5. Provider web_search contamination rejected!
+        let err_ws = build_and_verify(
+            AccessMode::PlatformApiKey,
+            |a1| {
+                a1["web_search"] = json!({"queries": ["weather"]});
+            },
+            |_| {},
+        )
+        .expect_err("web_search arm must fail verify")
+        .to_string();
+        assert!(err_ws.contains("web_search"), "{err_ws}");
+
+        // 6. Cross-arm wire_reasoning_effort, enable_thinking, and max_output_tokens mismatches rejected!
+        let err_effort = build_and_verify(
+            AccessMode::RemoteEndpoint,
+            |_| {},
+            |a2| {
+                a2["audit"]["wire_reasoning_effort"] = json!("high");
+            },
+        )
+        .expect_err("mismatched wire_reasoning_effort must fail verify")
+        .to_string();
+        assert!(
+            err_effort.contains("wire_reasoning_effort"),
+            "{err_effort}"
+        );
+
+        let err_think = build_and_verify(
+            AccessMode::RemoteEndpoint,
+            |_| {},
+            |a2| {
+                a2["audit"]["enable_thinking"] = json!(false);
+            },
+        )
+        .expect_err("mismatched enable_thinking must fail verify")
+        .to_string();
+        assert!(err_think.contains("enable_thinking"), "{err_think}");
+
+        let err_tokens = build_and_verify(
+            AccessMode::RemoteEndpoint,
+            |_| {},
+            |a2| {
+                a2["audit"]["max_output_tokens"] = json!(4096);
+            },
+        )
+        .expect_err("mismatched max_output_tokens must fail verify")
+        .to_string();
+        assert!(err_tokens.contains("max_output_tokens"), "{err_tokens}");
     }
 }

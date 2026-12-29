@@ -64,7 +64,45 @@ pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
             }
         }
     }
-    if !active {
+    if active {
+        let contract = FeatureContract::standard_ref();
+        let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+        if let Some(appraisal_props) = schema
+            .get_mut("$defs")
+            .and_then(|d| d.get_mut("Appraisal"))
+            .and_then(|a| a.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            appraisal_props.insert(
+                "features".into(),
+                json!({
+                    "description": "Observed situational input features (omitted axes remain unknown).",
+                    "type": "array",
+                    "maxItems": in_axes.len(),
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["axis", "value", "evidence", "interpretation"],
+                        "properties": {
+                            "axis": {"type": "string", "enum": in_axes},
+                            "value": {
+                                "anyOf": [
+                                    {"type": "null"},
+                                    {"type": "number", "minimum": -1.0, "maximum": 1.0}
+                                ]
+                            },
+                            "evidence": {
+                                "type": "array",
+                                "items": {"type": "string"}
+                            },
+                            "interpretation": {"type": "string", "minLength": 1}
+                        }
+                    }
+                }),
+            );
+        }
+        prune_unreachable_defs(&mut schema);
+    } else {
         if let Some(props) = schema
             .get_mut("$defs")
             .and_then(|d| d.get_mut("NextContext"))
@@ -670,6 +708,8 @@ const ACTIVE_HOT_TYPED_TOOLS: &[&str] = &[
     "result.deliver",
     "development.update",
     "persona.read",
+    "persona.patch",
+    "persona.assess",
     "asset.read",
     "asset.find",
     "asset.search",
@@ -1015,10 +1055,6 @@ fn static_candidate_schema() -> Value {
     json!({"$ref": "#/$defs/Candidate"})
 }
 
-fn static_sha256_schema() -> Value {
-    json!({"$ref": "#/$defs/Sha256"})
-}
-
 fn static_object_or_sha256_schema() -> Value {
     json!({"$ref": "#/$defs/ObjectOrSha256"})
 }
@@ -1313,7 +1349,7 @@ fn build_birth_schema(has_birth_candidate: bool) -> Value {
                     ]
                 },
                 "reason": {"type": "string", "minLength": 1},
-                "evidence": evidence_schema,
+                "evidence": evidence_schema.clone(),
                 "remaining": {
                     "type": "array",
                     "maxItems": 3,
@@ -1323,87 +1359,85 @@ fn build_birth_schema(has_birth_candidate: bool) -> Value {
         }),
     );
 
-    if !has_birth_candidate {
-        let contract = FeatureContract::standard_ref();
-        let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
-        let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
-        let contract_digest = FeatureContract::standard_digest();
+    let contract = FeatureContract::standard_ref();
+    let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+    let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
+    let contract_digest = FeatureContract::standard_digest();
 
-        let mut bias_props = serde_json::Map::with_capacity(out_axes.len());
-        for &axis in &out_axes {
-            bias_props.insert(axis.to_owned(), json!({"type": "number"}));
-        }
-        defs.insert(
-            "BirthBiases".into(),
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": &out_axes,
-                "properties": Value::Object(bias_props)
-            }),
-        );
-        defs.insert(
-            "DirectBirthEdit".into(),
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["output", "input", "value"],
-                "properties": {
-                    "output": {"type": "string", "enum": &out_axes},
-                    "input": {"type": "string", "enum": &in_axes},
-                    "value": {"type": "number"}
-                }
-            }),
-        );
-        defs.insert(
-            "InitOperation".into(),
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id", "tool", "input"],
-                "properties": {
-                    "id": static_op_id_schema(),
-                    "tool": {"const": "persona.initialize"},
-                    "input": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["package", "biases", "named_parameters"],
-                        "properties": {
-                            "package": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": [
-                                    "version",
-                                    "hidden_units",
-                                    "persona",
-                                    "contract",
-                                    "predecessor",
-                                    "intent",
-                                    "evidence"
-                                ],
-                                "properties": {
-                                    "version": {"const": 1},
-                                    "hidden_units": {"const": 0},
-                                    "persona": static_persona_id_schema(),
-                                    "contract": {"const": contract_digest},
-                                    "predecessor": {"type": "null"},
-                                    "intent": {"type": "string", "minLength": 1},
-                                    "evidence": {"type": "array", "maxItems": 0}
-                                }
-                            },
-                            "biases": {"$ref": "#/$defs/BirthBiases"},
-                            "named_parameters": {
-                                "type": "array",
-                                "minItems": 4,
-                                "maxItems": 16,
-                                "items": {"$ref": "#/$defs/DirectBirthEdit"}
+    let mut bias_props = serde_json::Map::with_capacity(out_axes.len());
+    for &axis in &out_axes {
+        bias_props.insert(axis.to_owned(), json!({"type": "number"}));
+    }
+    defs.insert(
+        "BirthBiases".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": &out_axes,
+            "properties": Value::Object(bias_props)
+        }),
+    );
+    defs.insert(
+        "DirectBirthEdit".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["output", "input", "value"],
+            "properties": {
+                "output": {"type": "string", "enum": &out_axes},
+                "input": {"type": "string", "enum": &in_axes},
+                "value": {"type": "number"}
+            }
+        }),
+    );
+    defs.insert(
+        "InitOperation".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "tool", "input"],
+            "properties": {
+                "id": static_op_id_schema(),
+                "tool": {"const": "persona.initialize"},
+                "input": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["package", "biases", "named_parameters"],
+                    "properties": {
+                        "package": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "version",
+                                "hidden_units",
+                                "persona",
+                                "contract",
+                                "predecessor",
+                                "intent",
+                                "evidence"
+                            ],
+                            "properties": {
+                                "version": {"const": 1},
+                                "hidden_units": {"const": 0},
+                                "persona": static_persona_id_schema(),
+                                "contract": {"const": contract_digest},
+                                "predecessor": {"type": "null"},
+                                "intent": {"type": "string", "minLength": 1},
+                                "evidence": evidence_schema
                             }
+                        },
+                        "biases": {"$ref": "#/$defs/BirthBiases"},
+                        "named_parameters": {
+                            "type": "array",
+                            "minItems": 4,
+                            "maxItems": 16,
+                            "items": {"$ref": "#/$defs/DirectBirthEdit"}
                         }
                     }
                 }
-            }),
-        );
-    }
+            }
+        }),
+    );
 
     defs.insert(
         "BirthMaintenance".into(),
@@ -1443,17 +1477,27 @@ fn build_birth_schema(has_birth_candidate: bool) -> Value {
 
     let (operations, next_model) = if has_birth_candidate {
         (
-            json!({"type": "array", "maxItems": 0}),
             json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "candidate", "expected_model", "reason"],
-                "properties": {
-                    "kind": {"const": "activate"},
-                    "candidate": static_candidate_schema(),
-                    "expected_model": {"type": "null"},
-                    "reason": {"type": "string", "minLength": 1}
-                }
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/InitOperation"}
+            }),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "candidate", "expected_model", "reason"],
+                        "properties": {
+                            "kind": {"const": "activate"},
+                            "candidate": static_candidate_schema(),
+                            "expected_model": {"type": "null"},
+                            "reason": {"type": "string", "minLength": 1}
+                        }
+                    },
+                    static_preserve_model_schema()
+                ]
             }),
         )
     } else {
@@ -1617,7 +1661,7 @@ fn build_active_schema_with_typed_tools(typed_pool: &[&str]) -> Value {
                         "candidate": static_candidate_schema(),
                         "current_development": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Development"}]},
                         "follow_up": {"type": "string", "minLength": 1},
-                        "expected_model": static_sha256_schema(),
+                        "expected_model": static_object_or_sha256_schema(),
                         "reason": {"type": "string", "minLength": 1}
                     }
                 },
@@ -1669,17 +1713,21 @@ fn build_active_schema_with_typed_tools(typed_pool: &[&str]) -> Value {
                 "features": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 8,
+                    "maxItems": 18,
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
                         "required": ["axis", "value", "evidence", "interpretation"],
                         "properties": {
                             "axis": {"type": "string", "enum": &in_axes},
-                            "value": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                            "value": {
+                                "anyOf": [
+                                    {"type": "null"},
+                                    {"type": "number", "minimum": -1.0, "maximum": 1.0}
+                                ]
+                            },
                             "evidence": {
                                 "type": "array",
-                                "minItems": 1,
                                 "maxItems": 4,
                                 "items": static_handle_schema()
                             },
@@ -2072,7 +2120,7 @@ pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV5> {
             && inner.contains("expected `features` or `reconsideration`")
         {
             super::failure(format!(
-                "Invalid decision at {path}: {inner}. Wrap appraisal axes inside \"features\": {{ ... }} under next_context.appraisal.appraisal, e.g. {{\"kind\": \"evaluate\", \"appraisal\": {{\"features\": {{\"<axis_id>\": {{\"value\": 0.5, \"interpretation\": \"...\", \"evidence\": [\"...\"]}}}}}}, \"reason\": \"...\"}}."
+                "Invalid decision at {path}: {inner}. Wrap appraisal axes inside \"features\": [...] under next_context.appraisal.appraisal, e.g. {{\"kind\": \"evaluate\", \"appraisal\": {{\"features\": [{{\"axis\": \"<axis_id>\", \"value\": 0.5, \"evidence\": [\"<handle>\"], \"interpretation\": \"...\"}}]}}, \"reason\": \"...\"}}."
             ))
         } else if (!path.contains('.') && !path.contains('[') && inner.contains("unknown field"))
             || (path == "." && inner.contains("missing field"))
@@ -2102,7 +2150,7 @@ pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV5> {
             let suffix = skeleton_suffix();
             super::failure(format!(
                 "Invalid decision at {path}: {inner}. next_model must be {{\"kind\":\"preserve\"}}, \
-                 {{\"kind\":\"activate\",\"candidate\":\"candidate:<id>@1\",\"expected_model\":null|\"<sha256>\",\"reason\":\"...\"}}, \
+                 {{\"kind\":\"activate\",\"candidate\":\"candidate:<id>@1\",\"current_development\":\"development:<id>@<rev>\"|null,\"follow_up\":\"<what to observe>\",\"expected_model\":null|\"<sha256>\",\"reason\":\"...\"}}, \
                  or {{\"kind\":\"rollback\",\"model\":\"<sha256>\",\"expected_model\":\"<sha256>\",\"reason\":\"...\",\"evidence\":[...]}}.{suffix}"
             ))
         } else if path == "work" || path.starts_with("work.") {
@@ -3360,5 +3408,103 @@ mod tests {
             pattern.contains("|peer_paused|"),
             "wait continuation schema pattern must include peer_paused, got: {pattern}"
         );
+    }
+
+    #[test]
+    fn birth_beat2_schema_allows_bounded_repair_and_active_schema_aligns_character_tools() {
+        let beat2 = local_llm_decision_schema(&LocalLlmSchemaContext {
+            active: false,
+            accepted: false,
+            has_birth_candidate: true,
+            context_recovery: false,
+        });
+        assert_eq!(beat2["properties"]["operations"]["minItems"], json!(0));
+        assert_eq!(beat2["properties"]["operations"]["maxItems"], json!(1));
+        assert_eq!(
+            beat2["properties"]["operations"]["items"]["$ref"],
+            json!("#/$defs/InitOperation")
+        );
+        let nm_branches = beat2["properties"]["next_model"]["oneOf"]
+            .as_array()
+            .expect("Beat 2 next_model.oneOf");
+        assert!(
+            nm_branches
+                .iter()
+                .any(|b| b["properties"]["kind"]["const"] == "activate"),
+            "Beat 2 must allow activate"
+        );
+        assert!(
+            nm_branches
+                .iter()
+                .any(|b| b["properties"]["kind"]["const"] == "preserve"),
+            "Beat 2 must allow preserve when repairing via persona.initialize"
+        );
+
+        let active_local = local_llm_decision_schema(&LocalLlmSchemaContext {
+            active: true,
+            accepted: true,
+            has_birth_candidate: false,
+            context_recovery: false,
+        });
+        let op_branches = active_local["$defs"]["Operation"]["oneOf"]
+            .as_array()
+            .expect("active Operation.oneOf");
+        for tool in ["persona.patch", "persona.assess"] {
+            assert!(
+                op_branches
+                    .iter()
+                    .any(|b| b["properties"]["tool"]["const"] == tool),
+                "expected {tool} typed branch in ACTIVE_HOT_TYPED_TOOLS"
+            );
+        }
+        let activate_branch = active_local["$defs"]["NextModel"]["oneOf"]
+            .as_array()
+            .expect("NextModel.oneOf")
+            .iter()
+            .find(|b| b["properties"]["kind"]["const"] == "activate")
+            .expect("activate branch");
+        assert_eq!(
+            activate_branch["properties"]["expected_model"]["$ref"],
+            json!("#/$defs/ObjectOrSha256")
+        );
+
+        // Both LocalLlm and prompt `decision_schema(true)` align on canonical array `Appraisal.features`
+        // with maxItems=18 and nullable `value`.
+        for (label, schema) in [
+            ("local_llm", &active_local),
+            ("decision_schema", &decision_schema(true).expect("decision_schema(true)")),
+        ] {
+            let feats = &schema["$defs"]["Appraisal"]["properties"]["features"];
+            assert_eq!(feats["type"], json!("array"), "{label}: features type");
+            assert_eq!(feats["maxItems"], json!(18), "{label}: maxItems=18");
+            let val_any_of = feats["items"]["properties"]["value"]["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label}: nullable value anyOf"));
+            assert!(
+                val_any_of.iter().any(|v| v["type"] == "null"),
+                "{label}: value must allow null"
+            );
+            assert!(
+                val_any_of.iter().any(|v| v["type"] == "number"),
+                "{label}: value must allow number"
+            );
+        }
+
+        // `parse_decision` next_model error hints document `current_development` and `follow_up`.
+        let bad_nm = serde_json::to_vec(&json!({
+            "version": 5,
+            "invocation": "call-nm",
+            "work": {"status": "ongoing", "reason": "r", "evidence": [], "remaining": []},
+            "operations": [],
+            "maintenance": {"kind": "no_change"},
+            "next_model": {"kind": "bogus"},
+            "next_context": {"appraisal": {"kind": "keep"}, "references": [], "tools": [], "working_note": ""},
+            "continuation": {"kind": "ready", "purpose": "p"},
+            "reply": null
+        }))
+        .expect("serialize");
+        let nm_err = parse_decision(&bad_nm).expect_err("bad next_model").to_string();
+        assert!(nm_err.contains("current_development"), "got: {nm_err}");
+        assert!(nm_err.contains("follow_up"), "got: {nm_err}");
     }
 }

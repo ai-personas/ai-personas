@@ -619,6 +619,17 @@ pub(crate) struct PersonaNow {
     pub top_drives: Vec<DriveChip>,
     /// Contextual modeled affect `[valence, arousal, dominance]`.
     pub vad: Option<[f32; 3]>,
+    /// Per-channel observed affect `[valence, arousal, dominance]` preserving partial 1–2 channel
+    /// appraisals and distinguishing checked neutral (`Some(0.0)`) from unobserved (`None`).
+    pub vad_channels: Option<[Option<f32>; 3]>,
+    /// Open development question count for this persona.
+    pub open_dev_questions: usize,
+    /// Recorded Homeostasis RFC count targeting this persona.
+    pub homeostasis_rfc_count: usize,
+    /// Compact live maturity / proof cue (e.g. `"R5 · Craft Evidenced"`, `"Regressed"`).
+    pub proof_badge: Option<String>,
+    /// Whether the active epoch's proof state is regressed / failed.
+    pub proof_regressed: bool,
     /// 12-axis live radar points `(short_label, value)` in contract order.
     pub radar_live: Vec<(String, f32)>,
     /// 12-axis baseline radar points `(short_label, value)` in contract order.
@@ -3447,7 +3458,7 @@ fn radar_points(eval: &Evaluation) -> Vec<(String, f32)> {
         .collect()
 }
 
-fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+pub(crate) fn eval_vad_partial(eval: &Evaluation) -> Option<[Option<f32>; 3]> {
     let read = |key: &str| {
         eval.appraisal
             .features
@@ -3456,7 +3467,50 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
             .filter(|v| v.is_finite())
             .map(|v| clamp_unit_finite(v as f32))
     };
-    Some([read("valence")?, read("arousal")?, read("dominance")?])
+    let channels = [read("valence"), read("arousal"), read("dominance")];
+    channels.iter().any(Option::is_some).then_some(channels)
+}
+
+#[cfg(test)]
+fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+    let [v, a, d] = eval_vad_partial(eval)?;
+    Some([v.unwrap_or(0.0_f32), a.unwrap_or(0.0_f32), d.unwrap_or(0.0_f32)])
+}
+
+/// Resolve the live contextual evaluation strictly from the persona's primary active work
+/// (or explicitly scoped work). Never falls through from an active `Baseline` participation
+/// to a stale contextual evaluation from an unrelated or dissolved work, and requires
+/// `eval.model == baseline.model` whenever provenance is absent (or mismatched).
+fn resolve_live_contextual_eval<'a>(
+    ordered_parts: &[&Value],
+    persona_id: &str,
+    baseline: Option<&Evaluation>,
+    evaluations: &'a BTreeMap<String, Evaluation>,
+    appraisal_provenance: &BTreeMap<(String, String), Value>,
+    open_works: &BTreeSet<String>,
+    scoped: bool,
+) -> Option<&'a Evaluation> {
+    let primary = ordered_parts.first()?;
+    let w = s(primary, "work");
+    if !scoped && !open_works.contains(w) {
+        return None;
+    }
+    let eval_ref = primary["last_evaluation"].as_str()?;
+    let eval = evaluations.get(eval_ref)?;
+    let prov = appraisal_provenance.get(&(w.to_owned(), persona_id.to_owned()));
+    let is_ctx = match prov.and_then(|v| v["basis"].as_str()) {
+        Some("contextual") => baseline.is_none_or(|b| eval.model == b.model),
+        Some(_) => false,
+        None => {
+            baseline.is_some_and(|b| eval.model == b.model)
+                && eval
+                    .appraisal
+                    .features
+                    .values()
+                    .any(|f| f.value.is_some_and(f64::is_finite))
+        }
+    };
+    is_ctx.then_some(eval)
 }
 
 const RECENT_DIALOGUE_CAP: usize = 6;
@@ -4201,6 +4255,9 @@ pub(crate) struct Builder {
     character_intent: BTreeMap<String, String>,
     evaluations: BTreeMap<String, Evaluation>,
     appraisal_provenance: BTreeMap<(String, String), Value>,
+    open_dev_questions_by_persona: BTreeMap<String, usize>,
+    proof_badge_by_persona: BTreeMap<String, (String, bool)>,
+    homeostasis_rfcs_by_persona: BTreeMap<String, BTreeSet<String>>,
     works: SharedVec<WorkNode>,
     outcomes: SharedVec<OutcomeNode>,
     deliveries: SharedVec<DeliveryNode>,
@@ -5576,6 +5633,25 @@ impl Builder {
                 self.record_delivery_issued(r, seq, created);
             }
         }
+        if kind == "homeostasis.proposal" {
+            let target_actor = event["body"]["actor"]
+                .as_str()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .unwrap_or(actor);
+            if !target_actor.is_empty() {
+                let rfc_key = event["body"]["rfc_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("seq-{seq}"));
+                self.homeostasis_rfcs_by_persona
+                    .entry(target_actor.to_owned())
+                    .or_default()
+                    .insert(rfc_key);
+            }
+        }
         if !entry.is_quiet() {
             if entry.kind_group == EntryKind::Dialogue {
                 dirty.dialogue |=
@@ -6172,6 +6248,116 @@ impl Builder {
             .collect();
         self.evaluations = snap.evaluations.clone();
         self.appraisal_provenance = snap.appraisal_provenance.clone();
+
+        // Compact maturity & open-question summary per persona for Drawer Living Mind cue.
+        let mut open_dev_questions_by_persona: BTreeMap<String, usize> = BTreeMap::new();
+        let mut regressed_follow_up_epochs: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut supported_follow_up_epochs: BTreeSet<(String, u64)> = BTreeSet::new();
+        for q in rows("development") {
+            let b = &q["body"];
+            let owner = s(b, "owner");
+            if owner.is_empty() {
+                continue;
+            }
+            let disp = b["interpretation"]["disposition"].as_str().unwrap_or("");
+            if !matches!(disp, "closed" | "closed_no_change" | "no_change" | "rejected") {
+                *open_dev_questions_by_persona
+                    .entry(owner.to_owned())
+                    .or_insert(0) += 1;
+            }
+            for fu in b["follow_ups"].as_array().into_iter().flatten() {
+                let fu_disp = fu["disposition"].as_str().unwrap_or("");
+                let fu_ep = fu["observation"]["numerical_comparison"]["epoch"]
+                    .as_u64()
+                    .or_else(|| fu["observation"]["epoch"].as_u64())
+                    .or_else(|| fu["epoch"].as_u64());
+                if let Some(ep) = fu_ep.filter(|&e| e > 1) {
+                    if matches!(fu_disp, "regressed" | "refuted" | "contrary") {
+                        regressed_follow_up_epochs.insert((owner.to_owned(), ep));
+                    } else if matches!(fu_disp, "supported" | "confirmed" | "consistent")
+                        && fu["observation"]["numerical_comparison"]["numerical_change"] != false
+                    {
+                        supported_follow_up_epochs.insert((owner.to_owned(), ep));
+                    }
+                }
+            }
+        }
+        let mut adoptions_by_owner_epoch: BTreeMap<(String, u64), &Value> = BTreeMap::new();
+        let mut e1_numerical_by_owner: BTreeMap<String, String> = BTreeMap::new();
+        for rec in rows("adoptions") {
+            let b = if rec.get("body").is_some_and(Value::is_object) {
+                &rec["body"]
+            } else {
+                rec
+            };
+            let owner = s(b, "owner");
+            let Some(ep) = b["epoch"].as_u64() else {
+                continue;
+            };
+            if owner.is_empty() {
+                continue;
+            }
+            if ep == 1 {
+                if let Some(num) = b["numerical_digest"]
+                    .as_str()
+                    .or_else(|| b["numerical"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    e1_numerical_by_owner.insert(owner.to_owned(), num.to_owned());
+                }
+            }
+            adoptions_by_owner_epoch.insert((owner.to_owned(), ep), b);
+        }
+        let mut proof_badge_by_persona: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        for row in &self.people {
+            if row.epoch <= 1 {
+                continue;
+            }
+            let key = (row.id.clone(), row.epoch);
+            let active_num = snap
+                .characters
+                .get(&row.id)
+                .map(|c| c.numerical.as_str());
+            let matches_e1 = active_num
+                .zip(e1_numerical_by_owner.get(&row.id).map(String::as_str))
+                .is_some_and(|(a, b)| a == b);
+            let cue = if let Some(ad) = adoptions_by_owner_epoch.get(&key) {
+                let transition = ad["transition"].as_str().unwrap_or("");
+                let status = ad["status"].as_str().unwrap_or("");
+                let restored_from = ad["restored_from_epoch"].as_u64();
+                if transition == "rollback" && (restored_from == Some(1) || matches_e1) {
+                    (format!("E{} · Restored E1", row.epoch), false)
+                } else if status == "regressed"
+                    || status == "rolled_back"
+                    || regressed_follow_up_epochs.contains(&key)
+                {
+                    ("Regressed".to_owned(), true)
+                } else if status == "supported" || supported_follow_up_epochs.contains(&key) {
+                    ("R5 · Craft Evidenced".to_owned(), false)
+                } else if ad["numerical_change"].as_bool() == Some(false) || matches_e1 {
+                    (format!("E{} · No weight shift", row.epoch), false)
+                } else if transition == "rollback" {
+                    match restored_from {
+                        Some(anc) => (format!("E{} · Restored E{anc}", row.epoch), false),
+                        None => (format!("E{} · Rollback", row.epoch), false),
+                    }
+                } else {
+                    (format!("E{} · Under observation", row.epoch), false)
+                }
+            } else if matches_e1 {
+                (format!("E{} · Restored E1", row.epoch), false)
+            } else if regressed_follow_up_epochs.contains(&key) {
+                ("Regressed".to_owned(), true)
+            } else if supported_follow_up_epochs.contains(&key) {
+                ("R5 · Craft Evidenced".to_owned(), false)
+            } else {
+                (format!("E{} · Active", row.epoch), false)
+            };
+            proof_badge_by_persona.insert(row.id.clone(), cue);
+        }
+        self.open_dev_questions_by_persona = open_dev_questions_by_persona;
+        self.proof_badge_by_persona = proof_badge_by_persona;
 
         // Outcomes.
         let ownership = &status["outcome_ownership"];
@@ -8721,18 +8907,15 @@ impl Builder {
             list
         };
         let baseline = self.baselines.get(id);
-        let contextual_eval: Option<&Evaluation> = ordered_parts.iter().find_map(|p| {
-            let w = s(p, "work");
-            let eval_ref = p["last_evaluation"].as_str()?;
-            let eval = self.evaluations.get(eval_ref)?;
-            let prov = self.appraisal_provenance.get(&(w.to_owned(), id.clone()));
-            let is_ctx = match prov.and_then(|v| v["basis"].as_str()) {
-                Some("contextual") => true,
-                Some(_) => false,
-                None => !eval.appraisal.features.is_empty(),
-            };
-            is_ctx.then_some(eval)
-        });
+        let contextual_eval: Option<&Evaluation> = resolve_live_contextual_eval(
+            &ordered_parts,
+            id,
+            baseline,
+            &self.evaluations,
+            &self.appraisal_provenance,
+            &self.open_works,
+            scope_work.is_some(),
+        );
         let (live_eval, eval_basis) = match (contextual_eval, baseline) {
             (Some(ev), _) => (Some(ev), "Contextual".to_owned()),
             (None, Some(base_ev)) => (Some(base_ev), "Baseline".to_owned()),
@@ -8764,7 +8947,10 @@ impl Builder {
                     .collect()
             })
             .unwrap_or_default();
-        let vad = contextual_eval.and_then(eval_vad);
+        let vad_channels = contextual_eval.and_then(eval_vad_partial);
+        let vad = vad_channels.map(|[v, a, d]| {
+            [v.unwrap_or(0.0_f32), a.unwrap_or(0.0_f32), d.unwrap_or(0.0_f32)]
+        });
         let owned_outcomes: Vec<String> = match scope_work {
             Some(wid) => self
                 .outcomes_by_owner
@@ -8895,6 +9081,20 @@ impl Builder {
                 _ => design::SigilFocus::ThinkingSelf,
             }
         };
+        let open_dev_questions = self
+            .open_dev_questions_by_persona
+            .get(id)
+            .copied()
+            .unwrap_or(0);
+        let homeostasis_rfc_count = self
+            .homeostasis_rfcs_by_persona
+            .get(id)
+            .map_or(0, BTreeSet::len);
+        let (proof_badge, proof_regressed) = self
+            .proof_badge_by_persona
+            .get(id)
+            .map(|(lbl, reg)| (Some(lbl.clone()), *reg))
+            .unwrap_or((None, false));
         PersonaNow {
             id: id.clone(),
             label: label.clone(),
@@ -8943,6 +9143,11 @@ impl Builder {
             stance,
             top_drives,
             vad,
+            vad_channels,
+            open_dev_questions,
+            homeostasis_rfc_count,
+            proof_badge,
+            proof_regressed,
             radar_live,
             radar_base,
             eval_basis,
@@ -9005,6 +9210,11 @@ impl PersonaNow {
             stance: None,
             top_drives: Vec::new(),
             vad: None,
+            vad_channels: None,
+            open_dev_questions: 0,
+            homeostasis_rfc_count: 0,
+            proof_badge: None,
+            proof_regressed: false,
             radar_live: Vec::new(),
             radar_base: Vec::new(),
             eval_basis: "Pending".to_owned(),
@@ -9664,5 +9874,124 @@ mod tests {
         assert_eq!(m2.personas[ada_i2].stream_bytes, 256);
         // Clean work w2 reuses its SharedPersonas Arc in O(1).
         assert!(m1.personas_by_work["w2"].ptr_eq(&m2.personas_by_work["w2"]));
+    }
+
+    fn make_test_eval(model: &str, features: &[(&str, Option<f64>)]) -> Evaluation {
+        let mut map = BTreeMap::new();
+        for (k, v) in features {
+            map.insert(
+                (*k).to_owned(),
+                ai_personas::persona_model::FeatureValue {
+                    value: *v,
+                    evidence: Vec::new(),
+                    interpretation: String::new(),
+                },
+            );
+        }
+        Evaluation {
+            model: model.to_owned(),
+            contract: "c".to_owned(),
+            appraisal: ai_personas::persona_model::Appraisal {
+                features: map,
+                reconsideration: None,
+            },
+            hidden: Vec::new(),
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn unscoped_stage_weather_never_leaks_stale_contextual_eval_from_dissolved_work() {
+        let baseline = make_test_eval("model-e2", &[]);
+        let stale_dissolved_ctx = make_test_eval("model-e2", &[("valence", Some(0.8))]);
+        let primary_base_eval = make_test_eval("model-e2", &[]);
+        let stale_old_epoch_eval = make_test_eval("model-e1", &[("valence", Some(-0.7))]);
+
+        let mut evaluations = BTreeMap::new();
+        evaluations.insert("object:primary-base".to_owned(), primary_base_eval);
+        evaluations.insert("object:dissolved-ctx".to_owned(), stale_dissolved_ctx);
+        evaluations.insert("object:old-epoch-ctx".to_owned(), stale_old_epoch_eval);
+
+        let mut prov = BTreeMap::new();
+        prov.insert(
+            ("w-open".to_owned(), "ada".to_owned()),
+            json!({"basis": "baseline"}),
+        );
+        prov.insert(
+            ("w-dissolved".to_owned(), "ada".to_owned()),
+            json!({"basis": "contextual"}),
+        );
+
+        let mut open_works = BTreeSet::new();
+        open_works.insert("w-open".to_owned());
+
+        let p_open = json!({"work": "w-open", "last_evaluation": "object:primary-base"});
+        let p_dissolved = json!({"work": "w-dissolved", "last_evaluation": "object:dissolved-ctx"});
+        let ordered = vec![&p_open, &p_dissolved];
+
+        // Unscoped: primary open work is Baseline — must NEVER fall through to dissolved contextual eval!
+        let unscoped = resolve_live_contextual_eval(
+            &ordered,
+            "ada",
+            Some(&baseline),
+            &evaluations,
+            &prov,
+            &open_works,
+            false,
+        );
+        assert!(unscoped.is_none());
+
+        // Unscoped when primary work itself is dissolved: must NOT surface as live unscoped weather.
+        let dissolved_only = vec![&p_dissolved];
+        assert!(resolve_live_contextual_eval(
+            &dissolved_only,
+            "ada",
+            Some(&baseline),
+            &evaluations,
+            &prov,
+            &open_works,
+            false,
+        )
+        .is_none());
+
+        // Explicitly scoped to dissolved work: allowed to inspect its recorded contextual weather.
+        assert!(resolve_live_contextual_eval(
+            &dissolved_only,
+            "ada",
+            Some(&baseline),
+            &evaluations,
+            &prov,
+            &open_works,
+            true,
+        )
+        .is_some());
+
+        // Absent provenance with stale pre-epoch-switch model must be rejected.
+        let p_stale_epoch = json!({"work": "w-open", "last_evaluation": "object:old-epoch-ctx"});
+        let no_prov = BTreeMap::new();
+        assert!(resolve_live_contextual_eval(
+            &[&p_stale_epoch],
+            "ada",
+            Some(&baseline),
+            &evaluations,
+            &no_prov,
+            &open_works,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn partial_vad_extraction_preserves_one_and_two_channel_appraisals() {
+        let one = make_test_eval("m", &[("valence", Some(0.5))]);
+        assert_eq!(eval_vad_partial(&one), Some([Some(0.5_f32), None, None]));
+        assert_eq!(eval_vad(&one), Some([0.5_f32, 0.0_f32, 0.0_f32]));
+
+        let two = make_test_eval("m", &[("valence", Some(0.0)), ("dominance", Some(-0.4))]);
+        assert_eq!(
+            eval_vad_partial(&two),
+            Some([Some(0.0_f32), None, Some(-0.4_f32)])
+        );
+        assert_eq!(eval_vad(&two), Some([0.0_f32, 0.0_f32, -0.4_f32]));
     }
 }

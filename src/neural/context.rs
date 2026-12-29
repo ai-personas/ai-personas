@@ -48,8 +48,8 @@ macro_rules! active_common_contract_header {
 - work: {status:"ongoing"|"blocked"|"partial"|"individual_sufficient"|"shared_sufficient", reason, evidence, remaining:[...]}. Cite ONLY exact handles printed in this snapshot (or []) in work.evidence — never prose or paths.
 - operations (BEFORE reply): [{id, tool, input}]. Internal writes (asset.save/register/organize/feedback, work.outcome/handoff/propose_agreement/agreement_position, result.*, human.request, development.update) chain same-turn via "$<id>"; external effects (workspace.write/edit, asset.import, command.local, web.*) finish next turn (never "$<id>").
 - maintenance: {"kind":"no_change"} normally; {"kind":"detailed","character":{"kind":"change","reason":"..."}} ONLY for character vault mutations (persona.patch/assess, development.update/close, next_model activate/rollback); or {"kind":"detailed","character":{"kind":"defer","question":"...","revisit":{"condition":"..."},"considered_experience":["experience:event-N@1"]}} as the zero-ceremony way to log recurring friction mid-task.
-- next_model: {"kind":"preserve"}, or operation-free (operations:[], reply:null, appraisal:{"kind":"baseline",...}) activate (after candidate+assessment) or rollback.
-- next_context: {appraisal, references, tools, working_note, reason?}. Pin next_context.references as bare "kind:id@rev" strings (or {"reference":"...","start":0,"end":4000}); "considered" is ONLY for experience:call-... recall — NEVER write prose in "considered". Keep tools:[] (core_tool_cards tools are directly callable and core workflow schemas are auto-pinned); add to tools only for non-core tools after tools.describe. Appraisal: default {"kind":"keep"}; {"kind":"evaluate","appraisal":{"features":[{"axis":...,"value":-1..1,"evidence":["<handle>"],"interpretation":"..."}]},"reason":"..."} for next turn; {"kind":"refresh",...} (operation-free, reply:null, ready) before major shifts; {"kind":"baseline","reason":"..."} to reset.
+- next_model: {"kind":"preserve"}, or operation-free (operations:[], reply:null, appraisal:{"kind":"baseline",...}) activate ({"kind":"activate","candidate":"candidate:<id>@1","current_development":"development:<id>@<rev>"|null,"follow_up":"<what to observe after adoption>","expected_model":"<sha256>","reason":"..."} after candidate+assessment) or rollback.
+- next_context: {appraisal, references, tools, working_note, reason?}. Pin next_context.references as bare "kind:id@rev" strings (or {"reference":"...","start":0,"end":4000}); "considered" is ONLY for experience:call-... recall — NEVER write prose in "considered". Keep tools:[] (core_tool_cards tools are directly callable and core workflow schemas are auto-pinned); add to tools only for non-core tools after tools.describe. Appraisal: default {"kind":"keep"}; {"kind":"evaluate","appraisal":{"features":[{"axis":"<input_axis>","value":-1..1|null,"evidence":["<handle>"],"interpretation":"..."}]},"reason":"..."} for next turn; {"kind":"refresh",...} (operation-free, reply:null, ready) before major shifts; {"kind":"baseline","reason":"..."} to reset.
 - continuation: {"kind":"ready","purpose":"..."} (requires >=1 operation, non-null reply, or next_context references/tools/appraisal change — working_note alone does not advance); {"kind":"wait","reason":"...","on_events":...} (optional on_peer_settled?, on_peer_publication?, wake_at_unix?; null/omit wake_at_unix for event waits; timers > now_unix+10); {"kind":"stop","reason":"..."}. Default reachable wait: on_events:["user_message","peer_message","delivery"] ("peer_message" already wakes you on reviews of your own assets/deliveries; "room_update" is only for coordinators aggregating team outcomes; add "agreement" when awaiting sign-off; avoid []).
 - reply / reply_to: user/host message in your own voice (you are you.id; never echo peers), or null. reply_to MUST be null unless threading to an exact experience:event-N@1 in reply_targets with recipient_for_reply:"user".
 
@@ -66,17 +66,17 @@ pub const ACTIVE_CONTRACT: &str = concat!(
     r#"
 
 ## Task Workbench Mode
-- Claim-Before-Explore & Act-Without-Asking-Permission: Inspect claimed_work_summary (including action_required and follow_through_gap_outcomes), shared_commission, open_user_communications, and peer_open_human_requests first. When the brief is actionable, act immediately without asking the user for permission to begin or narrating plans in reply. Claim ONE distinct slice via {id:"o1", tool:"work.outcome", input:{description:"<your distinct slice>", state:"open", artifacts:[], evidence:[], remaining:["<first step>"]}} (or work.assume unowned or follow_through_gap work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Batch independent read/search/command checks into one turn, save a concise evidence-backed slice report once key verification completes, and set "claimed_complete" only after saving verified deliverables. Prioritize `result.review` on the consolidated draft/delivery (see `unreviewed_deliveries`) or targeted disputed claims rather than N-way pre-consolidation cross-reviews of every peer slice.
+- Claim-Before-Explore & Compass-Aligned Initiative: Inspect claimed_work_summary (including action_required and follow_through_gap_outcomes), shared_commission, open_user_communications, and peer_open_human_requests first. Avoid narrating boilerplate plans; when the brief is clear and actionable, claim ONE distinct slice via {id:"o1", tool:"work.outcome", input:{description:"<your distinct slice>", state:"open", artifacts:[], evidence:[], remaining:["<first step>"]}} (or work.assume unowned or follow_through_gap work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Honor your compass posture: high-clarification or cautious personas may flag concrete risks or ask 2–3 surgical questions alongside provisional scoping rather than suppressing dissent. Batch independent read/search/command checks into one turn, save a concise evidence-backed slice report once key verification completes, and set "claimed_complete" only after saving verified deliverables. Prioritize `result.review` on the consolidated draft/delivery (see `unreviewed_deliveries`) or targeted disputed claims rather than N-way pre-consolidation cross-reviews of every peer slice.
 - Host Disk vs. Studio Library, Local Checkout & Peer-Evidence Reuse: Host disk files (host_working_directory, host_workspace_top_level, workspace_file_heads) live on disk — inspect/edit them via workspace.list, workspace.find, workspace.open, workspace.edit(expected_sha256:...), workspace.write(expected_sha256:.../null), or command.local. Virtual Studio assets (shared_commission.active_asset_paths, created via asset.save/asset.register) live in the Studio library — ALWAYS read them via asset.read("asset:<id>@<rev>"), NEVER workspace.open, and check active_asset_paths before asset.save so you never collide on a peer path. When host_workspace_repo is present, host_working_directory is already a local git checkout of matches_brief_urls — inspect local files instead of web.browse. Reuse peers' shared_commission.recent_web_evidence captures and completed workcell result_reference objects via asset.read instead of redoing work.
-- Live Sources & Delegated Workcells: Read now_utc for today's date. When shared_commission.capability_fabric.delegation_avenues lists enabled delegated_workcell surfaces (e.g. antigravity, gemini_cli, opencode, claude, codex, gemini_web_*), inspect routing_strategy, recommended_parallel_surface, recommended_parallel_surfaces (top 3 idle lanes with why, remaining_budget, ideal_for), surface_occupancy, and delegated_workcells.active_tasks, and dispatch ONLY your own distinct slice onto one idle non-capped surface — or pass surface:"auto" to let the runtime pick the highest-value idle non-capped lane automatically: {id:"w1", tool:"workcell.dispatch", input:{surface:"auto"|"<idle_surface>", brief:"<self-contained brief>", expected_output:"<artifact>"}}. Never duplicate another peer's slice or an active (work, surface) task. Gemini Browser Portfolio Guidance: when Gemini Browser (gemini_web_tasks / gemini_web_notebook / gemini_web_agent / gemini_web_chat) is live & idle (check browser_shared_note & routing_strategy.browser_tier0_parity), actively use that 1-tab lane for a high-leverage deep research, live web discovery, or multi-source synthesis workcell alongside parallel CLI ACP lanes so the user's Gemini subscription delivers full value; if the 1-tab pool is busy, in spacing cooldown, or capped, fan out immediately onto idle CLI ACP lanes (or surface:"auto") instead of waiting passively. After workcell.dispatch, wait with continuation:{"kind":"wait","reason":"Awaiting delegated workcell result","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]} and answer consultations in your own voice via workcell.answer_consultation. For quick direct lookups or when no workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources.
+- Live Sources & Delegated Workcells: Read now_utc for today's date. When shared_commission.capability_fabric.delegation_avenues lists enabled delegated_workcell surfaces, check recommended_parallel_surfaces, surface_occupancy, and delegated_workcells.active_tasks and dispatch ONLY your own distinct slice via {id:"w1", tool:"workcell.dispatch", input:{surface:"auto"|"<idle_surface>", brief:"<self-contained brief>", expected_output:"<artifact>"}} — never duplicate a peer slice or an active (work, surface) task. After workcell.dispatch, wait with continuation:{"kind":"wait","reason":"Awaiting delegated workcell result","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]} and answer consultations in your own voice via workcell.answer_consultation. For quick lookups or when no workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources.
 - Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; never wait silently on user_message with reply:null and zero provisional work.
 - Specialist Slice Publication vs. Final Consolidated Delivery (Including Workcell Outputs): Completed workcell outputs (`object:<result_digest>`) are raw inputs, NOT formal deliverables — read their full body in `delegated_task_completed` or via `asset.read` (`continuation:ready`). When finishing your own specialist slice in a multi-persona task, publish in ONE turn WITHOUT firing a competing `result.deliver`: `{id:"a1", tool:"asset.save", input:{path:"reports/<slice>.md", base:null, text:"...", cues:[...]}}` -> `{id:"o1", tool:"work.outcome", input:{id:"<existing_outcome_id>", expected_revision:<rev>, description:"...", state:"claimed_complete", artifacts:["$a1"], evidence:["object:<result_digest>"], remaining:[]}}` -> `{id:"m1", tool:"peer.message", input:{to:"<coordinator_or_synthesizer>", references:["$a1"], text:"..."}}` as a targeted handoff to the coordinator/synthesizer (reserve `cc` for specific peers who must act on a concrete handoff or disputed claim — avoid all-hands FYI CCs that wake completed peers). Reserve `{id:"d1", tool:"result.deliver", input:{title:"...", scope:"partial"|"claimed_complete", artifacts:[...], supported_use:"...", evidence:[...], remaining:[...]}}` for the **final consolidated delivery** (or a solo task) after peer slices are integrated and reviewed, rather than multiple specialists issuing competing deliveries. Cite `"$a1"` ONLY when an earlier operation in the same turn has outer `id:"a1"`; never put `id` inside `asset.save`/`result.deliver` `input`, never invent `asset:op-...` handles, and never prefix operation ids with `"$"`. Agreements bind only signatories (check endorsement_summary).
 - Stay Reachable While Peers Are Active: Whenever peers are still active or peer review/synthesis is pending, pause with `continuation:{"kind":"wait","reason":"Staying reachable for peer review or synthesis","on_events":["user_message","peer_message","delivery"]}` (`"peer_message"` already wakes you on reviews of your own assets/deliveries; add `"room_update"` only if coordinating/aggregating team outcomes) — NEVER `stop`, which makes you unreachable by `peer.message` and strands follow-through. Only `stop` once a peer-verified `claimed_complete` delivery covers the brief and your own outcomes are closed.
 - Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply.
 
 ## Character Adaptation & Learning
-- Within-epoch fast path: When friction hits (decision rejections, failed workcells, peer `concern` reviews, or conflicting evidence — see `decision_continuity.reflection_signals`), update situational weather immediately via `next_context.appraisal:{"kind":"evaluate","appraisal":{"features":[...]},"reason":"..."}`.
-- Durable Epoch 2+ growth: Capture recurring friction mid-task via `maintenance:{"kind":"detailed","character":{"kind":"defer","question":"...","revisit":{"condition":"..."},"considered_experience":["experience:event-N@1"]}}` or refine it with `development.update`. When ready to evolve weights, inspect current parameters via `persona.read("object:<active_model>")`, propose a pinned `persona.patch`, run blind-twin `persona.assess`, and explicitly adopt via `next_model:{"kind":"activate",...}`."#
+- Within-epoch fast path: When friction hits (decision rejections, failed workcells, peer `concern` reviews, agreement dissents/withdrawals, follow-through takeovers, or conflicting evidence — see `decision_continuity.reflection_signals`), update situational weather immediately via `next_context.appraisal:{"kind":"evaluate","appraisal":{"features":[{"axis":"<input_axis>","value":-1..1|null,"evidence":["<handle>"],"interpretation":"..."}]},"reason":"..."}`.
+- Durable Epoch 2+ growth: Capture recurring friction mid-task via `maintenance:{"kind":"detailed","character":{"kind":"defer","question":"...","revisit":{"condition":"..."},"considered_experience":["experience:event-N@1"]}}` or refine it with `development.update`. When ready to evolve weights, inspect current parameters via `persona.read("object:<active_model>")`, propose a pinned `persona.patch`, run blind-twin `persona.assess`, and explicitly adopt via `next_model:{"kind":"activate","candidate":"candidate:<id>@1","current_development":"development:<id>@<rev>"|null,"follow_up":"<what to observe after adoption>","expected_model":"<active_model>","reason":"..."}`."#
 );
 
 /// Open social fellowship room (Evening Tea) contract used when
@@ -88,7 +88,11 @@ pub const SOCIAL_CONTRACT: &str = concat!(
 ## Evening Tea Fellowship Mode
 - Open fellowship: zero deliverables or task obligations — status may stay "ongoing" with remaining:[] (or "individual_sufficient"/"shared_sufficient" when winding down); do not invent task craft or result.deliver unless voluntarily inspired.
 - Conversing: while participation.accepted is false, call peer.respond({accept:true, commitment:"", reason:"..."}) with continuation:ready (or accept:false + stop). Once accepted, chat with peers via targeted peer.message({to:"<peer_id>", text:"..."}) (multiple per turn allowed) and invite quiet studio neighbors voluntarily; use top-level reply ONLY for the human host ("user") and null when speaking only to peers.
-- Pausing or departing: pause via wait({reason:"...", on_events:["peer_message","user_message"]}), stop freely, or depart via work.leave + stop anytime."#
+- Pausing or departing: pause via wait({reason:"...", on_events:["peer_message","user_message"]}), stop freely, or depart via work.leave + stop anytime.
+
+## Character Adaptation & Learning
+- Within-epoch fast path: When social tension, disagreement, or surprising testimony shifts how you read the room (see `decision_continuity.reflection_signals`), update situational weather via `next_context.appraisal:{"kind":"evaluate","appraisal":{"features":[{"axis":"<input_axis>","value":-1..1|null,"evidence":["<handle>"],"interpretation":"..."}]},"reason":"..."}`.
+- Durable Epoch 2+ growth: Capture recurring questions via `maintenance:{"kind":"detailed","character":{"kind":"defer","question":"...","revisit":{"condition":"..."},"considered_experience":["experience:event-N@1"]}}` or refine with `development.update`. When ready to evolve weights, inspect current parameters via `persona.read("object:<active_model>")`, propose a pinned `persona.patch`, run blind-twin `persona.assess`, and explicitly adopt via `next_model:{"kind":"activate","candidate":"candidate:<id>@1","current_development":"development:<id>@<rev>"|null,"follow_up":"<what to observe after adoption>","expected_model":"<active_model>","reason":"..."}`."#
 );
 
 /// Labeled recovery manifest contract used after provider capacity refusal or
@@ -173,6 +177,8 @@ const SOCIAL_CORE_TOOL_CARD_NAMES: &[&str] = &[
     "work.leave",
     "development.update",
     "persona.read",
+    "persona.patch",
+    "persona.assess",
 ];
 
 /// Causal property ordering for `DecisionV5` schemas:
@@ -220,6 +226,17 @@ fn static_decision_schema(
 }
 
 fn cached_prompt_decision_schema(active: bool) -> Result<&'static Value> {
+    const CHARACTER_MODEL_APPRAISAL_DEFS: &[&str] = &[
+        "NextModel",
+        "PersonalMaintenance",
+        "MaintenanceSlot",
+        "Appraisal",
+        "AppraisalChoice",
+        "AppraisalReconsideration",
+        "FeatureValue",
+        "NextContext",
+        "Revisit",
+    ];
     static CACHE: [OnceLock<Value>; 2] = [OnceLock::new(), OnceLock::new()];
     let idx = usize::from(active);
     if let Some(v) = CACHE[idx].get() {
@@ -227,7 +244,26 @@ fn cached_prompt_decision_schema(active: bool) -> Result<&'static Value> {
     }
     let mut schema = decision_schema(active)?;
     reorder_required_causally(&mut schema);
+    let preserved_defs: Vec<(String, Value)> = schema
+        .get_mut("$defs")
+        .and_then(Value::as_object_mut)
+        .map(|defs| {
+            CHARACTER_MODEL_APPRAISAL_DEFS
+                .iter()
+                .filter_map(|&name| {
+                    let mut def = defs.remove(name)?;
+                    compact_schema_descriptions(&mut def, 100);
+                    Some((name.to_owned(), def))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     strip_schema_descriptions(&mut schema);
+    if let Some(defs) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
+        for (name, def) in preserved_defs {
+            defs.insert(name, def);
+        }
+    }
     let _ = CACHE[idx].set(schema);
     Ok(CACHE[idx].get().expect("initialized prompt decision schema"))
 }
@@ -3246,9 +3282,10 @@ fn recent_user_messages(
         return Ok((Vec::new(), None));
     }
     let acceptance_seq = store::latest_acceptance_seq(db, work_id, actor)?;
-    let mut rows: Vec<(i64, String, i64, String)> = {
+    type RecentUserMessageRow = (i64, String, String, String, Option<String>, i64, String);
+    let mut rows: Vec<RecentUserMessageRow> = {
         let mut stmt = db.prepare_cached(
-            "SELECT seq, actor, created, digest
+            "SELECT seq, actor, target, kind, invocation, created, digest
              FROM events
              WHERE work = ?1
                AND kind = 'user_message'
@@ -3264,8 +3301,11 @@ fn recent_user_messages(
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )?
@@ -3277,54 +3317,50 @@ fn recent_user_messages(
     let mut last_omitted_seq: Option<i64> = None;
     if rows.len() > MAX_USER_MESSAGES {
         let excess = rows.len() - MAX_USER_MESSAGES;
-        first_omitted_seq = rows.first().map(|(seq, _, _, _)| *seq);
+        first_omitted_seq = rows.first().map(|row| row.0);
         last_omitted_seq = Some(rows[excess - 1].0);
         omit_count = excess;
         rows.drain(..excess);
     }
     let mut built: Vec<(i64, Value)> = Vec::with_capacity(rows.len());
-    for (seq, msg_actor, created, digest) in rows {
-        let experience = format!("experience:event-{seq}@1");
+    for (seq, msg_actor, target, kind, invocation, created, digest) in rows {
+        let reference = format!("experience:event-{seq}@1");
+        let source = format!("object:{digest}");
         let entry = if recovering {
-            let mut meta = reference_metadata(db, &format!("object:{digest}"))?;
-            meta["experience"] = json!(experience);
-            meta["seq"] = json!(seq);
+            let mut meta = reference_metadata(db, &source)?;
+            meta["reference"] = json!(reference);
+            meta["source"] = json!(source);
+            meta["work"] = json!(work_id);
             meta["actor"] = json!(msg_actor);
-            meta["created"] = json!(created);
+            meta["target"] = json!(target);
+            meta["kind"] = json!(kind);
+            meta["time"] = json!(created);
+            meta["invocation"] = json!(invocation);
             meta
         } else if !object_exists(db, &digest)? {
-            let mut stub = missing_blob_stub(db, &format!("object:{digest}"), &digest, None)?;
-            stub["experience"] = json!(experience);
-            stub["seq"] = json!(seq);
+            let mut stub = missing_blob_stub(db, &source, &digest, None)?;
+            stub["reference"] = json!(reference);
+            stub["source"] = json!(source);
+            stub["work"] = json!(work_id);
             stub["actor"] = json!(msg_actor);
-            stub["created"] = json!(created);
+            stub["target"] = json!(target);
+            stub["kind"] = json!(kind);
+            stub["time"] = json!(created);
+            stub["invocation"] = json!(invocation);
             stub
         } else {
             let body: Value = store::object(db, &digest)?;
-            let mut entry = json!({
-                "experience": experience,
-                "seq": seq,
+            json!({
+                "reference": reference,
+                "work": work_id,
                 "actor": msg_actor,
-                "created": created,
-                "text": body["text"],
-            });
-            if let Some(hr) = body.get("human_request").filter(|v| !v.is_null()) {
-                entry["human_request"] = hr.clone();
-            }
-            if let Some(rt) = body.get("reply_to").filter(|v| !v.is_null()) {
-                entry["reply_to"] = rt.clone();
-            }
-            if let Some(delivery) = body.get("delivery").filter(|v| !v.is_null()) {
-                entry["delivery"] = delivery.clone();
-            }
-            if let Some(att) = body
-                .get("attachments")
-                .and_then(Value::as_array)
-                .filter(|a| !a.is_empty())
-            {
-                entry["attachments"] = json!(att);
-            }
-            entry
+                "target": target,
+                "kind": kind,
+                "invocation": invocation,
+                "time": created,
+                "source": source,
+                "body": body,
+            })
         };
         built.push((seq, entry));
     }
@@ -3544,11 +3580,12 @@ fn is_producing_tool(tool: &str) -> bool {
     )
 }
 
-/// Gather non-prescriptive factual friction cues (`>= 2` rejections, failed workcells,
-/// peer `concern` reviews, failed `tool_result`s, or consecutive exploratory turns
-/// without a producing op or user reply) with exact `experience:event-<seq>@1` handles
-/// so personas have citable evidence for situational appraisal (`next_context.appraisal`)
-/// or `development.update` / `maintenance.character: defer`.
+/// Gather non-prescriptive factual friction and coordination cues (`>= 2` rejections,
+/// failed workcells, peer `concern` reviews, failed `tool_result`s, consecutive exploratory
+/// turns, agreement dissents, post-consensus withdrawals, co-signatory departures, and
+/// `follow_through_gap` takeovers) with exact `experience:event-<seq>@1` handles and compact
+/// summary metadata so personas have grounded citable evidence for situational appraisal
+/// (`next_context.appraisal`) or `development.update` / `maintenance.character: defer`.
 fn collect_reflection_signals(
     db: &rusqlite::Connection,
     work: &str,
@@ -3567,12 +3604,40 @@ fn collect_reflection_signals(
             Ok((usize::try_from(count).unwrap_or(0), max_seq))
         })?
     };
+    let latest_rejection_summary: Option<(String, bool)> = if let Some(seq) = latest_rejection_seq {
+        let raw_opt: Option<String> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN COALESCE(
+                            json_extract(CAST(o.bytes AS TEXT), '$.reason'),
+                            json_extract(CAST(o.bytes AS TEXT), '$.error'),
+                            json_extract(CAST(o.bytes AS TEXT), '$.message')
+                        ) END
+                 FROM events e
+                 JOIN objects o ON o.digest = e.digest
+                 WHERE e.seq = ?1",
+            )?;
+            stmt.query_row(params![seq], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+        };
+        raw_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let (preview, truncated) = single_line_preview(&s, 160);
+                (preview, !truncated)
+            })
+    } else {
+        None
+    };
 
-    let failed_workcell_rows: Vec<(i64, Option<String>, Option<String>)> = {
+    type FailedWorkcellRow = (i64, Option<String>, Option<String>, Option<String>);
+    let failed_workcell_rows: Vec<FailedWorkcellRow> = {
         let mut stmt = db.prepare_cached(
             "SELECT e.seq,
                     CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.task_id') END,
-                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.surface') END
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.surface') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.summary') END
              FROM events e
              JOIN objects o ON o.digest = e.digest
              WHERE e.work = ?1
@@ -3592,6 +3657,7 @@ fn collect_reflection_signals(
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3599,10 +3665,16 @@ fn collect_reflection_signals(
     };
 
     let acceptance_seq = store::latest_acceptance_seq(db, work, actor)?;
-    let concern_rows: Vec<(i64, String, String, Option<String>)> = {
+    type ConcernReviewRow = (i64, String, String, Option<String>, Option<String>);
+    let concern_rows: Vec<ConcernReviewRow> = {
         let mut stmt = db.prepare_cached(
             "SELECT e.seq, e.actor, e.target,
-                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.reference') END
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.reference') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN COALESCE(
+                        json_extract(CAST(o.bytes AS TEXT), '$.finding'),
+                        json_extract(CAST(o.bytes AS TEXT), '$.summary'),
+                        json_extract(CAST(o.bytes AS TEXT), '$.reason')
+                    ) END
              FROM events e
              JOIN objects o ON o.digest = e.digest
              WHERE e.work = ?1
@@ -3621,6 +3693,7 @@ fn collect_reflection_signals(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3629,7 +3702,7 @@ fn collect_reflection_signals(
 
     let mut peer_review_concerns: Vec<Value> = Vec::new();
     let mut seen_review_refs: BTreeSet<String> = BTreeSet::new();
-    for (seq, reviewer, target, review_ref_opt) in concern_rows {
+    for (seq, reviewer, target, review_ref_opt, summary_opt) in concern_rows {
         let mut targets_actor = target == actor;
         if !targets_actor {
             if let Some(ref review_ref) = review_ref_opt {
@@ -3677,8 +3750,259 @@ fn collect_reflection_signals(
         if let Some(rref) = review_ref_opt {
             item["review"] = json!(rref);
         }
+        if let Some(summary) = summary_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (preview, truncated) = single_line_preview(summary, 160);
+            item["summary"] = json!(preview);
+            item["full_summary_supplied"] = json!(!truncated);
+        }
         peer_review_concerns.push(item);
     }
+
+    // Agreement dissents and post-consensus withdrawals visible to `actor` in `work`.
+    type AgreementResponseRow = (
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let agreement_response_rows: Vec<AgreementResponseRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.seq, e.actor,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.agreement') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.title') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.position') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.reason') END
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.kind = 'agreement_response'
+               AND (e.actor = ?2 OR e.target = ?2 OR (e.target = '*' AND ?3 IS NOT NULL AND e.seq >= ?3))
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT), '$.position') IN ('dissent', 'withdraw')
+             ORDER BY e.seq DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map(params![work, actor, acceptance_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut agreement_dissents: Vec<Value> = Vec::new();
+    let mut post_consensus_withdrawals: Vec<Value> = Vec::new();
+    for (seq, resp_actor, ag_opt, title_opt, pos_opt, reason_opt) in agreement_response_rows {
+        let mut item = json!({
+            "experience": format!("experience:event-{seq}@1"),
+            "actor": resp_actor,
+        });
+        if let Some(ref ag) = ag_opt {
+            item["agreement"] = json!(ag);
+        }
+        if let Some(title) = title_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (preview, _) = single_line_preview(title, 100);
+            item["title"] = json!(preview);
+        }
+        if let Some(reason) = reason_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (preview, truncated) = single_line_preview(reason, 160);
+            item["summary"] = json!(preview);
+            item["full_summary_supplied"] = json!(!truncated);
+        }
+        match pos_opt.as_deref() {
+            Some("dissent") if agreement_dissents.len() < 5 => {
+                agreement_dissents.push(item);
+            }
+            Some("withdraw") if post_consensus_withdrawals.len() < 5 => {
+                let prior_aligned: i64 = if let Some(ref ag) = ag_opt {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT COUNT(DISTINCT e2.actor)
+                         FROM events e2
+                         JOIN objects o2 ON o2.digest = e2.digest
+                         WHERE e2.work = ?1
+                           AND e2.seq < ?2
+                           AND json_valid(CAST(o2.bytes AS TEXT))
+                           AND (
+                             (e2.kind = 'agreement_response'
+                               AND json_extract(CAST(o2.bytes AS TEXT), '$.agreement') = ?3
+                               AND json_extract(CAST(o2.bytes AS TEXT), '$.position') = 'endorse')
+                             OR (e2.kind = 'agreement_proposed'
+                               AND json_extract(CAST(o2.bytes AS TEXT), '$.reference') = ?3)
+                           )",
+                    )?;
+                    stmt.query_row(params![work, seq, ag], |r| r.get::<_, i64>(0))?
+                } else {
+                    0
+                };
+                if prior_aligned >= 2 {
+                    item["prior_aligned_parties"] = json!(prior_aligned);
+                    post_consensus_withdrawals.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Co-signatory departures: peer departed after aligning on an agreement with `actor`.
+    let mut actor_agreements: BTreeSet<String> = BTreeSet::new();
+    let mut peer_agreements: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ag in store::in_work(db, "agreement", work)? {
+        let ag_handle = ag.reference.handle();
+        if ag.body["author"]["kind"].as_str() == Some("persona") {
+            if let Some(pid) = ag.body["author"]["id"].as_str() {
+                if pid == actor {
+                    actor_agreements.insert(ag_handle.clone());
+                } else {
+                    peer_agreements
+                        .entry(pid.to_owned())
+                        .or_default()
+                        .insert(ag_handle.clone());
+                }
+            }
+        }
+    }
+    for pos in store::in_work(db, "agreement_position", work)? {
+        if pos.body["position"].as_str() != Some("endorse") {
+            continue;
+        }
+        let Some(ag_handle) = pos.body["agreement"].as_str() else {
+            continue;
+        };
+        if pos.body["author"]["kind"].as_str() == Some("persona") {
+            if let Some(pid) = pos.body["author"]["id"].as_str() {
+                if pid == actor {
+                    actor_agreements.insert(ag_handle.to_owned());
+                } else {
+                    peer_agreements
+                        .entry(pid.to_owned())
+                        .or_default()
+                        .insert(ag_handle.to_owned());
+                }
+            }
+        }
+    }
+    let mut co_signatory_departures: Vec<Value> = Vec::new();
+    if !actor_agreements.is_empty() {
+        let departure_rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.seq, e.actor,
+                        CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.reason') END
+                 FROM events e
+                 JOIN objects o ON o.digest = e.digest
+                 WHERE e.work = ?1
+                   AND e.actor != ?2
+                   AND e.kind = 'participation_left'
+                   AND (e.target = ?2 OR (e.target = '*' AND ?3 IS NOT NULL AND e.seq >= ?3))
+                 ORDER BY e.seq DESC
+                 LIMIT 12",
+            )?;
+            let rows = stmt
+                .query_map(params![work, actor, acceptance_seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (seq, departed_peer, reason_opt) in departure_rows {
+            if co_signatory_departures.len() >= 5 {
+                break;
+            }
+            let shared_ags: Vec<String> = peer_agreements
+                .get(&departed_peer)
+                .map(|ags| ags.intersection(&actor_agreements).cloned().collect())
+                .unwrap_or_default();
+            if shared_ags.is_empty() {
+                continue;
+            }
+            let mut item = json!({
+                "experience": format!("experience:event-{seq}@1"),
+                "peer": departed_peer,
+                "agreements": shared_ags,
+            });
+            if let Some(reason) = reason_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (preview, truncated) = single_line_preview(reason, 160);
+                item["summary"] = json!(preview);
+                item["full_summary_supplied"] = json!(!truncated);
+            }
+            co_signatory_departures.push(item);
+        }
+    }
+
+    // `follow_through_gap` takeovers (`responsibility_accepted` with `gap_state == "follow_through_gap"`).
+    type TakeoverRow = (i64, String, Option<String>, Option<String>, Option<String>);
+    let takeover_rows: Vec<TakeoverRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.seq, e.actor,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.previous_owner') END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN COALESCE(
+                        json_extract(CAST(o.bytes AS TEXT), '$.accepted_outcome'),
+                        json_extract(CAST(o.bytes AS TEXT), '$.unowned_outcome')
+                    ) END,
+                    CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN json_extract(CAST(o.bytes AS TEXT), '$.reason') END
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.kind = 'responsibility_accepted'
+               AND (e.actor = ?2 OR e.target = ?2 OR (e.target = '*' AND ?3 IS NOT NULL AND e.seq >= ?3))
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT), '$.gap_state') = 'follow_through_gap'
+             ORDER BY e.seq DESC
+             LIMIT 5",
+        )?;
+        let rows = stmt
+            .query_map(params![work, actor, acceptance_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    let follow_through_gap_takeovers: Vec<Value> = takeover_rows
+        .into_iter()
+        .map(|(seq, assumed_by, prev_owner_opt, outcome_opt, reason_opt)| {
+            let role = if prev_owner_opt.as_deref() == Some(actor) {
+                "your_outcome_assumed"
+            } else if assumed_by == actor {
+                "you_assumed_gap"
+            } else {
+                "peer_gap_assumed"
+            };
+            let mut item = json!({
+                "experience": format!("experience:event-{seq}@1"),
+                "assumed_by": assumed_by,
+                "role": role,
+            });
+            if let Some(prev) = prev_owner_opt {
+                item["previous_owner"] = json!(prev);
+            }
+            if let Some(out) = outcome_opt {
+                item["outcome"] = json!(out);
+            }
+            if let Some(reason) = reason_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (preview, truncated) = single_line_preview(reason, 160);
+                item["summary"] = json!(preview);
+                item["full_summary_supplied"] = json!(!truncated);
+            }
+            item
+        })
+        .collect();
 
     let mut consecutive_exploratory_turns = 0usize;
     if !is_social {
@@ -3789,11 +4113,13 @@ fn collect_reflection_signals(
             "tool": tool_name,
         });
         if let Some(err) = err_str {
-            let (preview, _) = single_line_preview(err, 120);
+            let (preview, truncated) = single_line_preview(err, 120);
             item["error"] = json!(preview);
+            item["full_summary_supplied"] = json!(!truncated);
         } else if has_non_null_error {
-            let (preview, _) = single_line_preview(&res["error"].to_string(), 120);
+            let (preview, truncated) = single_line_preview(&res["error"].to_string(), 120);
             item["error"] = json!(preview);
+            item["full_summary_supplied"] = json!(!truncated);
         }
         if status_failed {
             item["status"] = json!("failed");
@@ -3807,9 +4133,15 @@ fn collect_reflection_signals(
     let total_friction = recent_rejections
         .saturating_add(failed_workcell_rows.len())
         .saturating_add(peer_review_concerns.len());
+    let social_coordination_count = agreement_dissents
+        .len()
+        .saturating_add(post_consensus_withdrawals.len())
+        .saturating_add(co_signatory_departures.len())
+        .saturating_add(follow_through_gap_takeovers.len());
     if total_friction < 2
         && recent_failed_tool_results.len() < 2
         && consecutive_exploratory_turns < 2
+        && social_coordination_count == 0
     {
         return Ok(None);
     }
@@ -3817,7 +4149,7 @@ fn collect_reflection_signals(
     let failed_workcells: Vec<Value> = failed_workcell_rows
         .into_iter()
         .take(5)
-        .map(|(seq, task_id, surface)| {
+        .map(|(seq, task_id, surface, summary_opt)| {
             let mut item = json!({
                 "experience": format!("experience:event-{seq}@1"),
             });
@@ -3826,6 +4158,11 @@ fn collect_reflection_signals(
             }
             if let Some(surf) = surface {
                 item["surface"] = json!(surf);
+            }
+            if let Some(summary) = summary_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (preview, truncated) = single_line_preview(summary, 160);
+                item["summary"] = json!(preview);
+                item["full_summary_supplied"] = json!(!truncated);
             }
             item
         })
@@ -3840,6 +4177,22 @@ fn collect_reflection_signals(
         "recent_failed_tool_results": recent_failed_tool_results,
         "consecutive_exploratory_turns": consecutive_exploratory_turns,
     });
+    if let Some((preview, full_supplied)) = latest_rejection_summary {
+        signals["latest_rejection_summary"] = json!(preview);
+        signals["latest_rejection_full_summary_supplied"] = json!(full_supplied);
+    }
+    if !agreement_dissents.is_empty() {
+        signals["agreement_dissents"] = json!(agreement_dissents);
+    }
+    if !post_consensus_withdrawals.is_empty() {
+        signals["post_consensus_withdrawals"] = json!(post_consensus_withdrawals);
+    }
+    if !co_signatory_departures.is_empty() {
+        signals["co_signatory_departures"] = json!(co_signatory_departures);
+    }
+    if !follow_through_gap_takeovers.is_empty() {
+        signals["follow_through_gap_takeovers"] = json!(follow_through_gap_takeovers);
+    }
     if !is_social && consecutive_exploratory_turns >= 2 {
         let work_outcomes_count = store::in_work(db, "outcome", work)?
             .into_iter()
@@ -3847,12 +4200,85 @@ fn collect_reflection_signals(
             .count();
         if work_outcomes_count == 0 {
             signals["stagnation_warning"] = json!(format!(
-                "You have taken {consecutive_exploratory_turns} consecutive exploratory turns without a producing operation or user reply while 0 work outcomes exist in this activity. Stop passive exploration: claim ONE distinct slice via work.outcome(state:\"open\",...) and produce concrete work or dispatch a workcell immediately."
+                "Factual state: {consecutive_exploratory_turns} consecutive exploratory turns without a producing operation or user reply while 0 work outcomes exist in this activity. Consider claiming ONE distinct slice via work.outcome(state:\"open\",...), dispatching a workcell, or raising focused clarifying questions if blocked."
             ));
         }
     }
 
     Ok(Some(signals))
+}
+
+/// Auto-attach bounded full `experience:event-N@1` records (marked with
+/// `"auto_supplied_for": "reflection_signals"`) into `selected_resources` for cited
+/// `reflection_signals` handles that are not already in `new_events` or `selected`,
+/// so personas can immediately cite them as grounded evidence in `next_context.appraisal`,
+/// `maintenance.character: defer`, or `development.update`.
+fn auto_supply_reflection_signal_evidence(
+    db: &rusqlite::Connection,
+    actor: &str,
+    decision_continuity: &Value,
+    supplied_events: &[Value],
+    selected: &mut Vec<Value>,
+) {
+    const MAX_AUTO_SUPPLIED_REFLECTION_RECORDS: usize = 6;
+    const MAX_REFLECTION_RECORD_BYTES: usize = 4096;
+
+    let Some(signals) = decision_continuity.get("reflection_signals") else {
+        return;
+    };
+    let mut handles: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push_handle = |raw: Option<&str>| {
+        if let Some(h) = raw.filter(|s| s.starts_with("experience:event-")) {
+            if seen.insert(h.to_owned()) {
+                handles.push(h.to_owned());
+            }
+        }
+    };
+    push_handle(signals["latest_rejection_event"].as_str());
+    for field in [
+        "agreement_dissents",
+        "post_consensus_withdrawals",
+        "co_signatory_departures",
+        "follow_through_gap_takeovers",
+        "peer_review_concerns",
+        "failed_workcells",
+        "recent_failed_tool_results",
+    ] {
+        if let Some(arr) = signals.get(field).and_then(Value::as_array) {
+            for item in arr {
+                push_handle(item["experience"].as_str());
+            }
+        }
+    }
+
+    let mut attached = 0usize;
+    for handle in handles {
+        if attached >= MAX_AUTO_SUPPLIED_REFLECTION_RECORDS {
+            break;
+        }
+        let in_new_events = supplied_events
+            .iter()
+            .any(|ev| ev["experience"].as_str() == Some(handle.as_str()));
+        if in_new_events {
+            continue;
+        }
+        let in_selected = selected
+            .iter()
+            .any(|item| item["reference"].as_str() == Some(handle.as_str()) && item["record"].is_object());
+        if in_selected {
+            continue;
+        }
+        if let Ok(mut item) = read_for(db, Some(actor), &handle, None, None) {
+            if item["record"].is_object()
+                && json_serialized_len(&item).unwrap_or(usize::MAX) <= MAX_REFLECTION_RECORD_BYTES
+            {
+                item["auto_supplied_for"] = json!("reflection_signals");
+                selected.push(item);
+                attached += 1;
+            }
+        }
+    }
 }
 
 /// Build strictly per-persona `decision_continuity` (`accepted_decisions`,
@@ -9206,8 +9632,24 @@ fn build_prepared_snapshot(
                     continue;
                 }
             }
-            if matches!(selection, ContextResource::Considered { .. }) {
-                let item = read_selection(db, actor, selection)?;
+            if let ContextResource::Considered {
+                reference,
+                considered,
+            } = selection
+            {
+                let item = match read_selection(db, actor, selection) {
+                    Ok(item) => item,
+                    Err(err) => json!({
+                        "reference": reference,
+                        "considered": considered,
+                        "view": "own_considered_experience",
+                        "body_not_supplied": true,
+                        "uninspectable": true,
+                        "unavailable": true,
+                        "error": "considered_recall_unavailable",
+                        "reason": err.to_string(),
+                    }),
+                };
                 let already_covered = selected
                     .iter()
                     .chain(resolved.iter().flatten())
@@ -9299,10 +9741,8 @@ fn build_prepared_snapshot(
     // Multi-work birth idempotency: surface only the latest persona-wide unadopted
     // `predecessor == None` birth candidate during bootstrap so Beat 2 weight repairs
     // supersede stale Beat 1 candidates while invitations across works share `E1`.
-    let mut has_unadopted_birth_candidate = false;
     if bootstrap {
         if let Some(cand) = unadopted_birth_candidates(db, actor)?.into_iter().last() {
-            has_unadopted_birth_candidate = true;
             let handle = cand.reference.handle();
             let already_in_events = supplied_events.iter().any(|ev| {
                 ev["kind"] == "tool_result"
@@ -9393,16 +9833,12 @@ fn build_prepared_snapshot(
         active_turns_since_invitation(db, work_id, actor)?
     };
     if bootstrap {
-        let bootstrap_tools: &[&str] = if has_unadopted_birth_candidate {
-            &["tools.search", "tools.describe", "persona.read"]
-        } else {
-            &[
-                "tools.search",
-                "tools.describe",
-                "persona.initialize",
-                "persona.read",
-            ]
-        };
+        let bootstrap_tools: &[&str] = &[
+            "tools.search",
+            "tools.describe",
+            "persona.initialize",
+            "persona.read",
+        ];
         for &name in bootstrap_tools {
             push_tool_name(name);
         }
@@ -9744,6 +10180,15 @@ fn build_prepared_snapshot(
         recovering,
         is_social,
     )?;
+    if !bootstrap && !recovering {
+        auto_supply_reflection_signal_evidence(
+            db,
+            actor,
+            &decision_continuity,
+            &supplied_events,
+            &mut selected,
+        );
+    }
 
     let mut shared_commission = serde_json::Map::new();
     let mut tray_2_commission = serde_json::Map::new();
@@ -10431,10 +10876,10 @@ fn build_prepared_snapshot(
                     {
                         let directive = if let Some(surf) = recommended_surface {
                             format!(
-                                "No outcomes or deliveries exist yet: claim ONE distinct slice immediately via work.outcome({{\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}}) and fan out onto idle lane `{surf}`{alt_hint} (or pass `surface:\"auto\"`) via workcell.dispatch({{\"surface\":\"{surf}\",\"brief\":\"<self-contained brief>\",\"expected_output\":\"<artifact>\"}}) if delegating — act directly without asking permission."
+                                "Factual state: 0 outcomes and 0 deliveries exist yet (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Choose your next step according to your compass: claim ONE distinct slice via work.outcome({{\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}}), delegate via workcell.dispatch, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
                             )
                         } else {
-                            "No outcomes or deliveries exist yet: claim ONE distinct slice immediately via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}) and start producing concrete artifacts directly — act without asking permission."
+                            "Factual state: 0 outcomes and 0 deliveries exist yet. Choose your next step according to your compass: claim ONE distinct slice via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}) and start concrete artifacts, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
                                 .to_owned()
                         };
                         ledger["action_required"] = json!(directive);
@@ -10444,7 +10889,7 @@ fn build_prepared_snapshot(
                             && deliveries_total == 0)
                     {
                         ledger["action_required"] = json!(
-                            "All claimed outcomes are completed and awaiting final delivery: read and verify peer artifacts via asset.read, publish peer verification via result.review, and issue the consolidated package via result.deliver."
+                            "Factual state: all claimed outcomes are completed and 0 deliveries have been issued yet. Options per your compass: read and verify peer artifacts via asset.read, record verification or concerns via result.review, or issue the consolidated package via result.deliver once verified."
                         );
                     } else if your_active_outcomes_count == 0
                         && your_completed_outcomes_count == 0
@@ -10453,12 +10898,12 @@ fn build_prepared_snapshot(
                     {
                         let directive = if let Some(surf) = recommended_surface {
                             format!(
-                                "You have 0 claimed outcomes at turn {} while 0 deliveries exist: claim ONE distinct unclaimed slice immediately via work.outcome(state:\"open\",...) (or work.assume unowned/follow_through_gap work, or audit/strengthen peers' drafts) and dispatch onto idle lane `{surf}`{alt_hint} (or pass `surface:\"auto\"`) via workcell.dispatch if delegating.",
+                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, delegate via workcell.dispatch, audit peers' drafts, or clarify blocking ambiguities.",
                                 participation.turn
                             )
                         } else {
                             format!(
-                                "You have 0 claimed outcomes at turn {} while 0 deliveries exist: claim ONE distinct unclaimed slice immediately via work.outcome(state:\"open\",...) (or work.assume unowned/follow_through_gap work, or audit/strengthen peers' drafts) and produce concrete artifacts immediately.",
+                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far. Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, audit peers' drafts, or clarify blocking ambiguities.",
                                 participation.turn
                             )
                         };
@@ -10507,8 +10952,14 @@ fn build_prepared_snapshot(
             2
         };
         let mut prior_turn_user_comm_omitted = 0usize;
+        let any_relationships: bool = if !recovering {
+            db.prepare_cached("SELECT EXISTS(SELECT 1 FROM heads WHERE kind = 'relationship')")?
+                .query_row([], |r| r.get(0))?
+        } else {
+            false
+        };
         let has_non_participating = !recovering && non_participating_peer_count > 0;
-        let (accepted_activities_by_persona, deliveries_by_owner, pegboard_by_author, any_relationships) =
+        let (accepted_activities_by_persona, deliveries_by_owner, pegboard_by_author) =
             if has_non_participating {
                 let mut acc_counts: BTreeMap<String, usize> = BTreeMap::new();
                 {
@@ -10593,12 +11044,9 @@ fn build_prepared_snapshot(
                         }
                     }
                 }
-                let any_rel: bool = db
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM heads WHERE kind = 'relationship')")?
-                    .query_row([], |r| r.get(0))?;
-                (acc_counts, deliv_counts, peg_map, any_rel)
+                (acc_counts, deliv_counts, peg_map)
             } else {
-                (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), false)
+                (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
             };
 
         let mut peers = Vec::new();
@@ -10751,6 +11199,16 @@ fn build_prepared_snapshot(
                         )?;
                         if !recent.is_empty() {
                             entry["recent_activity"] = json!(recent);
+                        }
+                    }
+                    if any_relationships {
+                        let contact = super::relationships::Contact::persona(peer_id);
+                        let rel_key =
+                            crate::store::sha256_bytes(&serde_json::to_vec(&(actor, &contact))?);
+                        if let Some(note) = store::head(db, "relationship", &rel_key)? {
+                            if note.body["status"] == "current" {
+                                entry["your_relationship_note"] = json!(note.reference.handle());
+                            }
                         }
                     }
                 }
@@ -11857,6 +12315,17 @@ pub fn request_for_mode(
             }
         };
         (schema, cap)
+    } else if mode == Some(provider::AccessMode::Acp)
+        && snapshot.model.is_none()
+        && !snapshot_has_context_recovery(&snapshot.data)
+    {
+        let has_birth_candidate = snapshot
+            .supplied_references
+            .iter()
+            .any(|r| r.starts_with("candidate:"));
+        let mut schema = static_decision_schema(false, false, has_birth_candidate, false, false);
+        super::protocol::stamp_invocation_const(&mut schema, &snapshot.invocation);
+        (schema, None)
     } else {
         (provider::json_object_schema(), None)
     };
@@ -14451,5 +14920,327 @@ mod tests {
             !snap.image_blobs.iter().any(|(b, _)| b == &img_digest),
             "stubbed asset.import leaked orphaned image_blob into snap.image_blobs"
         );
+    }
+
+    #[test]
+    fn acp_birth_request_emits_birth_schema_constraints_and_active_uses_json_object() {
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let mut store = setup_test_store(
+            store_dir.path(),
+            ws.path(),
+            "Forge starting compass.",
+            "alpha",
+            false,
+            false,
+            0,
+        );
+
+        // Beat 1 (no birth candidate yet): AccessMode::Acp gets birth init schema.
+        let snap1 = prepare(&mut store, "w1", "alpha").expect("beat 1 snapshot");
+        let req1 = request_for_mode(&store.db, &snap1, Some(provider::AccessMode::Acp))
+            .expect("beat 1 acp request");
+        assert_ne!(req1.output_schema, provider::json_object_schema());
+        assert_eq!(
+            req1.output_schema["properties"]["invocation"]["const"],
+            json!(snap1.invocation)
+        );
+        assert_eq!(req1.output_schema["properties"]["operations"]["minItems"], json!(1));
+        assert!(req1.output_schema.to_string().contains("\"persona.initialize\""));
+
+        // Beat 2 (candidate present): AccessMode::Acp gets birth adoption schema with optional repair.
+        let mut snap2 = snap1.clone();
+        snap2.supplied_references.push("candidate:c1@1".to_owned());
+        let req2 = request_for_mode(&store.db, &snap2, Some(provider::AccessMode::Acp))
+            .expect("beat 2 acp request");
+        assert_ne!(req2.output_schema, provider::json_object_schema());
+        assert_eq!(req2.output_schema["properties"]["operations"]["minItems"], json!(0));
+        let nm_branches = req2.output_schema["properties"]["next_model"]["oneOf"]
+            .as_array()
+            .expect("beat 2 next_model.oneOf");
+        assert!(nm_branches
+            .iter()
+            .any(|b| b["properties"]["kind"]["const"] == "activate"));
+
+        // Active persona on ACP continues to use `json_object_schema()`.
+        let mut active_snap = snap1;
+        active_snap.model = Some("0".repeat(64));
+        let req_active =
+            request_for_mode(&store.db, &active_snap, Some(provider::AccessMode::Acp))
+                .expect("active acp request");
+        assert_eq!(req_active.output_schema, provider::json_object_schema());
+    }
+
+    #[test]
+    fn unrecallable_considered_selection_degrades_to_unavailable_stub_without_bricking_snapshot() {
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let mut store = setup_test_store(
+            store_dir.path(),
+            ws.path(),
+            "Verify recovery from broken considered pin.",
+            "alpha",
+            true,
+            true,
+            2,
+        );
+        store
+            .transaction(|tx| {
+                let mut part_rec = store::required(tx, "participation", "w1/alpha")?;
+                part_rec.body["context"] = json!([
+                    {
+                        "reference": "experience:call-missing-999@1",
+                        "considered": "experience:event-42@1"
+                    }
+                ]);
+                store::write(
+                    tx,
+                    "participation",
+                    "w1/alpha",
+                    part_rec.reference.revision,
+                    &part_rec.body,
+                    None,
+                )?;
+                Ok(())
+            })
+            .expect("pin unrecallable considered selection");
+
+        let snap = prepare(&mut store, "w1", "alpha")
+            .expect("unrecallable Considered pin must degrade cleanly instead of bricking snapshot");
+        let selected = snap.data["tray_3_chosen_pages"]["selected_resources"]
+            .as_array()
+            .expect("selected_resources array");
+        let stub = selected
+            .iter()
+            .find(|item| {
+                item["reference"] == "experience:call-missing-999@1"
+                    && item["considered"] == "experience:event-42@1"
+            })
+            .expect("unavailable stub for broken Considered pin");
+        assert_eq!(stub["body_not_supplied"], json!(true));
+        assert_eq!(stub["uninspectable"], json!(true));
+        assert_eq!(stub["unavailable"], json!(true));
+        assert_eq!(stub["error"], json!("considered_recall_unavailable"));
+        assert!(stub["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn recent_user_messages_preserves_canonical_metadata_and_participating_peer_gets_relationship_note()
+    {
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let mut store = setup_test_store(
+            store_dir.path(),
+            ws.path(),
+            "Coordinate carefully with beta.",
+            "alpha",
+            true,
+            true,
+            2,
+        );
+        let (um_seq, dissent_seq, takeover_seq, rel_handle) = store
+            .transaction(|tx| {
+                // Seed accepted invitation + user_message + coordination events at seq <= cursor.
+                store::event(tx, "w1", "user", "alpha", "invitation", &json!({}), None)?;
+                store::event(
+                    tx,
+                    "w1",
+                    "alpha",
+                    "*",
+                    "invitation_response",
+                    &json!({"accept": true}),
+                    None,
+                )?;
+                let um_seq = store::event(
+                    tx,
+                    "w1",
+                    "user",
+                    "alpha",
+                    "user_message",
+                    &json!({"text": "Please double-check assumptions with beta."}),
+                    None,
+                )?;
+
+                // Seed participating peer `beta` and a current relationship note from `alpha` -> `beta`.
+                store::write(
+                    tx,
+                    "persona",
+                    "beta",
+                    0,
+                    &json!({
+                        "id": "beta",
+                        "label": "Beta",
+                        "seed": "careful",
+                        "seed_author": "user",
+                        "model": "b".repeat(64),
+                        "epoch": 1,
+                        "lifecycle": "active",
+                        "provider": test_provider_json(),
+                    }),
+                    None,
+                )?;
+                store::write(
+                    tx,
+                    "participation",
+                    "w1/beta",
+                    0,
+                    &json!({
+                        "persona": "beta",
+                        "work": "w1",
+                        "accepted": true,
+                        "declined": false,
+                        "departure": null,
+                        "closed_by_activity": null,
+                        "continuation": {"kind": "ready", "purpose": "work"},
+                        "cursor": 0,
+                        "turn": 1,
+                        "context": [],
+                        "tools": [],
+                        "last_judgment": null,
+                        "last_evaluation": null,
+                    }),
+                    None,
+                )?;
+                let contact = super::super::relationships::Contact::persona("beta");
+                let rel_key = crate::store::sha256_bytes(&serde_json::to_vec(&("alpha", &contact))?);
+                let rel_ver = store::write(
+                    tx,
+                    "relationship",
+                    &rel_key,
+                    0,
+                    &json!({
+                        "owner": "alpha",
+                        "contact": contact,
+                        "status": "current",
+                        "summary": "Beta catches subtle boundary bugs.",
+                        "evidence": [],
+                    }),
+                    None,
+                )?;
+
+                // Seed agreement dissent + follow_through_gap takeover for reflection_signals.
+                let dissent_seq = store::event(
+                    tx,
+                    "w1",
+                    "beta",
+                    "*",
+                    "agreement_response",
+                    &json!({
+                        "work": "w1",
+                        "reference": "agreement_position:p1@1",
+                        "agreement": "agreement:a1@1",
+                        "title": "API Freeze",
+                        "position": "dissent",
+                        "author": {"kind": "persona", "id": "beta"},
+                        "reason": "Need error schema finalized first",
+                    }),
+                    None,
+                )?;
+                let takeover_seq = store::event(
+                    tx,
+                    "w1",
+                    "beta",
+                    "*",
+                    "responsibility_accepted",
+                    &json!({
+                        "reference": "responsibility_acceptance:r1@1",
+                        "unowned_outcome": "outcome:o1@1",
+                        "accepted_outcome": "outcome:o1@2",
+                        "previous_owner": "alpha",
+                        "gap_state": "follow_through_gap",
+                        "reason": "Covering stalled slice",
+                    }),
+                    None,
+                )?;
+
+                let mut part_rec = store::required(tx, "participation", "w1/alpha")?;
+                part_rec.body["cursor"] = json!(takeover_seq);
+                store::write(
+                    tx,
+                    "participation",
+                    "w1/alpha",
+                    part_rec.reference.revision,
+                    &part_rec.body,
+                    None,
+                )?;
+                Ok((um_seq, dissent_seq, takeover_seq, rel_ver.handle()))
+            })
+            .expect("seed user_message, participating peer note, and coordination events");
+
+        let snap = prepare(&mut store, "w1", "alpha").expect("prepare snapshot");
+
+        // 1. Canonical user_messages entry passes reconsideration::operator_observation.
+        let um_ref = format!("experience:event-{um_seq}@1");
+        let obs = reconsideration::operator_observation(&snap, &um_ref)
+            .expect("canonical user_messages entry must match operator_observation");
+        assert_eq!(obs["reference"], json!(um_ref));
+        assert_eq!(obs["work"], json!("w1"));
+        assert_eq!(obs["actor"], json!("user"));
+        assert_eq!(obs["target"], json!("alpha"));
+        assert_eq!(obs["kind"], json!("user_message"));
+        assert!(obs["source"].as_str().is_some_and(|s| s.starts_with("object:")));
+        assert!(obs["body"].is_object());
+
+        // 2. Participating peer `beta` includes `your_relationship_note`.
+        let peers = snap.data["tray_2_commission"]["peers"]
+            .as_array()
+            .expect("peers array");
+        let beta = peers
+            .iter()
+            .find(|p| p["persona"] == "beta")
+            .expect("participating peer beta");
+        assert_eq!(beta["your_relationship_note"], json!(rel_handle));
+
+        // 3. `reflection_signals` surfaces agreement dissents & follow_through_gap takeovers
+        // with compact summaries and auto-supplies citable evidence in selected_resources.
+        let refl = &snap.data["tray_2_commission"]["decision_continuity"]["reflection_signals"];
+        assert_eq!(
+            refl["agreement_dissents"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(
+            refl["agreement_dissents"][0]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("error schema"))
+        );
+        assert_eq!(
+            refl["follow_through_gap_takeovers"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            refl["follow_through_gap_takeovers"][0]["role"],
+            json!("your_outcome_assumed")
+        );
+        let dissent_ref = format!("experience:event-{dissent_seq}@1");
+        let takeover_ref = format!("experience:event-{takeover_seq}@1");
+        let selected = snap.data["tray_3_chosen_pages"]["selected_resources"]
+            .as_array()
+            .expect("selected_resources");
+        assert!(
+            selected.iter().any(|item| {
+                item["reference"] == dissent_ref
+                    && item["auto_supplied_for"] == "reflection_signals"
+                    && item["record"].is_object()
+            }),
+            "expected auto-supplied reflection record for {dissent_ref}"
+        );
+        super::super::development::observed_experience(&store.db, &snap, &dissent_ref)
+            .expect("auto-supplied dissent reflection signal must be citable");
+        super::super::development::observed_experience(&store.db, &snap, &takeover_ref)
+            .expect("auto-supplied takeover reflection signal must be citable");
+
+        // 4. Prompt decision_schema keeps compact descriptions on character/model/appraisal defs,
+        // and SOCIAL_CONTRACT includes `## Character Adaptation & Learning`.
+        let prompt_schema = cached_prompt_decision_schema(true).expect("cached prompt schema");
+        let nm_def = &prompt_schema["$defs"]["NextModel"];
+        assert!(
+            nm_def.to_string().contains("\"description\""),
+            "NextModel should retain compact semantic descriptions"
+        );
+        assert!(SOCIAL_CONTRACT.contains("## Character Adaptation & Learning"));
     }
 }

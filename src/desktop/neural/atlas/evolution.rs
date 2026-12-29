@@ -7,6 +7,28 @@ use super::{model, Atlas};
 use eframe::egui;
 use std::collections::BTreeMap;
 
+/// Returns `true` strictly when a persona's active adopted epoch differs numerically
+/// from Epoch 1 (`first.numerical != last.numerical`), so rollbacks back to E1 and
+/// metadata-only rewraps are never counted as evolved.
+pub(super) fn has_evolution(entry: &model::Entry) -> bool {
+    let model::Reading::Available { epochs, .. } = &entry.reading else {
+        return false;
+    };
+    if epochs.len() <= 1 {
+        return false;
+    }
+    let (Some(first), Some(last)) = (epochs.first(), epochs.last()) else {
+        return false;
+    };
+    last.epoch > first.epoch && first.numerical != last.numerical
+}
+
+/// Count evolved personas in an Atlas report using the exact numerical-drift criterion
+/// (`has_evolution`), keeping the top Ensemble bar strictly consistent with the Evolution callout.
+pub(super) fn count_evolved_people(report: &Atlas) -> usize {
+    report.people.iter().filter(|e| has_evolution(e)).count()
+}
+
 /// Measure real `E1 -> En` divergence across adopted models in an Atlas snapshot
 /// using strict distinct-weight-digest gating (metadata-only rewraps never count as weight shifts).
 pub(super) fn atlas_evolution_signal(report: &Atlas) -> (bool, usize, f64) {
@@ -14,22 +36,16 @@ pub(super) fn atlas_evolution_signal(report: &Atlas) -> (bool, usize, f64) {
     let mut reversals = 0usize;
     let mut max_abs_delta = 0.0_f64;
     for entry in &report.people {
+        if !has_evolution(entry) {
+            continue;
+        }
         let model::Reading::Available { epochs, .. } = &entry.reading else {
             continue;
         };
-        if epochs.len() <= 1 {
-            continue;
-        }
-        let Some(first) = epochs.first() else {
+        let (Some(first), Some(last)) = (epochs.first(), epochs.last()) else {
             continue;
         };
-        let Some(last) = epochs.last() else {
-            continue;
-        };
-        if last.epoch <= first.epoch
-            || first.numerical == last.numerical
-            || first.inclinations.is_empty()
-        {
+        if first.inclinations.is_empty() {
             continue;
         }
         has_evolved_distinct = true;
@@ -601,5 +617,90 @@ pub(super) fn draw_evolution_callout(
             1.5_f32,
             accent_ink,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_personas::neural::protocol::PersonaOrigin;
+
+    fn sample_profile(label: &str) -> model::Profile {
+        model::Profile {
+            label: label.to_owned(),
+            identity: format!("persona:{label}@1"),
+            origin: "seed".to_owned(),
+            persona_origin: PersonaOrigin::FreshSeed,
+            compass_package: None,
+            lifecycle: "active".to_owned(),
+            seed: String::new(),
+            seed_author: "operator".to_owned(),
+        }
+    }
+
+    fn sample_epoch(epoch: u64, pkg: &str, numerical: &str) -> model::Epoch {
+        model::Epoch {
+            epoch,
+            kind: if epoch == 1 {
+                "initial_activation"
+            } else {
+                "activation"
+            }
+            .to_owned(),
+            change: format!("experience:event-{epoch}@1"),
+            decision: format!("experience:call-{epoch}@1"),
+            reason: String::new(),
+            package: format!("object:{pkg}"),
+            numerical: numerical.to_owned(),
+            inclinations: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn has_evolution_and_evolved_total_exclude_rollbacks_to_e1_and_rewraps() {
+        let rolled_back_to_e1 = model::Entry {
+            owner: "ada".to_owned(),
+            reading: model::Reading::Available {
+                profile: sample_profile("Ada"),
+                epochs: vec![
+                    sample_epoch(1, "pkg1", "num-e1"),
+                    sample_epoch(2, "pkg2", "num-e2"),
+                    sample_epoch(3, "pkg1", "num-e1"),
+                ],
+            },
+        };
+        let rewrap_only = model::Entry {
+            owner: "lin".to_owned(),
+            reading: model::Reading::Available {
+                profile: sample_profile("Lin"),
+                epochs: vec![
+                    sample_epoch(1, "pkg1", "num-same"),
+                    sample_epoch(2, "pkg2-rewrap", "num-same"),
+                ],
+            },
+        };
+        let truly_evolved = model::Entry {
+            owner: "maya".to_owned(),
+            reading: model::Reading::Available {
+                profile: sample_profile("Maya"),
+                epochs: vec![
+                    sample_epoch(1, "pkg1", "num-e1"),
+                    sample_epoch(2, "pkg2", "num-e2"),
+                ],
+            },
+        };
+
+        assert!(!has_evolution(&rolled_back_to_e1));
+        assert!(!has_evolution(&rewrap_only));
+        assert!(has_evolution(&truly_evolved));
+
+        let report = Atlas {
+            inputs: BTreeMap::new(),
+            contract: "c".to_owned(),
+            source: None,
+            people: vec![rolled_back_to_e1, rewrap_only, truly_evolved],
+            scope: "test",
+        };
+        assert_eq!(count_evolved_people(&report), 1);
     }
 }

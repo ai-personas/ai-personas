@@ -38,9 +38,11 @@ pub const STORE_FORMAT: &str = "neural-runtime-v3";
 pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
     let contract = FeatureContract::standard();
     let contract_digest = contract.digest().map_err(failure)?;
+    let vault_enabled = super::vault::default_vault_dir().is_some();
+    let vault_summaries = super::vault::list_summaries();
 
     let live = db
-        .map(|conn| collect_live_state(conn, &contract))
+        .map(|conn| collect_live_state(conn, &contract, vault_enabled, &vault_summaries))
         .transpose()?;
 
     let inputs: Vec<Value> = contract
@@ -137,6 +139,32 @@ pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
         },
         "destination_check_before_lane_c_retry": true,
         "blind_replay_after_crash": false,
+        "host_persona_vault": {
+            "storage_scope": "host_global_per_user",
+            "schema": super::vault::VAULT_ENTRY_SCHEMA,
+            "enabled": vault_enabled,
+            "outside_workspace_sqlite": true,
+            "erased_by_workspace_erasure": false,
+            "persisted_fields": [
+                "persona_id",
+                "label",
+                "seed",
+                "seed_author",
+                "seed_sha256",
+                "epoch",
+                "workspace_epoch",
+                "wrapper_digest",
+                "numerical_digest",
+                "ancestor_numerical_digests",
+                "package",
+                "updated_unix",
+                "source_workspace",
+                "last_transition",
+                "last_reason"
+            ],
+            "disable_env_var": "AI_PERSONAS_VAULT_DIR=off",
+            "vault_entries_total": vault_summaries.len(),
+        },
         "live_persistence": live.as_ref().map(|s| &s.persistence_summary),
     });
 
@@ -266,6 +294,15 @@ pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
             "preserves_separate_wrapper_and_numerical_digests": true,
             "retains_attribution_and_source": true,
         },
+        "host_persona_vault_policy": {
+            "enabled": vault_enabled,
+            "schema": super::vault::VAULT_ENTRY_SCHEMA,
+            "cross_workspace_reuse_flag": "--reuse-vault",
+            "seed_sha256_checked_on_reuse": true,
+            "retains_attribution_and_vault_epoch": true,
+            "workspace_local_epoch_starts_at_1": true,
+            "fresh_live_proof_required": true,
+        },
         "missing_historical_metrics_representation": "unknown",
         "synthetic_backfilled_comparisons_blocked": true,
         "preserves_open_promises_and_commitments": true,
@@ -296,6 +333,15 @@ pub fn build(db: Option<&Connection>, root: Option<&Path>) -> Result<Value> {
         "erasure_honesty": {
             "local_only_erasure_reported_honestly": true,
             "remote_copy_clawback": false,
+            "host_global_persona_vault_erased_by_workspace_erasure": false,
+            "host_global_persona_vault_disclosed_on_erasure": true,
+        },
+        "host_persona_vault_privacy": {
+            "enabled": vault_enabled,
+            "persists_outside_workspace_state_root": true,
+            "stores_seed_prose_and_weights_on_host": true,
+            "suppressed_when_confidential_workspace": true,
+            "disable_env_var": "AI_PERSONAS_VAULT_DIR=off",
         },
         "live_governance": live.as_ref().map(|s| &s.governance_summary),
     });
@@ -333,7 +379,12 @@ struct LiveState {
     governance_summary: Value,
 }
 
-fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<LiveState> {
+fn collect_live_state(
+    db: &Connection,
+    contract: &FeatureContract,
+    vault_enabled: bool,
+    vault_summaries: &BTreeMap<String, super::vault::VaultSummary>,
+) -> Result<LiveState> {
     let runtime_config_rec = store::head(db, "config", "runtime")?;
     let parsed_config: Option<Config> = runtime_config_rec
         .as_ref()
@@ -365,21 +416,29 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
     origin_counts.insert("imported_prose", 0);
     origin_counts.insert("imported_compass", 0);
     let mut persona_routes = Vec::with_capacity(persona_records.len());
+    let mut persona_maturity = Vec::with_capacity(persona_records.len());
+    let mut matching_vault_personas = Vec::<String>::new();
 
     for rec in &persona_records {
         if let Ok(persona) = serde_json::from_value::<Persona>(rec.body.clone()) {
+            let mut active_weight_digest: Option<String> = None;
+            let active_model_digest = persona
+                .model
+                .as_deref()
+                .filter(|d| is_sha256_hex(d))
+                .map(str::to_owned);
             if persona.lifecycle == "retired" {
                 retired_personas += 1;
             } else if persona.model.is_some() {
                 active_personas += 1;
-                if let Some(model_digest) = persona.model.as_deref().filter(|d| is_sha256_hex(d)) {
-                    if distinct_models.insert(model_digest.to_owned()) {
-                        if let Ok(package) = store::object::<ModelPackage>(db, model_digest) {
-                            if let Ok(weight_digest) = package.numerical_digest(contract) {
-                                distinct_weights.insert(weight_digest);
-                            }
+                if let Some(model_digest) = active_model_digest.as_deref() {
+                    if let Ok(package) = store::object::<ModelPackage>(db, model_digest) {
+                        if let Ok(weight_digest) = package.numerical_digest(contract) {
+                            distinct_weights.insert(weight_digest.clone());
+                            active_weight_digest = Some(weight_digest);
                         }
                     }
+                    distinct_models.insert(model_digest.to_owned());
                 }
             } else {
                 bootstrap_personas += 1;
@@ -390,6 +449,33 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
                 PersonaOrigin::ImportedCompass { .. } => "imported_compass",
             };
             *origin_counts.entry(origin_key).or_insert(0) += 1;
+
+            let vault_status = match vault_summaries.get(&persona.id) {
+                Some(summary) => {
+                    matching_vault_personas.push(persona.id.clone());
+                    json!({
+                        "present": true,
+                        "vault_epoch": summary.epoch,
+                        "numerical_digest": summary.numerical_digest,
+                        "matches_active_weights": active_weight_digest
+                            .as_deref()
+                            .is_some_and(|w| w == summary.numerical_digest),
+                        "updated_unix": summary.updated_unix,
+                    })
+                }
+                None => json!({
+                    "present": false,
+                }),
+            };
+            persona_maturity.push(json!({
+                "persona_id": persona.id,
+                "lifecycle": persona.lifecycle,
+                "origin": origin_key,
+                "workspace_epoch": persona.epoch,
+                "active_model_digest": active_model_digest,
+                "active_weight_digest": active_weight_digest,
+                "vault": vault_status,
+            }));
 
             let mode_str = serde_json::to_value(persona.provider.mode)
                 .ok()
@@ -424,17 +510,18 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
             let body = &rec.body;
             let lifecycle = body["lifecycle"].as_str().unwrap_or("unknown");
             let active_model = body["model"].as_str().filter(|d| is_sha256_hex(d));
+            let mut active_weight_digest: Option<String> = None;
             if lifecycle == "retired" {
                 retired_personas += 1;
             } else if let Some(d) = active_model {
                 active_personas += 1;
-                if distinct_models.insert(d.to_owned()) {
-                    if let Ok(package) = store::object::<ModelPackage>(db, d) {
-                        if let Ok(weight_digest) = package.numerical_digest(contract) {
-                            distinct_weights.insert(weight_digest);
-                        }
+                if let Ok(package) = store::object::<ModelPackage>(db, d) {
+                    if let Ok(weight_digest) = package.numerical_digest(contract) {
+                        distinct_weights.insert(weight_digest.clone());
+                        active_weight_digest = Some(weight_digest);
                     }
                 }
+                distinct_models.insert(d.to_owned());
             } else {
                 bootstrap_personas += 1;
             }
@@ -444,6 +531,33 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
                 _ => "fresh_seed",
             };
             *origin_counts.entry(origin_key).or_insert(0) += 1;
+
+            let vault_status = match vault_summaries.get(&rec.reference.id) {
+                Some(summary) => {
+                    matching_vault_personas.push(rec.reference.id.clone());
+                    json!({
+                        "present": true,
+                        "vault_epoch": summary.epoch,
+                        "numerical_digest": summary.numerical_digest,
+                        "matches_active_weights": active_weight_digest
+                            .as_deref()
+                            .is_some_and(|w| w == summary.numerical_digest),
+                        "updated_unix": summary.updated_unix,
+                    })
+                }
+                None => json!({
+                    "present": false,
+                }),
+            };
+            persona_maturity.push(json!({
+                "persona_id": rec.reference.id,
+                "lifecycle": lifecycle,
+                "origin": origin_key,
+                "workspace_epoch": body["epoch"].as_u64(),
+                "active_model_digest": active_model,
+                "active_weight_digest": active_weight_digest,
+                "vault": vault_status,
+            }));
 
             let mode_val = body["provider"]["mode"].as_str();
             if let Some(m) = mode_val {
@@ -588,6 +702,7 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
             "retired": retired_personas,
             "distinct_active_model_digests": distinct_models.len(),
             "distinct_active_weight_digests": distinct_weights.len(),
+            "personas": &persona_maturity,
         }),
         provider_summary: json!({
             "runtime_route": runtime_route,
@@ -606,6 +721,9 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
             "invocations_by_state": invocation_counts,
             "outbox_by_state": outbox_counts,
             "uncertain_outside_effects": uncertain_outbox_count,
+            "host_persona_vault_enabled": vault_enabled,
+            "host_persona_vault_entries_total": vault_summaries.len(),
+            "workspace_personas_present_in_vault": matching_vault_personas.len(),
         }),
         execution_summary: json!({
             "working_directory": working_directory,
@@ -627,12 +745,19 @@ fn collect_live_state(db: &Connection, contract: &FeatureContract) -> Result<Liv
         }),
         migration_summary: json!({
             "personas_by_origin": origin_counts,
+            "personas": persona_maturity,
+            "host_persona_vault_enabled": vault_enabled,
+            "host_persona_vault_entries_total": vault_summaries.len(),
+            "workspace_personas_in_vault": matching_vault_personas.len(),
             "participations_total": total_participations,
             "sleeping_stops_preserved": sleeping_stops,
             "unresolved_lane_c_invocations": uncertain_invocation_count,
             "unresolved_lane_c_outbox_entries": uncertain_outbox_count,
         }),
         governance_summary: json!({
+            "confidential_workspace": parsed_config.as_ref().is_some_and(|c| c.confidential_workspace),
+            "host_persona_vault_enabled": vault_enabled,
+            "host_persona_vault_matching_personas": matching_vault_personas,
             "active_pegboard_warnings": active_pegboard_warnings,
             "resolved_pegboard_warnings": resolved_pegboard_warnings,
             "issued_deliveries_total": delivery_count,
@@ -856,5 +981,125 @@ mod tests {
         let remote_str = remote_desc.to_string();
         assert!(!remote_str.contains("/secret/remote.key"));
         assert!(!remote_str.contains("super-secret-header-value"));
+    }
+
+    struct ManifestVaultEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ManifestVaultEnvGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("AI_PERSONAS_VAULT_DIR");
+            std::env::set_var("AI_PERSONAS_VAULT_DIR", path);
+            Self { prev }
+        }
+    }
+
+    impl Drop for ManifestVaultEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => std::env::set_var("AI_PERSONAS_VAULT_DIR", v),
+                None => std::env::remove_var("AI_PERSONAS_VAULT_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_discloses_host_vault_and_per_persona_epochs_without_leaking_seed_prose() {
+        let _lock = crate::fabric::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_dir = dir.path().join("vault");
+        let _env = ManifestVaultEnvGuard::set(&vault_dir);
+
+        let contract = FeatureContract::standard();
+        let pkg = ModelPackage {
+            version: 1,
+            persona: "ada".to_owned(),
+            contract: contract.digest().expect("contract digest"),
+            predecessor: None,
+            hidden_units: 0,
+            parameters: vec![crate::persona_model::Parameter {
+                tensor: crate::persona_model::Tensor::Bias,
+                row: 0,
+                column: 0,
+                value: 0.5,
+            }],
+            intent: "manifest test".to_owned(),
+            evidence: vec!["experience:event-1@1".to_owned()],
+        };
+        let pkg_digest = pkg.digest().expect("pkg digest");
+        let secret_seed = "PRIVATE_SEED_PROSE_MUST_NOT_APPEAR_IN_MANIFEST";
+        let persona = Persona {
+            id: "ada".to_owned(),
+            label: "Ada".to_owned(),
+            seed: secret_seed.to_owned(),
+            seed_author: "operator".to_owned(),
+            origin: PersonaOrigin::ImportedCompass {
+                package_digest: pkg_digest.clone(),
+                source: "persona-vault:ada@E3".to_owned(),
+            },
+            model: Some(pkg_digest),
+            epoch: 1,
+            lifecycle: "active".to_owned(),
+            provider: crate::provider::DirectSettings::acp("auto", "default"),
+        };
+        let mut vault_persona = persona.clone();
+        vault_persona.epoch = 3;
+        super::super::vault::save_adopted_persona(&super::super::vault::VaultAdoptionExport {
+            persona: vault_persona,
+            package: pkg.clone(),
+            prior_numerical_digest: None,
+            transition: "activation".to_owned(),
+            reason: Some("Vault E3".to_owned()),
+            workspace_root: PathBuf::from("/tmp/ws-vault"),
+        })
+        .expect("save vault")
+        .expect("vault path");
+
+        let ws_root = dir.path().join("ws");
+        let st = store::Store::create(&ws_root, |db| {
+            store::put(db, &pkg)?;
+            store::write(db, "persona", "ada", 0, &persona, None)?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let manifest = build(Some(&st.db), Some(&ws_root)).expect("build manifest");
+        let serialized = manifest.to_string();
+        assert!(!serialized.contains(secret_seed));
+
+        // Label 3 disclosure
+        let label3 = &manifest["box_labels"]["persistence_and_atomic_recovery"];
+        assert_eq!(label3["host_persona_vault"]["enabled"], true);
+        assert_eq!(label3["host_persona_vault"]["vault_entries_total"], 1);
+        assert_eq!(label3["live_persistence"]["workspace_personas_present_in_vault"], 1);
+
+        // Label 9 disclosure & per-persona epoch/vault status
+        let label9 = &manifest["box_labels"]["truthful_migration_policy"];
+        assert_eq!(label9["host_persona_vault_policy"]["enabled"], true);
+        assert_eq!(label9["live_migration"]["workspace_personas_in_vault"], 1);
+        let personas = label9["live_migration"]["personas"]
+            .as_array()
+            .expect("personas array");
+        assert_eq!(personas.len(), 1);
+        assert_eq!(personas[0]["persona_id"], "ada");
+        assert_eq!(personas[0]["workspace_epoch"], 1);
+        assert_eq!(personas[0]["vault"]["present"], true);
+        assert_eq!(personas[0]["vault"]["vault_epoch"], 3);
+        assert_eq!(personas[0]["vault"]["matches_active_weights"], true);
+
+        // Label 10 disclosure
+        let label10 = &manifest["box_labels"]["governance_sharing_and_privacy"];
+        assert_eq!(
+            label10["erasure_honesty"]["host_global_persona_vault_disclosed_on_erasure"],
+            true
+        );
+        assert_eq!(label10["host_persona_vault_privacy"]["enabled"], true);
+        assert_eq!(
+            label10["live_governance"]["host_persona_vault_matching_personas"],
+            json!(["ada"])
+        );
     }
 }
