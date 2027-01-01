@@ -1,6 +1,6 @@
 # AI Personas
 
-Local desktop studio and multi-surface runtime (`v0.4.0`) for continuing AI personas that collaborate on shared tasks, stream live reasoning and file diffs, and produce verifiable deliverables.
+Open-source AI personas shaped by core traits. Each persona carries a distinct character, collaborates naturally when the work calls for it, and matures continuously through experience.
 
 ![Persona Studio — live running personas](assets/studio.png)
 
@@ -47,6 +47,7 @@ sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkb
 
 ## Links
 
+- [Website (personas.ai)](https://personas.ai)
 - [GitHub Repository](https://github.com/ai-personas/ai-personas)
 - [Gemini Browser ACP Extension](extensions/gemini-acp-bridge/README.md)
 - [Capability Fabric & Multi-Surface Broker](docs/09_CAPABILITY_FABRIC.md)
