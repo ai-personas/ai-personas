@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -67,6 +67,133 @@ const DAEMON_WORKER_MAX_IDLE: Duration = Duration::from_secs(300);
 const DAEMON_REAPER_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_REAP_WAIT_MAX: Duration = Duration::from_millis(500);
 const SHUTDOWN_REAP_POLL: Duration = Duration::from_millis(10);
+
+const LOGIN_WALL_NEXT_STEP_HINT: &str = "This page requires authentication. Do NOT write a substitute draft and mark complete — either call human.request (attaching your concise prepared payload via artifacts and pausing with wait) to ask the user to sign in / post, or use workcell.dispatch(surface: \"gemini_web_agent\", mode: \"agent\") if an authenticated live browser session is available.";
+const BOT_CHALLENGE_NEXT_STEP_HINT: &str = "This site presented an anti-bot/CAPTCHA challenge (never bypass). Call human.request to hand off to the user, or use an official API/CLI (e.g., gh or curl via command.local).";
+
+const CLOUD_METADATA_DOMAINS: &[&str] = &["metadata.google.internal", "metadata.goog"];
+const DISALLOWED_COLAB_BROWSER_HOSTS: &[&str] = &[
+    "gemini.google.com",
+    "notebooklm.google.com",
+    "notebook.google.com",
+    "claude.ai",
+    "chatgpt.com",
+    "accounts.google.com",
+    "colab.research.google.com",
+];
+
+const BROWSER_AUTOMATION_BACKEND_ENV: &str = "AI_PERSONAS_BROWSER_AUTOMATION_BACKEND";
+const COLAB_BROWSER_SESSION_ENV: &str = "AI_PERSONAS_COLAB_BROWSER_SESSION";
+const DEFAULT_COLAB_BROWSER_SESSION: &str = "ai-personas-browser";
+const COLAB_RESULT_MARKER: &str = "__AP_COLAB_BROWSE_RESULT__";
+const WARM_COLAB_SESSION_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserAutomationBackend {
+    Local,
+    Colab,
+    ColabOnly,
+}
+
+impl BrowserAutomationBackend {
+    pub fn parse(raw: &str) -> Self {
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "colab" => Self::Colab,
+            "colab_only" | "colabonly" => Self::ColabOnly,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var(BROWSER_AUTOMATION_BACKEND_ENV)
+            .ok()
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Local)
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.');
+    let clean_bytes = clean.as_bytes();
+    let dom_bytes = domain.as_bytes();
+    clean_bytes.eq_ignore_ascii_case(dom_bytes)
+        || (clean_bytes.len() > dom_bytes.len()
+            && clean_bytes[clean_bytes.len() - dom_bytes.len() - 1] == b'.'
+            && clean_bytes[clean_bytes.len() - dom_bytes.len()..].eq_ignore_ascii_case(dom_bytes))
+}
+
+pub(crate) fn is_cloud_metadata_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.');
+    clean.eq_ignore_ascii_case("metadata")
+        || CLOUD_METADATA_DOMAINS
+            .iter()
+            .any(|dom| host_matches_domain(clean, dom))
+}
+
+pub fn is_disallowed_colab_browser_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    DISALLOWED_COLAB_BROWSER_HOSTS
+        .iter()
+        .any(|dom| host_matches_domain(clean, dom))
+}
+
+fn colab_tos_guardrail_error(host: &str) -> String {
+    format!(
+        "ToS guardrail: '{host}' cannot be browsed via headless Google Colab Playwright. Consumer AI portals (Gemini, NotebookLM, Claude, ChatGPT), Google Colab, and Google sign-in pages must NEVER be driven via headless Colab Playwright; use interactive Browser ACP in the user's signed-in Chrome tab instead."
+    )
+}
+
+fn validate_web_browse_url_host(url: &url::Url) -> std::result::Result<(), &'static str> {
+    crate::http_fetch::validate_url_host(url)?;
+    if let Some(host) = url.host_str() {
+        if is_cloud_metadata_host(host) {
+            return Err("private_address_blocked");
+        }
+    }
+    Ok(())
+}
+
+fn validate_colab_browse_url(raw_url: &str) -> std::result::Result<(), String> {
+    let parsed = crate::http_fetch::parse_url(raw_url)
+        .map_err(|reason| format!("Blocked URL for Colab browsing ({reason})"))?;
+    validate_web_browse_url_host(&parsed).map_err(|reason| {
+        format!("Blocked non-public or cloud metadata URL for Colab browsing ({reason})")
+    })?;
+    if let Some(host) = parsed.host_str() {
+        if is_disallowed_colab_browser_host(host) {
+            return Err(colab_tos_guardrail_error(host));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_colab_browse_request(input: &Browse) -> std::result::Result<(), String> {
+    validate_colab_browse_url(&input.url)?;
+    for act in &input.actions {
+        if let Action::Goto { url } = act {
+            validate_colab_browse_url(url)?;
+        }
+    }
+    Ok(())
+}
+
+fn compute_next_step_hint(
+    bot_challenge: bool,
+    login_wall: bool,
+    http_status: Option<u64>,
+) -> Option<&'static str> {
+    if bot_challenge {
+        Some(BOT_CHALLENGE_NEXT_STEP_HINT)
+    } else if login_wall || matches!(http_status, Some(401 | 403)) {
+        Some(LOGIN_WALL_NEXT_STEP_HINT)
+    } else {
+        None
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -138,7 +265,7 @@ pub struct Browse {
 impl Browse {
     pub fn validate(&self) -> Result<()> {
         let url = crate::http_fetch::parse_url(&self.url).map_err(failure)?;
-        crate::http_fetch::validate_url_host(&url).map_err(failure)?;
+        validate_web_browse_url_host(&url).map_err(failure)?;
         if let Some(t) = self.timeout_seconds {
             if !(5..=180).contains(&t) {
                 return Err(failure(format!(
@@ -163,7 +290,7 @@ impl Browse {
             match act {
                 Action::Goto { url } => {
                     let parsed = crate::http_fetch::parse_url(url).map_err(failure)?;
-                    crate::http_fetch::validate_url_host(&parsed).map_err(failure)?;
+                    validate_web_browse_url_host(&parsed).map_err(failure)?;
                 }
                 Action::Wait { ms } if *ms > 30_000 => {
                     return Err(failure(format!(
@@ -1566,7 +1693,7 @@ fn sanitize_and_validate_final_url(raw: &str) -> std::result::Result<String, &'s
     let stripped = crate::secret_hygiene::strip_url_userinfo(raw.trim())
         .unwrap_or_else(|| raw.trim().to_owned());
     let parsed = crate::http_fetch::parse_url(&stripped)?;
-    crate::http_fetch::validate_url_host(&parsed)?;
+    validate_web_browse_url_host(&parsed)?;
     Ok(redact_worker_text(parsed.as_str()))
 }
 
@@ -1639,6 +1766,7 @@ fn finalize_worker_outcome(
                 let bot_challenge = parsed["bot_challenge_detected"] == true;
                 let login_wall = parsed["login_wall_detected"] == true;
                 let empty_shell = parsed["empty_shell_detected"] == true;
+                let http_status = parsed.get("http_status").and_then(Value::as_u64);
                 let ok = parsed["success"] == true && !bot_challenge && !login_wall && !empty_shell;
 
                 let raw_final_url = parsed
@@ -1735,6 +1863,21 @@ fn finalize_worker_outcome(
                 if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
                     receipt["error"] = redact_json_string(err);
                 }
+                if let Some(hint) = compute_next_step_hint(bot_challenge, login_wall, http_status) {
+                    receipt["next_step_hint"] = json!(hint);
+                    let existing_err = receipt
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let combined_err = match existing_err {
+                        Some(existing) if existing.contains(hint) => existing,
+                        Some(existing) => format!("{existing} Next step: {hint}"),
+                        None => hint.to_owned(),
+                    };
+                    receipt["error"] = json!(combined_err);
+                }
                 let screenshot_png = parsed["screenshot_base64"]
                     .as_str()
                     .and_then(|b64| STANDARD.decode(b64).ok())
@@ -1781,27 +1924,970 @@ fn finalize_worker_outcome(
     }
 }
 
-pub(super) async fn browse_async<F, Fut>(
-    input: Browse,
-    workspace_dir: Option<&Path>,
-    mut stopped: F,
-) -> Result<(Value, Option<Output>)>
+const COLAB_BROWSE_BOOTSTRAP_TEMPLATE: &str = r####"
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+RESULT_MARKER = "__AP_COLAB_BROWSE_RESULT__"
+BASE_DIR = "/tmp/ap_colab_web_browse"
+VENV_DIR = os.path.join(BASE_DIR, "venv")
+BROWSERS_DIR = os.path.join(BASE_DIR, "browsers")
+SCRIPT_PATH = os.path.join(BASE_DIR, "web_browse.py")
+SHA_PATH = os.path.join(BASE_DIR, "web_browse.sha256")
+READY_PATH = os.path.join(BASE_DIR, ".pw_ready.json")
+LOCK_PATH = os.path.join(BASE_DIR, ".setup.lock")
+SCRIPT_SHA256 = "__AP_SCRIPT_SHA256__"
+SCRIPT_B64 = "__AP_SCRIPT_B64__"
+REQ_B64 = "__AP_REQ_B64__"
+SUB_TIMEOUT = __AP_SUB_TIMEOUT__
+MAX_ENVELOPE_BYTES = 14 * 1024 * 1024
+
+_SAFE_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "LD_LIBRARY_PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "DISPLAY",
+})
+_SCRUB_EXACT = frozenset({"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"})
+_SCRUB_PREFIXES = (
+    "COLAB_",
+    "GOOGLE_",
+    "JUPYTER_",
+    "JPY_",
+    "GCE_",
+    "GCP_",
+    "CLOUDSDK_",
+    "TPU_",
+    "KAGGLE_",
+    "AWS_",
+    "AZURE_",
+    "GITHUB_",
+    "GH_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+)
+_SCRUB_SUFFIXES = (
+    "_TOKEN",
+    "_KEY",
+    "_SECRET",
+    "_AUTH",
+    "_COOKIE",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
+
+
+def _is_sensitive_env_key(key):
+    ku = str(key or "").upper()
+    if ku in _SCRUB_EXACT:
+        return True
+    if any(ku.startswith(p) for p in _SCRUB_PREFIXES):
+        return True
+    if any(ku.endswith(s) for s in _SCRUB_SUFFIXES):
+        return True
+    return False
+
+
+def _build_scrubbed_env(py_bin, browsers_path, for_setup=False):
+    env = {}
+    for k, v in os.environ.items():
+        if k in _SAFE_ENV_KEYS and not _is_sensitive_env_key(k):
+            env[k] = v
+    base_path = env.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    py_dir = os.path.dirname(os.path.abspath(py_bin)) if py_bin else ""
+    if py_dir and py_dir not in base_path.split(os.pathsep):
+        env["PATH"] = py_dir + os.pathsep + base_path
+    else:
+        env["PATH"] = base_path
+    env["TMPDIR"] = "/tmp"
+    env["PYTHONUNBUFFERED"] = "1"
+    if browsers_path:
+        env["PLAYWRIGHT_BROWSERS_PATH"] = browsers_path
+    if for_setup:
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        env["PIP_NO_INPUT"] = "1"
+    else:
+        env["HOME"] = BASE_DIR
+        env["PERSONAS_COLAB_BROWSER_GUARD"] = "1"
+        env["PERSONAS_CHROME_NO_SANDBOX"] = "1"
+    return env
+
+
+def _atomic_write(path, data_bytes, mode=0o600):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(data_bytes)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _ensure_script():
+    cur_sha = ""
+    if os.path.isfile(SCRIPT_PATH) and os.path.isfile(SHA_PATH):
+        try:
+            with open(SHA_PATH, "r", encoding="utf-8") as fh:
+                cur_sha = fh.read().strip()
+        except Exception:
+            cur_sha = ""
+    if cur_sha == SCRIPT_SHA256 and os.path.isfile(SCRIPT_PATH):
+        return
+    raw = base64.b64decode(SCRIPT_B64)
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != SCRIPT_SHA256:
+        raise RuntimeError(f"web_browse.py SHA-256 mismatch: {digest} != {SCRIPT_SHA256}")
+    _atomic_write(SCRIPT_PATH, raw, 0o600)
+    _atomic_write(SHA_PATH, SCRIPT_SHA256.encode("ascii"), 0o600)
+
+
+def _probe_playwright_browser(py_bin, browsers_path):
+    if not py_bin or not os.path.isfile(py_bin):
+        return None
+    probe_code = (
+        "import os, shutil\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        "    exe = getattr(p.chromium, 'executable_path', None)\n"
+        "if exe and os.path.isfile(exe):\n"
+        "    print(exe)\n"
+        "else:\n"
+        "    for name in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'):\n"
+        "        found = shutil.which(name)\n"
+        "        if found:\n"
+        "            print(found)\n"
+        "            break\n"
+    )
+    env = _build_scrubbed_env(py_bin, browsers_path, for_setup=False)
+    try:
+        res = subprocess.run(
+            [py_bin, "-E", "-B", "-c", probe_code],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd="/tmp",
+            timeout=30,
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+    exe = lines[-1] if lines else ""
+    return exe if (exe and os.path.isfile(exe)) else None
+
+
+def _load_ready_stamp():
+    if not os.path.isfile(READY_PATH):
+        return None
+    try:
+        with open(READY_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        py_bin = str(data.get("python") or "").strip()
+        browser_exe = str(data.get("browser") or "").strip()
+        browsers_path = str(data.get("browsers_path") or BROWSERS_DIR).strip() or BROWSERS_DIR
+        if py_bin and browser_exe and os.path.isfile(py_bin) and os.path.isfile(browser_exe):
+            return py_bin, browsers_path
+    except Exception:
+        pass
+    return None
+
+
+def _save_ready_stamp(py_bin, browser_exe, browsers_path):
+    payload = json.dumps(
+        {"python": py_bin, "browser": browser_exe, "browsers_path": browsers_path},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    _atomic_write(READY_PATH, payload, 0o600)
+
+
+def _create_or_pick_python(setup_env):
+    venv_py = os.path.join(VENV_DIR, "bin", "python")
+    if os.path.isfile(venv_py):
+        try:
+            chk = subprocess.run(
+                [venv_py, "-m", "pip", "--version"],
+                capture_output=True,
+                text=True,
+                env=setup_env,
+                cwd="/tmp",
+                timeout=20,
+            )
+            if chk.returncode == 0:
+                return venv_py
+        except Exception:
+            pass
+    try:
+        mk = subprocess.run(
+            [sys.executable, "-m", "venv", VENV_DIR],
+            capture_output=True,
+            text=True,
+            env=setup_env,
+            cwd="/tmp",
+            timeout=60,
+        )
+        if mk.returncode == 0 and os.path.isfile(venv_py):
+            chk = subprocess.run(
+                [venv_py, "-m", "pip", "--version"],
+                capture_output=True,
+                text=True,
+                env=setup_env,
+                cwd="/tmp",
+                timeout=20,
+            )
+            if chk.returncode == 0:
+                return venv_py
+    except Exception:
+        pass
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        try:
+            mk_uv = subprocess.run(
+                [uv_bin, "venv", "--seed", VENV_DIR],
+                capture_output=True,
+                text=True,
+                env=setup_env,
+                cwd="/tmp",
+                timeout=60,
+            )
+            if mk_uv.returncode == 0 and os.path.isfile(venv_py):
+                return venv_py
+        except Exception:
+            pass
+    return sys.executable
+
+
+def _ensure_runtime():
+    os.makedirs(BASE_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(BROWSERS_DIR, mode=0o700, exist_ok=True)
+    installed = False
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            _ensure_script()
+            cached = _load_ready_stamp()
+            if cached is not None:
+                return cached[0], cached[1], False
+
+            venv_py = os.path.join(VENV_DIR, "bin", "python")
+            for cand_py in (venv_py, sys.executable):
+                exe = _probe_playwright_browser(cand_py, BROWSERS_DIR)
+                if exe:
+                    _save_ready_stamp(cand_py, exe, BROWSERS_DIR)
+                    return cand_py, BROWSERS_DIR, False
+
+            setup_env = _build_scrubbed_env(sys.executable, BROWSERS_DIR, for_setup=True)
+            py_bin = _create_or_pick_python(setup_env)
+            setup_env = _build_scrubbed_env(py_bin, BROWSERS_DIR, for_setup=True)
+
+            has_pw = (
+                subprocess.run(
+                    [py_bin, "-E", "-B", "-c", "import playwright"],
+                    capture_output=True,
+                    env=setup_env,
+                    cwd="/tmp",
+                    timeout=20,
+                ).returncode
+                == 0
+            )
+            if not has_pw:
+                pip_res = subprocess.run(
+                    [
+                        py_bin,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--quiet",
+                        "--disable-pip-version-check",
+                        "--no-input",
+                        "playwright",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=setup_env,
+                    cwd="/tmp",
+                    timeout=180,
+                )
+                if pip_res.returncode != 0:
+                    tail = (pip_res.stderr or pip_res.stdout or "").strip()[-500:]
+                    raise RuntimeError(f"Failed to install playwright on Colab VM: {tail}")
+                installed = True
+
+            exe = _probe_playwright_browser(py_bin, BROWSERS_DIR)
+            if not exe:
+                inst = subprocess.run(
+                    [py_bin, "-m", "playwright", "install", "--with-deps", "chromium"],
+                    capture_output=True,
+                    text=True,
+                    env=setup_env,
+                    cwd="/tmp",
+                    timeout=240,
+                )
+                if inst.returncode != 0:
+                    inst2 = subprocess.run(
+                        [py_bin, "-m", "playwright", "install", "chromium"],
+                        capture_output=True,
+                        text=True,
+                        env=setup_env,
+                        cwd="/tmp",
+                        timeout=240,
+                    )
+                    if inst2.returncode != 0:
+                        tail1 = (inst.stderr or inst.stdout or "").strip()[-300:]
+                        tail2 = (inst2.stderr or inst2.stdout or "").strip()[-300:]
+                        raise RuntimeError(
+                            f"Failed to install Playwright Chromium on Colab VM (--with-deps: {tail1}; fallback: {tail2})"
+                        )
+                installed = True
+                exe = _probe_playwright_browser(py_bin, BROWSERS_DIR)
+            if not exe:
+                raise RuntimeError(
+                    "Playwright Chromium installation completed but browser executable was not found"
+                )
+            _save_ready_stamp(py_bin, exe, BROWSERS_DIR)
+            return py_bin, BROWSERS_DIR, installed
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _emit(payload):
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if (
+        len(encoded.encode("utf-8")) > MAX_ENVELOPE_BYTES
+        and isinstance(payload.get("worker_json"), dict)
+        and payload["worker_json"].get("screenshot_base64")
+    ):
+        wj = dict(payload["worker_json"])
+        wj["screenshot_base64"] = None
+        prev_warn = str(wj.get("warning") or "").strip()
+        note = "Colab screenshot omitted because encoded payload exceeded 14 MiB transport limit."
+        wj["warning"] = f"{prev_warn} {note}".strip() if prev_warn else note
+        payload = dict(payload)
+        payload["worker_json"] = wj
+        encoded = json.dumps(payload, ensure_ascii=False)
+    sys.stdout.write("\n" + RESULT_MARKER + encoded + "\n")
+    sys.stdout.flush()
+
+
+def _run_main():
+    py_bin, browsers_path, installed = _ensure_runtime()
+    child_env = _build_scrubbed_env(py_bin, browsers_path, for_setup=False)
+    req_bytes = base64.b64decode(REQ_B64)
+    try:
+        proc = subprocess.run(
+            [py_bin, "-E", "-B", SCRIPT_PATH],
+            input=req_bytes,
+            capture_output=True,
+            env=child_env,
+            cwd="/tmp",
+            timeout=SUB_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        _emit({
+            "ok": False,
+            "error": f"Colab web.browse worker timed out after {SUB_TIMEOUT}s",
+        })
+        return
+    stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+    stderr_tail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[-600:]
+    parsed_worker = None
+    for line in reversed(stdout_text.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                parsed_worker = obj
+                break
+        except Exception:
+            continue
+    if parsed_worker is None:
+        _emit({
+            "ok": False,
+            "error": f"Colab web_browse.py exited with code {proc.returncode} without valid JSON output",
+            "stderr_tail": stderr_tail,
+        })
+        return
+    _emit({
+        "ok": True,
+        "worker_json": parsed_worker,
+        "installed_playwright": installed,
+    })
+
+
+try:
+    _run_main()
+except Exception as _ap_exc:
+    _emit({
+        "ok": False,
+        "error": f"Colab browser bootstrap failed: {type(_ap_exc).__name__}: {_ap_exc}",
+    })
+"####;
+
+struct WarmColabBrowserSession {
+    session_name: String,
+    config_path: PathBuf,
+    verified_at: Instant,
+}
+
+static COLAB_BROWSER_SESSION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static WARM_COLAB_BROWSER_SESSION: OnceLock<Mutex<Option<WarmColabBrowserSession>>> =
+    OnceLock::new();
+
+struct ColabBrowseSuccess {
+    worker_json: Vec<u8>,
+    session_name: String,
+}
+
+enum ColabBrowseError {
+    Cancelled,
+    PolicyDenied(String),
+    Unavailable(String),
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn build_colab_browse_bootstrap_script(
+    worker_script: &str,
+    request_json: &[u8],
+    timeout_secs: u64,
+) -> String {
+    let script_sha256 = crate::store::sha256_bytes(worker_script.as_bytes());
+    let script_b64 = STANDARD.encode(worker_script.as_bytes());
+    let req_b64 = STANDARD.encode(request_json);
+    let sub_timeout = timeout_secs.saturating_add(25);
+    COLAB_BROWSE_BOOTSTRAP_TEMPLATE
+        .replace("__AP_SCRIPT_SHA256__", &script_sha256)
+        .replace("__AP_SUB_TIMEOUT__", &sub_timeout.to_string())
+        .replace("__AP_SCRIPT_B64__", &script_b64)
+        .replace("__AP_REQ_B64__", &req_b64)
+}
+
+fn parse_colab_browse_envelope(stdout: &str) -> std::result::Result<Vec<u8>, String> {
+    for line in stdout.lines().rev() {
+        let Some(pos) = line.find(COLAB_RESULT_MARKER) else {
+            continue;
+        };
+        let json_part = line[pos + COLAB_RESULT_MARKER.len()..].trim();
+        if json_part.is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(json_part)
+            .map_err(|err| format!("Invalid Colab browser JSON envelope: {err}"))?;
+        if parsed.get("ok") == Some(&Value::Bool(false)) {
+            let err_msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Colab remote browser execution failed");
+            let stderr_tail = parsed
+                .get("stderr_tail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match stderr_tail {
+                Some(tail) => Err(format!("{err_msg} [remote stderr: {tail}]")),
+                None => Err(err_msg.to_owned()),
+            };
+        }
+        if let Some(worker_val) = parsed.get("worker_json").filter(|v| v.is_object()) {
+            return serde_json::to_vec(worker_val)
+                .map_err(|err| format!("Failed serializing Colab worker payload: {err}"));
+        }
+        if parsed.is_object() && parsed.get("success").is_some() {
+            return serde_json::to_vec(&parsed)
+                .map_err(|err| format!("Failed serializing Colab worker payload: {err}"));
+        }
+        return Err("Colab browser envelope missing `worker_json` object".to_owned());
+    }
+    let tail = redact_worker_text(stdout.trim());
+    let char_count = tail.chars().count();
+    let snippet = if char_count > 300 {
+        let s: String = tail.chars().skip(char_count - 300).collect();
+        format!("...{s}")
+    } else {
+        tail
+    };
+    if snippet.is_empty() {
+        Err("Colab browser execution returned no result envelope".to_owned())
+    } else {
+        Err(format!(
+            "Colab browser execution did not emit result envelope ({snippet})"
+        ))
+    }
+}
+
+fn is_colab_session_active(entry: &crate::colab_cli::ColabSessionEntry) -> bool {
+    if let Some(status) = &entry.status {
+        let lower = status.trim().to_ascii_lowercase();
+        if lower.contains("stop")
+            || lower.contains("term")
+            || lower.contains("dead")
+            || lower.contains("expired")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_stale_colab_session_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("session not found")
+        || lower.contains("not in store")
+        || lower.contains("no such session")
+        || lower.contains("no longer active")
+        || lower.contains("expired")
+        || lower.contains("http 404")
+        || lower.contains("404 not found")
+        || lower.contains("http 410")
+        || lower.contains("kernel not found")
+        || lower.contains("not found in")
+}
+
+fn colab_sessions_file_has_session(config_path: &Path, session_name: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(config_path) else {
+        return false;
+    };
+    if crate::platform::is_reparse_or_symlink(&meta)
+        || !meta.is_file()
+        || meta.len() > 512 * 1024
+    {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(root) = val.as_object() else {
+        return false;
+    };
+    let entries = root
+        .get("sessions")
+        .and_then(Value::as_object)
+        .unwrap_or(root);
+    let target = session_name.trim();
+    entries.iter().any(|(k, v)| {
+        k.trim() == target
+            || v.get("name").and_then(Value::as_str).map(str::trim) == Some(target)
+    })
+}
+
+fn read_warm_colab_session(config_path: &Path, explicit: Option<&str>) -> Option<String> {
+    let lock = WARM_COLAB_BROWSER_SESSION.get_or_init(|| Mutex::new(None));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.as_ref()?;
+    if entry.config_path != config_path || entry.verified_at.elapsed() >= WARM_COLAB_SESSION_TTL {
+        return None;
+    }
+    if let Some(exp) = explicit {
+        if entry.session_name != exp {
+            return None;
+        }
+    }
+    if !colab_sessions_file_has_session(config_path, &entry.session_name) {
+        return None;
+    }
+    Some(entry.session_name.clone())
+}
+
+fn record_warm_colab_session(config_path: &Path, session_name: &str) {
+    let lock = WARM_COLAB_BROWSER_SESSION.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(WarmColabBrowserSession {
+        session_name: session_name.to_owned(),
+        config_path: config_path.to_path_buf(),
+        verified_at: Instant::now(),
+    });
+}
+
+fn clear_warm_colab_session(session_name: &str) {
+    if let Some(lock) = WARM_COLAB_BROWSER_SESSION.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|e| e.session_name == session_name)
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn resolve_or_provision_colab_session(
+    colab_bin_str: &str,
+    auth_mode: crate::colab_cli::ColabAuthMode,
+    config_path: &Path,
+    live_state: Option<&crate::colab_cli::ManagedColabState>,
+    explicit_session: Option<&str>,
+    force_refresh: bool,
+    cancel: &AtomicBool,
+) -> std::result::Result<(String, bool), ColabBrowseError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ColabBrowseError::Cancelled);
+    }
+    if let Some(explicit) = explicit_session {
+        crate::colab_cli::validate_session_name(explicit).map_err(|err| {
+            ColabBrowseError::Unavailable(format!(
+                "Invalid {COLAB_BROWSER_SESSION_ENV} value '{explicit}': {err}"
+            ))
+        })?;
+    }
+
+    let _guard = COLAB_BROWSER_SESSION_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ColabBrowseError::Cancelled);
+    }
+
+    if !force_refresh {
+        if let Some(cached) = read_warm_colab_session(config_path, explicit_session) {
+            return Ok((cached, true));
+        }
+        if explicit_session.is_none() {
+            if let Some(live) = live_state {
+                let live_name = live.colab_session_name.trim();
+                if !live_name.is_empty()
+                    && crate::colab_cli::validate_session_name(live_name).is_ok()
+                    && colab_sessions_file_has_session(config_path, live_name)
+                {
+                    return Ok((live_name.to_owned(), false));
+                }
+            }
+        }
+    }
+
+    let sessions =
+        crate::colab_cli::list_sessions(Some(colab_bin_str), auth_mode, Some(config_path))
+            .map_err(|err| {
+                if cancel.load(Ordering::Acquire) {
+                    ColabBrowseError::Cancelled
+                } else {
+                    ColabBrowseError::Unavailable(format!(
+                        "Failed to list Google Colab sessions: {err}"
+                    ))
+                }
+            })?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ColabBrowseError::Cancelled);
+    }
+
+    let active_named: Vec<&crate::colab_cli::ColabSessionEntry> = sessions
+        .iter()
+        .filter(|s| {
+            !s.is_orphan
+                && is_colab_session_active(s)
+                && crate::colab_cli::validate_session_name(s.name.trim()).is_ok()
+        })
+        .collect();
+
+    if let Some(explicit) = explicit_session {
+        if active_named.iter().any(|s| s.name.trim() == explicit) {
+            return Ok((explicit.to_owned(), false));
+        }
+        crate::colab_cli::create_session_cancellable(
+            Some(colab_bin_str),
+            auth_mode,
+            config_path,
+            explicit,
+            crate::colab_cli::ColabAccelerator::Cpu,
+            false,
+            Some(cancel),
+        )
+        .map_err(|err| {
+            if cancel.load(Ordering::Acquire) {
+                ColabBrowseError::Cancelled
+            } else {
+                ColabBrowseError::Unavailable(format!(
+                    "Failed to provision Colab CPU browser session '{explicit}': {err}"
+                ))
+            }
+        })?;
+        return Ok((explicit.to_owned(), false));
+    }
+
+    if let Some(live) = live_state {
+        let live_name = live.colab_session_name.trim();
+        if !live_name.is_empty() && active_named.iter().any(|s| s.name.trim() == live_name) {
+            return Ok((live_name.to_owned(), false));
+        }
+    }
+    if active_named
+        .iter()
+        .any(|s| s.name.trim() == DEFAULT_COLAB_BROWSER_SESSION)
+    {
+        return Ok((DEFAULT_COLAB_BROWSER_SESSION.to_owned(), false));
+    }
+    if let Some(first_active) = active_named.first() {
+        return Ok((first_active.name.trim().to_owned(), false));
+    }
+
+    crate::colab_cli::create_session_cancellable(
+        Some(colab_bin_str),
+        auth_mode,
+        config_path,
+        DEFAULT_COLAB_BROWSER_SESSION,
+        crate::colab_cli::ColabAccelerator::Cpu,
+        false,
+        Some(cancel),
+    )
+    .map_err(|err| {
+        if cancel.load(Ordering::Acquire) {
+            ColabBrowseError::Cancelled
+        } else {
+            ColabBrowseError::Unavailable(format!(
+                "Failed to provision Colab CPU browser session '{DEFAULT_COLAB_BROWSER_SESSION}': {err}"
+            ))
+        }
+    })?;
+    Ok((DEFAULT_COLAB_BROWSER_SESSION.to_owned(), false))
+}
+
+fn run_colab_browse_blocking(
+    payload: Vec<u8>,
+    timeout_secs: u64,
+    allow_retry: bool,
+    cancel: Arc<AtomicBool>,
+) -> std::result::Result<ColabBrowseSuccess, ColabBrowseError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ColabBrowseError::Cancelled);
+    }
+
+    let live_state = crate::colab_cli::load_live_colab_state();
+    let saved_state = live_state
+        .clone()
+        .or_else(crate::colab_cli::load_colab_state);
+    let colab_bin_override = saved_state
+        .as_ref()
+        .map(|s| s.colab_binary.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let Some(colab_bin) = crate::colab_cli::find_colab_binary(colab_bin_override.as_deref()) else {
+        return Err(ColabBrowseError::Unavailable(
+            "Google Colab CLI (`colab`) is not installed. Run `ai-personas colab install-cli` or `uv tool install --python 3.12 --with keyrings.alt google-colab-cli`."
+                .to_owned(),
+        ));
+    };
+    let colab_bin_str = colab_bin.to_string_lossy().into_owned();
+
+    let explicit_auth_mode = std::env::var("AI_PERSONAS_COLAB_AUTH_MODE")
+        .ok()
+        .and_then(|v| crate::colab_cli::ColabAuthMode::parse(&v));
+    let preferred_auth_mode = explicit_auth_mode
+        .or_else(|| saved_state.as_ref().map(|s| s.auth_mode))
+        .unwrap_or(crate::colab_cli::ColabAuthMode::OAuth2);
+
+    let primary_auth = crate::colab_cli::probe_auth(Some(colab_bin_str.as_str()), preferred_auth_mode);
+    let auth_mode = if primary_auth.is_signed_in() {
+        preferred_auth_mode
+    } else if explicit_auth_mode.is_none() {
+        let alt_mode = match preferred_auth_mode {
+            crate::colab_cli::ColabAuthMode::OAuth2 => crate::colab_cli::ColabAuthMode::Adc,
+            crate::colab_cli::ColabAuthMode::Adc => crate::colab_cli::ColabAuthMode::OAuth2,
+        };
+        let alt_auth = crate::colab_cli::probe_auth(Some(colab_bin_str.as_str()), alt_mode);
+        if alt_auth.is_signed_in() {
+            alt_mode
+        } else {
+            return Err(ColabBrowseError::Unavailable(format!(
+                "Google Colab is not authenticated: {}",
+                primary_auth.summary()
+            )));
+        }
+    } else {
+        return Err(ColabBrowseError::Unavailable(format!(
+            "Google Colab is not authenticated: {}",
+            primary_auth.summary()
+        )));
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(ColabBrowseError::Cancelled);
+    }
+
+    let config_path = live_state
+        .as_ref()
+        .map(|s| s.colab_config_path.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::colab_cli::sessions_config_path)
+        .ok_or_else(|| {
+            ColabBrowseError::Unavailable(
+                "Unable to determine Google Colab sessions config path (`colab-sessions.json`)."
+                    .to_owned(),
+            )
+        })?;
+
+    let explicit_session = std::env::var(COLAB_BROWSER_SESSION_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let worker_script = hardened_worker_script();
+    let bootstrap_py = build_colab_browse_bootstrap_script(worker_script, &payload, timeout_secs);
+    let max_attempts = if allow_retry { 2 } else { 1 };
+
+    for attempt in 0..max_attempts {
+        let (session_name, is_warm) = resolve_or_provision_colab_session(
+            &colab_bin_str,
+            auth_mode,
+            &config_path,
+            live_state.as_ref(),
+            explicit_session.as_deref(),
+            attempt > 0,
+            &cancel,
+        )?;
+
+        let exec_timeout_secs = if is_warm {
+            timeout_secs.saturating_add(45).min(240)
+        } else {
+            timeout_secs.saturating_add(240).min(480)
+        };
+
+        match crate::colab_cli::exec_python_cancellable(
+            Some(colab_bin_str.as_str()),
+            auth_mode,
+            &config_path,
+            &session_name,
+            &bootstrap_py,
+            exec_timeout_secs,
+            Some(cancel.as_ref()),
+        ) {
+            Ok(stdout) => {
+                let worker_json = parse_colab_browse_envelope(&stdout)
+                    .map_err(ColabBrowseError::Unavailable)?;
+                record_warm_colab_session(&config_path, &session_name);
+                return Ok(ColabBrowseSuccess {
+                    worker_json,
+                    session_name,
+                });
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ColabBrowseError::Cancelled);
+                }
+                clear_warm_colab_session(&session_name);
+                if attempt + 1 < max_attempts && is_stale_colab_session_error(&err) {
+                    continue;
+                }
+                return Err(ColabBrowseError::Unavailable(format!(
+                    "Colab remote browser execution failed on session '{session_name}': {err}"
+                )));
+            }
+        }
+    }
+
+    Err(ColabBrowseError::Unavailable(
+        "Colab remote browser execution exhausted retry attempts".to_owned(),
+    ))
+}
+
+async fn execute_colab_browse_async<F, Fut>(
+    payload: Vec<u8>,
+    timeout_secs: u64,
+    allow_retry: bool,
+    stopped: &mut F,
+) -> std::result::Result<ColabBrowseSuccess, ColabBrowseError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    input.validate()?;
-    let started = now();
-    let started_instant = Instant::now();
-    let timeout_secs = input.timeout_seconds.unwrap_or(45);
-    // Give the process a small buffer over internal navigation timeout for clean teardown.
-    let process_timeout = Duration::from_secs(timeout_secs.saturating_add(25));
-    let payload = serde_json::to_vec(&input)?;
-    let receipt = initial_receipt(&input, started);
-    let allow_retry = input.actions.is_empty();
-    let mut automatic_retry = false;
+    if stopped().await {
+        return Err(ColabBrowseError::Cancelled);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let cancel_worker = Arc::clone(&cancel);
 
+    let mut handle = tokio::task::spawn_blocking(move || {
+        run_colab_browse_blocking(payload, timeout_secs, allow_retry, cancel_worker)
+    });
+
+    let mut stop_interval = tokio::time::interval(Duration::from_millis(200));
+    stop_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    stop_interval.tick().await;
+
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            joined = &mut handle => {
+                break match joined {
+                    Ok(res) => res,
+                    Err(join_err) => Err(ColabBrowseError::Unavailable(format!(
+                        "Colab remote browser task failed: {join_err}"
+                    ))),
+                };
+            }
+            _ = stop_interval.tick() => {
+                if stopped().await {
+                    cancel.store(true, Ordering::Release);
+                    break Err(ColabBrowseError::Cancelled);
+                }
+            }
+        }
+    };
+    drop(cancel_guard);
+    outcome
+}
+
+async fn execute_local_browse_async<F, Fut>(
+    payload: &[u8],
+    workspace_dir: Option<&Path>,
+    process_timeout: Duration,
+    allow_retry: bool,
+    stopped: &mut F,
+) -> Result<(std::result::Result<Vec<u8>, WorkerError>, bool)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let worker_script = hardened_worker_script();
+    let mut automatic_retry = false;
     let worker_result = match resolve_worker_launch_spec(
         worker_script,
         workspace_dir,
@@ -1810,7 +2896,7 @@ where
         Err(reason) => Err(WorkerError::plain(redact_worker_text(&reason))),
         Ok(spec) => {
             match BrowserWorkerPool::global()
-                .execute(&spec, &payload, process_timeout, allow_retry, &mut stopped)
+                .execute(&spec, payload, process_timeout, allow_retry, &mut *stopped)
                 .await
             {
                 Ok((raw, retried)) => {
@@ -1833,11 +2919,11 @@ where
                         .max(Duration::from_secs(5));
                     let fallback_res = run_python_worker_async(
                         worker_script,
-                        &payload,
+                        payload,
                         workspace_dir,
                         WorkerEnvProfile::WebBrowse,
                         rem,
-                        stopped,
+                        &mut *stopped,
                     )
                     .await?;
                     match fallback_res {
@@ -1855,6 +2941,154 @@ where
             }
         }
     };
+    Ok((worker_result, automatic_retry))
+}
+
+#[cfg(test)]
+struct MockBrowseRunners {
+    colab: Mutex<
+        Option<
+            Box<dyn FnOnce() -> std::result::Result<ColabBrowseSuccess, ColabBrowseError> + Send>,
+        >,
+    >,
+    local: Mutex<Option<Box<dyn FnOnce() -> std::result::Result<Vec<u8>, WorkerError> + Send>>>,
+}
+
+enum BrowseDispatch<'a> {
+    Live {
+        workspace_dir: Option<&'a Path>,
+    },
+    #[cfg(test)]
+    Mock(MockBrowseRunners),
+}
+
+async fn browse_async_dispatch<F, Fut>(
+    input: Browse,
+    backend: BrowserAutomationBackend,
+    dispatch: BrowseDispatch<'_>,
+    mut stopped: F,
+) -> Result<(Value, Option<Output>)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    input.validate()?;
+    let started = now();
+    let started_instant = Instant::now();
+    let timeout_secs = input.timeout_seconds.unwrap_or(45);
+    // Give the process a small buffer over internal navigation timeout for clean teardown.
+    let process_timeout = Duration::from_secs(timeout_secs.saturating_add(25));
+    let payload = serde_json::to_vec(&input)?;
+    let receipt = initial_receipt(&input, started);
+    let allow_retry = input.actions.is_empty();
+    let mut automatic_retry = false;
+    let mut used_colab = false;
+    let mut colab_session_name: Option<String> = None;
+    let mut colab_fallback_reason: Option<String> = None;
+    let mut colab_only_failed = false;
+
+    let worker_result: std::result::Result<Vec<u8>, WorkerError> = match backend {
+        BrowserAutomationBackend::Local => match &dispatch {
+            BrowseDispatch::Live { workspace_dir } => {
+                let (res, retried) = execute_local_browse_async(
+                    &payload,
+                    *workspace_dir,
+                    process_timeout,
+                    allow_retry,
+                    &mut stopped,
+                )
+                .await?;
+                automatic_retry = retried;
+                res
+            }
+            #[cfg(test)]
+            BrowseDispatch::Mock(mock) => {
+                let f = mock
+                    .local
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("mock local runner must be provided");
+                f()
+            }
+        },
+        BrowserAutomationBackend::Colab | BrowserAutomationBackend::ColabOnly => {
+            let colab_outcome = match validate_colab_browse_request(&input) {
+                Err(reason) => Err(ColabBrowseError::PolicyDenied(reason)),
+                Ok(()) => match &dispatch {
+                    BrowseDispatch::Live { .. } => {
+                        execute_colab_browse_async(
+                            payload.clone(),
+                            timeout_secs,
+                            allow_retry,
+                            &mut stopped,
+                        )
+                        .await
+                    }
+                    #[cfg(test)]
+                    BrowseDispatch::Mock(mock) => {
+                        let f = mock
+                            .colab
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .expect("mock colab runner must be provided");
+                        f()
+                    }
+                },
+            };
+            match colab_outcome {
+                Ok(success) => {
+                    used_colab = true;
+                    colab_session_name = Some(success.session_name);
+                    Ok(success.worker_json)
+                }
+                Err(ColabBrowseError::Cancelled) => {
+                    used_colab = true;
+                    Err(WorkerError::plain("cancelled"))
+                }
+                Err(ColabBrowseError::PolicyDenied(reason)) => {
+                    used_colab = true;
+                    Err(WorkerError::plain(redact_worker_text(&reason)))
+                }
+                Err(ColabBrowseError::Unavailable(reason)) => {
+                    if backend == BrowserAutomationBackend::ColabOnly {
+                        used_colab = true;
+                        colab_only_failed = true;
+                        Err(WorkerError::plain(redact_worker_text(&format!(
+                            "Colab remote browser unavailable (colab_only mode; local host browser fallback is disabled): {reason}"
+                        ))))
+                    } else {
+                        colab_fallback_reason = Some(redact_worker_text(&reason));
+                        match &dispatch {
+                            BrowseDispatch::Live { workspace_dir } => {
+                                let (res, retried) = execute_local_browse_async(
+                                    &payload,
+                                    *workspace_dir,
+                                    process_timeout,
+                                    allow_retry,
+                                    &mut stopped,
+                                )
+                                .await?;
+                                automatic_retry = retried;
+                                res
+                            }
+                            #[cfg(test)]
+                            BrowseDispatch::Mock(mock) => {
+                                let f = mock
+                                    .local
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take()
+                                    .expect("mock local runner must be provided");
+                                f()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     let (mut receipt, mut output) = finalize_worker_outcome(
         &input,
@@ -1863,6 +3097,47 @@ where
         automatic_retry,
         started_instant,
     )?;
+
+    if used_colab {
+        receipt["backend"] = json!("colab");
+        if let Some(session_name) = colab_session_name {
+            receipt["colab_session"] = json!(session_name);
+        }
+        if colab_only_failed {
+            receipt["colab_only"] = json!(true);
+        }
+    } else if let Some(fallback_reason) = colab_fallback_reason {
+        receipt["backend"] = json!("local");
+        receipt["colab_fallback_reason"] = json!(fallback_reason);
+    }
+
+    if used_colab {
+        let disallowed_host = receipt["final_url"]
+            .as_str()
+            .and_then(|s| crate::http_fetch::parse_url(s).ok())
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .filter(|h| is_disallowed_colab_browser_host(h));
+        if let Some(host) = disallowed_host {
+            receipt["success"] = json!(false);
+            receipt["error"] = json!(colab_tos_guardrail_error(&host));
+            receipt["text_excerpt"] = json!("");
+            receipt["text_bytes"] = json!(0);
+            receipt["total_bytes"] = json!(0);
+            receipt["line_count"] = json!(0);
+            receipt["links"] = json!([]);
+            receipt["link_count"] = json!(0);
+            receipt["iframe_urls"] = json!([]);
+            receipt["total_iframe_urls"] = json!(0);
+            receipt["body_complete"] = json!(false);
+            receipt["links_complete"] = json!(false);
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.remove("screenshot_bytes");
+                obj.remove("next_step_hint");
+            }
+            output = None;
+        }
+    }
+
     let parsed_final = (receipt["success"] == true)
         .then(|| receipt["final_url"].as_str())
         .flatten()
@@ -1893,6 +3168,24 @@ where
         }
     }
     Ok((receipt, output))
+}
+
+pub(super) async fn browse_async<F, Fut>(
+    input: Browse,
+    workspace_dir: Option<&Path>,
+    stopped: F,
+) -> Result<(Value, Option<Output>)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    browse_async_dispatch(
+        input,
+        BrowserAutomationBackend::from_env(),
+        BrowseDispatch::Live { workspace_dir },
+        stopped,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2185,5 +3478,502 @@ mod tests {
         );
         assert!(script.contains("def _guard_response_redirect(resp_obj):"));
         assert!(script.contains("def _guard_redirect_chain(req_obj):"));
+    }
+
+    #[test]
+    fn browser_automation_backend_parses_local_colab_colab_only_and_default() {
+        assert_eq!(
+            BrowserAutomationBackend::parse(""),
+            BrowserAutomationBackend::Local
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("local"),
+            BrowserAutomationBackend::Local
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("LOCAL"),
+            BrowserAutomationBackend::Local
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("  colab  "),
+            BrowserAutomationBackend::Colab
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("CoLaB"),
+            BrowserAutomationBackend::Colab
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("colab_only"),
+            BrowserAutomationBackend::ColabOnly
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("COLAB_ONLY"),
+            BrowserAutomationBackend::ColabOnly
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("colab-only"),
+            BrowserAutomationBackend::ColabOnly
+        );
+        assert_eq!(
+            BrowserAutomationBackend::parse("unknown_backend"),
+            BrowserAutomationBackend::Local
+        );
+    }
+
+    #[test]
+    fn is_disallowed_colab_browser_host_blocks_consumer_ai_and_allows_public_forums() {
+        for disallowed in [
+            "gemini.google.com",
+            "sub.gemini.google.com",
+            "GEMINI.GOOGLE.COM.",
+            "notebooklm.google.com",
+            "notebook.google.com",
+            "claude.ai",
+            "api.claude.ai",
+            "chatgpt.com",
+            "chat.chatgpt.com",
+            "accounts.google.com",
+            "myaccount.accounts.google.com",
+            "colab.research.google.com",
+        ] {
+            assert!(
+                is_disallowed_colab_browser_host(disallowed),
+                "expected '{disallowed}' to be blocked for Colab headless browsing"
+            );
+        }
+
+        for allowed in [
+            "leanprover.zulipchat.com",
+            "github.com",
+            "discourse.llvm.org",
+            "news.ycombinator.com",
+            "arxiv.org",
+            "myclaude.ai",
+            "notchatgpt.com",
+        ] {
+            assert!(
+                !is_disallowed_colab_browser_host(allowed),
+                "expected '{allowed}' to be allowed for Colab headless browsing"
+            );
+        }
+
+        let disallowed_req = sample_browse("https://gemini.google.com/app");
+        let err = validate_colab_browse_request(&disallowed_req)
+            .expect_err("gemini.google.com must fail Colab validation");
+        assert!(err.contains("ToS guardrail"));
+
+        let mut disallowed_goto = sample_browse("https://arxiv.org/abs/2401.00001");
+        disallowed_goto.actions.push(Action::Goto {
+            url: "https://accounts.google.com/signin".to_owned(),
+        });
+        let goto_err = validate_colab_browse_request(&disallowed_goto)
+            .expect_err("Action::Goto to accounts.google.com must fail Colab validation");
+        assert!(goto_err.contains("ToS guardrail"));
+
+        let allowed_req = sample_browse("https://leanprover.zulipchat.com/#narrow/stream/113489");
+        assert!(validate_colab_browse_request(&allowed_req).is_ok());
+    }
+
+    #[test]
+    fn metadata_ssrf_guard_blocks_google_metadata_hosts_in_rust_and_python_worker() {
+        for host in [
+            "metadata.google.internal",
+            "sub.metadata.google.internal",
+            "METADATA.GOOGLE.INTERNAL.",
+            "metadata.goog",
+            "sub.metadata.goog",
+            "metadata",
+        ] {
+            assert!(
+                is_cloud_metadata_host(host),
+                "expected '{host}' to be recognized as cloud metadata host"
+            );
+        }
+        assert!(!is_cloud_metadata_host("metadata.example.com"));
+
+        for blocked_url in [
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://metadata/computeMetadata/v1/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let req = sample_browse(blocked_url);
+            assert!(
+                req.validate().is_err(),
+                "Browse::validate must block {blocked_url}"
+            );
+            assert!(
+                sanitize_and_validate_final_url(blocked_url).is_err(),
+                "sanitize_and_validate_final_url must block {blocked_url}"
+            );
+            assert!(
+                validate_colab_browse_request(&req).is_err(),
+                "validate_colab_browse_request must block {blocked_url}"
+            );
+        }
+
+        let py_script = hardened_worker_script();
+        assert!(py_script.contains("metadata.google.internal"));
+        assert!(py_script.contains("metadata.goog"));
+        assert!(py_script.contains("def is_cloud_metadata_host(host):"));
+        assert!(py_script.contains("def is_disallowed_colab_browser_host(host):"));
+    }
+
+    #[test]
+    fn next_step_hint_emitted_on_login_wall_bot_challenge_and_401_403() {
+        let req = sample_browse("https://example.com/protected");
+
+        let login_payload = serde_json::to_vec(&json!({
+            "success": false,
+            "final_url": "https://example.com/login",
+            "http_status": 200,
+            "login_wall_detected": true,
+            "bot_challenge_detected": false,
+            "text": "Please sign in to continue",
+            "links": [],
+            "iframe_urls": [],
+            "error": "Page redirected to or presented a login/authentication wall; content is gated behind sign-in."
+        }))
+        .unwrap();
+        let (login_receipt, _) = finalize_worker_outcome(
+            &req,
+            initial_receipt(&req, 0),
+            Ok(login_payload),
+            false,
+            Instant::now(),
+        )
+        .expect("finalize login wall");
+        assert_eq!(login_receipt["success"], json!(false));
+        assert_eq!(
+            login_receipt["next_step_hint"],
+            json!(LOGIN_WALL_NEXT_STEP_HINT)
+        );
+        assert!(login_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("human.request"));
+        assert!(login_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("gemini_web_agent"));
+
+        let bot_payload = serde_json::to_vec(&json!({
+            "success": false,
+            "final_url": "https://example.com/protected",
+            "http_status": 403,
+            "login_wall_detected": false,
+            "bot_challenge_detected": true,
+            "text": "Just a moment...",
+            "links": [],
+            "iframe_urls": [],
+            "error": "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+        }))
+        .unwrap();
+        let (bot_receipt, _) = finalize_worker_outcome(
+            &req,
+            initial_receipt(&req, 0),
+            Ok(bot_payload),
+            false,
+            Instant::now(),
+        )
+        .expect("finalize bot challenge");
+        assert_eq!(bot_receipt["success"], json!(false));
+        assert_eq!(
+            bot_receipt["next_step_hint"],
+            json!(BOT_CHALLENGE_NEXT_STEP_HINT)
+        );
+        assert!(bot_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("anti-bot/CAPTCHA"));
+
+        for status in [401u64, 403u64] {
+            let status_payload = serde_json::to_vec(&json!({
+                "success": false,
+                "final_url": "https://example.com/protected",
+                "http_status": status,
+                "login_wall_detected": false,
+                "bot_challenge_detected": false,
+                "text": "Forbidden",
+                "links": [],
+                "iframe_urls": [],
+                "error": format!("HTTP {status}")
+            }))
+            .unwrap();
+            let (status_receipt, _) = finalize_worker_outcome(
+                &req,
+                initial_receipt(&req, 0),
+                Ok(status_payload),
+                false,
+                Instant::now(),
+            )
+            .expect("finalize 401/403");
+            assert_eq!(
+                status_receipt["next_step_hint"],
+                json!(LOGIN_WALL_NEXT_STEP_HINT),
+                "HTTP {status} must emit login/auth next_step_hint"
+            );
+            assert!(status_receipt["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("This page requires authentication."));
+        }
+
+        let ok_payload = serde_json::to_vec(&json!({
+            "success": true,
+            "final_url": "https://example.com/public",
+            "http_status": 200,
+            "login_wall_detected": false,
+            "bot_challenge_detected": false,
+            "text": "Public documentation page",
+            "links": [],
+            "iframe_urls": []
+        }))
+        .unwrap();
+        let (ok_receipt, _) = finalize_worker_outcome(
+            &req,
+            initial_receipt(&req, 0),
+            Ok(ok_payload),
+            false,
+            Instant::now(),
+        )
+        .expect("finalize ok");
+        assert_eq!(ok_receipt["success"], json!(true));
+        assert!(ok_receipt.get("next_step_hint").is_none());
+    }
+
+    #[tokio::test]
+    async fn colab_only_fails_closed_without_launching_local_browser() {
+        let local_called = Arc::new(AtomicBool::new(false));
+        let local_spy = Arc::clone(&local_called);
+        let colab_called = Arc::new(AtomicBool::new(false));
+        let colab_spy = Arc::clone(&colab_called);
+
+        let req = sample_browse("https://arxiv.org/abs/2401.00001");
+        let dispatch = BrowseDispatch::Mock(MockBrowseRunners {
+            colab: Mutex::new(Some(Box::new(move || {
+                colab_spy.store(true, Ordering::SeqCst);
+                Err(ColabBrowseError::Unavailable(
+                    "Google Colab CLI (`colab`) is not installed".to_owned(),
+                ))
+            }))),
+            local: Mutex::new(Some(Box::new(move || {
+                local_spy.store(true, Ordering::SeqCst);
+                Ok(b"{\"success\":true,\"text\":\"should never run\"}".to_vec())
+            }))),
+        });
+
+        let (receipt, out) = browse_async_dispatch(
+            req,
+            BrowserAutomationBackend::ColabOnly,
+            dispatch,
+            || async { false },
+        )
+        .await
+        .expect("colab_only returns structured fail-closed receipt");
+
+        assert!(colab_called.load(Ordering::SeqCst));
+        assert!(
+            !local_called.load(Ordering::SeqCst),
+            "colab_only must NEVER spawn or invoke the local host browser"
+        );
+        assert_eq!(receipt["success"], json!(false));
+        assert_eq!(receipt["backend"], json!("colab"));
+        assert_eq!(receipt["colab_only"], json!(true));
+        assert!(out.is_none());
+        assert!(receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("colab_only"));
+    }
+
+    #[tokio::test]
+    async fn colab_mode_enforces_tos_without_fallback_and_falls_back_on_unavailable() {
+        // 1. Disallowed consumer AI portal is blocked upfront; neither Colab nor local runs.
+        let colab_called = Arc::new(AtomicBool::new(false));
+        let local_called = Arc::new(AtomicBool::new(false));
+        let colab_spy = Arc::clone(&colab_called);
+        let local_spy = Arc::clone(&local_called);
+        let (tos_receipt, tos_out) = browse_async_dispatch(
+            sample_browse("https://gemini.google.com/app"),
+            BrowserAutomationBackend::Colab,
+            BrowseDispatch::Mock(MockBrowseRunners {
+                colab: Mutex::new(Some(Box::new(move || {
+                    colab_spy.store(true, Ordering::SeqCst);
+                    Err(ColabBrowseError::Unavailable("unused".to_owned()))
+                }))),
+                local: Mutex::new(Some(Box::new(move || {
+                    local_spy.store(true, Ordering::SeqCst);
+                    Ok(b"{\"success\":true,\"text\":\"unused\"}".to_vec())
+                }))),
+            }),
+            || async { false },
+        )
+        .await
+        .expect("ToS denial returns structured receipt");
+        assert!(!colab_called.load(Ordering::SeqCst));
+        assert!(
+            !local_called.load(Ordering::SeqCst),
+            "Colab ToS denial must NEVER fall back to local host browser"
+        );
+        assert_eq!(tos_receipt["success"], json!(false));
+        assert_eq!(tos_receipt["backend"], json!("colab"));
+        assert!(tos_out.is_none());
+        assert!(tos_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ToS guardrail"));
+
+        // 2. Colab unavailable on a public URL falls back cleanly to local browser.
+        let fb_local_called = Arc::new(AtomicBool::new(false));
+        let fb_local_spy = Arc::clone(&fb_local_called);
+        let (fb_receipt, fb_out) = browse_async_dispatch(
+            sample_browse("https://93.184.216.34/paper"),
+            BrowserAutomationBackend::Colab,
+            BrowseDispatch::Mock(MockBrowseRunners {
+                colab: Mutex::new(Some(Box::new(|| {
+                    Err(ColabBrowseError::Unavailable("not signed in".to_owned()))
+                }))),
+                local: Mutex::new(Some(Box::new(move || {
+                    fb_local_spy.store(true, Ordering::SeqCst);
+                    Ok(serde_json::to_vec(&json!({
+                        "success": true,
+                        "engine": "playwright-chromium",
+                        "final_url": "https://93.184.216.34/paper",
+                        "http_status": 200,
+                        "text": "Fallback local browse result",
+                        "links": [],
+                        "iframe_urls": []
+                    }))
+                    .unwrap())
+                }))),
+            }),
+            || async { false },
+        )
+        .await
+        .expect("colab fallback succeeds");
+        assert!(fb_local_called.load(Ordering::SeqCst));
+        assert_eq!(fb_receipt["success"], json!(true));
+        assert_eq!(fb_receipt["backend"], json!("local"));
+        assert!(fb_receipt["colab_fallback_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not signed in"));
+        assert!(fb_out.is_some());
+
+        // 3. Colab happy path attaches provenance and preserves inline base64 screenshot.
+        let ok_local_called = Arc::new(AtomicBool::new(false));
+        let ok_local_spy = Arc::clone(&ok_local_called);
+        let shot_b64 = STANDARD.encode(b"\x89PNG\r\n\x1a\nfake-png");
+        let (ok_receipt, ok_out) = browse_async_dispatch(
+            sample_browse("https://93.184.216.34/docs"),
+            BrowserAutomationBackend::Colab,
+            BrowseDispatch::Mock(MockBrowseRunners {
+                colab: Mutex::new(Some(Box::new(move || {
+                    Ok(ColabBrowseSuccess {
+                        worker_json: serde_json::to_vec(&json!({
+                            "success": true,
+                            "engine": "playwright-chromium",
+                            "final_url": "https://93.184.216.34/docs",
+                            "http_status": 200,
+                            "text": "Rendered on Colab VM",
+                            "links": [],
+                            "iframe_urls": [],
+                            "screenshot_base64": shot_b64
+                        }))
+                        .unwrap(),
+                        session_name: "ai-personas-browser".to_owned(),
+                    })
+                }))),
+                local: Mutex::new(Some(Box::new(move || {
+                    ok_local_spy.store(true, Ordering::SeqCst);
+                    Ok(b"{}".to_vec())
+                }))),
+            }),
+            || async { false },
+        )
+        .await
+        .expect("colab happy path succeeds");
+        assert!(!ok_local_called.load(Ordering::SeqCst));
+        assert_eq!(ok_receipt["success"], json!(true));
+        assert_eq!(ok_receipt["backend"], json!("colab"));
+        assert_eq!(ok_receipt["colab_session"], json!("ai-personas-browser"));
+        assert_eq!(
+            ok_out.and_then(|o| o.screenshot_png),
+            Some(b"\x89PNG\r\n\x1a\nfake-png".to_vec())
+        );
+
+        // 4. Redirect to disallowed host from Colab is rejected on host side too.
+        let (redir_receipt, redir_out) = browse_async_dispatch(
+            sample_browse("https://93.184.216.34/redirect"),
+            BrowserAutomationBackend::ColabOnly,
+            BrowseDispatch::Mock(MockBrowseRunners {
+                colab: Mutex::new(Some(Box::new(|| {
+                    Ok(ColabBrowseSuccess {
+                        worker_json: serde_json::to_vec(&json!({
+                            "success": true,
+                            "engine": "playwright-chromium",
+                            "final_url": "https://accounts.google.com/v3/signin",
+                            "http_status": 200,
+                            "text": "Sign in with Google",
+                            "links": [],
+                            "iframe_urls": []
+                        }))
+                        .unwrap(),
+                        session_name: "ai-personas-browser".to_owned(),
+                    })
+                }))),
+                local: Mutex::new(None),
+            }),
+            || async { false },
+        )
+        .await
+        .expect("redirect check returns receipt");
+        assert_eq!(redir_receipt["success"], json!(false));
+        assert!(redir_out.is_none());
+        assert!(redir_receipt["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ToS guardrail"));
+    }
+
+    #[test]
+    fn colab_bootstrap_script_and_envelope_parser_work() {
+        let req_bytes = serde_json::to_vec(&sample_browse("https://arxiv.org")).unwrap();
+        let script = build_colab_browse_bootstrap_script("print('hi')\n", &req_bytes, 45);
+        assert!(script.contains(COLAB_RESULT_MARKER));
+        assert!(script.contains("/tmp/ap_colab_web_browse"));
+        assert!(script.contains("HF_TOKEN"));
+        assert!(script.contains("COLAB_"));
+        assert!(script.contains("GOOGLE_"));
+        assert!(script.contains("JUPYTER_"));
+        assert!(script.contains("_TOKEN"));
+        assert!(script.contains("_KEY"));
+        assert!(script.contains("_SECRET"));
+        assert!(script.contains("_AUTH"));
+        assert!(script.contains("_COOKIE"));
+        assert!(script.contains("PLAYWRIGHT_BROWSERS_PATH"));
+        assert!(script.contains("PERSONAS_COLAB_BROWSER_GUARD"));
+        assert!(!script.contains("__AP_SCRIPT_SHA256__"));
+        assert!(!script.contains("__AP_SCRIPT_B64__"));
+        assert!(!script.contains("__AP_REQ_B64__"));
+        assert!(!script.contains("__AP_SUB_TIMEOUT__"));
+
+        let ok_stdout = format!(
+            "noise line\n{COLAB_RESULT_MARKER}{{\"ok\":true,\"worker_json\":{{\"success\":true,\"text\":\"hello\"}}}}\n"
+        );
+        let parsed_bytes = parse_colab_browse_envelope(&ok_stdout).expect("parse ok envelope");
+        let parsed_val: Value = serde_json::from_slice(&parsed_bytes).unwrap();
+        assert_eq!(parsed_val["success"], json!(true));
+        assert_eq!(parsed_val["text"], json!("hello"));
+
+        let err_stdout = format!(
+            "{COLAB_RESULT_MARKER}{{\"ok\":false,\"error\":\"pip failed\",\"stderr_tail\":\"offline\"}}"
+        );
+        let err = parse_colab_browse_envelope(&err_stdout).expect_err("parse err envelope");
+        assert!(err.contains("pip failed"));
+        assert!(err.contains("offline"));
+
+        assert!(parse_colab_browse_envelope("no marker here").is_err());
     }
 }

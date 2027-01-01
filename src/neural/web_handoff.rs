@@ -240,7 +240,7 @@ pub fn format_atomic_prompt_with_mode(
             "@AI-Personas Claim delegated task {task_id} in Notebook synthesis mode{model_hint}, organize grounded sources and structured analysis, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
         ),
         "agent" => format!(
-            "@AI-Personas Claim delegated task {task_id} in Gemini Agent mode{model_hint}, execute multi-step autonomous research and reasoning, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
+            "@AI-Personas Claim delegated task {task_id} in Gemini Agent mode{model_hint}, perform live interactive web navigation, inspection, and browser actions directly in the authenticated browser (reporting login walls, CAPTCHAs, or human-approval gates cleanly rather than bypassing them), consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
         ),
         _ => format!(
             "@AI-Personas Claim delegated task {task_id}, switch to Task mode{model_hint}, execute all steps, consult via personas_consult_persona on open decisions, and submit outputs via personas_complete_task."
@@ -317,12 +317,22 @@ pub fn format_browser_acp_bootstrap_prompt_with_stance(
         .filter(|s| !s.is_empty())
         .map(|e| format!("\nExpected deliverable: {e}\n"))
         .unwrap_or_default();
+    let is_agent_mode = mode.trim().eq_ignore_ascii_case("agent")
+        || matches!(
+            surface.trim().to_ascii_lowercase().as_str(),
+            "gemini_web_agent" | "gemini_agent"
+        );
+    let execution_guidance = if is_agent_mode {
+        "Interactive Browser Agent mode: perform live web navigation, page inspection, clicking, scrolling, and requested interactive actions directly in the authenticated browser using as many steps as needed for thorough execution (do not artificially cap yourself to 2–4 turns). Respect login walls, CAPTCHAs, 2FA, and human-approval gates — never attempt to bypass them; report the exact URL, observed state, and required human step cleanly via `personas_consult_persona` or `personas_complete_task`. Prefer `personas_workspace_list` at most once if workspace context is needed, and submit verified findings and actions taken via `personas_complete_task`."
+    } else {
+        "Efficiency rule: minimize round-trips — prefer `personas_workspace_list` at most once (skip it if the snapshot below is already sufficient), read only the essential files, and finalize promptly via `personas_complete_task` within 2–4 turns."
+    };
     format!(
         "[AI-Personas Browser ACP Session]\n\
          task_id: {task_id} · owner_persona: {actor} · surface: {surface} · mode: {mode}{model_note}\n\
          You are running inside Google Gemini as an ACP-connected Delegated Workcell for Persona Studio.\n\
          Your output streams live in real time to Persona Studio. You have live bidirectional ACP/MCP tools bridged locally.\n\
-         Efficiency rule: minimize round-trips — prefer `personas_workspace_list` at most once (skip it if the snapshot below is already sufficient), read only the essential files, and finalize promptly via `personas_complete_task` within 2–4 turns.\n\
+         {execution_guidance}\n\
          To invoke an AI-Personas MCP tool, wrap the JSON call inside a fenced `acp_call` code block (PREFERRED — never stripped by Angular HTML sanitization) OR an `<acp_call>{{...}}</acp_call>` tag, and STOP your turn so the ACP bridge executes it and replies with `<acp_result>`:\n\
          ```acp_call\n\
          {{\"tool\":\"<tool_name>\",\"arguments\":{{...}}}}\n\
@@ -2637,5 +2647,68 @@ mod tests {
         assert!(with_stance.contains("Owner Persona Stance (read-only):"));
         assert!(with_stance.contains("Kai (epoch 2)"));
         assert!(with_stance.contains("dominant_poles: rigor (+0.85)"));
+        assert!(with_stance.contains("within 2–4 turns"));
+    }
+
+    #[test]
+    fn gemini_web_agent_prompts_instruct_live_browser_actions_without_turn_cap() {
+        let atomic = format_atomic_prompt_with_mode("wc_agent_1", "agent", None);
+        assert!(
+            atomic.contains("live interactive web navigation"),
+            "agent atomic prompt should instruct interactive browser actions: {atomic}"
+        );
+        assert!(
+            atomic.contains("login walls, CAPTCHAs"),
+            "agent atomic prompt should instruct clean wall reporting: {atomic}"
+        );
+        assert!(
+            !atomic.contains("research and reasoning"),
+            "agent atomic prompt must not frame agent mode as text-only research and reasoning: {atomic}"
+        );
+
+        let bootstrap = format_browser_acp_bootstrap_prompt_with_stance(
+            "wc_agent_1",
+            "kai",
+            "gemini_web_agent",
+            "agent",
+            None,
+            &[],
+            "Visit the research forum and inspect the live thread.",
+            Some("Verified thread observations"),
+            None,
+        );
+        assert!(
+            bootstrap.contains("Interactive Browser Agent mode"),
+            "agent bootstrap prompt should use interactive browser agent guidance: {bootstrap}"
+        );
+        assert!(
+            bootstrap.contains("Respect login walls, CAPTCHAs"),
+            "agent bootstrap prompt should respect login/CAPTCHA walls: {bootstrap}"
+        );
+        assert!(
+            !bootstrap.contains("finalize promptly via `personas_complete_task` within 2–4 turns"),
+            "agent bootstrap prompt must not cap agent mode to 2-4 turns: {bootstrap}"
+        );
+
+        // Surface `gemini_web_agent` triggers interactive guidance even if mode defaults or varies.
+        let by_surface = format_browser_acp_bootstrap_prompt(
+            "wc_agent_2",
+            "kai",
+            "gemini_web_agent",
+            "task",
+            None,
+            &[],
+            "Navigate the app.",
+            None,
+        );
+        assert!(by_surface.contains("Interactive Browser Agent mode"));
+
+        // Non-agent modes (`task`, `chat`, `notebook`) keep original prompts intact.
+        let chat_atomic = format_atomic_prompt_with_mode("wc_chat_1", "chat", None);
+        assert!(chat_atomic.contains("Chat planning mode"));
+        let notebook_atomic = format_atomic_prompt_with_mode("wc_nb_1", "notebook", None);
+        assert!(notebook_atomic.contains("Notebook synthesis mode"));
+        let task_atomic = format_atomic_prompt_with_mode("wc_task_1", "task", None);
+        assert!(task_atomic.contains("switch to Task mode"));
     }
 }

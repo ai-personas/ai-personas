@@ -14,9 +14,9 @@ use ai_personas::local_llm::runtime::load_live_server_state;
 use ai_personas::neural::homeostasis::{list_proposals, EvolutionProposal};
 use ai_personas::neural::mcp_gateway::{
     any_browser_bridge_status, browser_bridge_generation, browser_bridge_status,
-    clear_browser_circuit_breaker, ensure_workspace_mcp_gateway, probe_chrome_cdp_version,
-    probe_workspace_mcp_gateway, BrowserAcpSessionInfo, BrowserBridgeStatus,
-    EXPECTED_BROWSER_EXTENSION_VERSION,
+    clear_browser_circuit_breaker, ensure_workspace_mcp_gateway,
+    is_routine_signin_breaker_reason, probe_chrome_cdp_version, probe_workspace_mcp_gateway,
+    BrowserAcpSessionInfo, BrowserBridgeStatus, EXPECTED_BROWSER_EXTENSION_VERSION,
 };
 use ai_personas::neural::store::Store;
 use ai_personas::neural::tunnel_manager::{detect_tunnel_backends, TunnelAvailability};
@@ -3595,20 +3595,35 @@ pub fn render_chrome_acp_bridge_strip(
             .and_then(|s| s.circuit_breaker.as_ref().map(|cb| cb.reason.as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let tip = match cooldown_reason.or(fabric_reason) {
-            Some(reason) => format!(
-                "{reason}\nAutomated browser dispatch paused ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
-            ),
-            None => format!(
-                "Google unusual traffic or rate-limit check detected — automated browser dispatch halted ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
-            ),
-        };
-        (
-            format!("CHROME ACP PAUSED · COOLDOWN ({remaining})"),
-            p.coral,
-            true,
-            tip,
-        )
+        let effective_reason = cooldown_reason.or(fabric_reason);
+        let is_signin_pause = effective_reason.is_some_and(is_routine_signin_breaker_reason);
+        if is_signin_pause {
+            let tip = format!(
+                "{}\nSign in to Gemini in Chrome — Persona Studio will detect sign-in and connect automatically once Gemini loads (or click Reset Cooldown after signing in).",
+                effective_reason.unwrap_or("Awaiting Google sign-in in Chrome")
+            );
+            (
+                "CHROME ACP · SIGN IN TO GEMINI".to_owned(),
+                p.amber,
+                true,
+                tip,
+            )
+        } else {
+            let tip = match effective_reason {
+                Some(reason) => format!(
+                    "{reason}\nAutomated browser dispatch paused ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
+                ),
+                None => format!(
+                    "Google unusual traffic or rate-limit check detected — automated browser dispatch halted ({remaining} remaining). Resolve manually in Chrome, then click Reset Cooldown."
+                ),
+            };
+            (
+                format!("CHROME ACP PAUSED · COOLDOWN ({remaining})"),
+                p.coral,
+                true,
+                tip,
+            )
+        }
     } else {
         match (ext_live, cdp_ready) {
             (true, true) => {

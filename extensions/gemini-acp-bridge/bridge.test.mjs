@@ -5184,3 +5184,547 @@ test("Area 19 P1 (3): Turn-8 synthesis prompt nudge, MAX_ACP_TURNS+1 final synth
     `expected throttled single initial detectGeminiModel() pass, got ${headerBadgeQueryCount} bard-logo queries`
   );
 });
+
+test("Sign-in auto-recovery: routine Google sign-in pauses cleanly, auto-recovers on signedInReady, never clears genuine abuse, and treats Gemini Auto as generic", async () => {
+  // 1. Generic model classification includes Gemini Auto so pro + Gemini Auto never prematurely locks out Ultra reprobes
+  const autoEnv = createMockContentEnv({
+    bgResponses: {
+      AP_REGISTER_TAB: () => ({ ok: true, gatewayConnected: true, gatewayPort: 18090 }),
+    },
+  });
+  assert.equal(autoEnv.content.isGenericGeminiModelName("Gemini Auto"), true);
+  assert.equal(autoEnv.content.isGenericGeminiModelName("Gemini · Auto"), true);
+  assert.equal(autoEnv.content.isGenericGeminiModelName("Auto"), true);
+  assert.equal(autoEnv.content.isGenericGeminiModelName("Gemini Carbon"), false);
+  autoEnv.content.runtimeState.detectedPlan = "pro";
+  autoEnv.content.runtimeState.modelName = "Gemini Auto";
+  assert.equal(
+    autoEnv.content.isHighConfidencePlanAndModelLocked(),
+    false,
+    "pro + Gemini Auto must NOT lock out idle hydration reprobes"
+  );
+
+  // 2. isSignedInGeminiTabReady() requires a live composer without sign-in/error prompts
+  assert.equal(autoEnv.content.isSignedInGeminiTabReady(), false);
+  const compEl = new MockElement("div", {
+    classes: ["ql-editor"],
+    attrs: { contenteditable: "true" },
+  });
+  autoEnv.body.appendChild(compEl);
+  assert.equal(autoEnv.content.isSignedInGeminiTabReady(), true);
+
+  // 3. Initial #ap_port launch tab hitting routine ServiceLogin/challenge/pwd pauses with severity='signin' (0 strikes)
+  //    and auto-recovers the instant AP_REGISTER_TAB reports signedInReady: true!
+  const localStore = new Map();
+  const cooldownPosts = [];
+  const env = createMockBackgroundEnv({
+    initialTabs: [{ id: 2001, url: "https://gemini.google.com/app#ap_port=18090" }],
+    localStore,
+    sessionStore: new Map(),
+    fetchHandler: async (url, init) => {
+      if (url.includes("/workcell/api/bridge/cooldown")) {
+        cooldownPosts.push(JSON.parse(init.body));
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+      }
+      if (url.includes("/workcell/api/bridge/heartbeat")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ok: true,
+              workspace_root: "/tmp/ws",
+              circuit_breaker_until_unix: 0,
+              pending_tasks: [],
+              cancelled_tasks: [],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    },
+  });
+  await env.flushMicrotasks();
+  assert.equal(env.bg.isGenericDetectedModel("Gemini Auto"), true);
+  assert.equal(env.bg.choosePreferredModelName("Gemini Auto", "Gemini Carbon"), "Gemini Carbon");
+  assert.equal(env.bg.choosePreferredModelName("Gemini Carbon", "Gemini Auto"), "Gemini Carbon");
+
+  // Simulate #ap_port=18090 launch intent captured before Google redirects to sign-in
+  await env.bg.setTabIntent(2001, { port: 18090, completed: false, ts: Date.now() });
+  const signInUrl =
+    "https://accounts.google.com/v3/signin/challenge/pwd?flowEntry=ServiceLogin&flowName=GlifWebSignIn&continue=https%3A%2F%2Fgemini.google.com%2Fsignin";
+  for (const fn of env.listeners.onUpdated) {
+    fn(2001, { url: signInUrl }, { id: 2001, url: signInUrl });
+  }
+  await env.flushMicrotasks();
+
+  assert.equal(env.bg.isCircuitBreakerActive(), true);
+  assert.equal(env.bg.state.circuitBreakerSeverity, "signin");
+  assert.equal(env.bg.state.circuitBreakerStrikes, 0, "routine initial sign-in must not burn abuse strikes");
+
+  // User completes sign-in -> Gemini tab loads and content script sends AP_REGISTER_TAB with signedInReady: true
+  const regResp = await new Promise((resolve) => {
+    for (const fn of env.listeners.onMessage) {
+      fn(
+        {
+          type: "AP_REGISTER_TAB",
+          port: 18090,
+          modelName: "Gemini Carbon",
+          detectedPlan: "ultra",
+          signedInReady: true,
+          url: "https://gemini.google.com/app",
+        },
+        { tab: { id: 2001, url: "https://gemini.google.com/app" } },
+        resolve
+      );
+    }
+  });
+  assert.equal(regResp.ok, true);
+  assert.equal(
+    env.bg.isCircuitBreakerActive(),
+    false,
+    "verified signed-in Gemini tab must auto-recover routine sign-in pause"
+  );
+  assert.ok(
+    cooldownPosts.some((p) => p.clear === true && p.auto_signin_recovery === true),
+    "auto-recovery must notify gateway to clear routine sign-in breaker"
+  );
+
+  // 4. Genuine abuse / disabled account breaker must NEVER auto-clear even when signedInReady: true arrives
+  cooldownPosts.length = 0;
+  await env.bg.triggerUnusualTrafficCircuitBreaker({
+    tabId: 2001,
+    port: 18090,
+    severity: "severe",
+    reason:
+      "Google account-safety / verification redirect detected (severe): https://accounts.google.com/ServiceLogin/disabled",
+  });
+  assert.equal(env.bg.isCircuitBreakerActive(), true);
+  const recovered = await env.bg.maybeAutoRecoverSignInBreaker({
+    tabId: 2001,
+    tabUrl: "https://gemini.google.com/app",
+    port: 18090,
+    signedInReady: true,
+  });
+  assert.equal(recovered, false, "disabled/abuse breaker must NEVER auto-clear");
+  assert.equal(env.bg.isCircuitBreakerActive(), true);
+  assert.equal(
+    cooldownPosts.some((p) => p.clear === true),
+    false,
+    "gateway must NOT receive clear=true for a genuine abuse/disabled breaker"
+  );
+});
+
+// ═══════════════════════════════════════════════════════════
+// Gemini Carbon Multi-Line Tool/Memory/Search Status Trace Regression (wc_a0e18072c6d66838)
+// ═══════════════════════════════════════════════════════════
+
+const GEMINI_CARBON_TRACE_WC_A0E18072 = [
+  "Scanning your memory profile for active project context on field-lean",
+  'I\'ve reviewed "Profile" from memory to check project context and directives.',
+  "Google Search",
+  "Inspecting your profile to follow deletion instructions",
+  "Searching online for 2027 math and AI verification conference venues",
+  "Google Search",
+  "Gathering 2027 dates for Lean Together and Mathlib conference venues",
+  "Scanning your field-lean workspace README details to check module structures",
+].join("\n");
+
+test("Gemini Carbon transient trace: isTransientTaskStatusText classifies multi-line/single-line progress traces without false positives on real answers", () => {
+  const env = createMockContentEnv();
+  const { isTransientTaskStatusText } = env.content;
+
+  // 1. Exact live forensic trace from wc_a0e18072c6d66838 must be classified as transient
+  assert.equal(
+    isTransientTaskStatusText(GEMINI_CARBON_TRACE_WC_A0E18072),
+    true,
+    "exact Gemini Carbon multi-line memory/search status trace must be transient"
+  );
+
+  // 2. Single-line transient progress/tool/memory status headers
+  for (const sample of [
+    "",
+    "   \n  ",
+    "Google Search",
+    "Thinking...",
+    "Loading…",
+    "Scanning your memory profile for active project context on field-lean",
+    'I\'ve reviewed "Profile" from memory to check project context and directives.',
+    "Inspecting your profile to follow deletion instructions",
+    "Searching online for 2027 math and AI verification conference venues",
+    "Gathering 2027 dates for Lean Together and Mathlib conference venues",
+    "Checking workspace files for module exports",
+    "Reading Cargo.toml and README.md",
+    "Reviewing recent commits in field-lean",
+    "Analyzing theorem dependencies across Mathlib",
+    "Browsing leanprover-community.github.io",
+    "Fetching conference CFP dates",
+    "Researching 2027 verification workshops",
+    "Checking whether Lean 4.15 has been released",
+    "Google Search Searching online for 2027 math and AI verification conference venues",
+    "Thought for 14 seconds",
+    "Reviewed 6 sources",
+  ]) {
+    assert.equal(
+      isTransientTaskStatusText(sample),
+      true,
+      `expected transient=true for status line: ${JSON.stringify(sample)}`
+    );
+  }
+
+  // 3. Genuine short answers, declarative sentences, markdown deliverables, and <acp_call> MUST return false
+  for (const realAnswer of [
+    "Yes",
+    "No",
+    "42",
+    "Done",
+    "Done: fixed foo",
+    "LGTM",
+    "Fixed the bug in content_gemini.js.",
+    "Google Search is a search engine operated by Google.",
+    "Reading files synchronously blocks the event loop.",
+    "Analyzing the stack trace reveals a race condition in worker.js.",
+    "Checking: all tests pass.",
+    "Checking the build passed with zero warnings.",
+    "Searching the logs found 3 errors.",
+    "# 2027 Verification Conference Venues\n\n- Lean Together 2027 (Jan 2027)",
+    "| Venue | Dates |\n| --- | --- |\n| ITP 2027 | Aug 2027 |",
+    "```lean\ntheorem foo : True := trivial\n```",
+    `${GEMINI_CARBON_TRACE_WC_A0E18072}\n\nHere are the verified 2027 conference dates:`,
+    '<acp_call>{"tool":"personas_complete_task","arguments":{"task_id":"wc_a0e18072c6d66838","summary":"Verified dates"}}</acp_call>',
+  ]) {
+    assert.equal(
+      isTransientTaskStatusText(realAnswer),
+      false,
+      `expected transient=false for real answer: ${JSON.stringify(realAnswer)}`
+    );
+  }
+});
+
+test("Gemini Carbon DOM routing: extractNodeThoughtAndText routes tool/search/memory/step containers to thought while preserving real markdown & <acp_call>", () => {
+  const env = createMockContentEnv();
+  const { extractNodeThoughtAndText } = env.content;
+
+  // 1. Sibling trace containers under model-response are routed to thought and excluded from text
+  const respNode = new MockElement("model-response", {
+    children: [
+      new MockElement("div", {
+        classes: ["memory-recall"],
+        children: ['I\'ve reviewed "Profile" from memory to check project context and directives.'],
+      }),
+      new MockElement("search-entry-point", { children: ["Google Search"] }),
+      new MockElement("div", {
+        attrs: { "data-test-id": "search-step" },
+        children: ["Searching online for 2027 math and AI verification conference venues"],
+      }),
+      new MockElement("div", {
+        classes: ["tool-call-card"],
+        children: ["Scanning your field-lean workspace README details to check module structures"],
+      }),
+      new MockElement("sources-carousel", {
+        children: ["Lean Together 2027 Official Page"],
+      }),
+      new MockElement("task-progress", {
+        children: [
+          new MockElement("div", {
+            classes: ["research-step"],
+            children: ["Gathering 2027 dates for Lean Together and Mathlib conference venues"],
+          }),
+        ],
+      }),
+      new MockElement("div", {
+        classes: ["markdown"],
+        children: [
+          new MockElement("h2", { children: ["2027 Verification Venues"] }),
+          new MockElement("p", { children: ["Lean Together 2027 is scheduled for January 2027."] }),
+        ],
+      }),
+    ],
+  });
+  env.body.appendChild(respNode);
+
+  const extracted = extractNodeThoughtAndText(respNode);
+  assert.match(extracted.thought, /I've reviewed "Profile" from memory/);
+  assert.match(extracted.thought, /Google Search/);
+  assert.match(extracted.thought, /Searching online for 2027 math/);
+  assert.match(extracted.thought, /Scanning your field-lean workspace README/);
+  assert.match(extracted.thought, /Lean Together 2027 Official Page/);
+  assert.match(extracted.thought, /Gathering 2027 dates/);
+  assert.equal(extracted.text.includes("Google Search"), false, "search-entry-point must not pollute text");
+  assert.equal(extracted.text.includes("memory"), false, "memory-recall must not pollute text");
+  assert.equal(extracted.text.includes("Official Page"), false, "sources-carousel must not pollute text");
+  assert.match(extracted.text, /2027 Verification Venues/);
+  assert.match(extracted.text, /Lean Together 2027 is scheduled for January 2027\./);
+  respNode.remove();
+
+  // 2. Wrapper <deep-research> enclosing BOTH a research step AND a real non-transient .markdown report preserves the report
+  const deepResp = new MockElement("model-response", {
+    children: [
+      new MockElement("deep-research", {
+        children: [
+          new MockElement("div", {
+            classes: ["step-item"],
+            children: ["Searching online for 2027 math and AI verification conference venues"],
+          }),
+          new MockElement("div", {
+            classes: ["markdown"],
+            children: ["## Final Research Report\n\nAll 2027 deadlines verified."],
+          }),
+        ],
+      }),
+    ],
+  });
+  env.body.appendChild(deepResp);
+  const deepExtracted = extractNodeThoughtAndText(deepResp);
+  assert.match(deepExtracted.thought, /Searching online for 2027 math/);
+  assert.equal(deepExtracted.text.includes("Searching online"), false);
+  assert.match(deepExtracted.text, /Final Research Report/);
+  deepResp.remove();
+
+  // 3. Container holding an <acp_call> is never stripped from text
+  const acpNode = new MockElement("model-response", {
+    children: [
+      new MockElement("div", {
+        classes: ["tool-call-wrapper"],
+        children: [
+          '<acp_call>{"tool":"personas_workspace_read","arguments":{"path":"README.md"}}</acp_call>',
+        ],
+      }),
+    ],
+  });
+  env.body.appendChild(acpNode);
+  const acpExtracted = extractNodeThoughtAndText(acpNode);
+  assert.match(acpExtracted.text, /personas_workspace_read/);
+  acpNode.remove();
+});
+
+function buildTraceBlockNodes(traceText) {
+  return String(traceText)
+    .split("\n")
+    .map((line) => new MockElement("p", { children: [line] }));
+}
+
+test("Gemini Carbon transient trace: streamTurnUntilSettled does not settle prematurely after turnSettleMs, streams trace as thought, and settles on real final answer", async () => {
+  // Case 1: Plain DOM node emits 767-byte trace (rendered as block lines without model-thoughts)
+  // with NO stop button and NO completion actions, pauses well past turnSettleMs (150ms > 3x 40ms),
+  // then appends real final answer below trace.
+  const env = createMockContentEnv({
+    turnSettleMs: 40,
+    turnIdleStallMs: 1500,
+    turnMaxTotalMs: 3000,
+    streamIntervalMs: 15,
+    bgResponses: { AP_STREAM_CHUNK: () => ({ ok: true }) },
+  });
+
+  const allTraceLines = GEMINI_CARBON_TRACE_WC_A0E18072.split("\n");
+  const firstHalfLines = allTraceLines.slice(0, 4);
+  const secondHalfLines = allTraceLines.slice(4);
+  const realFinalAnswer =
+    "# 2027 Math & AI Verification Venues\n\n- Lean Together 2027: January 2027\n- ITP 2027: August 2027";
+
+  const respNode = new MockElement("model-response", {
+    children: buildTraceBlockNodes(firstHalfLines.join("\n")),
+  });
+  env.body.appendChild(respNode);
+
+  // At 25ms: complete the exact 767-byte trace (still no stop button, no completion actions)
+  setTimeout(() => {
+    for (const el of buildTraceBlockNodes(secondHalfLines.join("\n"))) {
+      respNode.appendChild(el);
+    }
+  }, 25);
+
+  // At 175ms (150ms silence > 3.7x turnSettleMs=40ms!): Gemini appends the real final answer
+  let answerRevealedAt = 0;
+  setTimeout(() => {
+    answerRevealedAt = Date.now();
+    for (const el of buildTraceBlockNodes(realFinalAnswer)) {
+      respNode.appendChild(el);
+    }
+  }, 175);
+
+  const startedAt = Date.now();
+  const out = await env.content.streamTurnUntilSettled("wc_a0e18072c6d66838", new Set(), null);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(out.timedOut, false, "must settle cleanly once real final answer arrives");
+  assert.equal(out.transientOnly, false);
+  assert.ok(answerRevealedAt > 0, "must have waited until the real final answer was revealed");
+  assert.ok(
+    elapsedMs >= 175 + 35,
+    `must not settle during 150ms transient pause (> turnSettleMs=40ms); settled in ${elapsedMs}ms`
+  );
+  assert.match(out.text, /# 2027 Math & AI Verification Venues/);
+  assert.match(out.text, /- Lean Together 2027: January 2027/);
+  assert.equal(
+    out.text.includes("Scanning your memory profile"),
+    false,
+    "final text must strip already-streamed transient trace prefix"
+  );
+  assert.match(out.thought, /Scanning your memory profile/);
+  assert.match(out.thought, /Scanning your field-lean workspace README/);
+
+  // Verify every stream chunk emitted for the trace went to agent_thought_chunk (isThought: true),
+  // and ONLY the real final answer went to agent_message_chunk (isThought: false)!
+  const streamChunks = env.bgCalls.filter((c) => c.type === "AP_STREAM_CHUNK" && !c.keepalive);
+  const thoughtChunks = streamChunks.filter((c) => c.isThought === true);
+  const msgChunks = streamChunks.filter((c) => c.isThought === false);
+  assert.ok(thoughtChunks.length >= 1, "transient trace lines must stream as agent_thought_chunk");
+  assert.ok(
+    thoughtChunks.every((c) => c.sessionUpdate === "agent_thought_chunk" && c.phase === "thinking"),
+    "transient chunks must use agent_thought_chunk / phase: thinking"
+  );
+  assert.equal(msgChunks.length, 1, "only real final answer should emit agent_message_chunk");
+  assert.equal(msgChunks[0].sessionUpdate, "agent_message_chunk");
+  assert.match(msgChunks[0].delta, /# 2027 Math & AI Verification Venues/);
+  assert.equal(
+    msgChunks[0].delta.includes("Google Search"),
+    false,
+    "agent_message_chunk must not emit transient trace lines"
+  );
+});
+
+test("Gemini Carbon transient trace: runAcpTaskSession never auto-completes on transient-only stall or ended turn (calls AP_FAIL_TASK instead)", async () => {
+  // Case 1: Turn stalls/times out with ONLY the exact 767-byte Gemini Carbon trace (no completion actions, no real answer)
+  const stallEnv = createMockContentEnv({
+    turnSettleMs: 30,
+    turnIdleStallMs: 95,
+    turnMaxTotalMs: 2000,
+    streamIntervalMs: 15,
+    cancelModalWaitMs: 20,
+    skipPacing: true,
+    bgResponses: {
+      AP_CLAIM_TASK: () => ({
+        ok: true,
+        port: 18090,
+        acp_bootstrap_prompt: "Research 2027 venues for wc_a0e18072c6d66838",
+      }),
+      AP_STREAM_CHUNK: () => ({ ok: true }),
+      AP_COMPLETE_TASK: () => ({ ok: true }),
+      AP_ACP_TOOL: () => ({ ok: true }),
+      AP_FAIL_TASK: () => ({ ok: true }),
+      AP_TASK_FINISHED: () => ({ ok: true }),
+    },
+  });
+
+  const composer1 = new MockElement("textarea", { attrs: { placeholder: "Ask Gemini" } });
+  composer1.value = "";
+  const sendBtn1 = new MockElement("button", {
+    attrs: { "aria-label": "Send message" },
+    classes: ["send-button"],
+  });
+  sendBtn1._onClick = () => {
+    composer1.value = "";
+    stallEnv.body.appendChild(
+      new MockElement("model-response", {
+        children: buildTraceBlockNodes(GEMINI_CARBON_TRACE_WC_A0E18072),
+      })
+    );
+  };
+  stallEnv.body.appendChild(composer1);
+  stallEnv.body.appendChild(sendBtn1);
+
+  await stallEnv.content.runAcpTaskSession(
+    "wc_a0e18072c6d66838",
+    "task",
+    "gemini_web_tasks",
+    18090,
+    null
+  );
+
+  assert.equal(stallEnv.content.runtimeState.phase, "error");
+  assert.equal(stallEnv.content.runtimeState.timedOut, true);
+  assert.equal(
+    stallEnv.bgCalls.some((c) => c.type === "AP_COMPLETE_TASK"),
+    false,
+    "stalled transient-only turn must NEVER call AP_COMPLETE_TASK"
+  );
+  assert.equal(
+    stallEnv.bgCalls.some((c) => c.type === "AP_ACP_TOOL" && c.tool === "personas_complete_task"),
+    false,
+    "stalled transient-only turn must NEVER call personas_complete_task"
+  );
+  const stallFail = stallEnv.bgCalls.find((c) => c.type === "AP_FAIL_TASK");
+  assert.ok(stallFail, "stalled transient-only turn must call AP_FAIL_TASK");
+  assert.equal(stallFail.timedOut, true);
+  assert.equal(stallFail.timeoutKind, "idle_stall");
+  assert.match(stallFail.error, /transient search\/thinking status steps/i);
+  assert.match(stallFail.error, /never produced a final response/i);
+  assert.match(stallFail.partialOutput, /transient search\/thinking status steps/i);
+  assert.match(stallFail.partialOutput, /Scanning your memory profile/);
+
+  // Case 2: Turn finishes with visible completion actions (message-actions) while emitting ONLY the 767-byte trace
+  const endedEnv = createMockContentEnv({
+    turnSettleMs: 30,
+    turnIdleStallMs: 1500,
+    turnMaxTotalMs: 3000,
+    streamIntervalMs: 15,
+    skipPacing: true,
+    bgResponses: {
+      AP_CLAIM_TASK: () => ({
+        ok: true,
+        port: 18090,
+        acp_bootstrap_prompt: "Research 2027 venues for wc_a0e18072c6d66839",
+      }),
+      AP_STREAM_CHUNK: () => ({ ok: true }),
+      AP_COMPLETE_TASK: () => ({ ok: true }),
+      AP_ACP_TOOL: () => ({ ok: true }),
+      AP_FAIL_TASK: () => ({ ok: true }),
+      AP_TASK_FINISHED: () => ({ ok: true }),
+    },
+  });
+
+  const composer2 = new MockElement("textarea", { attrs: { placeholder: "Ask Gemini" } });
+  composer2.value = "";
+  const sendBtn2 = new MockElement("button", {
+    attrs: { "aria-label": "Send message" },
+    classes: ["send-button"],
+  });
+  sendBtn2._onClick = () => {
+    composer2.value = "";
+    endedEnv.body.appendChild(
+      new MockElement("model-response", {
+        children: [
+          new MockElement("div", {
+            classes: ["markdown"],
+            children: buildTraceBlockNodes(GEMINI_CARBON_TRACE_WC_A0E18072),
+          }),
+          new MockElement("message-actions", {
+            children: [
+              new MockElement("button", { attrs: { "aria-label": "Good response" }, children: ["Good"] }),
+              new MockElement("button", { attrs: { "aria-label": "Copy response" }, children: ["Copy"] }),
+            ],
+          }),
+        ],
+      })
+    );
+  };
+  endedEnv.body.appendChild(composer2);
+  endedEnv.body.appendChild(sendBtn2);
+
+  await endedEnv.content.runAcpTaskSession(
+    "wc_a0e18072c6d66839",
+    "task",
+    "gemini_web_tasks",
+    18090,
+    null
+  );
+
+  assert.equal(endedEnv.content.runtimeState.phase, "error");
+  assert.equal(
+    endedEnv.bgCalls.some((c) => c.type === "AP_COMPLETE_TASK"),
+    false,
+    "ended transient-only turn must NEVER call AP_COMPLETE_TASK"
+  );
+  assert.equal(
+    endedEnv.bgCalls.some((c) => c.type === "AP_ACP_TOOL" && c.tool === "personas_complete_task"),
+    false,
+    "ended transient-only turn must NEVER call personas_complete_task"
+  );
+  const endedFail = endedEnv.bgCalls.find((c) => c.type === "AP_FAIL_TASK");
+  assert.ok(endedFail, "ended transient-only turn must call AP_FAIL_TASK");
+  assert.equal(endedFail.timedOut, false);
+  assert.match(endedFail.error, /transient search\/thinking status steps/i);
+  assert.match(endedFail.error, /never produced a final response/i);
+  assert.match(endedFail.partialOutput, /transient search\/thinking status steps/i);
+  assert.match(endedFail.partialOutput, /Gathering 2027 dates/);
+});

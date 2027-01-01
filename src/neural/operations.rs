@@ -3902,7 +3902,7 @@ fn validate_grounded_delivery(
                 String::new()
             };
             return Err(failure(format!(
-                "Delivered artifact(s) contain unverified external URL(s) not grounded in this work's brief, operator messages, fully-read cross-project archive assets, or completed web/command receipts: {}{more}. Verify each URL with web.browse/web.fetch, remove unverified URLs, or mark unverified lines with [unverified premise].",
+                "Delivered artifact(s) contain unverified external URL(s) not grounded in this work's brief, operator messages, fully-read cross-project archive assets, or completed web/command receipts: {}{more}. Verify each URL with web.browse/web.fetch, remove unverified URLs, or mark unverified lines with [unverified premise]. If verification was blocked by a login wall, CAPTCHA, or bot check, delegate live browser inspection via workcell.dispatch(surface: \"gemini_web_agent\", mode: \"agent\") or escalate via human.request instead of citing unverified URLs.",
                 sample.join(", ")
             )));
         }

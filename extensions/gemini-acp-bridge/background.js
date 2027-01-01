@@ -64,6 +64,24 @@ const UNUSUAL_TRAFFIC_URL_RE =
   /\/sorry\b|recaptcha|challenge\/recaptcha|g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:challenge|disabled|locked|suspended|signin|servicelogin|interactivelogin|accountchooser|logout|signout|verify|recovery|rejected|denied|v3\/signin))/i;
 const SEVERE_ACCOUNT_URL_RE =
   /g\.co\/verifyaccount|accounts\.google\.com\/(?:.*?(?:disabled|locked|suspended|challenge|verify|rejected|denied))/i;
+const HARD_ABUSE_OR_LOCK_REASON_RE =
+  /\/sorry\b|recaptcha|hcaptcha|captcha|turnstile|unusual[\s_-]+(?:traffic|activity)|too\s+many\s+requests|http\s*429|status\s*429|rate[\s_-]*limit|quota|usage\s+limit|g\.co\/verifyaccount|\b(?:disabled|locked|suspended|restricted|terminated|banned|rejected|denied)\b|verify\s+your\s+(?:identity|account)|verify\s+identity|verify\s+it(?:'s| is)\s+you|verify\s+you(?:'re| are)\s+human|human\s+verification|are\s+you\s+a\s+robot|security\s+check|automated\s+(?:queries|requests|traffic|access|activity)|suspicious\s+activity|policy\s+violation|terms\s+of\s+service|tos\s+violation|abuse\s+detected|bot\s+detected|anti-bot|challenge\/(?:recaptcha|az|iap|ipp|kpe|bc)\b/i;
+const ROUTINE_SIGNIN_URL_RE =
+  /^https?:\/\/accounts\.google\.com\/(?:v3\/signin(?:\/(?:identifier|challenge\/(?:pwd|pk|dp|totp|selection|sk|ootp)))?|ServiceLogin|InteractiveLogin|AccountChooser|signin)(?:[/?#]|$)/i;
+const ROUTINE_SIGNIN_REASON_RE =
+  /(?:accounts\.google\.com\/(?:v3\/signin|servicelogin|interactivelogin|accountchooser|signin)|sign[\s-]?in\s+required|signed\s+out|sign[\s-]?out|session\s+(?:has\s+)?expired|login\s+required|please\s+sign\s+in|awaiting\s+google\s+sign[\s-]?in)/i;
+
+function isRoutineSignInUrl(rawUrl) {
+  const url = String(rawUrl || "").trim();
+  if (!url) return false;
+  return ROUTINE_SIGNIN_URL_RE.test(url) && !HARD_ABUSE_OR_LOCK_REASON_RE.test(url);
+}
+
+function isRoutineSignInBreakerReason(rawReason) {
+  const reason = String(rawReason || "").trim();
+  if (!reason) return false;
+  return ROUTINE_SIGNIN_REASON_RE.test(reason) && !HARD_ABUSE_OR_LOCK_REASON_RE.test(reason);
+}
 
 const GEMINI_TAB_PATTERNS = [
   "https://gemini.google.com/*",
@@ -123,6 +141,8 @@ const state = {
   dispatchingCount: 0,
   // Tab IDs currently reserved by an in-flight dispatch
   reservedTabIds: new Set(),
+  // Tab IDs whose content script positively confirmed a hydrated, signed-in Gemini/Notebook composer
+  signedInTabIds: new Set(),
   // tabId -> { taskId, mode, phase, modelName, url, streamBytes, port }
   sessionsByTab: new Map(),
   // taskId -> tabId (prevents opening duplicate tabs for the same task)
@@ -275,7 +295,9 @@ function normalizePlanTier(raw) {
 function isGenericDetectedModel(rawModel) {
   const s = String(rawModel || "").replace(/\s+/g, " ").trim();
   if (!s) return true;
-  return /^(?:gemini(?:\s*[·•:\-|]\s*(?:chat|task|agent|notebook|app|web))?)$/i.test(s);
+  return /^(?:gemini(?:\s*(?:[·•:\-|]\s*)?(?:chat|task|agent|notebook|app|web|auto))?|auto)$/i.test(
+    s
+  );
 }
 
 function choosePreferredModelName(existingModel, incomingModel) {
@@ -2209,7 +2231,9 @@ async function triggerUnusualTrafficCircuitBreaker({
 } = {}) {
   await ensureSessionLoaded();
   const resolvedSeverity =
-    severity === "severe"
+    severity === "signin"
+      ? "signin"
+      : severity === "severe"
       ? "severe"
       : severity === "standard"
       ? "standard"
@@ -2217,14 +2241,18 @@ async function triggerUnusualTrafficCircuitBreaker({
       ? "severe"
       : "standard";
   const nextStrikes =
-    resolvedSeverity === "severe"
+    resolvedSeverity === "signin"
+      ? Math.max(0, Number(state.circuitBreakerStrikes) || 0)
+      : resolvedSeverity === "severe"
       ? 3
       : Math.min(3, (Number(state.circuitBreakerStrikes) || 0) + 1);
   state.circuitBreakerStrikes = nextStrikes;
   const escalatedLocalSecs =
-    ESCALATING_COOLDOWN_SECS[
-      Math.min(Math.max(0, nextStrikes - 1), ESCALATING_COOLDOWN_SECS.length - 1)
-    ];
+    resolvedSeverity === "signin"
+      ? STANDARD_COOLDOWN_SECS
+      : ESCALATING_COOLDOWN_SECS[
+          Math.min(Math.max(0, nextStrikes - 1), ESCALATING_COOLDOWN_SECS.length - 1)
+        ];
   const defaultForSeverity =
     resolvedSeverity === "severe" ? SEVERE_COOLDOWN_SECS : escalatedLocalSecs;
   const hasExplicitCooldown = Number(cooldownSecs) > 0;
@@ -2233,7 +2261,7 @@ async function triggerUnusualTrafficCircuitBreaker({
     : defaultForSeverity;
   if (resolvedSeverity === "severe") {
     effectiveCooldownSecs = Math.max(effectiveCooldownSecs, SEVERE_COOLDOWN_SECS);
-  } else if (nextStrikes >= 2) {
+  } else if (resolvedSeverity !== "signin" && nextStrikes >= 2) {
     // Repeat local triggers escalate 6h -> 12h -> 24h even if gateway is offline
     effectiveCooldownSecs = Math.max(effectiveCooldownSecs, escalatedLocalSecs);
   }
@@ -2330,11 +2358,15 @@ async function triggerUnusualTrafficCircuitBreaker({
     const adoptedSecs = Math.max(effectiveCooldownSecs, Math.ceil((untilMs - now) / 1000));
     effectiveCooldownSecs = adoptedSecs;
     const adoptedSeverity =
-      adoptedSecs >= SEVERE_COOLDOWN_SECS - 60 || state.circuitBreakerSeverity === "severe"
+      resolvedSeverity === "signin" && isRoutineSignInBreakerReason(serverReason || cleanReason)
+        ? "signin"
+        : adoptedSecs >= SEVERE_COOLDOWN_SECS - 60 || state.circuitBreakerSeverity === "severe"
         ? "severe"
         : resolvedSeverity;
     const adoptedStrikes =
-      adoptedSecs >= SEVERE_COOLDOWN_SECS - 60
+      adoptedSeverity === "signin"
+        ? nextStrikes
+        : adoptedSecs >= SEVERE_COOLDOWN_SECS - 60
         ? 3
         : adoptedSecs >= ESCALATED_SECOND_COOLDOWN_SECS - 60
         ? Math.max(nextStrikes, 2)
@@ -2742,6 +2774,12 @@ async function sendHeartbeatInternal(options = {}) {
 
   const tabs = await listGeminiTabs();
   const liveTabIds = new Set(tabs.map((t) => t.id));
+  for (const tid of Array.from(state.signedInTabIds)) {
+    if (!liveTabIds.has(tid)) {
+      state.signedInTabIds.delete(tid);
+    }
+  }
+  const hasVerifiedSignedInTab = tabs.some((t) => state.signedInTabIds.has(t.id));
 
   // Prune dead sessions & stale tab intents / tracking maps
   let intentsPruned = false;
@@ -2816,6 +2854,7 @@ async function sendHeartbeatInternal(options = {}) {
       active_gemini_tabs: tabs.length,
       detected_model: state.detectedModel,
       detected_plan: state.detectedPlan,
+      signed_in_ready: hasVerifiedSignedInTab,
       active_sessions: activeSessions,
     };
 
@@ -3162,6 +3201,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         state.sessionsByTab.has(tabId) ||
         state.tabIntents.has(tabId))
     ) {
+      state.signedInTabIds.delete(tabId);
       const prevSess = state.sessionsByTab.get(tabId);
       const prevIntent = state.tabIntents.get(tabId);
       const activeTaskId =
@@ -3173,9 +3213,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         (prevIntent && normalizePort(prevIntent.port)) ||
         state.tabPorts.get(tabId) ||
         getPrimaryGatewayPort();
-      const isSevere = SEVERE_ACCOUNT_URL_RE.test(rawUrl);
-      const severity = isSevere ? "severe" : "standard";
+      const isDedicated = state.dedicatedAcpTabIds.includes(tabId);
+      const isRoutineInitialSignIn =
+        !isDedicated && !activeTaskId && isRoutineSignInUrl(rawUrl);
+      const isSevere = !isRoutineInitialSignIn && SEVERE_ACCOUNT_URL_RE.test(rawUrl);
+      const severity = isRoutineInitialSignIn
+        ? "signin"
+        : isSevere
+        ? "severe"
+        : "standard";
       const cooldownSecs = isSevere ? SEVERE_COOLDOWN_SECS : STANDARD_COOLDOWN_SECS;
+      const reason = isRoutineInitialSignIn
+        ? `Awaiting Google sign-in (${rawUrl}) — will resume automatically once signed in`
+        : `Google account-safety / verification redirect detected (${severity}): ${rawUrl}`;
       if (
         !isCircuitBreakerActive() ||
         activeTaskId ||
@@ -3187,7 +3237,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
           port: activePort,
           cooldownSecs,
           severity,
-          reason: `Google account-safety / verification redirect detected (${severity}): ${rawUrl}`,
+          reason,
         });
       }
       return;
@@ -3212,6 +3262,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
     // If the tab navigated away from Google / Gemini / Notebook entirely, clear inherited intent
     if (/^https?:\/\//i.test(rawUrl) && !isGeminiOrGoogleAuthUrl(rawUrl)) {
+      state.signedInTabIds.delete(tabId);
       await deleteTabIntent(tabId);
     }
   })().catch(() => {});
@@ -3220,6 +3271,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   (async () => {
     await ensureSessionLoaded();
+    state.signedInTabIds.delete(tabId);
     const prevSess = state.sessionsByTab.get(tabId);
     const prevIntent = state.tabIntents.get(tabId);
     const taskId =
@@ -3345,6 +3397,55 @@ setInterval(() => {
   sendHeartbeat().catch(() => {});
 }, 4000);
 
+async function maybeAutoRecoverSignInBreaker({
+  tabId = null,
+  tabUrl = null,
+  port = null,
+  signedInReady = false,
+} = {}) {
+  if (!signedInReady) return false;
+  const url = String(tabUrl || "").trim();
+  if (
+    url &&
+    (UNUSUAL_TRAFFIC_URL_RE.test(url) ||
+      !/^https:\/\/(?:gemini|notebooklm|notebook)\.google\.com\//i.test(url))
+  ) {
+    return false;
+  }
+  if (tabId != null) {
+    state.signedInTabIds.add(tabId);
+  }
+  if (!isCircuitBreakerActive()) {
+    return false;
+  }
+  if (
+    state.circuitBreakerSeverity !== "signin" &&
+    !isRoutineSignInBreakerReason(state.circuitBreakerReason)
+  ) {
+    // NEVER auto-clear genuine abuse / CAPTCHA / unusual-traffic / account-lock breakers
+    return false;
+  }
+  await setCircuitBreaker(0, null, { resetStrikes: true });
+  const effectivePort = resolvePortForRequest({ port, tabId });
+  const notifyPorts = new Set([effectivePort, ...getConnectedGatewayPorts()]);
+  const clearBody = JSON.stringify({
+    clear: true,
+    auto_signin_recovery: true,
+  });
+  for (const gp of notifyPorts) {
+    await gatewayFetch(
+      "/workcell/api/bridge/cooldown",
+      {
+        method: "POST",
+        body: clearBody,
+        timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      },
+      gp
+    );
+  }
+  return true;
+}
+
 // ── Message Router ──
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -3381,6 +3482,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ingestDetectedPlan(msg.detectedPlan || msg.detected_plan);
         await persistTabMeta();
         const tabUrl = (sender && sender.tab && sender.tab.url) || msg.url || null;
+        const regSignedInReady = Boolean(msg.signedInReady || msg.signed_in_ready);
+        if (regSignedInReady) {
+          await maybeAutoRecoverSignInBreaker({
+            tabId,
+            tabUrl,
+            port: msgPort,
+            signedInReady: true,
+          });
+        } else if (tabId != null && msg.signedInReady === false) {
+          state.signedInTabIds.delete(tabId);
+        }
         let storedIntent = tabId != null ? await getTabIntent(tabId) : null;
 
         // If message carries explicit launch params, persist/merge into tabIntent
@@ -3598,8 +3710,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           await persistTabMeta();
         }
 
+        const metaUrl = (sender && sender.tab && sender.tab.url) || msg.url || null;
+        const metaSignedInReady = Boolean(msg.signedInReady || msg.signed_in_ready);
+        let autoRecovered = false;
+        if (metaSignedInReady) {
+          autoRecovered = await maybeAutoRecoverSignInBreaker({
+            tabId,
+            tabUrl: metaUrl,
+            port: msgPort,
+            signedInReady: true,
+          });
+        } else if (tabId != null && msg.signedInReady === false) {
+          state.signedInTabIds.delete(tabId);
+        }
+
         let heartbeatTriggered = false;
-        if (planChanged || (modelChanged && !isGenericDetectedModel(state.detectedModel))) {
+        if (
+          autoRecovered ||
+          planChanged ||
+          (modelChanged && !isGenericDetectedModel(state.detectedModel))
+        ) {
           const effectivePort = resolvePortForRequest({
             port: msgPort,
             tabId,
@@ -3617,6 +3747,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           detectedPlan: state.detectedPlan,
           modelChanged,
           planChanged,
+          autoRecovered,
           heartbeatTriggered,
         });
         return;
@@ -4266,7 +4397,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           circuitBreakerUntilMs: cbActive ? state.circuitBreakerUntilMs : 0,
           circuitBreakerReason: cbActive ? state.circuitBreakerReason : null,
           circuitBreakerSeverity: cbActive ? state.circuitBreakerSeverity : null,
+          circuitBreakerAutoRecoverable:
+            cbActive &&
+            (state.circuitBreakerSeverity === "signin" ||
+              isRoutineSignInBreakerReason(state.circuitBreakerReason)),
           circuitBreakerTriggeredAtMs: cbActive ? state.circuitBreakerTriggeredAtMs : 0,
+          signedInReady: state.signedInTabIds.size > 0,
           budget,
           sessions: Array.from(state.sessionsByTab.values()),
         });
@@ -4412,6 +4548,9 @@ if (typeof globalThis !== "undefined" && globalThis.__AP_TEST_HOOKS__) {
     clampMinCooldownMs,
     syncBrowserBudgetFromGateway,
     isCircuitBreakerActive,
+    isRoutineSignInUrl,
+    isRoutineSignInBreakerReason,
+    maybeAutoRecoverSignInBreaker,
     setCircuitBreaker,
     getBrowserBudgetStatus,
     canDispatchBrowserTaskNow,

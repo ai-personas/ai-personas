@@ -958,6 +958,49 @@ def _dns_cache_put(cache_key, allowed, reason, ips, ttl):
                 _DNS_CACHE.popitem(last=False)
 
 
+_CLOUD_METADATA_DOMAINS = (
+    "metadata.google.internal",
+    "metadata.goog",
+)
+
+_DISALLOWED_COLAB_BROWSER_HOSTS = (
+    "gemini.google.com",
+    "notebooklm.google.com",
+    "notebook.google.com",
+    "claude.ai",
+    "chatgpt.com",
+    "accounts.google.com",
+    "colab.research.google.com",
+)
+
+
+def _host_matches_domain(low_host, domain):
+    return low_host == domain or low_host.endswith("." + domain)
+
+
+def is_cloud_metadata_host(host):
+    low_host = str(host or "").strip().rstrip(".").lower()
+    if not low_host:
+        return False
+    return low_host == "metadata" or any(
+        _host_matches_domain(low_host, dom) for dom in _CLOUD_METADATA_DOMAINS
+    )
+
+
+def is_disallowed_colab_browser_host(host):
+    low_host = str(host or "").strip().rstrip(".").lower()
+    if not low_host:
+        return False
+    return any(
+        _host_matches_domain(low_host, dom) for dom in _DISALLOWED_COLAB_BROWSER_HOSTS
+    )
+
+
+def _colab_browser_guard_enabled():
+    val = (os.environ.get("PERSONAS_COLAB_BROWSER_GUARD") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 def _precheck_url_static(raw_url):
     """Validate URL syntax, scheme, userinfo, local hostnames, and literal IPs without DNS."""
     try:
@@ -973,8 +1016,23 @@ def _precheck_url_static(raw_url):
     if not host:
         return "done", (False, "URL missing hostname", ())
     low_host = host.lower()
-    if low_host in ("localhost", "metadata.google.internal", "metadata") or low_host.endswith(".localhost"):
+    if (
+        low_host == "localhost"
+        or low_host.endswith(".localhost")
+        or is_cloud_metadata_host(low_host)
+    ):
         return "done", (False, f"Blocked private/local hostname: {host}", ())
+    if _colab_browser_guard_enabled() and is_disallowed_colab_browser_host(low_host):
+        return "done", (
+            False,
+            (
+                f"ToS guardrail: '{host}' cannot be browsed via headless Google Colab Playwright. "
+                "Consumer AI portals (Gemini, NotebookLM, Claude, ChatGPT), Google Colab, and "
+                "Google sign-in pages must NEVER be driven via headless Colab Playwright; use "
+                "interactive Browser ACP in the user's signed-in Chrome tab instead."
+            ),
+            (),
+        )
     host_for_ip = host.split("%", 1)[0]
     try:
         ip_obj = ipaddress.ip_address(host_for_ip)

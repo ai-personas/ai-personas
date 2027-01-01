@@ -289,14 +289,14 @@ fn is_generic_browser_model(model: &str) -> bool {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low == "gemini" {
+    if matches!(low.as_str(), "gemini" | "auto") {
         return true;
     }
     if let Some(rest) = low.strip_prefix("gemini").map(str::trim) {
         let rest = rest
             .trim_start_matches(['·', '•', ':', '-', '|'])
             .trim();
-        if matches!(rest, "chat" | "task" | "agent" | "notebook" | "app" | "web") {
+        if matches!(rest, "chat" | "task" | "agent" | "notebook" | "app" | "web" | "auto") {
             return true;
         }
     }
@@ -567,6 +567,93 @@ fn browser_circuit_breaker_min_secs(reason: &str) -> u64 {
     } else {
         60
     }
+}
+
+/// Returns `true` strictly when a Browser ACP breaker/cooldown reason describes a routine
+/// interactive Google sign-in flow (e.g. `ServiceLogin`, `GlifWebSignIn`, `v3/signin/identifier`,
+/// `v3/signin/challenge/pwd`, `AccountChooser`, `signed out`, `session expired`, `awaiting google sign-in`)
+/// with ZERO genuine abuse, CAPTCHA, rate-limit, or account-lock/suspension signals.
+/// Routine sign-in pauses still halt automated dispatch while signed out, never touch
+/// `accounts.google.com`, and may auto-recover once a live Gemini tab confirms `signed_in_ready`.
+pub fn is_routine_signin_breaker_reason(text: &str) -> bool {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if crate::fabric::detect_abuse_or_tos_signal(None, clean).is_some() {
+        return false;
+    }
+    let low = clean.to_ascii_lowercase();
+    let has_hard_abuse_or_lock = low.contains("/sorry")
+        || low.contains("recaptcha")
+        || low.contains("hcaptcha")
+        || low.contains("captcha")
+        || low.contains("turnstile")
+        || low.contains("unusual traffic")
+        || low.contains("unusual activity")
+        || low.contains("too many requests")
+        || low.contains("http 429")
+        || low.contains("status 429")
+        || low.contains("rate limit")
+        || low.contains("rate-limit")
+        || low.contains("quota")
+        || low.contains("usage limit")
+        || low.contains("g.co/verifyaccount")
+        || low.contains("disabled")
+        || low.contains("locked")
+        || low.contains("suspended")
+        || low.contains("restricted")
+        || low.contains("terminated")
+        || low.contains("banned")
+        || low.contains("rejected")
+        || low.contains("denied")
+        || low.contains("verify your identity")
+        || low.contains("verify identity")
+        || low.contains("verify your account")
+        || low.contains("verify it's you")
+        || low.contains("verify it is you")
+        || low.contains("verify you are human")
+        || low.contains("verify you're human")
+        || low.contains("human verification")
+        || low.contains("are you a robot")
+        || low.contains("security check")
+        || low.contains("automated queries")
+        || low.contains("automated requests")
+        || low.contains("automated traffic")
+        || low.contains("automated access")
+        || low.contains("suspicious activity")
+        || low.contains("policy violation")
+        || low.contains("terms of service")
+        || low.contains("tos violation")
+        || low.contains("abuse detected")
+        || low.contains("bot detected")
+        || low.contains("anti-bot")
+        || low.contains("challenge/recaptcha")
+        || low.contains("challenge/az")
+        || low.contains("challenge/iap")
+        || low.contains("challenge/ipp")
+        || low.contains("challenge/kpe")
+        || low.contains("challenge/bc");
+    if has_hard_abuse_or_lock {
+        return false;
+    }
+
+    low.contains("accounts.google.com/v3/signin")
+        || low.contains("accounts.google.com/servicelogin")
+        || low.contains("accounts.google.com/interactivelogin")
+        || low.contains("accounts.google.com/accountchooser")
+        || low.contains("accounts.google.com/signin")
+        || low.contains("sign-in required")
+        || low.contains("sign in required")
+        || low.contains("signed out")
+        || low.contains("sign-out")
+        || low.contains("sign out")
+        || low.contains("session expired")
+        || low.contains("session has expired")
+        || low.contains("login required")
+        || low.contains("please sign in")
+        || low.contains("awaiting google sign-in")
+        || low.contains("awaiting google sign in")
 }
 
 pub fn is_severe_browser_safety_error(text: &str) -> bool {
@@ -894,8 +981,10 @@ pub fn trigger_browser_circuit_breaker(
     } else {
         clean_reason.to_owned()
     };
-    let is_abuse = is_browser_unusual_traffic_error(&reason_owned)
-        || crate::fabric::detect_abuse_or_tos_signal(None, &reason_owned).is_some();
+    let is_routine_signin = is_routine_signin_breaker_reason(&reason_owned);
+    let is_abuse = !is_routine_signin
+        && (is_browser_unusual_traffic_error(&reason_owned)
+            || crate::fabric::detect_abuse_or_tos_signal(None, &reason_owned).is_some());
     let min_secs = if is_abuse {
         crate::fabric::BROWSER_TOS_BREAKER_BASE_SECS
     } else {
@@ -3356,11 +3445,14 @@ async fn handle_connection(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(DEFAULT_BROWSER_CIRCUIT_BREAKER_REASON)
                     .to_owned();
-                let default_secs = if is_severe_browser_safety_error(&reason) {
-                    SEVERE_BROWSER_CIRCUIT_BREAKER_SECS
-                } else {
-                    default_browser_circuit_breaker_secs()
-                };
+                let default_secs =
+                    if is_severe_browser_safety_error(&reason)
+                        && !is_routine_signin_breaker_reason(&reason)
+                    {
+                        SEVERE_BROWSER_CIRCUIT_BREAKER_SECS
+                    } else {
+                        default_browser_circuit_breaker_secs()
+                    };
                 let min_secs = browser_circuit_breaker_min_secs(&reason);
                 let cooldown_secs = parsed
                     .get("cooldown_secs")
@@ -5079,8 +5171,16 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let signed_in_ready = payload
+        .get("signed_in_ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let incoming_tabs = payload
+        .get("active_gemini_tabs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let map = BROWSER_BRIDGE_STATES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let (snapshot, meaningful_change, should_persist, should_sync_fabric_plan) = {
+    let (snapshot, meaningful_change, should_persist, should_sync_fabric_plan, auto_cleared_fabric_signin) = {
         let Ok(mut guard) = map.lock() else {
             return BrowserBridgeStatus::default();
         };
@@ -5100,6 +5200,7 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         let prev_tabs = rt.status.active_gemini_tabs;
         let prev_model = rt.status.detected_model.clone();
         let prev_sessions = rt.status.active_sessions.clone();
+        let prev_cb_until = rt.status.circuit_breaker_until_unix;
         rt.status.connected = true;
         rt.status.last_heartbeat_unix = now_s;
         if let Some(v) = payload.get("bridge_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -5113,6 +5214,42 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         }
         if let Some(n) = payload.get("active_gemini_tabs").and_then(Value::as_u64) {
             rt.status.active_gemini_tabs = n as usize;
+        }
+        // Auto-recover strictly from routine Google sign-in pauses once a live Gemini tab
+        // confirms `signed_in_ready: true` (never auto-clears genuine abuse/CAPTCHA/lock breakers).
+        let mut auto_cleared_fabric_signin = false;
+        let effective_tabs = incoming_tabs.max(rt.status.active_gemini_tabs);
+        if signed_in_ready && effective_tabs > 0 {
+            let local_cb_active = rt.status.circuit_breaker_until_unix > now_s;
+            let local_cb_is_signin = local_cb_active
+                && rt
+                    .status
+                    .circuit_breaker_reason
+                    .as_deref()
+                    .is_some_and(is_routine_signin_breaker_reason);
+            let now_u = now_s.max(0) as u64;
+            let fabric_cb = crate::fabric::FabricRegistry::open_default()
+                .ok()
+                .and_then(|reg| {
+                    reg.active_surface_circuit_breaker("gemini_web_tasks", now_u)
+                        .ok()
+                        .flatten()
+                });
+            let fabric_cb_is_signin = fabric_cb
+                .as_ref()
+                .is_some_and(|cb| is_routine_signin_breaker_reason(&cb.reason));
+            let fabric_cb_is_hard_abuse = fabric_cb.is_some() && !fabric_cb_is_signin;
+            let local_cb_is_hard_abuse = local_cb_active && !local_cb_is_signin;
+
+            if !fabric_cb_is_hard_abuse
+                && !local_cb_is_hard_abuse
+                && (local_cb_is_signin || fabric_cb_is_signin)
+            {
+                rt.status.circuit_breaker_until_unix = 0;
+                rt.status.circuit_breaker_reason = None;
+                rt.status.circuit_breaker_cleared_at_unix = now_s;
+                auto_cleared_fabric_signin = true;
+            }
         }
         let plan_changed =
             sync_browser_detected_plan(&mut rt.status, explicit_plan, incoming_model);
@@ -5143,6 +5280,8 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
             || rt.status.extension_version != prev_ext_ver
             || rt.status.active_gemini_tabs != prev_tabs
             || rt.status.detected_model != prev_model
+            || rt.status.circuit_breaker_until_unix != prev_cb_until
+            || auto_cleared_fabric_signin
             || plan_changed
             || rt.status.active_sessions != prev_sessions;
         let persist = changed || now_s.saturating_sub(rt.last_persisted_unix) >= 10;
@@ -5151,8 +5290,19 @@ fn update_browser_bridge_heartbeat(workspace_root: &Path, payload: &Value) -> Br
         }
         let sync_fabric_plan =
             rt.status.detected_plan.is_some() && (plan_changed || explicit_plan.is_some());
-        (rt.status.clone(), changed, persist, sync_fabric_plan)
+        (
+            rt.status.clone(),
+            changed,
+            persist,
+            sync_fabric_plan,
+            auto_cleared_fabric_signin,
+        )
     };
+    if auto_cleared_fabric_signin {
+        if let Ok(reg) = crate::fabric::FabricRegistry::open_default() {
+            let _ = reg.clear_surface_circuit_breaker("gemini_web_tasks");
+        }
+    }
     if should_sync_fabric_plan {
         if let Some(tier) = snapshot
             .detected_plan
@@ -12404,5 +12554,102 @@ mod workspace_tools_tests {
         )
         .expect_err("symlink pointing to .agents must be rejected after canonicalization");
         assert!(err.contains("denied") || err.contains("sensitive"));
+    }
+
+    #[test]
+    fn routine_signin_breaker_auto_recovers_on_signed_in_heartbeat_but_abuse_never_does() {
+        let _env_lock = workcell::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = ScopedTestEnv::new();
+        env.set("AI_PERSONAS_FABRIC_DB", tmp.path().join("fabric.sqlite"));
+        let ws = tmp.path().join("ws_signin_recover");
+        std::fs::create_dir_all(&ws).expect("ws_signin_recover");
+
+        // 1. Classifier precision: routine login URLs vs genuine abuse/CAPTCHA/lock signals
+        let routine_url = "Google account-safety / verification redirect detected (severe): https://accounts.google.com/v3/signin/challenge/pwd?flowEntry=ServiceLogin&flowName=GlifWebSignIn&continue=https%3A%2F%2Fgemini.google.com%2Fsignin";
+        assert!(is_routine_signin_breaker_reason(routine_url));
+        assert!(is_routine_signin_breaker_reason(
+            "Awaiting Google sign-in (https://accounts.google.com/ServiceLogin) — will resume automatically"
+        ));
+        for hard_abuse in [
+            "Google account-safety / verification redirect detected (severe): https://accounts.google.com/ServiceLogin/disabled",
+            "Google account-safety / verification redirect detected (severe): https://g.co/verifyaccount",
+            "Google unusual traffic detected on https://www.google.com/sorry/index",
+            "Google reCAPTCHA verification challenge detected",
+            "Google ToS / rate-limit notice: too many requests",
+            "https://accounts.google.com/v3/signin/challenge/recaptcha",
+        ] {
+            assert!(
+                !is_routine_signin_breaker_reason(hard_abuse),
+                "hard abuse/lock signal must NEVER classify as routine sign-in: {hard_abuse}"
+            );
+        }
+
+        // 2. Generic model guard treats Gemini Auto as generic (never overwrites Gemini Carbon)
+        assert!(is_generic_browser_model("Gemini Auto"));
+        assert!(is_generic_browser_model("Gemini · Auto"));
+        assert!(!should_replace_detected_model(Some("Gemini Carbon"), "Gemini Auto"));
+        assert!(should_replace_detected_model(Some("Gemini Auto"), "Gemini Carbon"));
+
+        // 3. Routine sign-in breaker pauses dispatch without recording a hard abuse strike,
+        //    and auto-recovers once a live Gemini tab sends signed_in_ready: true.
+        let until = trigger_browser_circuit_breaker(&ws, 3600, routine_url);
+        assert!(until > crate::neural::now());
+        assert!(browser_circuit_breaker_state(&ws).is_some());
+
+        // Heartbeat WITHOUT signed_in_ready must NOT clear the routine sign-in pause
+        let hb_not_ready = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-signin-test",
+                "browser": "Chrome",
+                "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "active_gemini_tabs": 1,
+                "signed_in_ready": false
+            }),
+        );
+        assert!(hb_not_ready.circuit_breaker_until_unix > crate::neural::now());
+
+        // Heartbeat WITH signed_in_ready: true auto-clears the routine sign-in pause
+        let hb_ready = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-signin-test",
+                "browser": "Chrome",
+                "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "active_gemini_tabs": 1,
+                "detected_model": "Gemini Carbon",
+                "detected_plan": "ultra",
+                "signed_in_ready": true
+            }),
+        );
+        assert_eq!(hb_ready.circuit_breaker_until_unix, 0);
+        assert!(hb_ready.circuit_breaker_cleared_at_unix > 0);
+        assert!(browser_circuit_breaker_state(&ws).is_none());
+
+        // 4. Genuine abuse breaker (unusual traffic / sorry) must NEVER auto-clear on signed_in_ready: true
+        let abuse_until = trigger_browser_circuit_breaker(
+            &ws,
+            21600,
+            "Google unusual traffic detected on https://www.google.com/sorry/index",
+        );
+        assert!(abuse_until > crate::neural::now());
+        let hb_after_abuse = update_browser_bridge_heartbeat(
+            &ws,
+            &json!({
+                "bridge_id": "ext-signin-test",
+                "browser": "Chrome",
+                "extension_version": EXPECTED_BROWSER_EXTENSION_VERSION,
+                "active_gemini_tabs": 1,
+                "signed_in_ready": true
+            }),
+        );
+        assert!(
+            hb_after_abuse.circuit_breaker_until_unix > crate::neural::now(),
+            "genuine unusual-traffic abuse breaker must NEVER auto-clear on signed_in_ready"
+        );
+        clear_browser_circuit_breaker(&ws);
     }
 }

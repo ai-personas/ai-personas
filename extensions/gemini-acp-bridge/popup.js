@@ -57,10 +57,14 @@ function refreshPopup() {
     const now = Date.now();
     const cbUntilMs = Number(resp.circuitBreakerUntilMs) || 0;
     const cbActive = cbUntilMs > now;
+    const cbIsSignInPause =
+      cbActive &&
+      (Boolean(resp.circuitBreakerAutoRecoverable) ||
+        resp.circuitBreakerSeverity === "signin");
 
     if (cbActive) {
       dot.classList.remove("live");
-      dot.style.background = "#ef4444";
+      dot.style.background = cbIsSignInPause ? "#fbbf24" : "#ef4444";
     } else if (resp.gatewayConnected) {
       dot.style.background = "";
       dot.classList.add("live");
@@ -117,12 +121,17 @@ function refreshPopup() {
 
       if (cbActive) {
         const cbLine = document.createElement("div");
-        cbLine.style.color = "#f87171";
+        cbLine.style.color = cbIsSignInPause ? "#fbbf24" : "#f87171";
         cbLine.style.marginTop = "4px";
-        const remaining = formatRemainingHoursMinutes(cbUntilMs - now);
-        const sev = resp.circuitBreakerSeverity ? ` (${resp.circuitBreakerSeverity})` : "";
-        const reason = resp.circuitBreakerReason ? ` — ${resp.circuitBreakerReason}` : "";
-        cbLine.textContent = `Circuit breaker${sev}: ${remaining} remaining${reason}`;
+        if (cbIsSignInPause) {
+          cbLine.textContent =
+            "Awaiting Google sign-in in Chrome — resumes automatically once Gemini loads";
+        } else {
+          const remaining = formatRemainingHoursMinutes(cbUntilMs - now);
+          const sev = resp.circuitBreakerSeverity ? ` (${resp.circuitBreakerSeverity})` : "";
+          const reason = resp.circuitBreakerReason ? ` — ${resp.circuitBreakerReason}` : "";
+          cbLine.textContent = `Circuit breaker${sev}: ${remaining} remaining${reason}`;
+        }
         safetyEl.appendChild(cbLine);
       }
 

@@ -2589,6 +2589,36 @@ pub fn is_gemini_browser_surface(s: &str) -> bool {
     )
 }
 
+/// Returns true when the delegated task requires a live interactive browser agent
+/// (`gemini_web_agent` or a Gemini browser surface dispatched in `mode == "agent"`)
+/// and therefore MUST NOT silently fail over to a browser-less, shell-less CLI ACP.
+pub(crate) fn forbids_cli_acp_failover(surface: &str, mode: Option<&str>) -> bool {
+    let surf = surface.trim().to_ascii_lowercase();
+    if matches!(surf.as_str(), "gemini_web_agent" | "gemini_agent") {
+        return true;
+    }
+    if is_gemini_browser_surface(&surf) {
+        if let Some(m) = mode.map(str::trim) {
+            if m.eq_ignore_ascii_case("agent") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gemini_web_agent_no_failover_error(surface: &str, cause: &str) -> String {
+    let clean_cause = cause.trim();
+    let cause_clause = if clean_cause.is_empty() {
+        String::new()
+    } else {
+        format!(" ({clean_cause})")
+    };
+    format!(
+        "Delegated workcell '{surface}' failed{cause_clause}. `gemini_web_agent` requires a live interactive browser agent and cannot silently downgrade to a text-only, shell-less CLI ACP. Retry once the Chrome ACP extension/bridge is ready, use `web.browse` (with interactive `actions`) or `command.local` directly, or escalate via `human.request`."
+    )
+}
+
 fn row_occupies_gemini_browser_tab(
     surface: &str,
     exec_surface: Option<&str>,
@@ -3288,7 +3318,9 @@ pub fn flush_staged_workcell_effects(store: &mut store::Store, invocation: &str)
                 .or_else(|| outcome.get("detail"))
                 .and_then(Value::as_str)
                 .unwrap_or(state);
-            if state == "web_surface_launch_failed" {
+            let no_cli_failover =
+                forbids_cli_acp_failover(&item.surface, Some(&item.effective_mode));
+            if state == "web_surface_launch_failed" && !no_cli_failover {
                 if let (Some(mcp_url), Some(desc)) = (
                     item.mcp_url.clone(),
                     select_fallback_acp_surface(
@@ -3329,10 +3361,18 @@ pub fn flush_staged_workcell_effects(store: &mut store::Store, invocation: &str)
                     }
                 }
             }
-            let msg = format!(
-                "Delegated workcell '{}' could not launch ({state}): {detail}. Proceed directly or choose another enabled surface.",
-                item.surface
-            );
+            let msg = if state == "web_surface_launch_failed" && no_cli_failover {
+                if detail.contains("cannot silently downgrade") {
+                    detail.to_owned()
+                } else {
+                    gemini_web_agent_no_failover_error(&item.surface, detail)
+                }
+            } else {
+                format!(
+                    "Delegated workcell '{}' could not launch ({state}): {detail}. Proceed directly or choose another enabled surface.",
+                    item.surface
+                )
+            };
             let _ = store.transaction(|tx| fail_task_internal(tx, &item.task_id, &msg));
             super::runner::notify_workspace_wakeup(&item.workspace_root);
         }
@@ -3568,6 +3608,9 @@ pub fn select_fallback_acp_surface(
     exclude: &[&str],
     now_unix: u64,
 ) -> Option<crate::protocol::acp::AcpAgentDescriptor> {
+    if exclude.iter().any(|s| forbids_cli_acp_failover(s, None)) {
+        return None;
+    }
     let reg_opt = crate::fabric::FabricRegistry::open_default().ok();
     let installed = crate::protocol::acp::scan_installed_acp_agents();
     select_fallback_acp_surface_in(&installed, reg_opt.as_ref(), exclude, now_unix)
@@ -4562,6 +4605,12 @@ pub(crate) struct BrowserFailoverSpec {
 pub(crate) fn spawn_browser_cli_acp_failover(
     spec: BrowserFailoverSpec,
 ) -> std::result::Result<(), String> {
+    if forbids_cli_acp_failover(&spec.requested_surface, Some(&spec.mode)) {
+        return Err(gemini_web_agent_no_failover_error(
+            &spec.requested_surface,
+            &spec.reason,
+        ));
+    }
     let reg = register_active_workcell(
         &spec.workspace_root,
         &spec.task_id,
@@ -5205,6 +5254,12 @@ fn run_honest_cli_acp_failover(
     completed_fb: std::sync::Arc<std::sync::atomic::AtomicBool>,
     child_pid_fb: std::sync::Arc<std::sync::atomic::AtomicU32>,
 ) {
+    if forbids_cli_acp_failover(surface_fb, Some(mode_fb)) {
+        let msg = gemini_web_agent_no_failover_error(surface_fb, reason);
+        commit_terminal_workcell_status(root_fb, task_id_fb, None, false, &msg);
+        super::live::remove_workcell(root_fb, task_id_fb);
+        return;
+    }
     let mut tried_surfaces: Vec<String> = vec![surface_fb.to_owned()];
     if !desc.id.eq_ignore_ascii_case(surface_fb) {
         tried_surfaces.push(desc.id.clone());
@@ -5626,6 +5681,15 @@ fn spawn_browser_watchdog(spec: BrowserWatchdogSpec) {
                         crate::fabric::now_unix_secs(),
                     );
                 }
+                if forbids_cli_acp_failover(&surface_fb, Some(&mode_fb)) {
+                    let msg = gemini_web_agent_no_failover_error(
+                        &surface_fb,
+                        &format!("Chrome browser orphaned: {cause}"),
+                    );
+                    commit_terminal_workcell_status(&root_fb, &task_id_fb, None, false, &msg);
+                    super::live::remove_workcell(&root_fb, &task_id_fb);
+                    return;
+                }
                 if let Some(desc) = select_fallback_acp_surface(
                     &[surface_fb.as_str()],
                     crate::fabric::now_unix_secs(),
@@ -5662,6 +5726,41 @@ fn spawn_browser_watchdog(spec: BrowserWatchdogSpec) {
                     );
                     commit_terminal_workcell_status(&root_fb, &task_id_fb, None, false, &msg);
                     super::live::remove_workcell(&root_fb, &task_id_fb);
+                }
+                return;
+            }
+
+            if forbids_cli_acp_failover(&surface_fb, Some(&mode_fb)) {
+                let waited_secs = started.elapsed().as_secs().max(initial_grace);
+                let cause = if let Some(cb_reason) = cb_tripped_reason {
+                    format!("Chrome browser paused by circuit breaker before claim: {cb_reason}")
+                } else {
+                    format!("Chrome browser unclaimed after {waited_secs}s")
+                };
+                let msg = gemini_web_agent_no_failover_error(&surface_fb, &cause);
+                if let Ok(mut st) = super::store::Store::open_lightweight(&root_fb) {
+                    let failed = st
+                        .transaction(|tx| {
+                            let still_queued = tx
+                                .query_row(
+                                    "SELECT status FROM delegated_tasks WHERE task_id=?1",
+                                    params![task_id_fb],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()?
+                                .as_deref()
+                                == Some("queued");
+                            if !still_queued {
+                                return Ok(false);
+                            }
+                            fail_task_internal(tx, &task_id_fb, &msg)?;
+                            Ok(true)
+                        })
+                        .unwrap_or(false);
+                    if failed {
+                        super::runner::notify_workspace_wakeup(&root_fb);
+                        super::live::remove_workcell(&root_fb, &task_id_fb);
+                    }
                 }
                 return;
             }
@@ -6490,67 +6589,94 @@ fn execute_workcell_actuation_with_store(
                     || stream.clean_output_buf.trim().is_empty();
                 if cdp_still_open
                     && cdp_unrecoverable
-                    && allow_cdp_failover
                     && stream.clean_output_buf.trim().is_empty()
                     && !lease_cancelled
                     && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    if let Some(desc) = select_fallback_acp_surface(
-                        &[surface_owned.as_str()],
-                        crate::fabric::now_unix_secs(),
-                    ) {
-                        let reason = if cdp_unusual_traffic {
+                    if forbids_cli_acp_failover(&surface_owned, Some(&mode_owned)) {
+                        let cause = if cdp_unusual_traffic {
                             format!(
-                                "ACP Chrome ({surface_owned}) triggered Google unusual-traffic/rate-limit check (circuit breaker active {}s) — failed over to {} ({})",
-                                cb_secs_triggered.max(super::mcp_gateway::default_browser_circuit_breaker_secs()),
-                                desc.display_name,
-                                desc.id
+                                "ACP Chrome triggered Google unusual-traffic/rate-limit check (circuit breaker active {}s)",
+                                cb_secs_triggered.max(super::mcp_gateway::default_browser_circuit_breaker_secs())
                             )
                         } else if cdp_needs_signin {
-                            format!(
-                                "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
-                                desc.display_name, desc.id
-                            )
+                            "ACP Chrome redirected to Google sign-in — sign in once in Chrome or install the extension in your signed-in Chrome".to_owned()
                         } else if let Some(ref err) = acp_err {
-                            format!(
-                                "ACP Chrome ({surface_owned}) failed ({}) — failed over to {} ({})",
-                                summarize_failover_cause(err),
-                                desc.display_name,
-                                desc.id
-                            )
+                            summarize_failover_cause(err)
                         } else if cdp_reasoning_only {
-                            format!(
-                                "ACP Chrome ({surface_owned}) exited with reasoning only and no final output — failed over to {} ({})",
-                                desc.display_name, desc.id
-                            )
+                            "ACP Chrome exited with reasoning only and no final output".to_owned()
                         } else {
-                            format!(
-                                "ACP Chrome ({surface_owned}) exited without final output — failed over to {} ({})",
-                                desc.display_name, desc.id
-                            )
+                            "ACP Chrome exited without final output".to_owned()
                         };
-                        run_honest_cli_acp_failover(
+                        let msg = gemini_web_agent_no_failover_error(&surface_owned, &cause);
+                        commit_terminal_workcell_status(
                             &root_owned,
-                            &workdir_owned,
                             &task_id_owned,
-                            &work_owned,
-                            &actor_owned,
-                            &surface_owned,
-                            &mode_owned,
-                            &brief_owned,
-                            expected_owned.as_deref(),
-                            &lease_owned,
-                            &mcp_url_owned,
-                            &desc,
-                            &reason,
+                            None,
                             false,
-                            false,
-                            Some("chrome_cdp"),
-                            cancel_flag,
-                            completed_flag,
-                            child_pid,
+                            &msg,
                         );
+                        super::live::remove_workcell(&root_owned, &task_id_owned);
                         return;
+                    }
+                    if allow_cdp_failover {
+                        if let Some(desc) = select_fallback_acp_surface(
+                            &[surface_owned.as_str()],
+                            crate::fabric::now_unix_secs(),
+                        ) {
+                            let reason = if cdp_unusual_traffic {
+                                format!(
+                                    "ACP Chrome ({surface_owned}) triggered Google unusual-traffic/rate-limit check (circuit breaker active {}s) — failed over to {} ({})",
+                                    cb_secs_triggered.max(super::mcp_gateway::default_browser_circuit_breaker_secs()),
+                                    desc.display_name,
+                                    desc.id
+                                )
+                            } else if cdp_needs_signin {
+                                format!(
+                                    "ACP Chrome ({surface_owned}) redirected to Google sign-in — sign in once in the ACP Chrome window or install the extension in your signed-in Chrome; failed over to {} ({})",
+                                    desc.display_name, desc.id
+                                )
+                            } else if let Some(ref err) = acp_err {
+                                format!(
+                                    "ACP Chrome ({surface_owned}) failed ({}) — failed over to {} ({})",
+                                    summarize_failover_cause(err),
+                                    desc.display_name,
+                                    desc.id
+                                )
+                            } else if cdp_reasoning_only {
+                                format!(
+                                    "ACP Chrome ({surface_owned}) exited with reasoning only and no final output — failed over to {} ({})",
+                                    desc.display_name, desc.id
+                                )
+                            } else {
+                                format!(
+                                    "ACP Chrome ({surface_owned}) exited without final output — failed over to {} ({})",
+                                    desc.display_name, desc.id
+                                )
+                            };
+                            run_honest_cli_acp_failover(
+                                &root_owned,
+                                &workdir_owned,
+                                &task_id_owned,
+                                &work_owned,
+                                &actor_owned,
+                                &surface_owned,
+                                &mode_owned,
+                                &brief_owned,
+                                expected_owned.as_deref(),
+                                &lease_owned,
+                                &mcp_url_owned,
+                                &desc,
+                                &reason,
+                                false,
+                                false,
+                                Some("chrome_cdp"),
+                                cancel_flag,
+                                completed_flag,
+                                child_pid,
+                            );
+                            return;
+                        }
                     }
                 }
                 if !lease_cancelled && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6726,7 +6852,13 @@ fn execute_workcell_actuation_with_store(
                         })
                     }
                     Err(err) => {
-                        if let (Some(mcp_url), Some(desc)) = (
+                        if forbids_cli_acp_failover(&item.surface, Some(&item.effective_mode)) {
+                            json!({
+                                "state": "web_surface_launch_failed",
+                                "target": target.surface_key(),
+                                "error": gemini_web_agent_no_failover_error(&item.surface, &err),
+                            })
+                        } else if let (Some(mcp_url), Some(desc)) = (
                             item.mcp_url.clone(),
                             select_fallback_acp_surface(
                                 &[item.surface.as_str()],
@@ -11872,6 +12004,146 @@ mod custom_acp_surface_tests {
         assert_eq!(
             friction_after_harness, 1,
             "internal harness workcell failure must record homeostasis.friction"
+        );
+    }
+
+    #[test]
+    fn gemini_web_agent_refuses_silent_downgrade_to_cli_acp() {
+        let _env_guard = test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fabric_db = tmp.path().join("fabric.sqlite");
+        let _fabric_iso = ScopedEnvVar::set(
+            "AI_PERSONAS_FABRIC_DB",
+            &fabric_db.to_string_lossy(),
+        );
+
+        // 1. Predicate blocks `gemini_web_agent` / `gemini_agent` and Gemini browser `mode == "agent"`,
+        //    while preserving CLI ACP failover eligibility for tasks/chat/notebook modes.
+        assert!(forbids_cli_acp_failover("gemini_web_agent", Some("agent")));
+        assert!(forbids_cli_acp_failover("gemini_web_agent", None));
+        assert!(forbids_cli_acp_failover("gemini_agent", None));
+        assert!(forbids_cli_acp_failover("gemini_web_tasks", Some("agent")));
+        assert!(!forbids_cli_acp_failover("gemini_web_tasks", Some("task")));
+        assert!(!forbids_cli_acp_failover("gemini_web_chat", Some("chat")));
+        assert!(!forbids_cli_acp_failover("gemini_web_notebook", Some("notebook")));
+        assert!(!forbids_cli_acp_failover("claude", Some("agent")));
+
+        // 2. Public failover selector returns None whenever `gemini_web_agent` is the excluded source.
+        assert!(
+            select_fallback_acp_surface(&["gemini_web_agent"], crate::fabric::now_unix_secs())
+                .is_none(),
+            "select_fallback_acp_surface must refuse CLI ACP failover for gemini_web_agent"
+        );
+
+        let state_dir = tmp.path().join("state_no_downgrade");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        let mut store = store::Store::create(&state_dir, |tx| {
+            let snap_digest = store::put(tx, &json!({ "purpose": "work", "work": "w_agent" }))?;
+            let ts = now();
+            tx.execute(
+                "INSERT INTO invocations(id, work, actor, state, snapshot, response, receipt, created, updated)
+                 VALUES('inv_agent', 'w_agent', 'maya', 'accepted', ?1, NULL, NULL, ?2, ?2)",
+                params![snap_digest, ts],
+            )?;
+            Ok(())
+        })
+        .expect("create store");
+
+        let disp = store
+            .transaction(|tx| {
+                dispatch_task(
+                    tx,
+                    "w_agent",
+                    "maya",
+                    "inv_agent",
+                    None,
+                    &WorkcellDispatchInput {
+                        surface: "gemini_web_agent".to_owned(),
+                        title: Some("Interactive forum check".to_owned()),
+                        brief: "Visit forum thread in live browser".to_owned(),
+                        expected_output: None,
+                        lease_ttl_secs: Some(600),
+                        confidential_workspace: false,
+                        mode: Some("agent".to_owned()),
+                        model: None,
+                        parent_task_id: None,
+                    },
+                )
+            })
+            .expect("dispatch gemini_web_agent");
+
+        let fallback_desc = make_installed_stdio_desc("antigravity", false);
+
+        // 3. `spawn_browser_cli_acp_failover` rejects `gemini_web_agent` with actionable guidance.
+        let spawn_err = spawn_browser_cli_acp_failover(BrowserFailoverSpec {
+            workspace_root: state_dir.clone(),
+            working_directory: state_dir.clone(),
+            task_id: disp.task_id.clone(),
+            work: "w_agent".to_owned(),
+            actor: "maya".to_owned(),
+            requested_surface: "gemini_web_agent".to_owned(),
+            mode: "agent".to_owned(),
+            brief: "Visit forum thread in live browser".to_owned(),
+            expected_output: None,
+            lease_token: disp.lease_token.clone(),
+            mcp_url: "http://127.0.0.1:18090/mcp".to_owned(),
+            fallback_desc: fallback_desc.clone(),
+            reason: "Chrome extension disconnected".to_owned(),
+            already_claimed_in_db: false,
+        })
+        .expect_err("spawn_browser_cli_acp_failover must reject gemini_web_agent");
+        assert!(spawn_err.contains("gemini_web_agent"), "got: {spawn_err}");
+        assert!(
+            spawn_err.contains("cannot silently downgrade"),
+            "got: {spawn_err}"
+        );
+        assert!(spawn_err.contains("web.browse"), "got: {spawn_err}");
+        assert!(spawn_err.contains("command.local"), "got: {spawn_err}");
+        assert!(spawn_err.contains("human.request"), "got: {spawn_err}");
+
+        // 4. `run_honest_cli_acp_failover` fails the task honestly without setting `cli_acp_failover`.
+        run_honest_cli_acp_failover(
+            &state_dir,
+            &state_dir,
+            &disp.task_id,
+            "w_agent",
+            "maya",
+            "gemini_web_agent",
+            "agent",
+            "Visit forum thread in live browser",
+            None,
+            &disp.lease_token,
+            "http://127.0.0.1:18090/mcp",
+            &fallback_desc,
+            "Chrome browser unclaimed after 45s",
+            true,
+            false,
+            Some("chrome_extension"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        );
+
+        let (status, exec_transport, result_digest): (String, Option<String>, Option<String>) = store
+            .db
+            .query_row(
+                "SELECT status, execution_transport, result_digest FROM delegated_tasks WHERE task_id=?1",
+                params![&disp.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("query failed task row");
+        assert_eq!(status, "failed");
+        assert_ne!(
+            exec_transport.as_deref(),
+            Some("cli_acp_failover"),
+            "gemini_web_agent must never transition to cli_acp_failover"
+        );
+        let digest = result_digest.expect("failed task must store result_digest");
+        let payload: Value = store::object(&store.db, &digest).expect("read failure payload");
+        let summary = payload["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("cannot silently downgrade") && summary.contains("human.request"),
+            "failure summary should explain no-downgrade policy and next steps: {summary}"
         );
     }
 }

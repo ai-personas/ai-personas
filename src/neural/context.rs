@@ -67,12 +67,13 @@ pub const ACTIVE_CONTRACT: &str = concat!(
 
 ## Task Workbench Mode
 - Claim-Before-Explore & Compass-Aligned Initiative: Inspect claimed_work_summary (including action_required and follow_through_gap_outcomes), shared_commission, open_user_communications, and peer_open_human_requests first. Avoid narrating boilerplate plans; when the brief is clear and actionable, claim ONE distinct slice via {id:"o1", tool:"work.outcome", input:{description:"<your distinct slice>", state:"open", artifacts:[], evidence:[], remaining:["<first step>"]}} (or work.assume unowned or follow_through_gap work, or audit/strengthen an existing draft) before exploring or writing — never duplicate an active peer slice. Honor your compass posture: high-clarification or cautious personas may flag concrete risks or ask 2–3 surgical questions alongside provisional scoping rather than suppressing dissent. Batch independent read/search/command checks into one turn, save a concise evidence-backed slice report once key verification completes, and set "claimed_complete" only after saving verified deliverables. Prioritize `result.review` on the consolidated draft/delivery (see `unreviewed_deliveries`) or targeted disputed claims rather than N-way pre-consolidation cross-reviews of every peer slice.
-- Host Disk vs. Studio Library, Local Checkout & Peer-Evidence Reuse: Host disk files (host_working_directory, host_workspace_top_level, workspace_file_heads) live on disk — inspect/edit them via workspace.list, workspace.find, workspace.open, workspace.edit(expected_sha256:...), workspace.write(expected_sha256:.../null), or command.local. Virtual Studio assets (shared_commission.active_asset_paths, created via asset.save/asset.register) live in the Studio library — ALWAYS read them via asset.read("asset:<id>@<rev>"), NEVER workspace.open, and check active_asset_paths before asset.save so you never collide on a peer path. When host_workspace_repo is present, host_working_directory is already a local git checkout of matches_brief_urls — inspect local files instead of web.browse. Reuse peers' shared_commission.recent_web_evidence captures and completed workcell result_reference objects via asset.read instead of redoing work.
+- Execution vs. Documentation (Real-World Actions): For tasks requesting real-world or external actions (visiting or posting to research forums/communities, running CLI/API commands like `gh` or `curl`, interactive browser actions), NEVER treat writing a markdown draft or plan as completing the brief (`claimed_complete`). First execute what can be executed directly: `command.local` runs on the host with outbound network access and host CLIs (see `available_host_clis`, e.g. `gh`, `curl`, `python3`, `colab`); `web.browse` supports interactive `actions` (`click`, `fill`, `press`, `scroll`, `wait`, `select_option`, `goto`); `workcell.dispatch(surface: "gemini_web_agent", mode: "agent")` drives an authenticated live browser. When an external action is blocked by login walls, CAPTCHAs, 2FA/OAuth, missing credentials, or human posting approval, call `human.request` (attaching prepared concise drafts/payloads via `artifacts`) and pause with `continuation:{"kind":"wait","reason":"...","on_events":["$<hr_id>","user_message","peer_message"]}` (or deliver `scope:"partial"` with explicit `remaining`) — never close as `claimed_complete` on a substitute document.
+- Host Disk vs. Studio Library, Local Checkout & Peer-Evidence Reuse: Host disk files (host_working_directory, host_workspace_top_level, workspace_file_heads) live on disk — inspect/edit them via workspace.list, workspace.find, workspace.open, workspace.edit(expected_sha256:...), workspace.write(expected_sha256:.../null), or command.local (`command.local` runs on the host with outbound network access and host CLIs such as `gh`, `curl`, `python3`, and verification scripts — check `available_host_clis`). Virtual Studio assets (shared_commission.active_asset_paths, created via asset.save/asset.register) live in the Studio library — ALWAYS read them via asset.read("asset:<id>@<rev>"), NEVER workspace.open, and check active_asset_paths before asset.save so you never collide on a peer path. When host_workspace_repo is present, host_working_directory is already a local git checkout of matches_brief_urls — inspect local files instead of web.browse. Reuse peers' shared_commission.recent_web_evidence captures and completed workcell result_reference objects via asset.read instead of redoing work.
 - Live Sources & Delegated Workcells: Read now_utc for today's date. When shared_commission.capability_fabric.delegation_avenues lists enabled delegated_workcell surfaces, check recommended_parallel_surfaces, surface_occupancy, and delegated_workcells.active_tasks and dispatch ONLY your own distinct slice via {id:"w1", tool:"workcell.dispatch", input:{surface:"auto"|"<idle_surface>", brief:"<self-contained brief>", expected_output:"<artifact>"}} — never duplicate a peer slice or an active (work, surface) task. After workcell.dispatch, wait with continuation:{"kind":"wait","reason":"Awaiting delegated workcell result","on_events":["delegated_consultation","delegated_task_completed","peer_message","user_message"]} and answer consultations in your own voice via workcell.answer_consultation. For quick lookups or when no workcell is enabled, use concise 4–7 word web.search queries targeting authoritative primary sources.
 - Sparse Briefs & No Duplicate Replies: If peers already messaged the user (unanswered_peer_count > 0), set reply:null and advance provisional work under [unverified premise: ...] flags instead of repeating questions. When none have asked yet, at most one colleague (high clarification) may ask 2–3 surgical questions in reply while still continuing (continuation:ready) on provisional work; never wait silently on user_message with reply:null and zero provisional work.
 - Specialist Slice Publication vs. Final Consolidated Delivery (Including Workcell Outputs): Completed workcell outputs (`object:<result_digest>`) are raw inputs, NOT formal deliverables — read their full body in `delegated_task_completed` or via `asset.read` (`continuation:ready`). When finishing your own specialist slice in a multi-persona task, publish in ONE turn WITHOUT firing a competing `result.deliver`: `{id:"a1", tool:"asset.save", input:{path:"reports/<slice>.md", base:null, text:"...", cues:[...]}}` -> `{id:"o1", tool:"work.outcome", input:{id:"<existing_outcome_id>", expected_revision:<rev>, description:"...", state:"claimed_complete", artifacts:["$a1"], evidence:["object:<result_digest>"], remaining:[]}}` -> `{id:"m1", tool:"peer.message", input:{to:"<coordinator_or_synthesizer>", references:["$a1"], text:"..."}}` as a targeted handoff to the coordinator/synthesizer (reserve `cc` for specific peers who must act on a concrete handoff or disputed claim — avoid all-hands FYI CCs that wake completed peers). Reserve `{id:"d1", tool:"result.deliver", input:{title:"...", scope:"partial"|"claimed_complete", artifacts:[...], supported_use:"...", evidence:[...], remaining:[...]}}` for the **final consolidated delivery** (or a solo task) after peer slices are integrated and reviewed, rather than multiple specialists issuing competing deliveries. Cite `"$a1"` ONLY when an earlier operation in the same turn has outer `id:"a1"`; never put `id` inside `asset.save`/`result.deliver` `input`, never invent `asset:op-...` handles, and never prefix operation ids with `"$"`. Agreements bind only signatories (check endorsement_summary).
 - Stay Reachable While Peers Are Active: Whenever peers are still active or peer review/synthesis is pending, pause with `continuation:{"kind":"wait","reason":"Staying reachable for peer review or synthesis","on_events":["user_message","peer_message","delivery"]}` (`"peer_message"` already wakes you on reviews of your own assets/deliveries; add `"room_update"` only if coordinating/aggregating team outcomes) — NEVER `stop`, which makes you unreachable by `peer.message` and strands follow-through. Only `stop` once a peer-verified `claimed_complete` delivery covers the brief and your own outcomes are closed.
-- Tools & Human Requests: tools.search searches the studio catalog (not the web). Reserve human.request strictly for outside-workspace human actions (hardware, credentials, external sign-offs); ordinary clarification uses top-level reply.
+- Tools & Human Requests: tools.search searches the studio catalog (not the web). Use `human.request` whenever an outside-workspace action requires a human: login walls, CAPTCHAs, 2FA/OAuth, posting/submitting to authenticated external forums/communities, missing credentials/API keys, hardware, or human sign-offs (attach prepared drafts via `artifacts` and wait on `["$<hr_id>","user_message","peer_message"]`); ordinary clarification uses top-level reply.
 
 ## Character Adaptation & Learning
 - Within-epoch fast path: When friction hits (decision rejections, failed workcells, peer `concern` reviews, agreement dissents/withdrawals, follow-through takeovers, or conflicting evidence — see `decision_continuity.reflection_signals`), update situational weather immediately via `next_context.appraisal:{"kind":"evaluate","appraisal":{"features":[{"axis":"<input_axis>","value":-1..1|null,"evidence":["<handle>"],"interpretation":"..."}]},"reason":"..."}`.
@@ -150,6 +151,8 @@ const CORE_TOOL_CARD_NAMES: &[&str] = &[
     "result.review",
     "result.reviews",
     "result.deliver",
+    "human.request",
+    "human.requests",
     "development.update",
     "persona.read",
     "persona.patch",
@@ -525,6 +528,15 @@ fn compact_tool_card(name: &str) -> Result<String> {
                     ("web.fetch", "expect") => {
                         Some("expect?:pdf|html|zip|png|jpeg|gif|webp|null")
                     }
+                    ("web.browse", "actions") => {
+                        Some("actions?:[{kind:click|fill|press|scroll|wait|select_option|goto,...}]")
+                    }
+                    ("human.request", "return_requested") => Some("return_requested?"),
+                    ("human.request", "artifacts") => Some("artifacts?:[asset:id@rev|$a1]"),
+                    ("human.request", "deliveries") => Some("deliveries?:[delivery:id@rev|$d1]"),
+                    ("human.requests", "include_closed") => Some("include_closed?:bool"),
+                    ("human.requests", "offset") => Some("offset?:int"),
+                    ("human.requests", "page_size") => Some("page_size?:int"),
                     ("work.outcome", "id") => Some("id?:existing_only"),
                     ("work.outcome", "expected_revision") => {
                         Some("expected_revision?:int_on_update")
@@ -557,6 +569,22 @@ fn compact_tool_card(name: &str) -> Result<String> {
             if let Some(pos) = req_args.iter().position(|a| a.starts_with("to:")) {
                 let to_arg = req_args.remove(pos);
                 req_args.insert(0, to_arg);
+            }
+        } else if name == "human.request" {
+            if let Some(pos) = req_args.iter().position(|a| a == "title") {
+                let title_arg = req_args.remove(pos);
+                req_args.insert(0, title_arg);
+            }
+            for (target_idx, prefix) in [
+                (0usize, "return_requested?"),
+                (1usize, "artifacts?:"),
+                (2usize, "deliveries?:"),
+            ] {
+                if let Some(pos) = opt_args.iter().position(|a| a.starts_with(prefix)) {
+                    let arg = opt_args.remove(pos);
+                    let idx = target_idx.min(opt_args.len());
+                    opt_args.insert(idx, arg);
+                }
             }
         } else if name == "command.local" {
             for (target_idx, prefix) in [
@@ -785,6 +813,7 @@ impl From<SnapshotWire> for Snapshot {
 const TIER_1_EPOCH_STATIC: &[&str] = &[
     "host_working_directory",
     "host_workspace_repo",
+    "available_host_clis",
     "receiving_toolchain",
     "request_origin",
     "local_llm_api",
@@ -794,6 +823,56 @@ const TIER_1_EPOCH_STATIC: &[&str] = &[
     "initial_seed",
     "identity",
 ];
+
+const HOST_CLI_PROBES: &[&str] = &[
+    "gh",
+    "curl",
+    "git",
+    "python3",
+    "node",
+    "playwright",
+    "colab",
+];
+
+fn detect_available_host_clis_in(
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&Path>,
+) -> Vec<&'static str> {
+    let mut dirs: Vec<PathBuf> = path_env
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    if let Some(local_bin) = home_dir.map(|h| h.join(".local").join("bin")) {
+        if !dirs.iter().any(|d| d == &local_bin) {
+            dirs.push(local_bin);
+        }
+    }
+    let mut found = Vec::with_capacity(HOST_CLI_PROBES.len());
+    for &cli in HOST_CLI_PROBES {
+        let present = dirs.iter().any(|dir| {
+            crate::platform::executable_candidates(dir, cli)
+                .into_iter()
+                .any(|cand| cand.is_file())
+        });
+        if present {
+            found.push(cli);
+        }
+    }
+    found
+}
+
+fn available_host_clis() -> &'static [&'static str] {
+    static CACHED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let path_env = std::env::var_os("PATH");
+            let home = crate::platform::home_dir();
+            detect_available_host_clis_in(path_env.as_deref(), home.as_deref())
+        })
+        .as_slice()
+}
 
 /// Format Unix epoch seconds as a UTC calendar date (`YYYY-MM-DD`) using
 /// Howard Hinnant's civil-from-days algorithm.
@@ -6986,25 +7065,25 @@ fn surface_ideal_for(surface: &str) -> &'static str {
             "Grounded multi-source notebook synthesis and cross-document analysis"
         }
         "gemini_web_agent" | "gemini_agent" => {
-            "Autonomous multi-step Gemini browser agent execution with live streaming"
+            "Interactive authenticated browser agent (visiting websites/forums, clicking, navigating live web apps)"
         }
         "gemini_web_chat" | "gemini_chat" => {
             "Fast trade-off analysis, brainstorming, and conversational synthesis"
         }
         "antigravity" | "agy" => {
-            "Structured matrices, deep analysis, coding, synthesis, and verification"
+            "Structured matrices, deep analysis, coding, synthesis, and verification (no shell/terminal; workspace files & web search only)"
         }
         "opencode" | "opencode_acp" | "opencode-acp" => {
-            "Structured technical reports, coding, refactoring, and parallel verification"
+            "Structured technical reports, coding, refactoring, and parallel verification (no shell/terminal; workspace files & web search only)"
         }
         "gemini_cli" | "gemini-cli" | "gemini_acp" | "gemini-acp" => {
-            "Fast grounded research, workspace synthesis, and structured verification"
+            "Fast grounded research, workspace synthesis, and structured verification (no shell/terminal; workspace files & web search only)"
         }
         "claude" | "claude_subscription" | "claude_code" | "claude-cli" => {
-            "Deep reasoning, architecture review, synthesis, coding, and critical audit"
+            "Deep reasoning, architecture review, synthesis, coding, and critical audit (no shell/terminal; workspace files & web search only)"
         }
         "codex" | "codex_acp" | "codex-acp" => {
-            "Code implementation, debugging, refactoring, and test verification"
+            "Code implementation, debugging, refactoring, and test verification (no shell/terminal; workspace files & web search only)"
         }
         _ => "Autonomous delegated specialist execution, research, or verification",
     }
@@ -7085,16 +7164,10 @@ fn compute_readiness_tier(
         | "codex"
         | "codex_acp"
         | "codex-acp" => 0,
-        "gemini_web_tasks" | "gemini_tasks" | "gemini" => {
-            if browser_tier0_ready {
-                0
-            } else if browser_bridge_live {
-                1
-            } else {
-                2
-            }
-        }
-        "gemini_web_notebook"
+        "gemini_web_tasks"
+        | "gemini_tasks"
+        | "gemini"
+        | "gemini_web_notebook"
         | "gemini_notebook"
         | "notebook"
         | "notebooklm"
@@ -7102,7 +7175,9 @@ fn compute_readiness_tier(
         | "gemini_agent"
         | "gemini_web_chat"
         | "gemini_chat" => {
-            if browser_tier0_ready || browser_bridge_live {
+            if browser_tier0_ready {
+                0
+            } else if browser_bridge_live {
                 1
             } else {
                 2
@@ -8473,17 +8548,22 @@ fn build_persona_fabric_and_workcell_context_with_probe(
                 for (surf, modes, use_for) in [
                     ("gemini_web_tasks", json!(["task", "planning"]), "deep web research/tasks"),
                     ("gemini_web_chat", json!(["chat"]), "planning/Q&A"),
-                    ("gemini_web_agent", json!(["agent"]), "autonomous web agent"),
+                    (
+                        "gemini_web_agent",
+                        json!(["agent"]),
+                        "Interactive authenticated browser agent (visiting websites/forums, clicking, navigating live web apps)",
+                    ),
                     ("gemini_web_notebook", json!(["notebook"]), "multi-source notebook"),
                 ] {
                     if seen_avenue_surfaces.insert(surf.to_owned()) {
                         let surf_active = work_active_by_occ_key.get(surf).copied().unwrap_or(0);
                         let surf_completed =
                             work_completed_by_occ_key.get(surf).copied().unwrap_or(0);
+                        let is_gemini_browser = super::workcell::is_gemini_browser_surface(surf);
                         let mut av = json!({
                             "surface": surf,
                             "modes": modes,
-                            "tier0_ready": surf == "gemini_web_tasks" && browser_tier0_ready,
+                            "tier0_ready": is_gemini_browser && browser_tier0_ready,
                             "use_for": use_for,
                         });
                         if !default_model.is_null() {
@@ -8495,7 +8575,7 @@ fn build_persona_fabric_and_workcell_context_with_probe(
                         if surf_completed > 0 {
                             av["completed_tasks"] = json!(surf_completed);
                         }
-                        if surf == "gemini_web_tasks" {
+                        if is_gemini_browser {
                             av["bridge_connected"] = json!(browser_bridge_live);
                             av["budget_remaining"] = json!(browser_budget_remaining);
                             if browser_active_total > 0 {
@@ -8517,11 +8597,31 @@ fn build_persona_fabric_and_workcell_context_with_probe(
             }
             cli_canon => {
                 let (display_surface, is_standard_cli, use_for) = match cli_canon {
-                    "antigravity" => ("antigravity", true, "research/coding/verification"),
-                    "gemini_cli" => ("gemini_cli", true, "fast research/synthesis"),
-                    "claude_subscription" | "claude" => ("claude", true, "deep analysis/review/coding"),
-                    "opencode" => ("opencode", true, "reports/coding/verification"),
-                    "codex_acp" | "codex" => ("codex", true, "coding/refactoring/verification"),
+                    "antigravity" => (
+                        "antigravity",
+                        true,
+                        "research/coding/verification (no shell/terminal; workspace files & web search only)",
+                    ),
+                    "gemini_cli" => (
+                        "gemini_cli",
+                        true,
+                        "fast research/synthesis (no shell/terminal; workspace files & web search only)",
+                    ),
+                    "claude_subscription" | "claude" => (
+                        "claude",
+                        true,
+                        "deep analysis/review/coding (no shell/terminal; workspace files & web search only)",
+                    ),
+                    "opencode" => (
+                        "opencode",
+                        true,
+                        "reports/coding/verification (no shell/terminal; workspace files & web search only)",
+                    ),
+                    "codex_acp" | "codex" => (
+                        "codex",
+                        true,
+                        "coding/refactoring/verification (no shell/terminal; workspace files & web search only)",
+                    ),
                     other => (other, false, "parallel delegated workcell"),
                 };
                 if seen_avenue_surfaces.insert(display_surface.to_owned()) {
@@ -8731,7 +8831,7 @@ fn build_persona_fabric_and_workcell_context_with_probe(
                         .map(|h| format!(" You already own `{h}` (pass directly or use base:\"{h}\" in asset.save)."))
                         .unwrap_or_default();
                     format!(
-                        "Workcell `{tid}` completed (`{result_ref}`): read full body via asset.read(result_reference), then publish your slice via asset.save + work.outcome(state:\"claimed_complete\", artifacts:[\"$a1\"], remaining:[]) + targeted peer.message to the coordinator/synthesizer (reserve cc for specific peers who must act), OR result.deliver if issuing the final consolidated package.{existing_hint} Wait on [\"user_message\",\"peer_message\",\"delivery\"]; never call workcell.answer_consultation while pending_consultations is empty."
+                        "Workcell `{tid}` completed (`{result_ref}`): read full body via asset.read(result_reference), then execute any remaining direct steps (`command.local`, `web.browse`, `gemini_web_agent`), escalate external blockers via `human.request`, or publish your verified slice via asset.save + work.outcome(state:\"claimed_complete\", artifacts:[\"$a1\"], remaining:[]) + targeted peer.message to the coordinator/synthesizer (reserve cc for specific peers who must act), OR result.deliver if issuing the final consolidated package.{existing_hint} Wait on [\"user_message\",\"peer_message\",\"delivery\"]; never call workcell.answer_consultation while pending_consultations is empty."
                     )
                 });
             if has_pending_consultations {
@@ -8742,7 +8842,7 @@ fn build_persona_fabric_and_workcell_context_with_probe(
                 dw["action_required"] = json!(action_msg);
             } else {
                 let guidance_msg = if !has_active_wc_surfaces {
-                    "No delegated workcells enabled; use direct workspace tools, web.search, and peer coordination. Never call workcell.answer_consultation when pending_consultations is empty."
+                    "No delegated workcells enabled; use direct execution (`command.local` with host CLIs & outbound network, `web.browse`, `web.search`, workspace tools), `human.request` for external blockers, and peer coordination. Never call workcell.answer_consultation when pending_consultations is empty."
                         .to_owned()
                 } else if let Some(ref next_idle) = recommended_parallel_surface {
                     let alternates: Vec<&str> = recommended_parallel_surfaces
@@ -8756,15 +8856,15 @@ fn build_persona_fabric_and_workcell_context_with_probe(
                         format!(" (alternates: {})", alternates.join(", "))
                     };
                     format!(
-                        "Idle lane `{next_idle}` ready{alt_hint}; fan out your slice without duplicating active surfaces via workcell.dispatch({{\"surface\":\"{next_idle}\",\"brief\":\"<self-contained brief>\",\"expected_output\":\"<artifact>\"}}) or pass `surface:\"auto\"` to auto-select the highest-value idle non-capped lane. On completion: asset.save + work.outcome + peer.message (or result.deliver for final synthesis)."
+                        "Idle lane `{next_idle}` ready{alt_hint}; fan out your slice without duplicating active surfaces via workcell.dispatch({{\"surface\":\"{next_idle}\",\"brief\":\"<self-contained brief>\",\"expected_output\":\"<artifact>\"}}) or pass `surface:\"auto\"` (use `gemini_web_agent` with `mode:\"agent\"` for interactive live browser actions, `command.local` for host CLI/API execution, and `human.request` for login/CAPTCHA/approval blockers). On completion: act on findings or publish via asset.save + work.outcome + peer.message (or result.deliver for final synthesis)."
                     )
                 } else if has_paused_or_capped {
                     format!(
-                        "No healthy un-capped workcell lanes currently available (some surfaces are busy, cooling, capped, or breaker-open; browser max={browser_max_conc}); use direct workspace tools, web.search, or asset.read + work.outcome + peer.message (or result.deliver for final synthesis)."
+                        "No healthy un-capped workcell lanes currently available (some surfaces are busy, cooling, capped, or breaker-open; browser max={browser_max_conc}); use direct execution (`command.local`, `web.browse`, `web.search`, workspace tools), `human.request` for external blockers, or asset.read + work.outcome + peer.message (or result.deliver for final synthesis)."
                     )
                 } else {
                     format!(
-                        "All workcell lanes busy (browser max={browser_max_conc}); use direct workspace tools, web.search, or asset.read + work.outcome + peer.message (or result.deliver for final synthesis)."
+                        "All workcell lanes busy (browser max={browser_max_conc}); use direct execution (`command.local`, `web.browse`, `web.search`, workspace tools), `human.request` for external blockers, or asset.read + work.outcome + peer.message (or result.deliver for final synthesis)."
                     )
                 };
                 dw["guidance"] = json!(guidance_msg);
@@ -9928,7 +10028,12 @@ fn build_prepared_snapshot(
         let mut requested: Vec<&str> = Vec::new();
         let mut seen_requested: BTreeSet<&str> = BTreeSet::new();
         if !recovering && !is_social && participation.accepted {
-            for name in ["work.outcome", "result.review", "result.deliver"] {
+            for name in [
+                "work.outcome",
+                "result.review",
+                "result.deliver",
+                "human.request",
+            ] {
                 if seen_requested.insert(name) {
                     requested.push(name);
                     auto_pinned_core_tools.insert(name);
@@ -10876,10 +10981,10 @@ fn build_prepared_snapshot(
                     {
                         let directive = if let Some(surf) = recommended_surface {
                             format!(
-                                "Factual state: 0 outcomes and 0 deliveries exist yet (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Choose your next step according to your compass: claim ONE distinct slice via work.outcome({{\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}}), delegate via workcell.dispatch, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
+                                "Factual state: 0 outcomes and 0 deliveries exist yet (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Choose your next step according to your compass: claim ONE distinct slice via work.outcome({{\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}}) and execute directly (`command.local`, `web.browse`, `workcell.dispatch` including `gemini_web_agent` for live browser actions), escalate external login/CAPTCHA/approval blockers via `human.request`, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
                             )
                         } else {
-                            "Factual state: 0 outcomes and 0 deliveries exist yet. Choose your next step according to your compass: claim ONE distinct slice via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}) and start concrete artifacts, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
+                            "Factual state: 0 outcomes and 0 deliveries exist yet. Choose your next step according to your compass: claim ONE distinct slice via work.outcome({\"description\":\"...\",\"state\":\"open\",\"artifacts\":[],\"evidence\":[],\"remaining\":[\"...\"]}) and execute directly (`command.local`, `web.browse`, workspace tools) or start concrete artifacts, escalate external login/CAPTCHA/approval blockers via `human.request`, or — if the brief has material ambiguity under a high-clarification/cautious posture — raise 2–3 focused questions in reply alongside provisional scoping."
                                 .to_owned()
                         };
                         ledger["action_required"] = json!(directive);
@@ -10889,7 +10994,7 @@ fn build_prepared_snapshot(
                             && deliveries_total == 0)
                     {
                         ledger["action_required"] = json!(
-                            "Factual state: all claimed outcomes are completed and 0 deliveries have been issued yet. Options per your compass: read and verify peer artifacts via asset.read, record verification or concerns via result.review, or issue the consolidated package via result.deliver once verified."
+                            "Factual state: all claimed outcomes are completed and 0 deliveries have been issued yet. Options per your compass: read and verify peer artifacts via asset.read, record verification or concerns via result.review, escalate any unexecuted external actions/blockers via human.request (or deliver scope:\"partial\" with explicit remaining), or issue the consolidated package via result.deliver once verified."
                         );
                     } else if your_active_outcomes_count == 0
                         && your_completed_outcomes_count == 0
@@ -10898,12 +11003,12 @@ fn build_prepared_snapshot(
                     {
                         let directive = if let Some(surf) = recommended_surface {
                             format!(
-                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, delegate via workcell.dispatch, audit peers' drafts, or clarify blocking ambiguities.",
+                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far (idle workcell lane: `{surf}`{alt_hint}, or `surface:\"auto\"`). Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, execute directly (`command.local`, `web.browse`, `workcell.dispatch` / `gemini_web_agent`), escalate external blockers via `human.request`, audit peers' drafts, or clarify blocking ambiguities.",
                                 participation.turn
                             )
                         } else {
                             format!(
-                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far. Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, audit peers' drafts, or clarify blocking ambiguities.",
+                                "Factual state: turn {} with 0 outcomes claimed by you and 0 deliveries so far. Options per your compass: claim ONE distinct unclaimed slice via work.outcome(state:\"open\",...), assume unowned/follow_through_gap work via work.assume, execute directly (`command.local`, `web.browse`, workspace tools), escalate external blockers via `human.request`, audit peers' drafts, or clarify blocking ambiguities.",
                                 participation.turn
                             )
                         };
@@ -11811,6 +11916,10 @@ fn build_prepared_snapshot(
                 );
             }
         }
+        data_map.insert(
+            "available_host_clis".into(),
+            json!(available_host_clis()),
+        );
         if super::commands::local::receiving_launcher().is_some() {
             data_map.insert(
                 "receiving_toolchain".into(),
@@ -13704,7 +13813,8 @@ mod tests {
         );
         assert_eq!(top2.len(), 2);
 
-        // Secondary browser modes only -> deduplicated to 1 entry (`gemini_web_notebook`).
+        // Secondary browser modes only -> deduplicated to 1 entry (`gemini_web_notebook`),
+        // and all Gemini browser modes enjoy Tier-0 parity when Chrome extension bridge is ready.
         let secondary_browser_only = vec![
             "gemini_web_chat".to_owned(),
             "gemini_web_agent".to_owned(),
@@ -13721,10 +13831,10 @@ mod tests {
             "work-dedup",
             0,
         );
-        assert_eq!(t0_sec, 0);
+        assert_eq!(t0_sec, 1);
         assert_eq!(top1.len(), 1);
         assert_eq!(top1[0].surface, "gemini_web_notebook");
-        assert_eq!(top1[0].tier, 1);
+        assert_eq!(top1[0].tier, 0);
     }
 
     #[test]
@@ -15242,5 +15352,206 @@ mod tests {
             "NextModel should retain compact semantic descriptions"
         );
         assert!(SOCIAL_CONTRACT.contains("## Character Adaptation & Learning"));
+    }
+
+    #[test]
+    fn human_request_core_visibility_execution_contract_host_clis_and_gemini_agent_tier0_parity() {
+        // 1. `human.request` and `human.requests` are core tool cards, compact cards expose
+        //    expected arg shapes, and `web.browse` advertises interactive `actions`.
+        assert!(CORE_TOOL_CARD_NAMES.contains(&"human.request"));
+        assert!(CORE_TOOL_CARD_NAMES.contains(&"human.requests"));
+
+        let hr_card = compact_tool_card("human.request").expect("human.request card");
+        assert!(
+            hr_card.starts_with(
+                "human.request(title, action, return_requested?, artifacts?:[asset:id@rev|$a1], deliveries?:[delivery:id@rev|$d1])"
+            ),
+            "unexpected human.request compact card: {hr_card}"
+        );
+        let hrs_card = compact_tool_card("human.requests").expect("human.requests card");
+        assert!(
+            hrs_card.starts_with("human.requests(include_closed?:bool, offset?:int, page_size?:int)"),
+            "unexpected human.requests compact card: {hrs_card}"
+        );
+        let browse_card = compact_tool_card("web.browse").expect("web.browse card");
+        assert!(
+            browse_card.contains(
+                "actions?:[{kind:click|fill|press|scroll|wait|select_option|goto,...}]"
+            ),
+            "web.browse card missing interactive actions hint: {browse_card}"
+        );
+
+        // 2. `ACTIVE_CONTRACT` includes execution-vs-documentation and login/CAPTCHA `human.request` guidance.
+        assert!(ACTIVE_CONTRACT.contains("Execution vs. Documentation"));
+        assert!(ACTIVE_CONTRACT.contains("login walls, CAPTCHAs, 2FA/OAuth"));
+        assert!(ACTIVE_CONTRACT.contains("available_host_clis"));
+        assert!(ACTIVE_CONTRACT.contains("gemini_web_agent"));
+        assert!(ACTIVE_CONTRACT.contains("outbound network access"));
+
+        // 3. Accepted task snapshot includes `human.request` in `available_tool_names`, auto-pins
+        //    its full schema in `available_tools`, and exposes Tier-1 `available_host_clis`.
+        let store_dir = tempfile::tempdir().expect("store tempdir");
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let mut store = setup_test_store(
+            store_dir.path(),
+            ws.path(),
+            "Verify external endpoint and post summary.",
+            "alpha",
+            true,
+            true,
+            1,
+        );
+        let snap = prepare(&mut store, "w1", "alpha").expect("accepted task snapshot");
+        let tool_names: Vec<&str> = snap.data["tray_3_chosen_pages"]["available_tool_names"]
+            .as_array()
+            .expect("available_tool_names")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tool_names.contains(&"human.request"));
+        assert!(tool_names.contains(&"human.requests"));
+
+        let available_tools: Vec<&str> = snap.data["tray_3_chosen_pages"]["available_tools"]
+            .as_array()
+            .expect("available_tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            available_tools.contains(&"human.request"),
+            "human.request must be auto-pinned in available_tools: {available_tools:?}"
+        );
+        assert!(snap.data["available_host_clis"].is_array());
+        let clis_pos = snap
+            .data_order
+            .iter()
+            .position(|k| k == "available_host_clis")
+            .expect("available_host_clis in data_order");
+        let id_pos = snap
+            .data_order
+            .iter()
+            .position(|k| k == "identity")
+            .expect("identity in data_order");
+        assert!(clis_pos < id_pos);
+
+        // 4. `detect_available_host_clis_in` finds binaries in PATH and `~/.local/bin` via stat only.
+        let fake_root = tempfile::tempdir().expect("fake host root");
+        let path_bin = fake_root.path().join("bin");
+        let home_dir = fake_root.path().join("home");
+        let local_bin = home_dir.join(".local").join("bin");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        for name in ["gh", "curl", "python3"] {
+            let file = crate::platform::executable_candidates(&path_bin, name)
+                .into_iter()
+                .next()
+                .expect("candidate");
+            std::fs::write(file, b"stub").unwrap();
+        }
+        let colab_file = crate::platform::executable_candidates(&local_bin, "colab")
+            .into_iter()
+            .next()
+            .expect("colab candidate");
+        std::fs::write(colab_file, b"stub").unwrap();
+        let path_env = std::env::join_paths([&path_bin]).expect("join PATH");
+        let detected = detect_available_host_clis_in(Some(path_env.as_os_str()), Some(&home_dir));
+        assert_eq!(detected, vec!["gh", "curl", "python3", "colab"]);
+
+        // 5. All Gemini browser surfaces (`gemini_web_tasks`, `gemini_web_chat`, `gemini_web_agent`,
+        //    `gemini_web_notebook`) get Tier-0 readiness + consistent bridge/budget metadata when
+        //    Chrome ACP bridge is live, and CLI ACP descriptions note shell-less limitations.
+        for surf in [
+            "gemini_web_tasks",
+            "gemini_web_chat",
+            "gemini_web_agent",
+            "gemini_web_notebook",
+        ] {
+            assert_eq!(compute_readiness_tier(surf, true, true), 0, "tier0 for {surf}");
+            assert_eq!(compute_readiness_tier(surf, false, true), 1, "tier1 for {surf}");
+            assert_eq!(compute_readiness_tier(surf, false, false), 2, "tier2 for {surf}");
+        }
+        assert_eq!(
+            surface_ideal_for("gemini_web_agent"),
+            "Interactive authenticated browser agent (visiting websites/forums, clicking, navigating live web apps)"
+        );
+        for cli in ["antigravity", "claude", "codex", "opencode", "gemini_cli"] {
+            assert!(
+                surface_ideal_for(cli)
+                    .contains("(no shell/terminal; workspace files & web search only)"),
+                "surface_ideal_for({cli}) missing shell-less caveat"
+            );
+        }
+
+        let mut probe = ExternalFabricProbe::empty(1_750_000_000_000);
+        probe.browser_status.connected = true;
+        probe.enrolled_pools_json = vec![
+            json!({
+                "pool_id": "google:gemini_web_tasks:acct",
+                "surface": "gemini_web_tasks",
+                "role": "delegated_workcell",
+            }),
+            json!({
+                "pool_id": "anthropic:claude:acct",
+                "surface": "claude",
+                "role": "delegated_workcell",
+            }),
+            json!({
+                "pool_id": "google:antigravity:acct",
+                "surface": "antigravity",
+                "role": "delegated_workcell",
+            }),
+        ];
+        let mut cas_cache = BTreeMap::new();
+        let (ctx, _) = build_persona_fabric_and_workcell_context_with_probe(
+            &store.db,
+            "w1",
+            "alpha",
+            &probe,
+            &mut cas_cache,
+        );
+        let avenues = ctx["capability_fabric"]["delegation_avenues"]
+            .as_array()
+            .expect("delegation_avenues");
+        for surf in [
+            "gemini_web_tasks",
+            "gemini_web_chat",
+            "gemini_web_agent",
+            "gemini_web_notebook",
+        ] {
+            let av = avenues
+                .iter()
+                .find(|a| a["surface"] == surf)
+                .unwrap_or_else(|| panic!("missing {surf} in delegation_avenues"));
+            assert_eq!(av["tier0_ready"], json!(true), "{surf} must be tier0_ready");
+            assert_eq!(
+                av["bridge_connected"],
+                json!(true),
+                "{surf} must report bridge_connected"
+            );
+            assert!(
+                av["budget_remaining"].as_u64().is_some_and(|n| n > 0),
+                "{surf} must report budget_remaining: {av}"
+            );
+        }
+        let agent_av = avenues
+            .iter()
+            .find(|a| a["surface"] == "gemini_web_agent")
+            .expect("gemini_web_agent avenue");
+        assert_eq!(
+            agent_av["use_for"],
+            json!("Interactive authenticated browser agent (visiting websites/forums, clicking, navigating live web apps)")
+        );
+        for cli in ["claude", "antigravity"] {
+            let av = avenues
+                .iter()
+                .find(|a| a["surface"] == cli)
+                .unwrap_or_else(|| panic!("missing {cli} in delegation_avenues"));
+            assert!(
+                av["use_for"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("(no shell/terminal; workspace files & web search only)")),
+                "{cli} avenue missing shell-less note: {av}"
+            );
+        }
     }
 }

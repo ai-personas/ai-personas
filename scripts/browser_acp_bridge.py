@@ -1109,6 +1109,7 @@ def _post_cdp_heartbeat_async(
     active_tabs: int,
     active: bool = True,
     sync: bool = False,
+    signed_in_ready: Optional[bool] = None,
 ) -> None:
     global _CDP_HEARTBEAT_IN_FLIGHT
     if not gateway_base:
@@ -1127,6 +1128,16 @@ def _post_cdp_heartbeat_async(
         if active
         else []
     )
+    inferred_signed_in = (
+        signed_in_ready
+        if signed_in_ready is not None
+        else bool(
+            tab_url
+            and not UNUSUAL_TRAFFIC_URL_RE.search(tab_url)
+            and re.match(r"^https://(?:gemini|notebooklm|notebook)\.google\.com/", tab_url, re.I)
+            and phase not in ("paused_cooldown", "error", "failed")
+        )
+    )
     payload = {
         "transport": "cdp",
         "bridge_id": f"cdp-{session_id}",
@@ -1134,6 +1145,7 @@ def _post_cdp_heartbeat_async(
         "extension_version": f"cdp-bridge-{BRIDGE_VERSION}",
         "active_gemini_tabs": active_tabs,
         "detected_model": model_name,
+        "signed_in_ready": inferred_signed_in,
         "active_sessions": sessions,
     }
 

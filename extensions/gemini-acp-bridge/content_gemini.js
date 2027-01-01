@@ -102,6 +102,7 @@
     modelId: null,
     modelName: null,
     detectedPlan: null,
+    signedInReady: false,
     streamBytes: 0,
     toolCallsCount: 0,
     mcpCalls: 0,
@@ -1106,7 +1107,31 @@
   function isGenericGeminiModelName(name) {
     const s = String(name || "").replace(/\s+/g, " ").trim();
     if (!s) return true;
-    return /^(?:gemini(?:\s*[·•:\-|]\s*(?:chat|task|agent|notebook|app|web))?)$/i.test(s);
+    return /^(?:gemini(?:\s*(?:[·•:\-|]\s*)?(?:chat|task|agent|notebook|app|web|auto))?|auto)$/i.test(
+      s
+    );
+  }
+
+  function isSignedInGeminiTabReady() {
+    if (runtimeState.unusualTrafficTriggered || isSorryCaptchaOrSignInPage()) {
+      return false;
+    }
+    const host = String(window.location.hostname || "").toLowerCase();
+    const isGemini = host === "gemini.google.com";
+    const isNotebook = host === "notebooklm.google.com" || host === "notebook.google.com";
+    if (!isGemini && !isNotebook) {
+      return false;
+    }
+    if (hasVisibleSignInPrompt()) {
+      return false;
+    }
+    if (detectUnusualTrafficOrRateLimit()) {
+      return false;
+    }
+    if (isGemini) {
+      return Boolean(findComposer() || getResponseNodes().length > 0);
+    }
+    return Boolean(document.body && document.body.children && document.body.children.length > 0);
   }
 
   function planTierRank(tier) {
@@ -1732,14 +1757,15 @@
 
   const IDLE_REPROBE_DELAYS_MS = [1500, 4000];
   let idleReprobeTimers = [];
+  let lastPassiveReprobeAtMs = 0;
 
   function isHighConfidencePlanAndModelLocked() {
     const tier = normalizePlanTier(runtimeState.detectedPlan);
-    const hasPaidTier = tier === "ultra" || tier === "pro";
+    const hasUltraTier = tier === "ultra";
     const hasSpecificModel = Boolean(
       runtimeState.modelName && !isGenericGeminiModelName(runtimeState.modelName)
     );
-    return hasPaidTier && hasSpecificModel;
+    return hasUltraTier && hasSpecificModel;
   }
 
   function cancelIdleHydrationReprobes() {
@@ -1773,6 +1799,8 @@
     const probed = detectGeminiModel();
     const prevModel = runtimeState.modelName;
     const prevPlan = runtimeState.detectedPlan;
+    const prevSignedInReady = Boolean(runtimeState.signedInReady);
+    const nowSignedInReady = isSignedInGeminiTabReady();
 
     const probedModel = String(probed.modelName || "").replace(/\s+/g, " ").trim();
     const modelImproved = Boolean(
@@ -1783,6 +1811,7 @@
     const planUpgraded = Boolean(
       probed.planTier && planTierRank(probed.planTier) > planTierRank(prevPlan)
     );
+    const signedInBecameReady = nowSignedInReady && !prevSignedInReady;
 
     if (modelImproved) {
       runtimeState.modelId = probed.modelId;
@@ -1791,8 +1820,11 @@
     if (planUpgraded) {
       runtimeState.detectedPlan = probed.planTier;
     }
+    if (nowSignedInReady) {
+      runtimeState.signedInReady = true;
+    }
 
-    if (modelImproved || planUpgraded) {
+    if (modelImproved || planUpgraded || signedInBecameReady) {
       updateHud();
       sendBg({
         type: "AP_UPDATE_TAB_META",
@@ -1801,6 +1833,8 @@
         detectedModel: runtimeState.modelName,
         detectedPlan: runtimeState.detectedPlan,
         detected_plan: runtimeState.detectedPlan,
+        signedInReady: Boolean(runtimeState.signedInReady),
+        signed_in_ready: Boolean(runtimeState.signedInReady),
         port: runtimeState.port,
         url: window.location.href,
       }).catch(() => {});
@@ -1809,7 +1843,52 @@
     if (isHighConfidencePlanAndModelLocked()) {
       cancelIdleHydrationReprobes();
     }
-    return modelImproved || planUpgraded;
+    return modelImproved || planUpgraded || signedInBecameReady;
+  }
+
+  function maybePassiveReprobeOnVisible() {
+    if (runtimeState.runningTask || runtimeState.unusualTrafficTriggered) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const now = Date.now();
+    if (now - lastPassiveReprobeAtMs < MODEL_DETECT_THROTTLE_MS) return;
+    lastPassiveReprobeAtMs = now;
+    const probed = detectGeminiModel();
+    const probedModel = String(probed.modelName || "").replace(/\s+/g, " ").trim();
+    const nowSignedInReady = isSignedInGeminiTabReady();
+    const modelChanged = Boolean(
+      probedModel &&
+        probedModel !== runtimeState.modelName &&
+        !isGenericGeminiModelName(probedModel)
+    );
+    const planUpgraded = Boolean(
+      probed.planTier && planTierRank(probed.planTier) > planTierRank(runtimeState.detectedPlan)
+    );
+    const signedInChanged = nowSignedInReady && !runtimeState.signedInReady;
+    if (modelChanged) {
+      runtimeState.modelId = probed.modelId;
+      runtimeState.modelName = probedModel;
+    }
+    if (planUpgraded) {
+      runtimeState.detectedPlan = probed.planTier;
+    }
+    if (nowSignedInReady) {
+      runtimeState.signedInReady = true;
+    }
+    if (modelChanged || planUpgraded || signedInChanged) {
+      updateHud();
+      sendBg({
+        type: "AP_UPDATE_TAB_META",
+        modelId: runtimeState.modelId,
+        modelName: runtimeState.modelName,
+        detectedModel: runtimeState.modelName,
+        detectedPlan: runtimeState.detectedPlan,
+        detected_plan: runtimeState.detectedPlan,
+        signedInReady: Boolean(runtimeState.signedInReady),
+        signed_in_ready: Boolean(runtimeState.signedInReady),
+        port: runtimeState.port,
+        url: window.location.href,
+      }).catch(() => {});
+    }
   }
 
   function scheduleIdleHydrationReprobes() {
@@ -3211,7 +3290,46 @@
     'button[aria-label*="download" i]',
   ].join(", ");
 
-  const LIVE_DOM_THOUGHT_EXCLUDE_SELECTOR = 'model-thoughts, [data-test-id*="thought"]';
+  const LIVE_DOM_TOOL_TRACE_SELECTOR = [
+    '[data-test-id*="search" i]',
+    '[data-test-id*="memory" i]',
+    '[data-test-id*="tool-call" i]',
+    '[data-test-id*="tool-step" i]',
+    '[data-test-id*="research-step" i]',
+    '[data-test-id*="task-progress" i]',
+    '[data-test-id*="progress-step" i]',
+    '[data-test-id*="step" i]',
+    '[class*="tool-call" i]',
+    '[class*="tool-step" i]',
+    '[class*="tool-trace" i]',
+    '[class*="memory-trace" i]',
+    '[class*="memory-recall" i]',
+    '[class*="memory-chip" i]',
+    '[class*="memory-card" i]',
+    '[class*="search-chip" i]',
+    '[class*="search-step" i]',
+    '[class*="search-query" i]',
+    '[class*="research-step" i]',
+    '[class*="task-progress" i]',
+    '[class*="step" i]',
+    "search-entry-point",
+    "sources-carousel",
+    "deep-research",
+    "deep-research-steps",
+    "research-steps",
+    "task-progress",
+    "tool-call",
+    "tool-calls",
+    "memory-card",
+    "memory-recall",
+    "search-chip",
+    "search-chips",
+  ].join(", ");
+  const LIVE_DOM_DEDICATED_TRACE_TAG_SELECTOR =
+    "search-entry-point, sources-carousel, deep-research-steps, research-steps, task-progress, tool-call, tool-calls, memory-card, memory-recall, search-chip, search-chips";
+  const LIVE_DOM_PRIMARY_BODY_SELECTOR =
+    "model-response, response-container, message-content, .markdown, .response-content, .to-user-message-card-content, labs-tailwind-doc-viewer, immersive-panel, deep-research-immersive-panel, artifact-container";
+  const LIVE_DOM_THOUGHT_EXCLUDE_SELECTOR = `model-thoughts, [data-test-id*="thought" i], ${LIVE_DOM_DEDICATED_TRACE_TAG_SELECTOR}`;
   const LIVE_DOM_THOUGHT_HEADER_EXCLUDE_SELECTOR =
     "button.thoughts-header-button, button[aria-expanded], .thoughts-header";
   const LIVE_DOM_BLOCK_TAG_RE =
@@ -3230,6 +3348,7 @@
   function extractLiveDomText(rootEl, opts = {}) {
     if (!rootEl) return "";
     const stripThoughts = opts.stripThoughts !== false;
+    const excludeNodes = opts.excludeNodes instanceof Set ? opts.excludeNodes : null;
     const getStyle =
       typeof opts.getComputedStyle === "function"
         ? opts.getComputedStyle
@@ -3243,7 +3362,7 @@
     const endsWithNewline = (arr) => arr.length > 0 && arr[arr.length - 1].endsWith("\n");
     const endsWithWhitespace = (arr) => arr.length > 0 && /\s$/.test(arr[arr.length - 1]);
 
-    const walk = (node, inPre) => {
+    const walk = (node, inPre, preserveNewlines) => {
       if (!node) return "";
       const nodeType = node.nodeType;
       if (nodeType === 3) {
@@ -3251,6 +3370,9 @@
         const raw = String(node.nodeValue || "");
         if (!raw) return "";
         if (inPre) return raw;
+        if (preserveNewlines) {
+          return raw.replace(/\r\n?/g, "\n").replace(/[ \t]+/g, " ");
+        }
         const collapsed = raw.replace(/[ \t\r\n]+/g, " ");
         return collapsed;
       }
@@ -3260,7 +3382,16 @@
       }
 
       const tag = String(node.tagName || "").toUpperCase();
+      let nodeStyle = null;
+      if (nodeType === 1 && getStyle) {
+        try {
+          nodeStyle = getStyle(node);
+        } catch (_) {}
+      }
       if (nodeType === 1 && node !== rootEl) {
+        if (stripThoughts && excludeNodes && excludeNodes.has(node)) {
+          return "";
+        }
         if (
           typeof node.getAttribute === "function" &&
           node.getAttribute("aria-hidden") === "true"
@@ -3270,18 +3401,13 @@
         if (matchesDomSelector(node, excludeSelector)) {
           return "";
         }
-        if (getStyle) {
-          try {
-            const st = getStyle(node);
-            if (
-              st &&
-              (st.display === "none" ||
-                st.visibility === "hidden" ||
-                st.visibility === "collapse")
-            ) {
-              return "";
-            }
-          } catch (_) {}
+        if (
+          nodeStyle &&
+          (nodeStyle.display === "none" ||
+            nodeStyle.visibility === "hidden" ||
+            nodeStyle.visibility === "collapse")
+        ) {
+          return "";
         }
       }
 
@@ -3290,6 +3416,9 @@
       }
 
       const nextInPre = inPre || tag === "PRE" || tag === "CODE";
+      const ws = String((nodeStyle && nodeStyle.whiteSpace) || "").toLowerCase();
+      const nextPreserveNewlines =
+        preserveNewlines || ws === "pre" || ws === "pre-wrap" || ws === "pre-line";
       const children = node.shadowRoot
         ? Array.from(node.shadowRoot.childNodes || [])
         : Array.from(node.childNodes || []);
@@ -3297,7 +3426,7 @@
       const parts = [];
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
-        const chunk = walk(child, nextInPre);
+        const chunk = walk(child, nextInPre, nextPreserveNewlines);
         if (!chunk) continue;
 
         if (child.nodeType === 1 && !nextInPre) {
@@ -3349,11 +3478,56 @@
       return parts.join("");
     };
 
-    return walk(rootEl, false)
+    return walk(rootEl, false, false)
       .replace(/\b(?:replymore_horiz|more_horiz|more_vert|content_copy|thumb_up|thumb_down)\b/g, "")
       .replace(/[ \t]+\n/g, "\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
+  }
+
+  function isToolTraceContainer(el) {
+    if (!el || !matchesDomSelector(el, LIVE_DOM_TOOL_TRACE_SELECTOR)) return false;
+    if (matchesDomSelector(el, LIVE_DOM_PRIMARY_BODY_SELECTOR)) return false;
+
+    const rawText = extractLiveDomText(el, { stripThoughts: false });
+    if (rawText && parseAcpCalls(rawText).length > 0) {
+      return false;
+    }
+
+    // If a generic class/data-test-id match sits inside .markdown prose and holds real non-transient content, preserve it
+    if (
+      typeof el.closest === "function" &&
+      el.closest(".markdown") &&
+      !matchesDomSelector(el, LIVE_DOM_DEDICATED_TRACE_TAG_SELECTOR) &&
+      rawText &&
+      !isTransientTaskStatusText(rawText)
+    ) {
+      return false;
+    }
+
+    // Protect wrappers (e.g. <deep-research> or search-grounded parents) that enclose a real non-transient answer body
+    const nestedBodies = deepQuerySelectorAll(
+      ".markdown, message-content, .response-content, .to-user-message-card-content, labs-tailwind-doc-viewer, immersive-panel, deep-research-immersive-panel, artifact-container",
+      el
+    ).filter((b) => isVisible(b, { requireInViewport: false }));
+    for (const bodyEl of nestedBodies) {
+      const bodyText = extractLiveDomText(bodyEl, { stripThoughts: false });
+      if (bodyText && !isTransientTaskStatusText(bodyText)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function isContainedInAny(el, containers) {
+    for (let i = 0; i < containers.length; i++) {
+      const c = containers[i];
+      if (c === el || (typeof c.contains === "function" && c.contains(el))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function extractNodeThoughtAndText(node) {
@@ -3363,35 +3537,58 @@
 
     // Leaf-only thought extraction via live-DOM walker (eliminates 2x-8x parent+child duplication)
     const thoughtSelectors =
-      'model-thoughts .markdown, model-thoughts .thoughts-content, [data-test-id*="thought-content"], model-thoughts';
+      'model-thoughts .markdown, model-thoughts .thoughts-content, [data-test-id*="thought-content" i], model-thoughts';
     const rawThoughtMatches = deepQuerySelectorAll(thoughtSelectors, node).filter((el) =>
       isVisible(el, { requireInViewport: false })
     );
     const leafThoughtEls = filterLeafElements(rawThoughtMatches);
-    const thought = leafThoughtEls
-      .map((el) => extractLiveDomText(el, { stripThoughts: false }))
-      .filter(Boolean)
-      .join("\n")
-      .replace(/^(?:show|hide)\s+thinking\s*/i, "")
-      .trim();
+
+    // Also route Gemini Carbon tool-step / search-chip / memory-trace / research-progress containers to thought
+    const rawTraceMatches = deepQuerySelectorAll(LIVE_DOM_TOOL_TRACE_SELECTOR, node).filter(
+      (el) =>
+        isVisible(el, { requireInViewport: false }) &&
+        !el.closest('model-thoughts, [data-test-id*="thought" i]') &&
+        isToolTraceContainer(el)
+    );
+    const traceEls = filterOuterElements(rawTraceMatches);
+    const traceElSet = new Set(traceEls);
+
+    const thoughtChunks = [];
+    const seenThoughtChunks = new Set();
+    const pushThoughtChunk = (rawChunk) => {
+      const cleaned = String(rawChunk || "")
+        .replace(/^(?:show|hide)\s+thinking\s*/i, "")
+        .trim();
+      if (!cleaned || seenThoughtChunks.has(cleaned)) return;
+      seenThoughtChunks.add(cleaned);
+      thoughtChunks.push(cleaned);
+    };
+    for (const el of leafThoughtEls) {
+      pushThoughtChunk(extractLiveDomText(el, { stripThoughts: false }));
+    }
+    for (const el of traceEls) {
+      pushThoughtChunk(extractLiveDomText(el, { stripThoughts: false }));
+    }
+    const thought = thoughtChunks.join("\n").trim();
 
     const bodySelectors =
       ".markdown, message-content, .response-content, .to-user-message-card-content, labs-tailwind-doc-viewer";
     const rawBodyMatches = deepQuerySelectorAll(bodySelectors, node).filter(
       (el) =>
         isVisible(el, { requireInViewport: false }) &&
-        !el.closest('model-thoughts, [data-test-id*="thought"]')
+        !el.closest('model-thoughts, [data-test-id*="thought" i]') &&
+        !isContainedInAny(el, traceEls)
     );
     const leafBodyEls = filterLeafElements(rawBodyMatches);
 
     let text = "";
     if (leafBodyEls.length > 0) {
       text = leafBodyEls
-        .map((el) => extractLiveDomText(el, { stripThoughts: true }))
+        .map((el) => extractLiveDomText(el, { stripThoughts: true, excludeNodes: traceElSet }))
         .filter(Boolean)
         .join("\n\n");
     } else {
-      text = extractLiveDomText(node, { stripThoughts: true });
+      text = extractLiveDomText(node, { stripThoughts: true, excludeNodes: traceElSet });
     }
 
     if (thought && text.startsWith(thought)) {
@@ -3680,25 +3877,90 @@
     return [];
   }
 
+  const TRANSIENT_EXACT_HEADER_RE =
+    /^(?:thinking(?:\s+it\s+through)?(?:\.{0,3}|…)?|putting\s+together\s+your\s+research\s+steps(?:\.{0,3}|…)?|complete|gemini\s+said|gemini\s+notebook|gemini\s+research|answer\s+now|google\s+search|web\s+search|deep\s+research|google\s+workspace|google\s+drive|google\s+docs|google\s+sheets|google\s+slides|google\s+calendar|google\s+maps|google\s+flights|google\s+hotels|google\s+keep|google\s+tasks|gmail|youtube|code\s+execution|memory|personal\s+context|saved\s+info|sources|search\s+results|research\s+steps|research\s+plan|thinking\s+process|working(?:\s+on\s+it)?(?:\.{0,3}|…)?|loading(?:\.{0,3}|…)?|searching(?:\.{0,3}|…)?|researching(?:\.{0,3}|…)?|processing(?:\.{0,3}|…)?|analyzing(?:\.{0,3}|…)?|analysing(?:\.{0,3}|…)?|browsing(?:\.{0,3}|…)?|fetching(?:\.{0,3}|…)?|scanning(?:\.{0,3}|…)?|inspecting(?:\.{0,3}|…)?|checking(?:\.{0,3}|…)?|reading(?:\.{0,3}|…)?|reviewing(?:\.{0,3}|…)?|gathering(?:\.{0,3}|…)?|just\s+a\s+(?:sec|second|moment)(?:\.{0,3}|…)?|one\s+moment(?:\.{0,3}|…)?|please\s+wait(?:\.{0,3}|…)?|(?:show|hide)\s+(?:thinking|thoughts|steps|sources|details|research\s+steps)|(?:thought|thinking)\s+for\s+\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?)\.?|(?:searched|read|reviewed|found|browsed|analyzed|analysed|checked|visited|consulted)\s+\d+\s+(?:websites?|web\s*pages?|pages?|sources?|results?|documents?|files?|links?)\.?|memory\s+updated\.?|connecting\s+to(?:\s+.{1,120})?|creating\s+.*notebook.*|initializing\s+.*notebook.*|setting\s+up\s*.*notebook.*)$/i;
+
+  const TRANSIENT_MEMORY_STATUS_RE =
+    /^(?:(?:i(?:'ve| have)?\s+)?(?:reviewed|checked|accessed|scanned|consulted|recalled|read|retrieved|referenced|used)\s+(?:["“'][^"”'\n]{1,100}["”']|your\s+(?:memory|profile|saved\s+info|personal\s+context))\s+(?:from\s+memory|in\s+memory|for\s+.*|to\s+check\b.*)|(?:i(?:'ve| have)?\s+)?(?:reviewed|checked|accessed|scanned|consulted|recalled|read|retrieved|referenced)\s+.{1,100}\bfrom\s+memory\b.{0,120}|searched\s+for\s+.{1,140})$/i;
+
+  const TRANSIENT_GERUND_PREFIX_RE =
+    /^(?:(?:i(?:'m| am)\s+)?(?:scanning|searching|gathering|inspecting|checking|reading|reviewing|analyzing|analysing|browsing|fetching|loading|thinking|researching|exploring|querying|looking\s+(?:up|for|into|through|at)|finding|collecting|compiling|synthesizing|synthesising|structuring|aligning|extracting|retrieving|examining|investigating|verifying|cross-checking|cross-referencing|consulting|accessing|opening|evaluating|comparing|organizing|organising|preparing|planning|processing|working\s+on|putting\s+together|recalling|running\s+(?:search|a\s+search|query|code|tool|tools)|executing\s+(?:search|query|code|tool|tools)|drafting\s+(?:research|a\s+research|plan|steps|response|report)|updating\s+(?:research|plan|steps|memory)|using\s+(?:google\s+search|web\s+search|search|memory|google\s+workspace|google\s+drive|workspace)))\b/i;
+
+  const TRANSIENT_DECLARATIVE_VERB_RE =
+    /\b(?:is|are|was|were|should|must|can|cannot|can't|will|won't|would|doesn't|didn't|has|have|had|blocks|blocked|reveals|revealed|shows|showed|means|meant|caused|returns|returned|produces|produced|requires|required|indicates|indicated|confirms|confirmed|suggests|suggested|demonstrates|demonstrated|proves|proved|implies|implied|gives|gave|yields|yielded|fails|failed|passes|passed|worked|looks|looked|seems|seemed|remains|remained|becomes|became|found)\b/i;
+
+  const TRANSIENT_SUBORDINATOR_RE =
+    /\b(?:if|whether|that|which|what|where|when|how|why|who)\b/i;
+
+  const TRANSIENT_TOOL_CHIP_PREFIX_RE =
+    /^(?:google\s+search|web\s+search|deep\s+research|google\s+workspace|memory|personal\s+context)\s+/i;
+
+  function isTransientStatusLine(rawLine) {
+    let line = String(rawLine || "").trim();
+    if (!line) return true;
+    if (line.length > 240) return false;
+    if (/[?!]$/.test(line)) return false;
+    // Reject multi-sentence prose on a single line (e.g. "Done. All tests passed.")
+    if (/[.!?]\s+[A-Z0-9]/.test(line)) return false;
+
+    if (TRANSIENT_EXACT_HEADER_RE.test(line)) return true;
+    if (TRANSIENT_MEMORY_STATUS_RE.test(line)) return true;
+
+    // Handle inline tool-chip prefix immediately followed by a transient step line
+    // (e.g. "Google Search Searching online for 2027 venues") without matching prose like "Google Search is a search engine."
+    if (TRANSIENT_TOOL_CHIP_PREFIX_RE.test(line)) {
+      const stripped = line.replace(TRANSIENT_TOOL_CHIP_PREFIX_RE, "").trim();
+      if (stripped && stripped !== line) {
+        return isTransientStatusLine(stripped);
+      }
+    }
+
+    if (TRANSIENT_GERUND_PREFIX_RE.test(line)) {
+      // Reject colon-delimited answer stubs like "Checking: all tests pass" or "Reviewing: LGTM"
+      if (/:\s+/.test(line)) return false;
+      // Trailing ellipsis ("Searching the web...", "Loading…") is an explicit in-progress status line
+      if (/(?:\.{2,3}|…)$/.test(line)) return true;
+      // Guard against declarative factual statements using a gerund subject
+      // (e.g. "Reading files synchronously blocks the event loop." or "Analyzing the trace reveals a bug.")
+      const verbMatch = line.match(TRANSIENT_DECLARATIVE_VERB_RE);
+      if (verbMatch) {
+        const prefixBeforeVerb = line.slice(0, verbMatch.index);
+        if (!TRANSIENT_SUBORDINATOR_RE.test(prefixBeforeVerb)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   function isTransientTaskStatusText(rawText) {
     const t = String(rawText || "").trim();
     if (!t) return true;
     if (parseAcpCalls(t).length > 0) return false;
-    const lines = t
+
+    // Real markdown deliverables (headings, lists, code fences, blockquotes, tables) are never transient traces
+    if (
+      /(?:^|\n)\s*(?:```|#{1,6}\s+\S|(?:[-*+]|\d+[.)])\s+\S|>\s+\S|\|.+\||:?-{3,}:?\s*\|)/.test(
+        t
+      )
+    ) {
+      return false;
+    }
+
+    const rawLines = t
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter(Boolean)
-      .filter(
-        (l) =>
-          !/^(?:thinking it through\.{0,3}|putting together your research steps|complete|gemini said|creating .*notebook.*|initializing .*notebook.*|setting up.*notebook.*|connecting to|gemini notebook|gathering .*|structuring .*|aligning .*|extracting .*|answer now)$/i.test(
-            l
-          )
-      );
-    if (lines.length === 0) return true;
+      .filter(Boolean);
+    if (rawLines.length === 0) return true;
+
+    const nonTransientLines = rawLines.filter((l) => !isTransientStatusLine(l));
+    if (nonTransientLines.length === 0) return true;
     if (/\bgemini said\s*$/i.test(t) && t.length < 140) return true;
     if (
       /putting together your research steps/i.test(t) &&
-      lines.join(" ").length < 180
+      nonTransientLines.join(" ").length < 180
     ) {
       return true;
     }
@@ -3843,7 +4105,11 @@
     const streamIntervalMs = getEffectiveStreamIntervalMs();
     let lastText = "";
     let lastThought = "";
+    let lastTransientRaw = "";
+    let lastTransientText = "";
+    let lastTransientStreamed = "";
     let lastChangedAt = startMs;
+    let lastSettleResetAt = startMs;
     let lastKeepaliveAt = startMs;
     let lastTrafficDomCheckAt = 0;
     let cachedModelInfo = detectGeminiModel();
@@ -3961,6 +4227,7 @@
 
       if (turnNodes.length > 0) {
         const { thought, text } = extractCombinedNodesThoughtAndText(turnNodes);
+        const textIsTransient = Boolean(text) && isTransientTaskStatusText(text);
 
         if (thought && thought !== lastThought) {
           const { delta, baseline: nextThoughtBaseline } = computeLcpDeltaWithBaseline(
@@ -3977,13 +4244,17 @@
             runtimeState.phase = "thinking";
             updateHud();
 
+            const reasoningPreview = [lastThought, lastTransientStreamed]
+              .filter(Boolean)
+              .join("\n")
+              .slice(-1800);
             const streamResp = await sendBg({
               type: "AP_STREAM_CHUNK",
               taskId,
               port: runtimeState.port,
               sessionUpdate: "agent_thought_chunk",
               delta,
-              reasoning: lastThought.slice(-1800),
+              reasoning: reasoningPreview,
               preview: lastText ? lastText.slice(-1800) : null,
               isThought: true,
               streamBytes: runtimeState.streamBytes,
@@ -4003,43 +4274,122 @@
           }
         }
 
-        if (text && text !== lastText) {
-          const { delta, baseline: nextTextBaseline } = computeLcpDeltaWithBaseline(
-            lastText,
-            text
-          );
-          lastText = nextTextBaseline;
-          if (delta.length > 0) {
+        if (textIsTransient) {
+          if (text !== lastTransientRaw) {
+            lastTransientRaw = text;
+            if (!lastTransientText || text.startsWith(lastTransientText)) {
+              lastTransientText = text;
+            } else if (!lastTransientText.startsWith(text)) {
+              lastTransientText = `${lastTransientText}\n${text}`;
+            }
             const changedNow = Date.now();
             lastChangedAt = changedNow;
-            lastKeepaliveAt = changedNow;
             sawResponse = true;
-            runtimeState.streamBytes += delta.length;
-            runtimeState.phase = "streaming";
-            updateHud();
+          }
 
-            const streamResp = await sendBg({
-              type: "AP_STREAM_CHUNK",
-              taskId,
-              port: runtimeState.port,
-              sessionUpdate: "agent_message_chunk",
-              delta,
-              preview: lastText.slice(-1800),
-              reasoning: lastThought ? lastThought.slice(-1800) : null,
-              isThought: false,
-              streamBytes: runtimeState.streamBytes,
-              modelId: modelInfo.modelId,
-              modelName: modelInfo.modelName,
-              detectedPlan,
-              detected_plan: detectedPlan,
-              phase: "streaming",
-            });
-            if (isResponseAborting(streamResp)) {
-              runtimeState.cancelled = true;
-              runtimeState.cancelReason =
-                (streamResp && (streamResp.task_status || streamResp.status)) || "cancelled";
-              await stopGenerationAndConfirm();
-              break;
+          if (
+            lastTransientText &&
+            lastTransientText !== lastTransientStreamed &&
+            !(lastThought && lastThought.includes(lastTransientText))
+          ) {
+            const { delta, baseline: nextTransientBaseline } = computeLcpDeltaWithBaseline(
+              lastTransientStreamed,
+              lastTransientText
+            );
+            lastTransientStreamed = nextTransientBaseline;
+            if (delta.length > 0) {
+              const changedNow = Date.now();
+              lastChangedAt = changedNow;
+              lastKeepaliveAt = changedNow;
+              sawResponse = true;
+              runtimeState.streamBytes += delta.length;
+              runtimeState.phase = "thinking";
+              updateHud();
+
+              const reasoningPreview = [lastThought, lastTransientStreamed]
+                .filter(Boolean)
+                .join("\n")
+                .slice(-1800);
+              const streamResp = await sendBg({
+                type: "AP_STREAM_CHUNK",
+                taskId,
+                port: runtimeState.port,
+                sessionUpdate: "agent_thought_chunk",
+                delta,
+                reasoning: reasoningPreview,
+                preview: lastText ? lastText.slice(-1800) : null,
+                isThought: true,
+                streamBytes: runtimeState.streamBytes,
+                modelId: modelInfo.modelId,
+                modelName: modelInfo.modelName,
+                detectedPlan,
+                detected_plan: detectedPlan,
+                phase: "thinking",
+              });
+              if (isResponseAborting(streamResp)) {
+                runtimeState.cancelled = true;
+                runtimeState.cancelReason =
+                  (streamResp && (streamResp.task_status || streamResp.status)) || "cancelled";
+                await stopGenerationAndConfirm();
+                break;
+              }
+            }
+          }
+        } else if (text) {
+          // If Gemini appended the real final answer below an already-streamed transient trace in the same node, strip the trace prefix
+          let answerText = text;
+          for (const transientPrefix of [lastTransientRaw, lastTransientText]) {
+            if (transientPrefix && answerText.startsWith(transientPrefix)) {
+              const remainder = answerText.slice(transientPrefix.length).trim();
+              if (remainder && !isTransientTaskStatusText(remainder)) {
+                answerText = remainder;
+                break;
+              }
+            }
+          }
+
+          if (answerText && answerText !== lastText) {
+            const { delta, baseline: nextTextBaseline } = computeLcpDeltaWithBaseline(
+              lastText,
+              answerText
+            );
+            lastText = nextTextBaseline;
+            if (delta.length > 0) {
+              const changedNow = Date.now();
+              lastChangedAt = changedNow;
+              lastKeepaliveAt = changedNow;
+              sawResponse = true;
+              runtimeState.streamBytes += delta.length;
+              runtimeState.phase = "streaming";
+              updateHud();
+
+              const reasoningPreview = [lastThought, lastTransientStreamed]
+                .filter(Boolean)
+                .join("\n")
+                .slice(-1800);
+              const streamResp = await sendBg({
+                type: "AP_STREAM_CHUNK",
+                taskId,
+                port: runtimeState.port,
+                sessionUpdate: "agent_message_chunk",
+                delta,
+                preview: lastText.slice(-1800),
+                reasoning: reasoningPreview || null,
+                isThought: false,
+                streamBytes: runtimeState.streamBytes,
+                modelId: modelInfo.modelId,
+                modelName: modelInfo.modelName,
+                detectedPlan,
+                detected_plan: detectedPlan,
+                phase: "streaming",
+              });
+              if (isResponseAborting(streamResp)) {
+                runtimeState.cancelled = true;
+                runtimeState.cancelReason =
+                  (streamResp && (streamResp.task_status || streamResp.status)) || "cancelled";
+                await stopGenerationAndConfirm();
+                break;
+              }
             }
           }
         }
@@ -4048,6 +4398,7 @@
       const nowMs = Date.now();
       const elapsedMs = nowMs - startMs;
       const idleMs = nowMs - lastChangedAt;
+      const hasCompletionActions = hasResponseCompletionActions(turnNodes);
 
       // Evaluate ALL settle checks BEFORE timeout break so a just-completed turn never falsely times out
 
@@ -4064,11 +4415,30 @@
 
       const transient = isTransientTaskStatusText(lastText);
 
+      // Never allow TURN_SETTLE_MS to prematurely settle when only transient status/thinking lines exist without completion actions
+      if (transient && !hasCompletionActions) {
+        lastSettleResetAt = nowMs;
+      }
+      const settleIdleMs = nowMs - Math.max(lastChangedAt, lastSettleResetAt);
+
       if (
         sawResponse &&
         !generating &&
         !transient &&
-        idleMs >= effectiveSettleMs
+        settleIdleMs >= effectiveSettleMs
+      ) {
+        settled = true;
+        break;
+      }
+
+      // If Gemini visibly rendered response completion actions (Copy/Good response) while emitting ONLY transient status text,
+      // settle cleanly so runAcpTaskSession can immediately fail with a clean transient-only error instead of hanging until idle stall.
+      if (
+        sawResponse &&
+        !generating &&
+        transient &&
+        hasCompletionActions &&
+        settleIdleMs >= effectiveSettleMs
       ) {
         settled = true;
         break;
@@ -4078,47 +4448,43 @@
       if (sawResponse && generating && !transient) {
         const composerIdle = isComposerIdle();
         if (
-          hasResponseCompletionActions(turnNodes) &&
+          hasCompletionActions &&
           composerIdle &&
-          idleMs >= Math.min(effectiveSettleMs, 4000)
+          settleIdleMs >= Math.min(effectiveSettleMs, 4000)
         ) {
           hudLog("Response completion actions visible with idle composer — settling turn");
           settled = true;
           break;
         }
         const taskCompleteSignal = hasTaskCardCompleteSignal(turnNodes, lastText);
-        if (taskCompleteSignal && composerIdle && idleMs >= 12000) {
+        if (taskCompleteSignal && composerIdle && settleIdleMs >= 12000) {
           hudLog("Task card shows Complete with unchanged output and idle composer — settling turn");
           settled = true;
           break;
         }
-        if (composerIdle && idleMs >= 20000) {
+        if (composerIdle && settleIdleMs >= 20000) {
           hudLog("Output unchanged for 20s with idle composer — settling turn");
           settled = true;
           break;
         }
-        if (taskCompleteSignal && idleMs >= 35000) {
+        if (taskCompleteSignal && settleIdleMs >= 35000) {
           hudLog("Task card Complete and output unchanged for 35s — settling turn");
           settled = true;
           break;
         }
       }
 
-      // Guard: if stuck on transient status text (e.g., Gemini provisioning a new Notebook) with no generation for >60s, settle anyway
+      // Emit periodic keepalive during silent deep-thinking or transient tool/search progress so backend lease & watchdog stay fresh
       if (
-        sawResponse &&
-        !generating &&
-        transient &&
-        idleMs >= 60000
+        (generating || (sawResponse && transient && !hasCompletionActions)) &&
+        nowMs - lastKeepaliveAt >= keepaliveIntervalMs
       ) {
-        settled = true;
-        break;
-      }
-
-      // Emit periodic keepalive during silent deep-thinking so backend lease & watchdog stay fresh
-      if (generating && nowMs - lastKeepaliveAt >= keepaliveIntervalMs) {
         lastKeepaliveAt = nowMs;
-        const kaPhase = runtimeState.phase === "streaming" ? "streaming" : "thinking";
+        const kaPhase = runtimeState.phase === "streaming" && !transient ? "streaming" : "thinking";
+        const kaReasoning = [lastThought, lastTransientStreamed]
+          .filter(Boolean)
+          .join("\n")
+          .slice(-1800);
         const kaResp = await sendBg({
           type: "AP_STREAM_CHUNK",
           taskId,
@@ -4127,7 +4493,7 @@
             kaPhase === "thinking" ? "agent_thought_chunk" : "agent_message_chunk",
           delta: "",
           preview: lastText ? lastText.slice(-1800) : null,
-          reasoning: lastThought ? lastThought.slice(-1800) : null,
+          reasoning: kaReasoning || null,
           isThought: kaPhase === "thinking",
           keepalive: true,
           streamBytes: runtimeState.streamBytes,
@@ -4169,7 +4535,7 @@
           !transient &&
           (!generating ||
             isComposerIdle() ||
-            hasResponseCompletionActions(turnNodes) ||
+            hasCompletionActions ||
             hasTaskCardCompleteSignal(turnNodes, lastText))
         ) {
           hudLog(
@@ -4187,6 +4553,13 @@
       }
     }
 
+    const combinedThought =
+      lastThought && lastTransientStreamed && lastThought.includes(lastTransientStreamed)
+        ? lastThought
+        : [lastThought, lastTransientStreamed].filter(Boolean).join("\n").trim();
+    const transientOnly =
+      !lastText.trim() && Boolean(lastTransientText.trim() || combinedThought);
+
     const timedOut = !settled && !runtimeState.cancelled && Boolean(timeoutKind);
     if (timedOut) {
       runtimeState.timedOut = true;
@@ -4199,11 +4572,23 @@
       );
       hudLog(
         `Turn timed out (${timeoutKind}, ${limitSecs}s)` +
-          (lastText ? ` with partial output (${lastText.length} chars)` : " with no output")
+          (lastText
+            ? ` with partial output (${lastText.length} chars)`
+            : transientOnly
+            ? ` with transient status trace only (${(lastTransientText || combinedThought).length} chars)`
+            : " with no output")
       );
     }
 
-    return { text: lastText, thought: lastThought, timedOut, timeoutKind, effectiveMaxTotalMs };
+    return {
+      text: lastText,
+      thought: combinedThought,
+      transientText: lastTransientText,
+      transientOnly,
+      timedOut,
+      timeoutKind,
+      effectiveMaxTotalMs,
+    };
   }
 
   // ── Bidirectional ACP -> MCP Tool Execution ──
@@ -4390,6 +4775,7 @@
     let handedOff = false;
     let budgetBlocked = false;
     let finalTurnText = "";
+    let lastTurnTransientTrace = "";
 
     try {
       // PRE-FLIGHT GUARD: check unusual traffic / rate limit BEFORE claiming or starting task
@@ -4635,8 +5021,14 @@
         if (unusualTraffic) return;
         if (runtimeState.cancelled || !turnOut) break;
 
-        if (turnOut.text && turnOut.text.trim()) {
-          finalTurnText = turnOut.text;
+        finalTurnText = turnOut.text || "";
+        const turnTransientTrace = String(
+          turnOut.transientText ||
+            turnOut.thought ||
+            (isTransientTaskStatusText(finalTurnText) ? finalTurnText : "")
+        ).trim();
+        if (turnTransientTrace && (!finalTurnText.trim() || isTransientTaskStatusText(finalTurnText))) {
+          lastTurnTransientTrace = turnTransientTrace;
         }
 
         if (turnOut.timedOut) {
@@ -4672,15 +5064,25 @@
             timeoutKind === "max_total"
               ? `max total cap ${limitSecs}s`
               : `idle stall ${limitSecs}s`;
+          const isTransientOnly =
+            (!cleanedSubstantial || isTransientTaskStatusText(cleanedSubstantial)) &&
+            Boolean(turnOut.transientOnly || turnTransientTrace);
           const partialLen = (turnOut.text || "").trim().length;
           const timeoutErr = new Error(
-            partialLen > 0
+            isTransientOnly
+              ? `Gemini turn ${turn} timed out (${kindDesc}): Gemini only emitted transient search/thinking status steps (${turnTransientTrace.length} chars) and never produced a final response`
+              : partialLen > 0
               ? `Gemini turn ${turn} timed out (${kindDesc}) with partial/truncated output (${partialLen} chars)`
               : `Gemini turn ${turn} timed out (${kindDesc}) with no response output`
           );
           timeoutErr.timedOut = true;
           timeoutErr.timeoutKind = timeoutKind;
-          timeoutErr.partialOutput = cleanedSubstantial.slice(0, 32000);
+          timeoutErr.partialOutput = isTransientOnly
+            ? (
+                "Gemini only emitted transient search/thinking status steps and never produced a final response:\n\n" +
+                turnTransientTrace
+              ).slice(0, 32000)
+            : cleanedSubstantial.slice(0, 32000);
           throw timeoutErr;
         }
 
@@ -4732,8 +5134,14 @@
         );
         if (unusualTraffic) return;
         if (!runtimeState.cancelled && synthOut) {
-          if (synthOut.text && synthOut.text.trim()) {
-            finalTurnText = synthOut.text;
+          finalTurnText = synthOut.text || "";
+          const synthTransient = String(
+            synthOut.transientText ||
+              synthOut.thought ||
+              (isTransientTaskStatusText(finalTurnText) ? finalTurnText : "")
+          ).trim();
+          if (synthTransient && (!finalTurnText.trim() || isTransientTaskStatusText(finalTurnText))) {
+            lastTurnTransientTrace = synthTransient;
           }
           if (!synthOut.timedOut) {
             const completeCalls = parseAcpCalls(synthOut.text).filter(
@@ -4764,16 +5172,31 @@
       }
 
       if (!taskCompleted) {
-        if (!finalTurnText.trim()) {
+        const cleanSummary = stripAcpCallMarkup(finalTurnText).slice(0, 32000);
+        const hasOnlyTransientOutput =
+          !cleanSummary || isTransientTaskStatusText(cleanSummary);
+        if (hasOnlyTransientOutput) {
+          const traceText = String(
+            cleanSummary || finalTurnText.trim() || lastTurnTransientTrace || ""
+          ).trim();
+          if (traceText) {
+            const transientErr = new Error(
+              `Gemini only emitted transient search/thinking status steps (${traceText.length} chars) and never produced a final response`
+            );
+            transientErr.partialOutput = (
+              "Gemini only emitted transient search/thinking status steps and never produced a final response:\n\n" +
+              traceText
+            ).slice(0, 32000);
+            throw transientErr;
+          }
           throw new Error("Gemini returned empty response output before completion");
         }
         hudLog("Auto-completing delegated task with Gemini final response…");
-        const cleanSummary = stripAcpCallMarkup(finalTurnText).slice(0, 32000);
         const compResp = await sendBg({
           type: "AP_COMPLETE_TASK",
           taskId,
           port: runtimeState.port,
-          summary: cleanSummary || finalTurnText.trim(),
+          summary: cleanSummary,
           artifacts: [],
         });
         if (!compResp || !compResp.ok) {
@@ -4921,6 +5344,8 @@
       runtimeState.detectedPlan = modelInfo.planTier;
     }
     const initDetectedPlan = modelInfo.planTier || runtimeState.detectedPlan || null;
+    const initSignedInReady = isSignedInGeminiTabReady();
+    runtimeState.signedInReady = initSignedInReady;
 
     const reg = await sendBg({
       type: "AP_REGISTER_TAB",
@@ -4931,6 +5356,8 @@
       modelName: modelInfo.modelName,
       detectedPlan: initDetectedPlan,
       detected_plan: initDetectedPlan,
+      signedInReady: initSignedInReady,
+      signed_in_ready: initSignedInReady,
       port: runtimeState.port,
       phase: initialMerged.taskId ? "starting" : "standby",
       url: window.location.href,
@@ -4985,6 +5412,10 @@
   }
 
   window.addEventListener("pagehide", cancelIdleHydrationReprobes);
+  window.addEventListener("focus", maybePassiveReprobeOnVisible);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", maybePassiveReprobeOnVisible);
+  }
 
   window.addEventListener("hashchange", () => {
     const h = parseHashParams();
@@ -5023,6 +5454,7 @@
       normalizeGeminiBrandText,
       getElementAllLabelText,
       isGenericGeminiModelName,
+      isSignedInGeminiTabReady,
       stripCodeHeaderNoise,
       tryParseToolJson,
       extractBalancedJsonObjects,
